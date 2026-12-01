@@ -21,11 +21,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
@@ -34,6 +32,9 @@ func TestJSONSearchRegistrationAndTypeCheck(t *testing.T) {
 	for _, args := range [][]types.Type{
 		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
 		{types.T_text.ToType(), types.T_char.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
+		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()},
+		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_json.ToType()},
+		{types.T_json.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()},
 		{types.T_any.ToType(), types.T_any.ToType(), types.T_any.ToType()},
 	} {
 		resolved, err := GetFunctionByName(ctx, "json_search", args)
@@ -45,8 +46,6 @@ func TestJSONSearchRegistrationAndTypeCheck(t *testing.T) {
 	for _, args := range [][]types.Type{
 		{types.T_json.ToType(), types.T_varchar.ToType()},
 		{types.T_int64.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
-		{types.T_json.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()},
-		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()},
 	} {
 		_, err := GetFunctionByName(ctx, "json_search", args)
 		require.Error(t, err)
@@ -59,72 +58,39 @@ func TestJSONSearchRegistrationAndTypeCheck(t *testing.T) {
 	require.False(t, DeduceNotNullable(overload.GetEncodedOverloadID(), nil))
 }
 
-func TestJSONSearchExecutionRequiresProtocol135(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	previous, existed := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	t.Cleanup(func() {
-		if existed {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
-		} else if current, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion); ok {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, current)
-		}
-	})
-	fc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"a":"x"}`}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
-		},
-		NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-		JSONSearch,
-	)
-	defer fc.Free()
-
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion134)
-	require.NoError(t, fc.result.PreExtendAndReset(1))
-	require.ErrorContains(t, fc.fn(fc.parameters, fc.result, proc, 1, nil), "protocol version 135")
-
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion135)
-	require.NoError(t, fc.result.PreExtendAndReset(1))
-	require.NoError(t, fc.fn(fc.parameters, fc.result, proc, 1, nil))
-	require.Equal(t, `"$.a"`, jsonVectorRowString(t, fc.result.GetResultVector(), 0))
-}
-
 func TestJSONSearchOneAllAndLocations(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	document := `{"a":["x","x"],"one potato":{"x":"x"},"nested":[{"x":"x"}],"n":1,"bool":true,"z":null}`
 
-	vec := runJsonFunctionWithSelectList(t, proc,
+	vec := runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.Equal(t, `"$.a[0]"`, jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_json.ToType(), []string{mustJsonBinaryString(t, document)}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.Equal(t, `"$.a[0]"`, jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"ALL"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.JSONEq(t, `["$.a[0]","$.a[1]","$.nested[0].x","$.\"one potato\".x"]`,
 		jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
@@ -133,60 +99,62 @@ func TestJSONSearchOneAllAndLocations(t *testing.T) {
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.a[*]"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.a[1]"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.JSONEq(t, `["$.a[0]","$.a[1]"]`, jsonVectorRowString(t, vec, 0))
 }
 
 func TestJSONSearchAllSingleMatchIsScalar(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
+	vec := runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":"x"}`}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
-		}, types.T_json.ToType(), JSONSearch, nil)
+		}, types.T_json.ToType(), JSONSearch)
 	require.Equal(t, `"$.a"`, jsonVectorRowString(t, vec, 0))
 }
 
 func TestJSONSearchCaseNullAndLikeEscapes(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	document := `["abc","ABC","a_b","a%b","a\\b"]`
+	binaryPattern := types.T_varchar.ToType()
+	binaryPattern.Charset = types.CharsetUTF8MB4Bin
 
-	vec := runJsonFunctionWithSelectList(t, proc,
+	vec := runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"abc"}, nil),
+			NewFunctionTestConstInput(binaryPattern, []string{"abc"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.JSONEq(t, `"$[0]"`, jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a!_b"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.JSONEq(t, `"$[2]"`, jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`a\%b`}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.JSONEq(t, `"$[3]"`, jsonVectorRowString(t, vec, 0))
 
-	vec = runJsonFunctionWithSelectList(t, proc,
+	vec = runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{document}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"all"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"no-match"}, nil),
 		},
-		types.T_json.ToType(), JSONSearch, nil)
+		types.T_json.ToType(), JSONSearch)
 	require.True(t, vec.IsNull(0))
 }
 
@@ -243,7 +211,8 @@ func TestJSONSearchDocumentAndPathOrdering(t *testing.T) {
 		{name: "document null suppresses invalid mode", documentNull: true, mode: "invalid", term: "x", wantNull: true},
 		{name: "invalid document precedes mode", document: "not json", mode: "invalid", term: "x", wantError: "invalid JSON document"},
 		{name: "invalid mode precedes term null", document: `{"a":"x"}`, mode: "invalid", termNull: true, wantError: "Incorrect arguments to json_search"},
-		{name: "null term suppresses malformed path", document: `{"a":"x"}`, mode: "one", termNull: true, path: "not-a-path", withPath: true, wantNull: true},
+		{name: "malformed path precedes null term", document: `{"a":"x"}`, mode: "one", termNull: true, path: "not-a-path", withPath: true, wantError: "invalid json path"},
+		{name: "null term with valid path returns null", document: `{"a":"x"}`, mode: "one", termNull: true, path: "$.a", withPath: true, wantNull: true},
 		{name: "null path returns null", document: `{"a":"x"}`, mode: "one", term: "x", pathNull: true, withPath: true, wantNull: true},
 		{name: "malformed path errors", document: `{"a":"x"}`, mode: "one", term: "x", path: "not-a-path", withPath: true, wantError: "invalid json path"},
 	} {
@@ -267,7 +236,7 @@ func TestJSONSearchDocumentAndPathOrdering(t *testing.T) {
 			)
 			defer fc.Free()
 			require.NoError(t, fc.result.PreExtendAndReset(1))
-			err := fc.fn(fc.parameters, fc.result, proc, 1, nil)
+			err := fc.fn(fc.parameters, fc.result, proc, 1)
 			if tt.wantError != "" {
 				require.ErrorContains(t, err, tt.wantError)
 				return
@@ -278,9 +247,9 @@ func TestJSONSearchDocumentAndPathOrdering(t *testing.T) {
 	}
 }
 
-func TestJSONSearchPreparedDomainRejectsNonText(t *testing.T) {
+func TestJSONSearchPreparedNumericPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	document, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(`{"a":"x"}`), 1, proc.Mp())
+	document, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(`[1,"1"]`), 1, proc.Mp())
 	require.NoError(t, err)
 	defer document.Free(proc.Mp())
 	mode, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("one"), 1, proc.Mp())
@@ -293,13 +262,41 @@ func TestJSONSearchPreparedDomainRejectsNonText(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_json.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.ErrorContains(t, JSONSearch(
-		[]*vector.Vector{document, mode, input},
-		result,
-		proc,
-		1,
-		nil,
-	), "json_search argument")
+	require.NoError(t, JSONSearch([]*vector.Vector{document, mode, input}, result, proc, 1))
+	require.Equal(t, `"$[1]"`, types.DecodeJson(result.GetResultVector().GetBytesAt(0)).String())
+}
+
+func TestJSONSearchNumericModeOrder(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name         string
+		document     string
+		documentNull bool
+		modeNull     bool
+		wantError    string
+	}{
+		{name: "null document bypasses numeric mode", documentNull: true},
+		{name: "numeric mode is null", document: `["x"]`, modeNull: true},
+		{name: "numeric mode is invalid", document: `["x"]`, wantError: "Incorrect arguments to json_search"},
+		{name: "document error takes precedence", document: "not json", wantError: "invalid JSON document"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.document}, []bool{tc.documentNull}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{tc.modeNull}),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
+			}, NewFunctionTestResult(types.T_json.ToType(), tc.wantError != "", nil, nil), JSONSearch)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(1))
+			err := testCase.fn(testCase.parameters, testCase.result, proc, 1)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, testCase.result.GetResultVector().IsNull(0))
+		})
+	}
 }
 
 func TestJSONSearchPreparedTextAndBinaryProvenance(t *testing.T) {
@@ -319,22 +316,28 @@ func TestJSONSearchPreparedTextAndBinaryProvenance(t *testing.T) {
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
 	require.NoError(t, JSONSearch(
-		[]*vector.Vector{document, mode, term}, result, proc, 1, nil))
+		[]*vector.Vector{document, mode, term}, result, proc, 1))
 	require.Equal(t, `"$.a"`, jsonVectorRowString(t, result.GetResultVector(), 0))
 
 	term.ResetWithSameType()
 	require.NoError(t, vector.AppendBytes(term, []byte("x"), false, proc.Mp()))
 	result.SetArgumentIsBin([]bool{false, false, true})
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.Error(t, JSONSearch(
-		[]*vector.Vector{document, mode, term}, result, proc, 1, nil))
+	require.NoError(t, JSONSearch(
+		[]*vector.Vector{document, mode, term}, result, proc, 1))
+	require.Equal(t, `"$.a"`, jsonVectorRowString(t, result.GetResultVector(), 0))
+
+	result.SetArgumentIsBin([]bool{true, false, false})
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.ErrorContains(t, JSONSearch(
+		[]*vector.Vector{document, mode, term}, result, proc, 1), "CHARACTER SET 'binary'")
 
 	nullTerm := vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
 	defer nullTerm.Free(proc.Mp())
 	result.SetArgumentIsBin(nil)
 	require.NoError(t, result.PreExtendAndReset(1))
 	require.NoError(t, JSONSearch(
-		[]*vector.Vector{document, mode, nullTerm}, result, proc, 1, nil))
+		[]*vector.Vector{document, mode, nullTerm}, result, proc, 1))
 	require.True(t, result.GetResultVector().IsNull(0))
 }
 
@@ -363,7 +366,6 @@ func TestJSONSearchErrorDoesNotPoisonReuse(t *testing.T) {
 			result,
 			proc,
 			1,
-			nil,
 		)
 	}
 
@@ -388,21 +390,6 @@ func TestJSONSearchPreservesDocumentDepthError(t *testing.T) {
 	)
 	defer fc.Free()
 	require.NoError(t, fc.result.PreExtendAndReset(1))
-	err := fc.fn(fc.parameters, fc.result, proc, 1, nil)
+	err := fc.fn(fc.parameters, fc.result, proc, 1)
 	require.ErrorContains(t, err, "nesting depth exceeds 100")
-}
-
-func TestJSONSearchIgnoreAllRowsSkipsArgumentErrors(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"invalid-mode"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
-		},
-		types.T_json.ToType(), JSONSearch,
-		&FunctionSelectList{AllNull: true},
-	)
-	require.Equal(t, 1, vec.Length())
-	require.True(t, vec.IsNull(0))
 }

@@ -440,6 +440,30 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 }
 
 func normalizeExpressionCollations(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	if strings.EqualFold(name, "json_search") && len(args) >= 3 {
+		pattern, ok := collationForExpression(args[2])
+		if !ok || pattern.charset != uint32(types.CharsetUTF8) && !types.IsUnicodeCollation(uint8(pattern.charset)) {
+			return args, nil
+		}
+		// JSON string leaves have a coercible utf8mb4_bin collation. A
+		// stronger pattern wins, but a coercible CI literal loses the tie.
+		leaf := expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 4}
+		selected, _, err := resolveExpressionCollation(ctx, name, []expressionCollation{leaf, pattern})
+		if err != nil {
+			return nil, err
+		}
+		if selected.charset == leaf.charset {
+			target := args[2].Typ
+			selected.apply(&target)
+			term, err := appendCastBeforeExpr(ctx, args[2], target)
+			if err != nil {
+				return nil, err
+			}
+			args = append([]*Expr(nil), args...)
+			args[2] = term
+		}
+		return args, nil
+	}
 	// Tuple IN resolves each position independently in handleTupleIn.
 	if (name == "in" || name == "not_in") && len(args) > 0 && args[0].GetList() != nil {
 		return args, nil
