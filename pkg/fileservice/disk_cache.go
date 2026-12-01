@@ -731,20 +731,6 @@ func (d *DiskCache) updateRanges(ctx context.Context, vector *IOVector, async bo
 	if d.dirEntries {
 		return nil
 	}
-	// Keep the original generation if a delete overlaps first-fill initialization.
-	if !fence.namespaceReady {
-		if !fence.matchesGeneration() {
-			return nil
-		}
-		if err := d.ensureRangeCacheState(ctx); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			logutil.Warn("initialize disk-cache range state; skip range cache fill", zap.Error(err))
-			return nil
-		}
-	}
-
 	if vector.Policy.Any(SkipDiskCacheWrites) || !fence.current() {
 		return nil
 	}
@@ -822,6 +808,16 @@ func (d *DiskCache) writeEntry(
 ) (bool, error) {
 	if !fence.current() {
 		return false, nil
+	}
+	// Only an eligible, admitted range write needs a persistent namespace.
+	// A delete during initialization must still invalidate the original read.
+	if !d.rangeNamespaceInitialized.Load() {
+		if err := d.ensureRangeCacheState(ctx); err != nil {
+			return false, err
+		}
+		if !fence.current() {
+			return false, nil
+		}
 	}
 	var stale bool
 	claim := func() bool {

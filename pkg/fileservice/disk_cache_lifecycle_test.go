@@ -1774,6 +1774,12 @@ func TestDiskCacheAsyncUpdateMemoryIsBounded(t *testing.T) {
 	cache.async.mu.maxPendingBytes = 1
 	cache.async.mu.Unlock()
 
+	require.NoError(t, cache.Update(t.Context(), &IOVector{
+		FilePath: "oversized",
+		Entries:  []IOEntry{{Size: 2, Data: []byte("xx")}},
+	}, true))
+	require.NoFileExists(t, cache.rangeStatePath, "rejected work must not initialize the range namespace")
+
 	release := cache.startUpdate(cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1}))
 	t.Cleanup(release)
 	require.NoError(t, cache.Update(context.Background(), &IOVector{
@@ -1790,7 +1796,7 @@ func TestDiskCacheAsyncUpdateMemoryIsBounded(t *testing.T) {
 		defer cache.async.mu.Unlock()
 		require.Equal(t, int64(1), cache.async.mu.pendingBytes)
 		require.Len(t, cache.async.mu.pending, 1)
-		require.Equal(t, int64(1), cache.async.mu.dropped)
+		require.Equal(t, int64(2), cache.async.mu.dropped)
 	}()
 
 	release()

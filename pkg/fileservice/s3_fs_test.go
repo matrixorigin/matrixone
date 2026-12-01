@@ -1769,6 +1769,53 @@ func TestS3FSStreamingReadDoesNotCacheCallerScratch(t *testing.T) {
 	}
 }
 
+func TestS3FSDeleteAfterReadWithUnwritableRangeState(t *testing.T) {
+	for _, kind := range []string{"writer", "read-closer", "buffered"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			s := newSelectedDecodeFS(t, true) // backing object "columns"; fresh disk cache
+			var dst bytes.Buffer
+			var rc io.ReadCloser
+			entry := IOEntry{Offset: 1, Size: 3}
+			switch kind {
+			case "writer":
+				entry.WriterForRead = &dst
+			case "read-closer":
+				entry.ReadCloserForRead = &rc
+			}
+			v := IOVector{FilePath: "columns", Policy: SkipFullFilePreloads, Entries: []IOEntry{entry}}
+			require.NoError(t, s.Read(ctx, &v))
+			defer v.Release()
+			switch kind {
+			case "read-closer":
+				b, err := io.ReadAll(rc)
+				require.NoError(t, rc.Close())
+				require.NoError(t, err)
+				require.Equal(t, "bcd", string(b))
+			case "writer":
+				require.Equal(t, "bcd", dst.String())
+			case "buffered":
+				require.Equal(t, "bcd", string(v.Entries[0].Data))
+			}
+
+			// Break only future state-file replacements, not backing storage.
+			require.NoError(t, os.Mkdir(s.diskCache.rangeStatePath+rangeCacheStateTempSuffix, 0700))
+			err := s.Delete(ctx, "columns")
+			exists, statErr := s.storage.Exists(ctx, s.pathToKey("columns"))
+			require.NoError(t, statErr)
+			if kind == "buffered" {
+				require.Error(t, err, "a published range requires durable invalidation")
+				require.True(t, exists)
+				require.FileExists(t, s.diskCache.rangeStatePath)
+			} else {
+				require.NoError(t, err, "a streaming read must not make backing deletion depend on cache metadata")
+				require.False(t, exists)
+				require.NoFileExists(t, s.diskCache.rangeStatePath)
+			}
+		})
+	}
+}
+
 func TestRangeDecodeLeaseDoesNotCrossDelete(t *testing.T) {
 	ctx := t.Context()
 	capacity := toml.ByteSize(1 << 20)

@@ -44,12 +44,11 @@ type rangeCacheStripe struct {
 // permanent tombstone per object. A collision can make other ranges in the
 // same stripe cold; their files remain accounted by the normal disk-cache LRU.
 type rangeCacheFence struct {
-	stripe         *rangeCacheStripe
-	epoch          uint64
-	readEpoch      uint64
-	active         bool
-	otherPath      bool
-	namespaceReady bool
+	stripe    *rangeCacheStripe
+	epoch     uint64
+	readEpoch uint64
+	active    bool
+	otherPath bool
 }
 
 func (d *DiskCache) rangeFence(path string) rangeCacheFence {
@@ -57,16 +56,15 @@ func (d *DiskCache) rangeFence(path string) rangeCacheFence {
 	stripe := &d.rangeStripes[diskCacheShardNumber(path)]
 	state := stripe.state.Load()
 	return rangeCacheFence{
-		stripe:         stripe,
-		epoch:          state >> 1,
-		readEpoch:      stripe.readEpoch.Load(),
-		active:         state&1 != 0,
-		namespaceReady: d.rangeNamespaceInitialized.Load(),
+		stripe:    stripe,
+		epoch:     state >> 1,
+		readEpoch: stripe.readEpoch.Load(),
+		active:    state&1 != 0,
 	}
 }
 
 func (f rangeCacheFence) current() bool {
-	return f.matchesGeneration()
+	return !f.active && f.stripe != nil && f.stripe.state.Load() == f.epoch<<1
 }
 
 // Disk entries share a persistent stripe generation, but the memory cache
@@ -86,10 +84,6 @@ func (f rangeCacheFence) memoryCurrent() bool {
 		return f.otherPath && f.stripe.readEpoch.Load() == f.readEpoch
 	}
 	return f.current()
-}
-
-func (f rangeCacheFence) matchesGeneration() bool {
-	return !f.active && f.stripe != nil && f.stripe.state.Load() == f.epoch<<1
 }
 
 const (
