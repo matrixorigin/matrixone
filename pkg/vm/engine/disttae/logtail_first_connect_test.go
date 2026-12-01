@@ -19,6 +19,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -220,8 +221,19 @@ func (s *systemSubscribeStream) Send(ctx context.Context, _ morpc.Message) error
 }
 
 func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
+	t.Run("full", func(t *testing.T) { testForcedSubscribeTableStreamLifetime(t, false) })
+	t.Run("lazy", func(t *testing.T) { testForcedSubscribeTableStreamLifetime(t, true) })
+}
+
+func testForcedSubscribeTableStreamLifetime(t *testing.T, lazy bool) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &PushClient{subscriber: newLogTailSubscriber()}
+		if lazy {
+			c.lazyCatalog = newLazyCatalogCNState()
+		}
+		subscribe := func() error {
+			return c.forcedSubscribeTable(t.Context(), catalog.MO_CATALOG_ID, catalog.MO_DATABASE_ID, c.initialCatalogAccounts())
+		}
 		t.Cleanup(func() { require.NoError(t, c.subscriber.closeClient()) })
 		c.subscribed.m = make(map[uint64]*subEntry)
 		start := func(owner context.Context) (chan error, <-chan error) {
@@ -231,14 +243,14 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 			})
 			require.NoError(t, err)
 			result := make(chan error, 1)
-			go func() { result <- c.forcedSubscribeTable(t.Context(), 1, 1) }()
+			go func() { result <- subscribe() }()
 			synctest.Wait()
 			require.Empty(t, result, "enqueue alone cannot complete the subscription")
 			return stream.sendErr, result
 		}
 
 		// A reconnect can leave the subscriber without a published client.
-		err := c.forcedSubscribeTable(t.Context(), 1, 1)
+		err := subscribe()
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
 
 		// Fail the asynchronous Send only after Subscribe has returned.
@@ -249,7 +261,7 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrStreamClosed))
 
 		// A subsequent request on the broken client must fail at enqueue.
-		err = c.forcedSubscribeTable(t.Context(), 1, 1)
+		err = subscribe()
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrStreamClosed))
 
 		owner, cancel := context.WithCancel(t.Context())
@@ -269,7 +281,7 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 		defer func() { require.NoError(t, old.Close()) }()
 		send, result = start(t.Context())
 		send <- nil
-		c.SetSubscribeState(1, 1, Subscribed)
+		c.SetSubscribeState(catalog.MO_CATALOG_ID, catalog.MO_DATABASE_ID, Subscribed)
 		require.True(t, moerr.IsMoErrCode(<-stale, moerr.ErrStreamClosed))
 		require.NoError(t, <-result, "a replacement stream can finish the same subscription")
 	})
