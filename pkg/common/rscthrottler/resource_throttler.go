@@ -23,10 +23,10 @@ import (
 	"time"
 
 	"github.com/KimMachineGun/automemlimit/memlimit"
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/shirou/gopsutil/v3/process"
 	"go.uber.org/zap"
 )
@@ -90,12 +90,12 @@ func (m *memThrottler) String() string {
 	return fmt.Sprintf(
 		"{%s: limit=%s, total=%s, available=%s, cgroup=%s, rss=%s, pinned=%s, pinnedRate=%f, limitRate=%f, isConstLimit=%v}",
 		m.name,
-		common.HumanReadableBytes(int(m.limit.Load())),
-		common.HumanReadableBytes(int(m.total.Load())),
-		common.HumanReadableBytes(int(m.Available())),
-		common.HumanReadableBytes(int(m.cgroup.Load())),
-		common.HumanReadableBytes(int(m.rss.Load())),
-		common.HumanReadableBytes(int(m.reserved.Load())),
+		units.BytesSize(float64(m.limit.Load())),
+		units.BytesSize(float64(m.total.Load())),
+		units.BytesSize(float64(m.Available())),
+		units.BytesSize(float64(m.cgroup.Load())),
+		units.BytesSize(float64(m.rss.Load())),
+		units.BytesSize(float64(m.reserved.Load())),
 		m.pinnedRate(),
 		m.limitRate,
 		m.options.constLimit > 0,
@@ -337,7 +337,7 @@ func (m *memThrottler) Acquire(ask int64) (int64, bool) {
 		logutil.Info(
 			fmt.Sprintf("%s-Acquire", MemoryThrottlerLogHeader),
 			zap.String("err", "out of available"),
-			zap.String("ask", common.HumanReadableBytes(int(ask))),
+			zap.String("ask", units.BytesSize(float64(ask))),
 			zap.String("detail", m.String()),
 		)
 	}

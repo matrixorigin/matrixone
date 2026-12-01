@@ -26,9 +26,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 func PreparePhyAddrData(
@@ -50,13 +50,14 @@ func LoadPersistedColumnData(
 	ctx context.Context,
 	schema *catalog.Schema,
 	rt *dbutils.Runtime,
-	id *common.ID,
+	id *model.ID,
 	colIdxs []int,
 	location objectio.Location,
 	mp *mpool.MPool,
 	tsForAppendable *types.TS,
 	needCopy bool,
 ) ([]*vector.Vector, *nulls.Nulls, func(), error) {
+	spec := schema.ColumnReadSpec()
 	cols := make([]uint16, 0, len(colIdxs))
 	typs := make([]types.Type, 0, len(colIdxs))
 	vectors := make([]*vector.Vector, len(colIdxs))
@@ -114,11 +115,8 @@ func LoadPersistedColumnData(
 	if len(cols) == 0 {
 		return vectors, deletes, nil, nil
 	}
-	var vecs []*vector.Vector
-	var release func()
-	var err error
-	vecs, release, err = ioutil.LoadColumns2(
-		ctx, cols,
+	vecs, release, err := ioutil.LoadColumns2(
+		objectio.WithColumnReadSpec(ctx, spec), cols,
 		typs,
 		rt.Fs,
 		location,

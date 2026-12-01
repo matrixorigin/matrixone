@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // A few allocators for TAE
-package common
+package engine
 
 import (
 	"sync"

@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -288,7 +287,8 @@ type withFilterMixin struct {
 type reader struct {
 	withFilterMixin
 
-	source engine.DataSource
+	source   engine.DataSource
+	readSpec *objectio.ColumnReadSpec
 
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
@@ -584,7 +584,11 @@ func NewReader(
 			name:       tableDef.Name,
 			filterHint: filterHint,
 		},
-		source: source,
+		source:   source,
+		readSpec: objectio.NewColumnReadSpecFromTableDef(tableDef),
+	}
+	if remote, ok := source.(*RemoteDataSource); ok {
+		remote.readSpec = r.readSpec
 	}
 	r.columns.phyAddrPos = -1
 	r.filterState.expr = expr
@@ -942,7 +946,7 @@ func (r *reader) read(
 					zap.String("ts", r.ts.DebugString()),
 					zap.Duration("duration", time.Since(start)),
 					zap.Error(err),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("blk", blkStr),
 				)
 			}
@@ -954,13 +958,13 @@ func (r *reader) read(
 			case engine.InMem:
 				buf.WriteString(fmt.Sprintf("[InMem] Source %v || Data %v",
 					r.source.String(),
-					common.MoBatchToString(outBatch, 5),
+					batch.MoBatchToString(outBatch, 5),
 				),
 				)
 			case engine.Persisted:
 				if outBatch.RowCount() > 0 {
 					buf.WriteString(fmt.Sprintf("[Blk] Info %v || Data %v",
-						blkInfo.String(), common.MoBatchToString(outBatch, 5)),
+						blkInfo.String(), batch.MoBatchToString(outBatch, 5)),
 					)
 				}
 			}
@@ -1069,6 +1073,7 @@ func (r *reader) read(
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
 		statsCtx, numRead, numHit = prepareGatherStats(ctx)
 	}
+	statsCtx = objectio.WithColumnReadSpec(statsCtx, r.readSpec)
 
 	policy := fileservice.GetFileServicePolicy(ctx)
 

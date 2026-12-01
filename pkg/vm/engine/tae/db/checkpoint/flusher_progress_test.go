@@ -21,13 +21,14 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/buffer"
@@ -50,12 +51,12 @@ func (o *flushReadyObject) EstimateMemSize() int { return o.size }
 
 type flushAdmissionScheduler struct {
 	tasks.TaskScheduler
-	scopes [][]common.ID
+	scopes [][]model.ID
 	failAt int
 }
 
 func (s *flushAdmissionScheduler) ScheduleMultiScopedTxnTask(
-	_ *tasks.Context, taskType tasks.TaskType, scopes []common.ID, _ tasks.TxnTaskFactory,
+	_ *tasks.Context, taskType tasks.TaskType, scopes []model.ID, _ tasks.TxnTaskFactory,
 ) (tasks.Task, error) {
 	if taskType != tasks.FlushTableTailTask {
 		panic("unexpected task type")
@@ -112,8 +113,8 @@ func (f *flushSelectionFixture) end() types.TS {
 	return types.BuildTS(int64(len(f.metas)+1), 0)
 }
 
-func (f *flushSelectionFixture) scopes(indices ...int) []common.ID {
-	result := make([]common.ID, 0, len(indices))
+func (f *flushSelectionFixture) scopes(indices ...int) []model.ID {
+	result := make([]model.ID, 0, len(indices))
 	for _, i := range indices {
 		result = append(result, *f.metas[i].AsCommonID())
 	}
@@ -175,12 +176,12 @@ func TestFireFlushTabletailPreservesChunkBoundaries(t *testing.T) {
 			err := f.flusher.fireFlushTabletail(f.table, f.end(), types.TS{})
 			require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "got %v", err)
 			if scenario == "busy-first-chunk" {
-				require.Equal(t, [][]common.ID{f.scopes(401)}, f.scheduler.scopes)
+				require.Equal(t, [][]model.ID{f.scopes(401)}, f.scheduler.scopes)
 			} else if scenario == "partial-first-chunk" {
-				require.Equal(t, [][]common.ID{f.scopes(0, 401)}, f.scheduler.scopes)
+				require.Equal(t, [][]model.ID{f.scopes(0, 401)}, f.scheduler.scopes)
 			} else {
 				firstIndices = append(firstIndices, 401)
-				require.Equal(t, [][]common.ID{f.scopes(firstIndices...), f.scopes(400)}, f.scheduler.scopes)
+				require.Equal(t, [][]model.ID{f.scopes(firstIndices...), f.scopes(400)}, f.scheduler.scopes)
 			}
 			require.Equal(t, 1, f.objects[401].calls, "tombstones must belong to the first admitted chunk only")
 		})
@@ -203,7 +204,7 @@ func TestFlushDeadlineWaitsForAllData(t *testing.T) {
 			entry := newTestDirtyTreeEntry(types.BuildTS(1, 0), f.end(), f.table.ID)
 			f.flusher.checkFlushConditionAndFire(entry, tc.mode, 0, types.TS{})
 			require.Equal(t, deadline, f.table.Stats.GetFlushDeadline())
-			require.Equal(t, [][]common.ID{f.scopes(0, 3)}, f.scheduler.scopes)
+			require.Equal(t, [][]model.ID{f.scopes(0, 3)}, f.scheduler.scopes)
 			firstScopes := slices.Clone(f.scheduler.scopes[0])
 
 			f.objects[1].ready = true
@@ -233,8 +234,8 @@ func TestFlushPartialPrefixUsesItsOwnMemory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFlushSelectionFixture(t, tc.data, tc.tombstones)
 			f.table.Stats.Init(time.Hour)
-			threshold := int(common.FlushMemCapacity.Load())
-			f.objects[0].size = common.Const1MBytes / 2
+			threshold := int(FlushMemCapacity.Load())
+			f.objects[0].size = mpool.MB / 2
 			// The whole table passes the memory threshold, but its prepared
 			// prefix does not. The busy object and newer objects must not be
 			// scheduled just because they contributed to the table total.
@@ -251,7 +252,7 @@ func TestFlushPartialPrefixUsesItsOwnMemory(t *testing.T) {
 
 			f.objects[0].size = threshold + 1
 			f.flusher.checkFlushConditionAndFire(entry, flushScheduleCron, 0, types.TS{})
-			require.Equal(t, [][]common.ID{f.scopes(tc.wantScopes...)}, f.scheduler.scopes)
+			require.Equal(t, [][]model.ID{f.scopes(tc.wantScopes...)}, f.scheduler.scopes)
 			require.Equal(t, 0, f.objects[2].calls)
 		})
 	}
@@ -260,25 +261,25 @@ func TestFlushPartialPrefixUsesItsOwnMemory(t *testing.T) {
 func TestFlushPartialPrefixUsesPressureThreshold(t *testing.T) {
 	f := newFlushSelectionFixture(t, []bool{true, false}, nil)
 	f.table.Stats.Init(time.Hour)
-	f.flusher.objMemSizeList = []tableAndSize{{tbl: f.table, asize: 2 * common.Const1MBytes}}
+	f.flusher.objMemSizeList = []tableAndSize{{tbl: f.table, asize: 2 * mpool.MB}}
 	entry := newTestDirtyTreeEntry(types.BuildTS(1, 0), f.end(), f.table.ID)
-	f.objects[0].size = common.Const1MBytes / 2
+	f.objects[0].size = mpool.MB / 2
 	f.flusher.checkFlushConditionAndFire(entry, flushScheduleCron, 1, types.TS{})
 	require.Empty(t, f.scheduler.scopes)
 
-	f.objects[0].size = 2 * common.Const1MBytes
+	f.objects[0].size = 2 * mpool.MB
 	f.flusher.checkFlushConditionAndFire(entry, flushScheduleCron, 1, types.TS{})
-	require.Equal(t, [][]common.ID{f.scopes(0)}, f.scheduler.scopes)
+	require.Equal(t, [][]model.ID{f.scopes(0)}, f.scheduler.scopes)
 }
 
 func TestFlushBusyTombstoneDoesNotBlockQualifiedData(t *testing.T) {
 	f := newFlushSelectionFixture(t, []bool{true}, []bool{false})
 	f.table.Stats.Init(time.Hour)
-	f.objects[0].size = int(common.FlushMemCapacity.Load()) + 1
+	f.objects[0].size = int(FlushMemCapacity.Load()) + 1
 	f.flusher.objMemSizeList = []tableAndSize{{tbl: f.table, asize: f.objects[0].size}}
 	entry := newTestDirtyTreeEntry(types.BuildTS(1, 0), f.end(), f.table.ID)
 	f.flusher.checkFlushConditionAndFire(entry, flushScheduleCron, 0, types.TS{})
-	require.Equal(t, [][]common.ID{f.scopes(0)}, f.scheduler.scopes)
+	require.Equal(t, [][]model.ID{f.scopes(0)}, f.scheduler.scopes)
 	require.Equal(t, 1, f.objects[1].calls)
 }
 

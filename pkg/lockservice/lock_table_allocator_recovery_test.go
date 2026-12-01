@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -605,7 +606,7 @@ func TestCleanCommitStateExpiryPreservesNewStateAndCommitSafety(t *testing.T) {
 		require.False(t, exists)
 		state, exists := c.getCommitState("inflight")
 		require.True(t, exists)
-		require.Equal(t, uint32(1), state.inflight)
+		require.Equal(t, refs.LockedCount(1), state.inflight)
 		_, err := a.Valid("s1", []byte("new"), nil, CommitRequestMeta{Sequence: 11})
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 		_, err = a.Valid("s1", []byte("late-unknown"), nil, CommitRequestMeta{Sequence: 10})
