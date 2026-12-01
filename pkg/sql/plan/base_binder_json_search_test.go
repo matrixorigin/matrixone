@@ -145,3 +145,25 @@ func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
 	_, err = BuildPlan(compiler, stmt, false, nil)
 	require.ErrorContains(t, err, "Incorrect arguments to json_search")
 }
+
+func TestBindJSONSearchEscapeWithConversionWarning(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().SqlMode = ""
+	compiler := NewMockCompilerContext(false, proc)
+	build := func(escape string) (*Plan, error) {
+		t.Helper()
+		sql := `CREATE VIEW j AS SELECT JSON_SEARCH('["x"]', 'one', 'x', ` + escape + `) AS loc`
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		return BuildPlan(&rootSQLCompilerContext{MockCompilerContext: compiler, rootSQL: sql}, stmt, false, nil)
+	}
+
+	for _, value := range []string{"1", "1x"} {
+		_, err := build("CONCAT('!!', CAST('" + value + "' AS DOUBLE))")
+		require.ErrorContains(t, err, "Incorrect arguments to json_search")
+	}
+	valid, err := build("LEFT(CONCAT('!', CAST('1x' AS DOUBLE)), 1)")
+	require.NoError(t, err)
+	require.NotNil(t, valid.GetDdl().GetCreateView())
+}
