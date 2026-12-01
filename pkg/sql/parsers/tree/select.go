@@ -1715,12 +1715,20 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 func formatJoinOperand(ctx *FmtCtx, operand TableExpr, right bool) {
 	// The parser can represent parentheses by nesting the operand. A comma
 	// list also needs grouping on the left of an explicit JOIN or APPLY.
-	join, nested := operand.(*JoinTableExpr)
-	if nested && (right || ctx.preserveExecutableSyntax && join.Comma) {
-		ctx.WriteByte('(')
-		join.Format(ctx)
-		ctx.WriteByte(')')
-		return
+	if ctx.preserveExecutableSyntax {
+		group := false
+		switch node := operand.(type) {
+		case *JoinTableExpr:
+			group = right || node.Comma
+		case *ApplyTableExpr:
+			group = right
+		}
+		if group {
+			ctx.WriteByte('(')
+			operand.Format(ctx)
+			ctx.WriteByte(')')
+			return
+		}
 	}
 	operand.Format(ctx)
 }
@@ -1804,7 +1812,7 @@ func (node *ApplyTableExpr) Format(ctx *FmtCtx) {
 	ctx.WriteByte(' ')
 	ctx.WriteString(strings.ToLower(node.ApplyType))
 	ctx.WriteByte(' ')
-	formatJoinOperand(ctx, node.Right, false)
+	formatJoinOperand(ctx, node.Right, true)
 }
 
 // the parenthesized TableExpr.

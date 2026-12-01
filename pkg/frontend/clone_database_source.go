@@ -1036,7 +1036,6 @@ func rewriteCloneSQLRoutineBody(
 	}
 
 	options := []tree.FmtCtxOption{
-		tree.WithSingleQuoteString(),
 		tree.WithQuoteIdentifier(),
 		tree.WithPreserveBinaryHexLiterals(),
 		tree.WithPreserveExecutableSyntax(),

@@ -153,12 +153,14 @@ func WithPreserveBinaryHexLiterals() FmtCtxOption {
 	})
 }
 
-// WithPreserveExecutableSyntax retains SQL spellings that affect reparsing.
+// WithPreserveExecutableSyntax uses SQL string literals and retains
+// syntax choices that affect reparsing.
 // Display formatting also supplies implicit result column names and keeps its
 // existing spellings.
 func WithPreserveExecutableSyntax() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.preserveExecutableSyntax = true
+		ctx.singleQuoteString = true
 	})
 }
 

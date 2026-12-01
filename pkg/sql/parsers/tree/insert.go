@@ -188,7 +188,11 @@ func (node *PartitionValues) Format(ctx *FmtCtx) {
 			ctx.WriteString(", ")
 		}
 		value := (*node)[idx]
-		ctx.WriteString(string(value.Name))
+		if ctx.preserveExecutableSyntax {
+			ctx.WriteIdentifier(value.Name)
+		} else {
+			ctx.WriteString(string(value.Name))
+		}
 		ctx.WriteString(" = ")
 		if str, ok := value.Expr.(*StrVal); ok {
 			writePartitionStringLiteral(ctx, str.String())
@@ -201,6 +205,10 @@ func (node *PartitionValues) Format(ctx *FmtCtx) {
 }
 
 func writePartitionStringLiteral(ctx *FmtCtx, value string) {
+	if ctx.preserveExecutableSyntax {
+		ctx.WriteStringQuote(value)
+		return
+	}
 	ctx.WriteString("'")
 	ctx.WriteString(strings.ReplaceAll(value, "'", "''"))
 	ctx.WriteString("'")

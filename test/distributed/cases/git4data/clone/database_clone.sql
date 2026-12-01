@@ -142,6 +142,8 @@ create table db_join_clone_src.replace_probe(id int primary key, v int default 7
 insert into db_join_clone_src.t1 values (3, 1);
 insert into db_join_clone_src.t2 values (2, 1);
 insert into db_join_clone_src.t3 values (1, 3);
+-- @metacmp(true)
+select (select count(*) from db_join_clone_src.t1 a join (db_join_clone_src.t1 b join db_join_clone_src.t1 c));
 create procedure db_join_clone_src.p(out answer varchar) language 'starlark'
 $$
 rows, err = mo.sql("select * from db_join_clone_src.t1 natural join (db_join_clone_src.t2 natural join db_join_clone_src.t3) order by c,b,a")
@@ -167,6 +169,14 @@ $$
 rows, err = mo.sql("update db_join_clone_src.t1, db_join_clone_src.t2 set t1.b = 7 returning t1.b")
 out_answer = "unexpected success" if err == None else err
 $$;
+create procedure db_join_clone_src.p_prepare() language 'starlark'
+$$
+rows, err = mo.sql("prepare clone_assignment from set @clone_prepared_hit = (select max(c) from db_join_clone_src.t1)")
+$$;
+create procedure db_join_clone_src.p_enum() language 'starlark'
+$$
+rows, err = mo.sql(r"create view db_join_clone_src.v_enum as select cast(1 as enum('north\\west','east')) as ev from db_join_clone_src.t1")
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -184,6 +194,19 @@ call db_join_clone_src.p_multi_update(@update_source);
 call db_join_clone_dst.p_multi_update(@update_target);
 select @update_source, @update_target;
 select count(*) as preserved_export from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_export' and body like '%from `db_join_clone_dst`.`t2` into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by ''''%' and body like '%header ''false''%';
+call db_join_clone_src.p_enum();
+call db_join_clone_dst.p_enum();
+select table_schema, hex(column_type) as enum_definition from information_schema.columns where table_schema in ('db_join_clone_src', 'db_join_clone_dst') and table_name = 'v_enum' order by table_schema;
+update db_join_clone_dst.t1 set c = 9;
+set @clone_prepared_hit = 99;
+call db_join_clone_src.p_prepare();
+execute clone_assignment;
+select @clone_prepared_hit as source_prepared;
+set @clone_prepared_hit = 88;
+call db_join_clone_dst.p_prepare();
+execute clone_assignment;
+select @clone_prepared_hit as clone_prepared;
+deallocate prepare clone_assignment;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

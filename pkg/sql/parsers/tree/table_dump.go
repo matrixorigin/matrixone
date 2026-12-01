@@ -26,9 +26,8 @@ type DumpTable struct {
 func (node *DumpTable) Format(ctx *FmtCtx) {
 	ctx.WriteString("dump table ")
 	node.Table.Format(ctx)
-	ctx.WriteString(" to '")
-	ctx.WriteString(node.Path)
-	ctx.WriteByte('\'')
+	ctx.WriteString(" to ")
+	formatTableDumpPath(ctx, node.Path)
 	if node.MetadataOnly {
 		ctx.WriteString(" metadata only")
 	}
@@ -52,8 +51,17 @@ type LoadTable struct {
 func (node *LoadTable) Format(ctx *FmtCtx) {
 	ctx.WriteString("load table ")
 	node.Table.Format(ctx)
-	ctx.WriteString(" from '")
-	ctx.WriteString(node.Path)
+	ctx.WriteString(" from ")
+	formatTableDumpPath(ctx, node.Path)
+}
+
+func formatTableDumpPath(ctx *FmtCtx, path string) {
+	if ctx.preserveExecutableSyntax {
+		ctx.WriteStringQuote(path)
+		return
+	}
+	ctx.WriteByte('\'')
+	ctx.WriteString(path)
 	ctx.WriteByte('\'')
 }
 

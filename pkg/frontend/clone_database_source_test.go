@@ -1174,6 +1174,82 @@ func TestRewriteCloneStarlarkSQLPreservesUpdateTableSyntax(t *testing.T) {
 	}
 }
 
+func TestRewriteCloneStarlarkSQLPreservesSetAssignmentKinds(t *testing.T) {
+	ctx := context.Background()
+	const query = "prepare p from set names utf8mb4 collate utf8mb4_bin, @probe = (select max(v) from source_db.t), @@transaction_isolation = 'READ-COMMITTED'"
+	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "`target_db`.`t`")
+	statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
+	require.NoError(t, err)
+	defer freeStatements(statements)
+	require.Len(t, statements, 1)
+	assignments := statements[0].(*tree.PrepareStmt).Stmt.(*tree.SetVar).Assignments
+	require.Len(t, assignments, 3)
+	require.True(t, assignments[0].SetNames)
+	require.Equal(t, "utf8mb4_bin", assignments[0].Reserved.(*tree.NumVal).String())
+	require.False(t, assignments[1].System)
+	require.Equal(t, "probe", assignments[1].Name)
+	require.True(t, assignments[2].System)
+	require.Equal(t, tree.TransactionScopeNext, assignments[2].TxnScope)
+}
+
+func TestRewriteCloneStarlarkSQLPreservesStoredStringValues(t *testing.T) {
+	ctx := context.Background()
+	const value = "north\\west's archive"
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+		literal := strings.ReplaceAll(value, "'", "''")
+		if mode == "" {
+			literal = strings.ReplaceAll(literal, `\`, `\\`)
+		}
+		literal = "'" + literal + "'"
+		for _, tc := range []struct {
+			name  string
+			query string
+			read  func(tree.Statement) string
+		}{
+			{
+				name:  "partition",
+				query: "insert overwrite analytics.gold_orders partition(`region-code` = " + literal + ") select v from source_db.t",
+				read: func(stmt tree.Statement) string {
+					return (*stmt.(*tree.Insert).PartitionValues)[0].Expr.(fmt.Stringer).String()
+				},
+			},
+			{
+				name:  "enum",
+				query: "select cast(1 as enum(" + literal + ", 'east')) from source_db.t",
+				read: func(stmt tree.Statement) string {
+					expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
+					return expr.Type.(*tree.T).InternalType.EnumValues[0]
+				},
+			},
+			{
+				name:  "dump table",
+				query: "dump table source_db.t to " + literal + " metadata only",
+				read:  func(stmt tree.Statement) string { return stmt.(*tree.DumpTable).Path },
+			},
+			{
+				name:  "load table",
+				query: "load table source_db.t from " + literal,
+				read:  func(stmt tree.Statement) string { return stmt.(*tree.LoadTable).Path },
+			},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, mode, "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+				require.NoError(t, err)
+				require.Contains(t, rewritten, "`target_db`.`t`")
+				for _, text := range []string{tc.query, rewritten} {
+					statements, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, text, 1, mode)
+					require.NoError(t, err)
+					defer freeStatements(statements)
+					require.Len(t, statements, 1)
+					require.Equal(t, value, tc.read(statements[0]))
+				}
+			})
+		}
+	}
+}
+
 func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 	ctx := context.Background()
 	for _, target := range []string{"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned"} {

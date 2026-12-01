@@ -203,6 +203,9 @@ create table db_join_clone_src.replace_probe(id int primary key, v int default 7
 insert into db_join_clone_src.t1 values (3, 1);
 insert into db_join_clone_src.t2 values (2, 1);
 insert into db_join_clone_src.t3 values (1, 3);
+select (select count(*) from db_join_clone_src.t1 a join (db_join_clone_src.t1 b join db_join_clone_src.t1 c));
+➤ (select count(*) from db_join_clone_src.t1 as a inner join db_join_clone_src.t1 as b inner join db_join_clone_src.t1 as c)[-5,64,0]  𝄀
+1
 create procedure db_join_clone_src.p(out answer varchar) language 'starlark'
 $$
 rows, err = mo.sql("select * from db_join_clone_src.t1 natural join (db_join_clone_src.t2 natural join db_join_clone_src.t3) order by c,b,a")
@@ -227,6 +230,14 @@ create procedure db_join_clone_src.p_multi_update(out answer varchar(128)) langu
 $$
 rows, err = mo.sql("update db_join_clone_src.t1, db_join_clone_src.t2 set t1.b = 7 returning t1.b")
 out_answer = "unexpected success" if err == None else err
+$$;
+create procedure db_join_clone_src.p_prepare() language 'starlark'
+$$
+rows, err = mo.sql("prepare clone_assignment from set @clone_prepared_hit = (select max(c) from db_join_clone_src.t1)")
+$$;
+create procedure db_join_clone_src.p_enum() language 'starlark'
+$$
+rows, err = mo.sql(r"create view db_join_clone_src.v_enum as select cast(1 as enum('north\\west','east')) as ev from db_join_clone_src.t1")
 $$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
@@ -261,6 +272,26 @@ not supported: DML RETURNING does not support multi-table UPDATE    not supporte
 select count(*) as preserved_export from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_export' and body like '%from `db_join_clone_dst`.`t2` into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by ''''%' and body like '%header ''false''%';
 preserved_export
 1
+call db_join_clone_src.p_enum();
+call db_join_clone_dst.p_enum();
+select table_schema, hex(column_type) as enum_definition from information_schema.columns where table_schema in ('db_join_clone_src', 'db_join_clone_dst') and table_name = 'v_enum' order by table_schema;
+table_schema    enum_definition
+db_join_clone_dst    656E756D28276E6F7274685C5C77657374272C27656173742729
+db_join_clone_src    656E756D28276E6F7274685C5C77657374272C27656173742729
+update db_join_clone_dst.t1 set c = 9;
+set @clone_prepared_hit = 99;
+call db_join_clone_src.p_prepare();
+execute clone_assignment;
+select @clone_prepared_hit as source_prepared;
+source_prepared
+3
+set @clone_prepared_hit = 88;
+call db_join_clone_dst.p_prepare();
+execute clone_assignment;
+select @clone_prepared_hit as clone_prepared;
+clone_prepared
+9
+deallocate prepare clone_assignment;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
