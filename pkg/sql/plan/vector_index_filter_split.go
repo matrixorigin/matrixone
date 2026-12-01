@@ -37,28 +37,6 @@ func buildVectorIndexCoveredColumns(tableDef *plan.TableDef, includeColumns []st
 	return covered
 }
 
-func splitFiltersByVectorIndexCoverage(
-	filters []*plan.Expr,
-	scanNode *plan.Node,
-	includeColumns []string,
-	partPos int32,
-) (pushdownFilters, remainingFilters []*plan.Expr) {
-	if scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
-		return nil, filters
-	}
-
-	covered := buildVectorIndexCoveredColumns(scanNode.TableDef, includeColumns)
-	scanTag := scanNode.BindingTags[0]
-	for _, expr := range filters {
-		if vectorIndexExprRefsOnlyCoveredColumns(expr, scanTag, partPos, scanNode.TableDef, covered) {
-			pushdownFilters = append(pushdownFilters, expr)
-		} else {
-			remainingFilters = append(remainingFilters, expr)
-		}
-	}
-	return pushdownFilters, remainingFilters
-}
-
 func vectorIndexColumnNameFromColRef(col *plan.ColRef, scanNode *plan.Node, scanTag int32) (string, bool) {
 	if col == nil || scanNode == nil || scanNode.TableDef == nil {
 		return "", false

@@ -202,6 +202,112 @@ func findIvfTableFunctionNode(builder *QueryBuilder, nodeID int32) *plan.Node {
 	return nil
 }
 
+func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		notNull      bool
+		predicateCol int32
+		explicitRank bool
+		wantIVF      bool
+	}{
+		{name: "nullable", predicateCol: -1},
+		{name: "another column is not null", predicateCol: 4},
+		{name: "embedding is not null", predicateCol: 1, wantIVF: true},
+		{name: "not null schema", notNull: true, predicateCol: -1, wantIVF: true},
+		{name: "explicit rank", predicateCol: -1, explicitRank: true, wantIVF: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[1].Typ.NotNullable = tc.notNull
+			if tc.predicateCol >= 0 {
+				scan.FilterList = []*plan.Expr{makeIvfIncludeModeIsNotNullFilter(scan, tc.predicateCol)}
+			}
+			vecCtx := newIvfIncludeModeVectorSortContext(scan, scanID, "pre", 0, 2)
+			if !tc.explicitRank {
+				vecCtx.rankOption = nil
+			}
+			pluginContext, pluginIndex := toPlanplugin(vecCtx, index)
+			applicable, err := builder.CanApplyIvfflat(pluginContext, pluginIndex)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, applicable)
+
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vecCtx, index, nil, nil)
+			require.NoError(t, err)
+			child := vecCtx.projNode.Children[0]
+			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, child) != nil)
+			if !tc.wantIVF {
+				require.Equal(t, scanID, child)
+			}
+		})
+	}
+}
+
+func TestIvfOrdinarySortBindsBothDistanceOperands(t *testing.T) {
+	nullProbe := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	param := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	variable := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "needle"}}}
+	runtimeLiteral := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+		Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"},
+		Src:   variable,
+	}}}
+	stableCast, err := makePlan2CastExpr(t.Context(), makePlan2StringConstExprWithType("[1,1,1]"),
+		plan.Type{Id: int32(types.T_array_float32), Width: 3})
+	require.NoError(t, err)
+	require.Len(t, stableCast.GetF().GetArgs(), 2)
+	require.NotNil(t, stableCast.GetF().Args[0].GetLit())
+	runtimeCast := DeepCopyExpr(stableCast)
+	runtimeCast.GetF().Args[0].GetLit().Src = variable
+	for _, tc := range []struct {
+		name         string
+		probe        *plan.Expr
+		otherBinding bool
+		explicitRank bool
+		wantIVF      bool
+	}{
+		{name: "non-null literal", wantIVF: true},
+		{name: "typed NULL", probe: nullProbe},
+		{name: "unbound parameter", probe: param},
+		{name: "session variable", probe: variable},
+		{name: "runtime-sourced literal", probe: runtimeLiteral},
+		{name: "cast of a stable literal", probe: stableCast, wantIVF: true},
+		{name: "cast of a runtime-sourced literal", probe: runtimeCast},
+		{name: "explicit nprobe with a parameter", probe: param, explicitRank: true, wantIVF: true},
+		{name: "same position on another input", otherBinding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[1].Typ.NotNullable = true
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0)
+			vc.rankOption = nil
+			if tc.explicitRank {
+				vc.rankOption = &plan.RankOption{Nprobe: 1}
+			}
+			args := vc.distFnExpr.Args
+			args[0].Typ = scan.TableDef.Cols[1].Typ
+			if tc.probe != nil {
+				args[1].Expr = DeepCopyExpr(tc.probe).Expr
+			}
+			if tc.otherBinding {
+				args[0].GetCol().RelPos = builder.genNewBindTag()
+			}
+			// Exercise the commuted form and detect type changes as well as swaps.
+			args[1].Typ.Width = 3
+			args[0], args[1] = args[1], args[0]
+			before := DeepCopyExprList(args)
+			pluginCtx, pluginIndex := toPlanplugin(vc, index)
+			applicable, err := builder.CanApplyIvfflat(pluginCtx, pluginIndex)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, applicable)
+			require.Equal(t, before, vc.distFnExpr.Args)
+
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vc, index, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, vc.projNode.Children[0]) != nil)
+			require.Equal(t, before, vc.distFnExpr.Args)
+		})
+	}
+}
+
 func TestEnsureIvfIncludeSearchRoundLimitAtLeastK(t *testing.T) {
 	k := makePlan2Uint64ConstExprWithType(5)
 	require.Equal(t, uint64(5), ensureIvfIncludeSearchRoundLimitAtLeastK(0, k))
@@ -371,6 +477,60 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPo
 		require.Equal(t, uint64(2), tableFuncNode.Limit.GetLit().GetU64Val())
 		require.True(t, tableFuncNode.Stats.GetForceOneCN())
 	})
+}
+
+func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
+	for _, mode := range []string{"pre", "include", "post"} {
+		t.Run(mode, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar), Width: 32}
+			scan.ScanSnapshot = &plan.Snapshot{Tenant: &plan.SnapshotTenant{TenantID: 42}}
+			draw, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "rand", nil)
+			require.NoError(t, err)
+			sample, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<", []*plan.Expr{draw, MakePlan2Float64ConstExprWithType(0.5)})
+			require.NoError(t, err)
+			access := makeCompositeUniqueInt32VecInFilterExpr(t, scan.BindingTags[0], 3, 10, 20)
+			scan.FilterList = []*plan.Expr{sample, access}
+			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0, 2)
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+			require.NoError(t, err)
+			root := ctx.projNode.Children[0]
+			search := findIvfTableFunctionNode(builder, root)
+			require.NotNil(t, search)
+			require.Len(t, search.TblFuncExprList, 2) // no predicate SQL in the entries search
+			var owners []*plan.Node
+			for id := range reachableVectorJoinNodeIDs(builder.qry, root) {
+				node := builder.qry.Nodes[id]
+				for _, filter := range node.FilterList {
+					if exprCallsFunc(filter, "rand") {
+						owners = append(owners, node)
+					}
+				}
+			}
+			require.Len(t, owners, 1)
+			if mode == "post" {
+				require.Same(t, scan, owners[0])
+				require.Empty(t, search.RuntimeFilterProbeList)
+				return
+			}
+			require.NotSame(t, scan, owners[0])
+			require.Equal(t, []*plan.Expr{access}, scan.FilterList)
+			require.Equal(t, scan.ScanSnapshot, owners[0].ScanSnapshot)
+			require.Len(t, search.RuntimeFilterProbeList, 1)
+			probe := search.RuntimeFilterProbeList[0]
+			require.True(t, probe.UseMembershipFilter && probe.MustApply)
+			builds := 0
+			for id := range reachableVectorJoinNodeIDs(builder.qry, root) {
+				for _, build := range builder.qry.Nodes[id].RuntimeFilterBuildList {
+					if build.Tag == probe.Tag {
+						require.True(t, build.UseMembershipFilter && build.MustApply)
+						builds++
+					}
+				}
+			}
+			require.Equal(t, 1, builds)
+		})
+	}
 }
 
 func TestApplyIndicesForSortUsingIvfflat_IncludeModePartialPushdownKeepsResidualFilter(t *testing.T) {

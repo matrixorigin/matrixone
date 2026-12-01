@@ -20,8 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode"
 
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
@@ -781,7 +782,7 @@ func (s *Scanner) scanNumber() (int, string) {
 			if p1 == p2 || isDigit(s.cur()) {
 				token = ID
 				s.scanIdentifier(false)
-				return token, strings.ToLower(s.buf[start:s.Pos])
+				return token, sqlcompat.ToLower(s.buf[start:s.Pos])
 			}
 
 			goto exit
@@ -794,7 +795,7 @@ func (s *Scanner) scanNumber() (int, string) {
 			if p1 == p2 || isDigit(s.cur()) {
 				token = ID
 				s.scanIdentifier(false)
-				return token, strings.ToLower(s.buf[start:s.Pos])
+				return token, sqlcompat.ToLower(s.buf[start:s.Pos])
 			}
 
 			goto exit
@@ -840,7 +841,7 @@ exit:
 		s.scanIdentifier(false)
 	}
 
-	return token, strings.ToLower(s.buf[start:s.Pos])
+	return token, sqlcompat.ToLower(s.buf[start:s.Pos])
 }
 
 func (s *Scanner) scanIdentifier(isVariable bool) (int, string) {

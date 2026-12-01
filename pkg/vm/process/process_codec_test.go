@@ -209,37 +209,37 @@ func TestProcessCodecHelpers(t *testing.T) {
 	})
 
 	t.Run("sql mode resolution", func(t *testing.T) {
-		require.Equal(t, "", resolveSqlMode(nil))
+		require.Equal(t, "", ResolveSQLMode(nil))
 
 		// Resolver present: its value wins.
 		proc := &Process{Base: &BaseProcess{SessionInfo: SessionInfo{SqlMode: "STRICT_ALL_TABLES"}}}
 		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 			return "STRICT_TRANS_TABLES", nil
 		})
-		require.Equal(t, "STRICT_TRANS_TABLES", resolveSqlMode(proc))
+		require.Equal(t, "STRICT_TRANS_TABLES", ResolveSQLMode(proc))
 
 		// Resolver returns explicit empty string -> sentinel (explicitly non-strict).
 		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 			return "", nil
 		})
-		require.Equal(t, EmptySqlModeSentinel, resolveSqlMode(proc))
+		require.Equal(t, EmptySqlModeSentinel, ResolveSQLMode(proc))
 
 		// Resolver error / non-string -> fall back to captured SessionInfo.SqlMode.
 		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
 			return nil, moerr.NewInternalErrorNoCtx("boom")
 		})
-		require.Equal(t, "STRICT_ALL_TABLES", resolveSqlMode(proc))
+		require.Equal(t, "STRICT_ALL_TABLES", ResolveSQLMode(proc))
 
 		// Resolver is nil (remote CN): fall back to SessionInfo.SqlMode so a second
 		// forward preserves the upstream mode instead of defaulting to strict.
 		strictProc := &Process{Base: &BaseProcess{SessionInfo: SessionInfo{SqlMode: "STRICT_TRANS_TABLES"}}}
-		require.Equal(t, "STRICT_TRANS_TABLES", resolveSqlMode(strictProc))
+		require.Equal(t, "STRICT_TRANS_TABLES", ResolveSQLMode(strictProc))
 
 		sentinelProc := &Process{Base: &BaseProcess{SessionInfo: SessionInfo{SqlMode: EmptySqlModeSentinel}}}
-		require.Equal(t, EmptySqlModeSentinel, resolveSqlMode(sentinelProc))
+		require.Equal(t, EmptySqlModeSentinel, ResolveSQLMode(sentinelProc))
 
 		emptyProc := &Process{Base: &BaseProcess{SessionInfo: SessionInfo{}}}
-		require.Equal(t, "", resolveSqlMode(emptyProc))
+		require.Equal(t, "", ResolveSQLMode(emptyProc))
 	})
 }
 
@@ -288,6 +288,7 @@ func TestBuildProcessInfoAndMockProcessInfoWithPro(t *testing.T) {
 
 func TestCodecServiceEncodeDecodeAndLookup(t *testing.T) {
 	proc, _ := newCodecTestProcess(t)
+	proc.Ctx = WithStatementTimeout(proc.Ctx, StatementTimeoutExecution)
 	decodedTxn := fakeCodecTxnOperator{}
 	txnClient := fakeCodecTxnClient{op: decodedTxn}
 
@@ -325,6 +326,7 @@ func TestCodecServiceEncodeDecodeAndLookup(t *testing.T) {
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(1))
 	require.Equal(t, int64(42), decodedProc.GetAffectedRows())
 	require.True(t, decodedProc.GetStmtProfile().GetStatementIgnore())
+	require.Equal(t, StatementTimeoutExecution, StatementTimeoutFromContext(decodedProc.GetTopContext()))
 	// A remote scope can become the parent of another nested/remote statement.
 	// Its second-hop process snapshot must retain an independently owned selector.
 	info.SessionInfo.CnLabels["role"] = "ap"
@@ -333,6 +335,7 @@ func TestCodecServiceEncodeDecodeAndLookup(t *testing.T) {
 	secondHop, err := decodedProc.BuildProcessInfo("select nested")
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"account": "tp", "role": "tp"}, secondHop.SessionInfo.CnLabels)
+	require.True(t, secondHop.MaxExecutionTimeActive)
 	require.Equal(t, proc.Base.SessionInfo.QuerySchedulingIntent, decodeQuerySchedulingIntent(secondHop.SessionInfo.QuerySchedulingIntent))
 	secondHop.SessionInfo.CnLabels["account"] = "other"
 	require.Equal(t, "tp", decodedProc.Base.SessionInfo.CNLabels["account"])
@@ -418,6 +421,7 @@ func TestCodecServiceDecodesLegacyPrepareParamsWithoutBinaryFlags(t *testing.T) 
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(0))
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(1))
 	require.False(t, decodedProc.GetStmtProfile().GetStatementIgnore())
+	require.Equal(t, StatementTimeoutNone, StatementTimeoutFromContext(decodedProc.GetTopContext()))
 	decodedProc.Free()
 }
 

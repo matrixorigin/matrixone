@@ -70,6 +70,7 @@ func (proc *Process) BuildProcessInfo(
 		// semantics with the process so those casts take the same adjustment
 		// path as they do on the coordinating CN.
 		procInfo.StatementRuntimeIgnore = proc.GetStmtProfile().GetStatementIgnore()
+		procInfo.MaxExecutionTimeActive = StatementTimeoutFromContext(proc.Ctx) == StatementTimeoutExecution
 		snapshot, err := proc.GetTxnOperator().Snapshot()
 		if err != nil {
 			return procInfo, err
@@ -113,7 +114,7 @@ func (proc *Process) BuildProcessInfo(
 			LockWaitTimeout:       resolveLockWaitTimeoutSeconds(proc),
 			LockWaitTimeoutSet:    proc.Base.SessionInfo.LockWaitTimeoutSet,
 			MatrixoneNativeMode:   proc.Base.SessionInfo.MatrixOneNativeMode,
-			SqlMode:               resolveSqlMode(proc),
+			SqlMode:               ResolveSQLMode(proc),
 			CnLabels:              maps.Clone(proc.Base.SessionInfo.CNLabels),
 			QuerySchedulingIntent: encodeQuerySchedulingIntent(proc.Base.SessionInfo.QuerySchedulingIntent),
 			CurrentRoleContext:    encodeCurrentRoleContext(proc.Base.SessionInfo.CurrentRoleContext),
@@ -221,6 +222,9 @@ func (c *codecService) Decode(
 		return nil, err
 	}
 
+	if value.MaxExecutionTimeActive {
+		ctx = WithStatementTimeout(ctx, StatementTimeoutExecution)
+	}
 	proc := NewTopProcess(
 		ctx,
 		c.mp,
@@ -393,7 +397,9 @@ func decodeQuerySchedulingIntent(intent *pipeline.QuerySchedulingIntent) schedul
 	}
 }
 
-func resolveSqlMode(proc *Process) string {
+// ResolveSQLMode returns the initiating session mode or its serialized value on a remote CN.
+// EmptySqlModeSentinel distinguishes an explicitly empty mode from an unavailable mode.
+func ResolveSQLMode(proc *Process) string {
 	if proc == nil {
 		return ""
 	}

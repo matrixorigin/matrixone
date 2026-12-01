@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -213,6 +215,7 @@ func New(
 
 func (e *Engine) Close() error {
 	err := e.CloseLocalInsertObjects()
+	gcErr := e.CloseStatementObjects()
 	if e.gcPool != nil {
 		_ = e.gcPool.ReleaseTimeout(time.Second * 3)
 	}
@@ -221,7 +224,7 @@ func (e *Engine) Close() error {
 	e.cloneTxnCache = nil
 	e.ccprTxnCache = nil
 
-	return err
+	return errors.Join(err, gcErr)
 }
 
 // CloseLocalInsertObjects is called after the CN has drained its pipelines.
@@ -360,7 +363,7 @@ func (e *Engine) loadDatabaseFromStorage(
 	name string,
 	op client.TxnOperator,
 ) (*cache.DatabaseItem, error) {
-	sql := fmt.Sprintf(catalog.MoDatabaseAllQueryFormat, accountID, name)
+	sql := fmt.Sprintf(catalog.MoDatabaseAllQueryFormat, accountID, sqlquote.String(name))
 	now := time.Now()
 	defer func() {
 		if time.Since(now) > time.Second {
@@ -723,7 +726,7 @@ func (e *Engine) Delete(ctx context.Context, name string, op client.TxnOperator)
 		return err
 	}
 	res, err := execReadSql(
-		ctx, op, fmt.Sprintf(catalog.MoDatabaseRowidQueryFormat, accountId, name), true,
+		ctx, op, fmt.Sprintf(catalog.MoDatabaseRowidQueryFormat, accountId, sqlquote.String(name)), true,
 	)
 	if err != nil {
 		return err

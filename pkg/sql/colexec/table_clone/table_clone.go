@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -355,6 +355,7 @@ func clone(
 	var (
 		err error
 	)
+	metaReader := reader.(*disttae.TableMetaReader)
 
 	checkObjStatsFmt := func(bat *batch.Batch, isTombstone bool) error {
 		idx := 0
@@ -398,7 +399,7 @@ func clone(
 
 	// copy data
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, dataObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, dataObjBat); err != nil {
 			return err
 		}
 
@@ -415,7 +416,7 @@ func clone(
 
 	// copy tombstone
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, tombstoneObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, tombstoneObjBat); err != nil {
 			return err
 		}
 
@@ -430,7 +431,7 @@ func clone(
 		}
 	}
 
-	return nil
+	return metaReader.FlushCloneTail(dstCtx, dstRel)
 }
 
 func (tc *TableClone) Call(proc *process.Process) (vm.CallResult, error) {
@@ -474,9 +475,9 @@ func (tc *TableClone) updateDstAutoIncrColumns(
 	proc *process.Process,
 ) error {
 
-	if tc.Ctx.SrcAutoIncrMaxValues == nil &&
-		tc.Ctx.SrcAutoIncrOffsets == nil &&
-		len(tc.Ctx.IndexAutoIncrStates) == 0 {
+	resetMain := !tc.Ctx.MainAutoIncrementSeeded &&
+		(tc.Ctx.SrcAutoIncrMaxValues != nil || tc.Ctx.SrcAutoIncrOffsets != nil)
+	if !resetMain && len(tc.Ctx.IndexAutoIncrStates) == 0 {
 		return nil
 	}
 	if !engine.TxnSupportsAutoIncrEpochFence(proc.GetTxnOperator()) {
@@ -486,15 +487,12 @@ func (tc *TableClone) updateDstAutoIncrColumns(
 		)
 	}
 
-	if tc.Ctx.SrcAutoIncrMaxValues != nil || tc.Ctx.SrcAutoIncrOffsets != nil {
+	if resetMain {
 		if err := updateRelationAutoIncrement(
 			dstCtx,
 			proc,
 			tc.dstMasterRel,
-			AutoIncrementState{
-				MaxValues: tc.Ctx.SrcAutoIncrMaxValues,
-				Offsets:   tc.Ctx.SrcAutoIncrOffsets,
-			},
+			tc.Ctx.MainAutoIncrementState(),
 			tc.Ctx.RequestedAutoIncrOffset,
 			true,
 		); err != nil {
@@ -503,7 +501,7 @@ func (tc *TableClone) updateDstAutoIncrColumns(
 	}
 
 	for key, rel := range tc.dstIdxRel {
-		state, ok := tc.Ctx.IndexAutoIncrStates[strings.ToLower(key)]
+		state, ok := tc.Ctx.IndexAutoIncrStates[sqlcompat.ToLower(key)]
 		if !ok {
 			continue
 		}
@@ -542,7 +540,7 @@ func updateRelationAutoIncrement(
 
 	if !separateUserColumns {
 		for _, col := range incrservice.GetAutoColumnFromDef(def) {
-			name := strings.ToLower(col.ColName)
+			name := sqlcompat.ToLower(col.ColName)
 			if err := setOffset(col, max(state.MaxValues[name], state.Offsets[name])); err != nil {
 				return err
 			}
@@ -550,19 +548,8 @@ func updateRelationAutoIncrement(
 		return nil
 	}
 
-	for _, col := range incrservice.GetUserAutoColumnFromDef(def) {
-		name := strings.ToLower(col.ColName)
-		if err := setOffset(col, max(requestedOffset, state.MaxValues[name], state.Offsets[name])); err != nil {
-			return err
-		}
-	}
-	for _, col := range incrservice.GetInternalAutoColumnFromDef(def) {
-		name := strings.ToLower(col.ColName)
-		offset, ok := state.Offsets[name]
-		if !ok {
-			continue
-		}
-		if err := setOffset(col, offset); err != nil {
+	for _, col := range state.MainColumns(def, requestedOffset) {
+		if err := setOffset(col, col.Offset); err != nil {
 			return err
 		}
 	}

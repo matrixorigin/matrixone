@@ -23,11 +23,11 @@ package plan
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -189,7 +189,7 @@ func baseColTypeByName(scanNode *plan.Node, name string) (plan.Type, bool) {
 		return plan.Type{}, false
 	}
 	for _, c := range scanNode.TableDef.Cols {
-		if strings.EqualFold(c.Name, name) {
+		if sqlcompat.EqualFold(c.Name, name) {
 			return c.Typ, true
 		}
 	}

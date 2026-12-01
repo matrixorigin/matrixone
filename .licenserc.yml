@@ -26,8 +26,13 @@ header:
     - 'pkg/sql/parsers/dialect/postgresql/postgresql_sql.go'
     - 'pkg/sql/parsers/dialect/mysql/mysql_sql.go'
     - 'pkg/common/fastrand/'
+    - 'pkg/internal/sqlcompat/flate/'
     - 'pkg/common/arenaskl/'
     - 'pkg/common/malloc/mimalloc/'
+    # Generated from Go under the BSD license in pkg/internal/sqlcompat/LICENSE.
+    - 'pkg/internal/sqlcompat/case.go'
+    - 'pkg/internal/sqlcompat/regexp/'
+    - 'pkg/internal/sqlcompat/unicode/'
   comment: on-failure
 dependency:
   files:

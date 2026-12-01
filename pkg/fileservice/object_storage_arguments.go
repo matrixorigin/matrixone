@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -184,9 +185,15 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 }
 
 var qcloudEndpointPattern = regexp.MustCompile(`cos\.([^.]+)\.myqcloud\.com`)
-var objectStorageHTTPHead = http.Head
+var objectStorageHTTPHead = func(ctx context.Context, url string) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return http.DefaultClient.Do(request)
+}
 
-func (o *ObjectStorageArguments) validate() error {
+func (o *ObjectStorageArguments) validate(ctx context.Context) error {
 
 	// validate endpoint
 	var endpointURL *url.URL
@@ -215,8 +222,11 @@ func (o *ObjectStorageArguments) validate() error {
 		} else if o.Endpoint != "" && strings.Contains(o.Endpoint, "amazonaws.com") {
 			// AWS
 			// try to get region from bucket
-			resp, err := objectStorageHTTPHead("https://" + o.Bucket + ".s3.amazonaws.com")
+			resp, err := objectStorageHTTPHead(ctx, "https://"+o.Bucket+".s3.amazonaws.com")
 			if err == nil {
+				if resp.Body != nil {
+					defer resp.Body.Close()
+				}
 				if value := resp.Header.Get("x-amz-bucket-region"); value != "" {
 					o.Region = value
 				}

@@ -80,6 +80,15 @@ func TestCompareTableDefs_IndexVisibilityInvisible(t *testing.T) {
 	assert.True(t, found, "expected INVISIBLE alter statement")
 }
 
+func TestCompareTableDefsPreservesDistinctUnicodeIndexNames(t *testing.T) {
+	oldSQL := "CREATE TABLE t1 (id INT, v INT, INDEX `Ɤ` (id), INDEX `ɤ` (v))"
+	newSQL := "CREATE TABLE t1 (id INT, v INT, INDEX `ɤ` (v))"
+	stmts, inplace, err := compareTableDefsAndGenerateAlterStatements(t.Context(), "db", "t1", oldSQL, newSQL)
+	require.NoError(t, err)
+	require.True(t, inplace)
+	require.Equal(t, []string{"ALTER TABLE `db`.`t1` DROP INDEX `Ɤ`"}, stmts)
+}
+
 // ---- formatTypeReference: uncovered branches ----
 
 func TestFormatTypeReference_TreeT(t *testing.T) {

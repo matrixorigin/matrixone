@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 type scanPruner struct {
@@ -373,9 +374,9 @@ func lookupPartitionValue(partition map[string]any, fieldName string) (any, bool
 	if value, ok := partition[fieldName]; ok {
 		return value, true
 	}
-	lowerName := strings.ToLower(strings.TrimSpace(fieldName))
+	lowerName := sqlcompat.ToLower(strings.TrimSpace(fieldName))
 	for key, value := range partition {
-		if strings.ToLower(strings.TrimSpace(key)) == lowerName {
+		if sqlcompat.ToLower(strings.TrimSpace(key)) == lowerName {
 			return value, true
 		}
 	}

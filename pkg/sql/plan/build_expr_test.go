@@ -788,7 +788,7 @@ func TestEnumDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 	require.Equal(t, int32(types.T_json), expr.Typ.Id)
 	require.Equal(t, "json_quote", expr.GetF().Func.ObjName)
 
-	expr, err = forceCastExpr2(ctx, DeepCopyExpr(displayExpr), types.T_json.ToType(), &plan.Expr{Typ: jsonType})
+	expr, err = forceCastExpr(ctx, DeepCopyExpr(displayExpr), jsonType)
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_json), expr.Typ.Id)
 	require.Equal(t, "json_quote", expr.GetF().Func.ObjName)
@@ -837,7 +837,7 @@ func TestSetDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "json_quote", expr.GetF().Func.ObjName)
 
-	expr, err = forceCastExpr2(ctx, DeepCopyExpr(displayExpr), types.T_json.ToType(), &plan.Expr{Typ: jsonType})
+	expr, err = forceCastExpr(ctx, DeepCopyExpr(displayExpr), jsonType)
 	require.NoError(t, err)
 	require.Equal(t, "json_quote", expr.GetF().Func.ObjName)
 }

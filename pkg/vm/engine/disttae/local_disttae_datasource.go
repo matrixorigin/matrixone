@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -44,6 +45,7 @@ import (
 func NewLocalDataSource(
 	ctx context.Context,
 	table *txnTable,
+	snapshot types.TS,
 	txnOffset int,
 	pState *logtailreplay.PartitionState,
 	rangesSlice objectio.BlockInfoSlice,
@@ -78,7 +80,7 @@ func NewLocalDataSource(
 
 	source.table = table
 	source.txnOffset = txnOffset
-	source.snapshotTS = types.TimestampToTS(table.db.op.SnapshotTS())
+	source.snapshotTS = snapshot
 
 	source.iteratePhase = engine.InMem
 	if skipReadMem {
@@ -93,6 +95,8 @@ func NewLocalDataSource(
 // --------------------------------------------------------------------------------
 
 type LocalDisttaeDataSource struct {
+	statementView bool
+
 	category        engine.DataSourceType
 	extraTombstones engine.Tombstoner
 	rangeSlice      objectio.BlockInfoSlice
@@ -231,7 +235,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// In JOIN scenarios, ColPos points to the projection list position,
 	// not the table column position. We need to find the column by name.
 	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
+	orderByColName := sqlcompat.ToLower(orderByCol.Col.Name)
 
 	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
 	// Use LastIndex to handle cases where column name itself might contain dots
@@ -241,7 +245,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// A literal dotted name can share its suffix with a different column.
 	for _, col := range def.Cols {
 		if col != nil {
-			name := strings.ToLower(col.Name)
+			name := sqlcompat.ToLower(col.Name)
 			if strings.Contains(name, ".") && strings.HasSuffix(name, "."+orderByColName) {
 				return
 			}
@@ -269,7 +273,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
 				// Verify the found column's type matches the ORDER BY expression type
 				foundCol := def.Cols[colIdx]
-				if foundCol == nil || strings.ToLower(foundCol.Name) != orderByColName {
+				if foundCol == nil || sqlcompat.ToLower(foundCol.Name) != orderByColName {
 					return
 				}
 				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
@@ -287,7 +291,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// If Name2ColIndex is not available or lookup failed, search by name
 	if orderByColIDX == -1 {
 		for _, col := range def.Cols {
-			if col != nil && strings.ToLower(col.Name) == orderByColName {
+			if col != nil && sqlcompat.ToLower(col.Name) == orderByColName {
 				// Verify type match before using this column
 				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
 					orderByColIDX = int(col.Seqnum)
@@ -545,7 +549,7 @@ func (ls *LocalDisttaeDataSource) iterateInMemData(
 
 	outBatch.SetRowCount(0)
 
-	if ls.category != engine.ShardingRemoteDataSource {
+	if ls.category != engine.ShardingRemoteDataSource && !ls.statementView {
 		if err = ls.filterInMemUnCommittedInserts(ctx, seqNums, pkSeqNums, mp, outBatch); err != nil {
 			return err
 		}
@@ -987,7 +991,7 @@ func (ls *LocalDisttaeDataSource) ApplyTombstones(
 
 	var err error
 
-	if ls.category == engine.ShardingRemoteDataSource {
+	if ls.category == engine.ShardingRemoteDataSource || ls.statementView {
 		if ls.extraTombstones != nil {
 			rowsOffset = ls.extraTombstones.ApplyInMemTombstones(bid, rowsOffset, nil)
 			rowsOffset, err = ls.extraTombstones.ApplyPersistedTombstones(ctx, ls.fs, &ls.snapshotTS, bid, rowsOffset, nil)
@@ -1049,7 +1053,7 @@ func (ls *LocalDisttaeDataSource) GetTombstones(
 
 	deletedRows = objectio.GetReusableBitmap()
 
-	if ls.category == engine.ShardingRemoteDataSource {
+	if ls.category == engine.ShardingRemoteDataSource || ls.statementView {
 		if ls.extraTombstones != nil {
 			ls.extraTombstones.ApplyInMemTombstones(bid, nil, &deletedRows)
 			if _, err = ls.extraTombstones.ApplyPersistedTombstones(

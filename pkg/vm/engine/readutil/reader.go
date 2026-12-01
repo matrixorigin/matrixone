@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -31,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -123,12 +123,12 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 	}
 
 	for i, column := range cols {
-		column = strings.ToLower(column)
+		column = sqlcompat.ToLower(column)
 		if objectio.IsPhysicalAddr(column) {
 			mixin.columns.seqnums[i] = objectio.SEQNUM_ROWID
 			mixin.columns.colTypes[i] = objectio.RowidType
 			mixin.columns.phyAddrPos = i
-		} else if strings.EqualFold(column, objectio.DefaultCommitTS_Attr) {
+		} else if sqlcompat.EqualFold(column, objectio.DefaultCommitTS_Attr) {
 			mixin.columns.seqnums[i] = objectio.SEQNUM_COMMITTS
 			mixin.columns.colTypes[i] = types.T_TS.ToType()
 		} else {
@@ -154,7 +154,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 		// if all conditions are met (IVF entries table, has BF, last PK col is __mo_index_pri_col, query includes it).
 		if mixin.tableDef.Pkey != nil && len(mixin.tableDef.Pkey.Names) > 1 {
 			// Composite primary key: check optimization conditions.
-			lastPKColName := strings.ToLower(mixin.tableDef.Pkey.Names[len(mixin.tableDef.Pkey.Names)-1])
+			lastPKColName := sqlcompat.ToLower(mixin.tableDef.Pkey.Names[len(mixin.tableDef.Pkey.Names)-1])
 
 			// Check all conditions for optimization (must all be satisfied):
 			// 1. Table type is IVF entries table.
@@ -162,11 +162,11 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 			// 2. Has bloom filter.
 			hasBF := mixin.filterState.hasBF
 			// 3. Last PK column is __mo_index_pri_col.
-			isLastColPriCol := lastPKColName == strings.ToLower(catalog.IndexTablePrimaryColName)
+			isLastColPriCol := lastPKColName == sqlcompat.ToLower(catalog.IndexTablePrimaryColName)
 			// 4. Query includes __mo_index_pri_col.
 			lastPKColPos := -1
 			for i, col := range cols {
-				if strings.ToLower(col) == lastPKColName {
+				if sqlcompat.ToLower(col) == lastPKColName {
 					lastPKColPos = i
 					break
 				}
@@ -197,10 +197,10 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 	// so this must be handled independently of pkPos.
 	if mixin.filterState.hasBF &&
 		catalog.IsFullTextIndexTableType(mixin.tableDef.TableType, mixin.tableDef.Name) {
-		docIdColName := strings.ToLower(catalog.FullTextIndex_TabCol_Id)
+		docIdColName := sqlcompat.ToLower(catalog.FullTextIndex_TabCol_Id)
 		docIdPos := -1
 		for i, col := range cols {
-			if strings.ToLower(col) == docIdColName {
+			if sqlcompat.ToLower(col) == docIdColName {
 				docIdPos = i
 				break
 			}
@@ -560,6 +560,11 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		// Optional PK pushdown may decline the expression. Only truncate
+		// qualifying positions; an upper-layer residual must see the full block.
+		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
+			return
+		}
 		r.orderByLimit = &objectio.IndexReaderTopOp{
 			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
 			ColPos:       col.ColPos,

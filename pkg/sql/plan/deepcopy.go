@@ -173,6 +173,9 @@ func DeepCopyPreInsertUkCtx(ctx *plan.PreInsertUkCtx) *plan.PreInsertUkCtx {
 		PkType:   ctx.PkType,
 		UkType:   ctx.UkType,
 	}
+	if ctx.OdkuActions != nil {
+		newCtx.OdkuActions = proto.Clone(ctx.OdkuActions).(*plan.OdkuActionCtx)
+	}
 
 	return newCtx
 }
@@ -221,21 +224,8 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 	}
 	newCtx := &plan.DedupJoinCtx{
 		OldColList:         slices.Clone(ctx.OldColList),
-		UpdateColIdxList:   slices.Clone(ctx.UpdateColIdxList),
-		UpdateColExprList:  DeepCopyExprList(ctx.UpdateColExprList),
-		GeneratedColCount:  ctx.GeneratedColCount,
 		OldColCaptureList:  slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast: ctx.DedupBuildKeepLast,
-	}
-
-	if fold := ctx.OdkuFold; fold != nil {
-		newCtx.OdkuFold = &plan.OdkuFold{
-			CheckAssertions:       DeepCopyExprList(fold.CheckAssertions),
-			Unchanged:             DeepCopyExpr(fold.Unchanged),
-			ImplicitUpdateSlots:   slices.Clone(fold.ImplicitUpdateSlots),
-			ImmutableKey:          DeepCopyExpr(fold.ImmutableKey),
-			ImmutableKeyAssertion: DeepCopyExpr(fold.ImmutableKeyAssertion),
-		}
 	}
 
 	return newCtx
@@ -297,7 +287,6 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		IsEnd:                  node.IsEnd,
 		ExternScan:             deepCopyExternScan(node.ExternScan),
 		SampleFunc:             DeepCopySampleFuncSpec(node.SampleFunc),
-		OnUpdateExprs:          DeepCopyExprList(node.OnUpdateExprs),
 		DedupColName:           node.DedupColName,
 		DedupColTypes:          slices.Clone(node.DedupColTypes),
 		UpdateCtxList:          DeepCopyUpdateCtxList(node.UpdateCtxList),
@@ -415,14 +404,15 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 		return nil
 	}
 	return &plan.Type{
-		Id:           typ.Id,
-		NotNullable:  typ.NotNullable,
-		Width:        typ.Width,
-		Scale:        typ.Scale,
-		AutoIncr:     typ.AutoIncr,
-		Table:        typ.Table,
-		Enumvalues:   typ.Enumvalues,
-		EnumEncoding: typ.EnumEncoding,
+		Id:            typ.Id,
+		NotNullable:   typ.NotNullable,
+		Width:         typ.Width,
+		Scale:         typ.Scale,
+		AutoIncr:      typ.AutoIncr,
+		Table:         typ.Table,
+		Enumvalues:    typ.Enumvalues,
+		EnumEncoding:  typ.EnumEncoding,
+		EnumCollation: typ.EnumCollation,
 	}
 }
 

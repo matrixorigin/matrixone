@@ -18,12 +18,12 @@ import (
 	"errors"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -34,7 +34,7 @@ func (param *ExternalParam) isHivePartitionCol(colName string) bool {
 	if param.Extern == nil || !param.Extern.HivePartitioning {
 		return false
 	}
-	lower := strings.ToLower(colName)
+	lower := sqlcompat.ToLower(colName)
 	for _, pc := range param.Extern.HivePartitionCols {
 		if pc == lower {
 			return true
@@ -77,7 +77,7 @@ func (param *ExternalParam) validatePartitionValues(proc *process.Process) error
 	}
 
 	for i, colName := range partCols {
-		colName = strings.ToLower(colName)
+		colName = sqlcompat.ToLower(colName)
 		strVal, present := param.currentPartValues[colName]
 		if !present {
 			return moerr.NewInternalErrorf(proc.Ctx,
@@ -107,12 +107,13 @@ func validatePartitionValue(strVal, colName string, colType tree.HivePartColType
 	col := &plan.ColDef{
 		Name: colName,
 		Typ: plan.Type{
-			Id:           colType.Id,
-			Width:        colType.Width,
-			Scale:        colType.Scale,
-			Enumvalues:   colType.Enumvalues,
-			EnumEncoding: colType.EnumEncoding,
-			NotNullable:  !colType.NullAbility,
+			Id:            colType.Id,
+			Width:         colType.Width,
+			Scale:         colType.Scale,
+			Enumvalues:    colType.Enumvalues,
+			EnumEncoding:  colType.EnumEncoding,
+			EnumCollation: colType.EnumCollation,
+			NotNullable:   !colType.NullAbility,
 		},
 		Default: &plan.Default{NullAbility: colType.NullAbility},
 	}
@@ -155,7 +156,7 @@ func (h *ParquetHandler) fillPartitionColumns(bat *batch.Batch, param *ExternalP
 
 	for _, idx := range h.partitionColIndices {
 		col := param.Cols[idx]
-		colName := strings.ToLower(col.Name)
+		colName := sqlcompat.ToLower(col.Name)
 		strVal, present := partValues[colName]
 		vec := bat.Vecs[idx]
 
@@ -339,7 +340,7 @@ func fillConstantVector(
 		if err != nil {
 			return err
 		}
-		v, err := members.Parse(strVal)
+		v, err := members.ParseCollated(strVal, col.Typ.EnumCollation)
 		if err != nil {
 			return wrapErr(err)
 		}

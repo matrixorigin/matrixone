@@ -17,7 +17,6 @@ package disttae
 import (
 	"context"
 	"runtime"
-	"strings"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -110,16 +110,17 @@ func ScanSnapshotWithCurrentRanges(
 		)
 	}
 
+	currentSnapshot := tbl.db.op.SnapshotTS()
 	var pState *logtailreplay.PartitionState
 	if relData == nil {
-		pState, err = tbl.getPartitionState(ctx)
+		pState, err = tbl.getPartitionStateAt(ctx, currentSnapshot)
 	} else {
-		pState, err = extractPStateFromRelData(ctx, tbl, relData)
+		pState, err = extractPStateFromRelData(ctx, tbl, relData, currentSnapshot)
 	}
 	if err != nil {
 		return err
 	}
-	currentTS := types.TimestampToTS(tbl.db.op.SnapshotTS())
+	currentTS := types.TimestampToTS(currentSnapshot)
 	tombstones, err := collectSnapshotScanTombstones(pState, currentTS)
 	if err != nil {
 		return err
@@ -537,7 +538,7 @@ func unwrapTxnTable(rel engine.Relation) (*txnTable, error) {
 func attrsToSeqnums(attrs []string, tableDef *plan.TableDef) []uint16 {
 	seqnums := make([]uint16, len(attrs))
 	for i, attr := range attrs {
-		col := strings.ToLower(attr)
+		col := sqlcompat.ToLower(attr)
 		if objectio.IsPhysicalAddr(col) {
 			seqnums[i] = objectio.SEQNUM_ROWID
 		} else if col == objectio.DefaultCommitTS_Attr {
@@ -568,7 +569,7 @@ func buildSnapshotBlockFilter(
 		return objectio.BlockReadFilter{}, 0, types.Type{}, false, nil
 	}
 
-	colName := strings.ToLower(tableDef.Pkey.PkeyColName)
+	colName := sqlcompat.ToLower(tableDef.Pkey.PkeyColName)
 	colIdx, ok := tableDef.Name2ColIndex[colName]
 	if !ok {
 		colIdx, ok = tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]

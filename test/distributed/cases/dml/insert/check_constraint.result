@@ -200,7 +200,9 @@ check(g = x * 2)
 );
 insert into check_upsert_key(id, x, v) values (1, 0, 0);
 insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 10;
-unsupported DML: change generated primary or unique key on duplicate
+select id, x, g from check_upsert_key force index(ug) where g in (0, 20) order by g;
+id    x    g
+1    10    20
 insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 0, v = 4;
 select x, g, v from check_upsert_key;
 x    g    v
@@ -278,7 +280,7 @@ g int generated always as(x * 2) stored, unique key ug(g)
 insert into check_fold_generated_key(id, x, v) values (1, 1, 0);
 insert into check_fold_generated_key(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 1, 0)
 on duplicate key update x = if(x = 1, 2, 1), v = if(values(id) = 3, -1, v + 1);
-unsupported DML: change generated primary or unique key on duplicate
+constraint violation: Check constraint '__mo_chk_1' is violated
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
 id    x    v    g
 1    1    0    2
@@ -289,15 +291,14 @@ g int generated always as(x * 2) stored, unique key ug(g)
 insert into fold_generated_key_only(id, x, v) values (1, 1, 0);
 insert into fold_generated_key_only(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 1, 0)
 on duplicate key update x = if(x = 1, 2, 1), v = v + 1;
-unsupported DML: change generated primary or unique key on duplicate
 select id, x, v, g from fold_generated_key_only force index(ug) where g in (2, 4) order by id;
 id    x    v    g
-1    1    0    2
+1    2    3    4
 insert into fold_generated_key_only(id, x, v) values (1, 1, 0), (1, 1, 0)
 on duplicate key update x = x, v = v + 1;
 select id, x, v, g from fold_generated_key_only force index(ug) where g in (2, 4) order by id;
 id    x    v    g
-1    1    2    2
+1    2    5    4
 create table check_fold_time(
 id int primary key,
 x int,

@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/icebergdelete"
@@ -393,10 +394,10 @@ func parquetColumnIndexByName(file *parquet.File, names ...string) (int, bool) {
 	}
 	wanted := make(map[string]struct{}, len(names))
 	for _, name := range names {
-		wanted[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+		wanted[sqlcompat.ToLower(strings.TrimSpace(name))] = struct{}{}
 	}
 	for _, col := range file.Root().Columns() {
-		if _, ok := wanted[strings.ToLower(strings.TrimSpace(col.Name()))]; ok {
+		if _, ok := wanted[sqlcompat.ToLower(strings.TrimSpace(col.Name()))]; ok {
 			return int(col.Index()), true
 		}
 	}

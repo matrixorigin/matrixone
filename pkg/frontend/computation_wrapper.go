@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -301,14 +302,24 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
-		cwft.plan, err = buildPlanWithPrepareMode(
-			execCtx.reqCtx,
-			cwft.ses,
-			cwft.ses.GetTxnCompileCtx(),
-			cwft.stmt,
-			execCtx.input.isPreparedExpr(),
-		)
+		cwft.plan, err = withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
+			return buildPlanWithPrepareMode(
+				execCtx.reqCtx,
+				cwft.ses,
+				cwft.ses.GetTxnCompileCtx(),
+				cwft.stmt,
+				execCtx.input.isPreparedExpr(),
+			)
+		})
 		if err != nil {
+			return nil, err
+		}
+	}
+
+	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
+	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
+	if !isPreparedExecution {
+		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
 	}
@@ -332,8 +343,6 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 	}
 
-	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
-	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
 	if !cwft.ses.IsBackgroundSession() && !isPreparedExecution {
 		cwft.ses.SetPlan(cwft.plan)
 		authStats, err := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), cwft.ses.(*Session))
@@ -700,7 +709,13 @@ func initExecuteStmtParamWithResolverInSession(
 	execPlan *plan.Execute,
 	stmtName string,
 	resolve preparedSchemaResolver,
-) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
+) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, err error) {
+	finishBinding := startMaxExecutionBinding(execCtx)
+	defer func() {
+		if finishBinding != nil {
+			err = finishBinding(err)
+		}
+	}()
 	reqCtx := execCtx.reqCtx
 	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
 		stmtName = execPlan.GetName()
@@ -848,6 +863,25 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.needsRebuild = false
 	}
 
+	// A rebuilt plan and its old cached compile must never be paired, even
+	// when this execution expires before its new compile starts.
+	hadStaleCompile := needRebuild && prepareStmt.compile != nil
+	if hadStaleCompile {
+		prepareStmt.compile.FreeOperator()
+		prepareStmt.compile.SetIsPrepare(false)
+		prepareStmt.compile.Release()
+		prepareStmt.compile = nil
+	}
+
+	if finishBinding != nil {
+		finishBinding(nil)
+		finishBinding = nil
+	}
+	if err := startMaxExecutionForPlan(execCtx, preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
+	}
+	reqCtx = execCtx.reqCtx
+
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears
 	// the per-execution state, including the pipeline edges' terminal state
@@ -857,12 +891,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// query); recompiling would fail with ErrCantCompileForPrepare on every
 	// execution, so leave it to the regular compile path (isPrepare=false).
 	// See: https://github.com/matrixorigin/matrixone/issues/25614
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
-
+	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
@@ -1241,6 +1270,10 @@ func createCompile(
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
 	)
+	if responder := ses.GetResponser(); responder != nil {
+		capability := responder.GetU32(CAPABILITY)
+		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
+	}
 	retCompile.SetIsPrepare(isPrepare)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL
@@ -1292,6 +1325,9 @@ func buildPlanForCompileRetry(
 		ctx, ses, compilerContext, stmt, forcePrepare)
 	if err != nil {
 		return nil, err
+	}
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	// Forced SET-expression plans were already normalized from the parser's
 	// global one-based ordinals. Generic prepared plans retain the existing

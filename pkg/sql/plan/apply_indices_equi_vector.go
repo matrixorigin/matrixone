@@ -77,7 +77,7 @@ func (builder *QueryBuilder) buildVectorEquiJoinContext(proj *plan.Node) *vector
 		for arg, expr := range fn.Args {
 			col := expr.GetCol()
 			if col == nil || col.RelPos != scan.BindingTags[0] || !builder.isNonNullVectorProviderArg(scan, expr) ||
-				!rule.IsConstant(fn.Args[1-arg], false) {
+				!rule.IsConstant(fn.Args[1-arg], false) || vectorProbeHasRuntimeLiteral(fn.Args[1-arg]) {
 				continue
 			}
 			value, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(fn.Args[1-arg]), builder.compCtx.GetProcess(), false, true)

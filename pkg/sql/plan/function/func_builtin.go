@@ -15,7 +15,6 @@
 package function
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -39,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -613,7 +613,7 @@ func moShowColUnique(constraintStr string, colName string) bool {
 				for _, index := range indexs {
 					parts := index.Parts
 					for _, part := range parts {
-						if part == strings.ToLower(colName) {
+						if part == sqlcompat.ToLower(colName) {
 							containsCol = true
 							break
 						}
@@ -789,6 +789,14 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 			// row. The direct method call keeps typ on the stack.
 			if err := typ.Unmarshal(v); err != nil {
 				return err
+			}
+			// The persisted COLUMNS view interprets selectors 2 and 3 as
+			// explicit ENUM collations. Legacy ENUM retains NULL metadata.
+			if id := typ.GetEnumCollation(); types.EnumCollationName(id) != "" {
+				if err := rs.Append(int64(id), false); err != nil {
+					return err
+				}
+				continue
 			}
 			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
 				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
@@ -3664,8 +3672,8 @@ func builtInSqrt(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	}, selectList)
 }
 
-func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(in []byte) (out []byte, err error) {
+func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(in []byte) (out []byte, err error) {
 		_in := types.BytesToArray[T](in)
 
 		_out, err := moarray.Sqrt(_in)
@@ -3883,15 +3891,11 @@ func isUTF8Charset(charset []byte) bool {
 }
 
 func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytes(parameters, result, proc, length, func(v []byte) []byte {
-		return bytes.ToUpper(v)
-	}, selectList)
+	return opUnaryBytesToBytes(parameters, result, proc, length, sqlcompat.ToUpperBytes, selectList)
 }
 
 func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytes(parameters, result, proc, length, func(v []byte) []byte {
-		return bytes.ToLower(v)
-	}, selectList)
+	return opUnaryBytesToBytes(parameters, result, proc, length, sqlcompat.ToLowerBytes, selectList)
 }
 
 // buildInMOCU extract cu or calculate cu from parameters

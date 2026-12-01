@@ -29,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -313,7 +314,7 @@ func collectCTENames(with *tree.With) map[string]bool {
 	}
 	for _, cte := range with.CTEs {
 		if cte.Name != nil {
-			names[strings.ToLower(string(cte.Name.Alias))] = true
+			names[sqlcompat.ToLower(string(cte.Name.Alias))] = true
 		}
 	}
 	return names
@@ -414,7 +415,7 @@ func walkExprForSubqueries(expr tree.Expr, defaultDB string, manifestBaseURL str
 func rewriteTableExpr(te tree.TableExpr, defaultDB string, manifestBaseURL string, cteNames map[string]bool) tree.TableExpr {
 	switch expr := te.(type) {
 	case *tree.TableName:
-		name := strings.ToLower(string(expr.ObjectName))
+		name := sqlcompat.ToLower(string(expr.ObjectName))
 		if name == "" {
 			return te // empty table name (e.g. SELECT 42) — leave unchanged
 		}

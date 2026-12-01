@@ -265,6 +265,7 @@ func PlanColsToExeCols(planCols []*plan.ColDef) []TableDef {
 		colTyp := col.GetTyp()
 		attrType := types.New(types.T(colTyp.GetId()), colTyp.GetWidth(), colTyp.GetScale())
 		attrType.SetEnumEncoding(colTyp.GetEnumEncoding())
+		attrType.SetEnumCollation(colTyp.GetEnumCollation())
 		exeCols[i] = &AttributeDef{
 			Attr: Attribute{
 				Name:          col.GetOriginCaseName(),
@@ -1059,6 +1060,17 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// BlockAppender is process-local admission for selected blocks. It must
+	// append to the supplied collector only after reserving its storage.
+	BlockAppender func(*objectio.BlockInfoSlice, *objectio.BlockInfo) error
+}
+
+func (p RangesParam) AppendBlockInfo(out *objectio.BlockInfoSlice, block *objectio.BlockInfo) error {
+	if p.BlockAppender != nil {
+		return p.BlockAppender(out, block)
+	}
+	out.AppendBlockInfo(block)
+	return nil
 }
 
 var DefaultRangesParam RangesParam = RangesParam{

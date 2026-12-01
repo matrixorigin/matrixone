@@ -19,7 +19,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -83,13 +82,6 @@ type SqlProcess struct {
 	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the fulltext index scan.
 	FulltextMembershipFilter []byte
 
-	// Borrowed complete runtime-filter keys for the IVF probe path. The caller
-	// keeps a reference through Search; IVF converts the keys before exposing a
-	// filter to entries table scans.
-	IvfRuntimeFilterData *keycodec.KeyPayload
-	// Optional exact primary-key filter list (SQL literals, comma-separated).
-	// When set, ivf_search uses it to build "pk IN (...)" and skip centroid filtering.
-	ExactPkFilter string
 	// Optional IndexReaderParam attached by vector index runtime.
 	// Used to drive additional filtering in internal SQL executor (e.g. ivf entries scan).
 	IndexReaderParam *plan.IndexReaderParam
@@ -136,6 +128,14 @@ func (s *SqlProcess) GetResolveVariableFunc() func(varName string, isSystemVar, 
 	return nil
 }
 
+// Txn returns the transaction used by internal index reads.
+func (s *SqlProcess) Txn() client.TxnOperator {
+	if s.Proc != nil {
+		return s.Proc.GetTxnOperator()
+	}
+	return s.SqlCtx.Txn()
+}
+
 // GetService returns the CN UUID (service name) of the underlying proc or SqlContext.
 // Captured at load so a later background query (e.g. the cache IsStale check) can reach
 // the internal SQL executor by service name.
@@ -156,6 +156,20 @@ func (s *SqlProcess) GetAccountID() (uint32, error) {
 
 // run SQL in batch mode. Result batches will stored in memory and return once all result batches received.
 func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
+	return runSQL(sqlproc.GetTopContext(), sqlproc, sql, sqlproc.StatementOption())
+}
+
+// RunIvfExactSearch executes one typed key chunk in the caller's transaction
+// and observes cancellation of the caller's pipeline.
+func RunIvfExactSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
+	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfExactSearch{}, true)
+	stmt := sqlproc.StatementOption().WithParams([]string{string(keys)})
+	scoped := *sqlproc
+	scoped.IvfMembershipFilter = nil
+	return runSQL(ctx, &scoped, sql, stmt)
+}
+
+func runSQL(ctx context.Context, sqlproc *SqlProcess, sql string, stmt executor.StatementOption) (executor.Result, error) {
 	if sqlproc.Proc != nil {
 		proc := sqlproc.Proc
 		v, ok := moruntime.ServiceRuntime(proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
@@ -163,18 +177,16 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			panic("missing lock service")
 		}
 
-		//-------------------------------------------------------
-		topContext := proc.GetTopContext()
 		// Attach optional membership filter payload to context for internal executor.
 		if len(sqlproc.IvfMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
+			ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
 		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
+			ctx = context.WithValue(ctx, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}
 		// Attach optional DistRange to context for internal executor.
 		if sqlproc.IndexReaderParam != nil {
-			topContext = context.WithValue(topContext, defines.IvfReaderParam{}, sqlproc.IndexReaderParam)
+			ctx = context.WithValue(ctx, defines.IvfReaderParam{}, sqlproc.IndexReaderParam)
 		}
 		accountId, err := defines.GetAccountId(proc.Ctx)
 		if err != nil {
@@ -195,8 +207,8 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			WithQuerySchedulingIntent(proc.GetSessionInfo().QuerySchedulingIntent).
 			WithResolveVariableFunc(proc.GetResolveVariableFunc()).
 			WithFrontend(proc.Base.IsFrontend).
-			WithStatementOption(sqlproc.StatementOption())
-		return exec.Exec(topContext, sql, opts)
+			WithStatementOption(stmt)
+		return exec.Exec(ctx, sql, opts)
 	} else {
 
 		sqlctx := sqlproc.SqlCtx
@@ -217,8 +229,8 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			WithTxn(sqlctx.Txn()).
 			WithAccountID(accountId).
 			WithResolveVariableFunc(sqlctx.GetResolveVariableFunc()).
-			WithStatementOption(sqlproc.StatementOption())
-		return exec.Exec(sqlctx.Ctx, sql, opts)
+			WithStatementOption(stmt)
+		return exec.Exec(ctx, sql, opts)
 
 	}
 }
@@ -384,20 +396,39 @@ func GetTxn(
 	cnEngine engine.Engine,
 	cnTxnClient client.TxnClient,
 	info string,
+	txnOptions ...client.TxnOption,
 ) (client.TxnOperator, error) {
 	nowTs := cnEngine.LatestLogtailAppliedTime()
+	if latestCommitTS := cnTxnClient.GetLatestCommitTS(); latestCommitTS.Greater(nowTs) {
+		// Preserve read-your-writes when the local logtail is behind this CN's
+		// latest acknowledged commit. New waits for this timestamp to be applied.
+		nowTs = latestCommitTS
+	}
 	createByOpt := client.WithTxnCreateBy(
 		0,
 		"",
 		info,
 		0)
-	op, err := cnTxnClient.New(ctx, nowTs, createByOpt)
+	options := make([]client.TxnOption, 0, len(txnOptions)+1)
+	options = append(options, createByOpt)
+	options = append(options, txnOptions...)
+	op, err := cnTxnClient.New(ctx, nowTs, options...)
 	if err != nil {
-		return nil, err
+		if op == nil {
+			return nil, err
+		}
+		cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute, moerr.NewInternalErrorNoCtx("sql transaction creation rollback timed out"))
+		defer cancel()
+		return nil, errors.Join(err, op.Rollback(cleanupCtx))
+	}
+	if op == nil {
+		return nil, moerr.NewInternalErrorNoCtx("sql transaction client returned a nil transaction")
 	}
 	err = cnEngine.New(ctx, op)
 	if err != nil {
-		return nil, err
+		cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute, moerr.NewInternalErrorNoCtx("sql transaction setup rollback timed out"))
+		defer cancel()
+		return nil, errors.Join(err, op.Rollback(cleanupCtx))
 	}
 	return op, nil
 }
@@ -411,13 +442,14 @@ func RunTxnWithSqlContext(ctx context.Context,
 	duration time.Duration,
 	resolveVariableFunc func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error),
 	cbdata any,
-	f func(sqlproc *SqlProcess, data any) error) (err error) {
+	f func(sqlproc *SqlProcess, data any) error,
+	txnOptions ...client.TxnOption) (err error) {
 
 	newctx := context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	newctx, cancel := context.WithTimeout(newctx, duration)
 	defer cancel()
 
-	txnOp, err := GetTxn(newctx, cnEngine, cnTxnClient, "runTxnWithSqlContext")
+	txnOp, err := GetTxn(newctx, cnEngine, cnTxnClient, "runTxnWithSqlContext", txnOptions...)
 	if err != nil {
 		return err
 	}

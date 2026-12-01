@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -83,7 +84,7 @@ func buildTVFColDefs(ctx context.Context, opts ParseJsonlOptions) ([]*plan.ColDe
 		// source field position in the foreign TVF field mapping. The check is
 		// case-insensitive because binding lowercases column names, so "A" and
 		// "a" would collide into one ambiguous binding downstream.
-		lower := strings.ToLower(col.Name)
+		lower := sqlcompat.ToLower(col.Name)
 		if seen[lower] {
 			return nil, moerr.NewInvalidInputf(ctx, "duplicate column name %q in options", col.Name)
 		}

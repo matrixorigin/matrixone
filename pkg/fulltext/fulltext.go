@@ -19,9 +19,10 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1093,7 +1094,7 @@ func ParsePattern(pattern string, mode int64, parser string) ([]*Pattern, error)
 	case int64(tree.FULLTEXT_BOOLEAN):
 		// BOOLEAN MODE
 
-		lowerp := strings.ToLower(pattern)
+		lowerp := sqlcompat.ToLower(pattern)
 
 		ps, err := ParsePatternInBooleanMode(lowerp, parser)
 		if err != nil {

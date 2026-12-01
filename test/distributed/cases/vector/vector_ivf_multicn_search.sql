@@ -6,7 +6,7 @@ use vector_ivf_multicn_search;
 set ivf_preload_entries = 0;
 set probe_limit = 4;
 
-create table t_int(a bigint primary key, b vecf32(4));
+create table t_int(a bigint primary key, b vecf32(4) not null);
 insert into t_int values
 (1, '[0,0,0,0]'),(2, '[1,0,0,0]'),(3, '[2,0,0,0]'),(4, '[3,0,0,0]'),
 (5, '[4,0,0,0]'),(6, '[5,0,0,0]'),(7, '[6,0,0,0]'),(8, '[7,0,0,0]'),
@@ -54,7 +54,7 @@ from (select a from t_post where category = 'keep'
 drop table t_post;
 set probe_limit = 4;
 
-create table t_str(a varchar(8) primary key, b vecf32(4));
+create table t_str(a varchar(8) primary key, b vecf32(4) not null);
 insert into t_str values
 ('p01', '[0,0,0,0]'),('p02', '[1,0,0,0]'),('p03', '[2,0,0,0]'),('p04', '[3,0,0,0]'),
 ('p05', '[4,0,0,0]'),('p06', '[5,0,0,0]'),('p07', '[6,0,0,0]'),('p08', '[7,0,0,0]'),
@@ -65,7 +65,7 @@ create index idx_str_b using ivfflat on t_str(b) lists=4 op_type 'vector_l2_ops'
 select group_concat(a order by a) as str_ids, count(*) as row_count, count(distinct a) as distinct_count
 from (select a from t_str order by l2_distance(b, '[0,0,0,0]') limit 4) s;
 
-create table t_comp(a int, c varchar(8), b vecf32(4), primary key(a, c));
+create table t_comp(a int, c varchar(8), b vecf32(4) not null, primary key(a, c));
 insert into t_comp values
 (1, 'c01', '[0,0,0,0]'),(2, 'c02', '[1,0,0,0]'),(3, 'c03', '[2,0,0,0]'),(4, 'c04', '[3,0,0,0]'),
 (5, 'c05', '[4,0,0,0]'),(6, 'c06', '[5,0,0,0]'),(7, 'c07', '[6,0,0,0]'),(8, 'c08', '[7,0,0,0]'),
@@ -79,7 +79,7 @@ from (select a, c from t_comp order by l2_distance(b, '[0,0,0,0]') limit 4) s;
 -- More IVF lists than source rows creates uneven work and empty partitions.
 -- A limit larger than every local partition must still return the complete,
 -- duplicate-free global result.
-create table t_sparse(a bigint primary key, b vecf32(4));
+create table t_sparse(a bigint primary key, b vecf32(4) not null);
 insert into t_sparse values
 (1, '[0,0,0,0]'),(2, '[1,0,0,0]'),(3, '[10,0,0,0]');
 create index idx_sparse_b using ivfflat on t_sparse(b) lists=8 op_type 'vector_l2_ops';

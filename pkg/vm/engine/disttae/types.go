@@ -305,6 +305,9 @@ type Engine struct {
 	packerPool *fileservice.Pool[*types.Packer]
 
 	gcPool *ants.Pool
+	// Failed deletion of a statement-pinned object remains engine-owned and
+	// quota-charged after its transaction and last reader have closed.
+	statementGC statementObjectGC
 
 	// XXX related to cn push model
 	pClient PushClient
@@ -433,6 +436,8 @@ type Transaction struct {
 	// Select list for raw batches in txn.writes.
 	batchSelectList map[*batch.Batch][]int64
 
+	statementKeyPins atomic.Pointer[statementKeyPins]
+
 	rollbackCount int
 	//current statement id
 	statementID int
@@ -459,7 +464,7 @@ type Transaction struct {
 	adjustCount int
 
 	haveDDL             atomic.Bool
-	isCloneTxn          bool
+	isCloneTxn          atomic.Bool
 	loadFiles           map[int]map[string]struct{}
 	loadCleanupTimeout  time.Duration
 	isCCPRTxn           bool
@@ -472,8 +477,10 @@ type Transaction struct {
 }
 
 func (txn *Transaction) SetCloneTxn(snapshot int64) {
-	txn.isCloneTxn = true
+	txn.Lock()
+	defer txn.Unlock()
 	txn.engine.cloneTxnCache.AddTxn(txn.op.Txn().ID, snapshot)
+	txn.isCloneTxn.Store(true)
 }
 
 // ProtectCloneFiles records pre-existing objects reused by a clone-like write.
@@ -571,6 +578,12 @@ func (txn *Transaction) deleteLoadFiles(
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
+	if err = txn.quiesceStatementViewsForLoad(names); err != nil {
+		return nil, err
+	}
+	if err = context.Cause(cleanupCtx); err != nil {
+		return nil, err
+	}
 	for start := 0; start < len(names); start += GCBatchOfFileCount {
 		end := min(start+GCBatchOfFileCount, len(names))
 		_, err := fileservice.DoWithRetryContext(
@@ -733,6 +746,16 @@ func (b *deletedBlocks) iter(fn func(deletedBlockKey, []int64) bool) {
 			if !fn(deletedBlockKey{blockID: blockID, tableID: tableID}, offsets) {
 				return
 			}
+		}
+	}
+}
+
+func (b *deletedBlocks) iterTable(tableID uint64, fn func(types.Blockid, []int64) bool) {
+	b.RLock()
+	defer b.RUnlock()
+	for blockID, offsets := range b.offsets[tableID] {
+		if !fn(blockID, offsets) {
+			return
 		}
 	}
 }
@@ -1053,6 +1076,18 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 				// a < b
 				return 1
 			}
+			// A clone's row deletes address the imported source objects. Admit
+			// those objects before deletes, while retaining the usual rule that
+			// deletes precede newly inserted rows. Ordinary DML is unchanged.
+			if !aIsCatalog && txn.isCloneTxn.Load() && a.typ <= DELETE && b.typ <= DELETE {
+				aShared, bShared := a.cloneSourceObjects, b.cloneSourceObjects
+				if aShared != bShared {
+					if aShared {
+						return -1
+					}
+					return 1
+				}
+			}
 
 			// (!aIsCatalog && !bIsCatalog) or (aIsCatalog && bIsCatalog)
 			if a.typ == b.typ {
@@ -1098,16 +1133,25 @@ const (
 )
 
 func gcFiles(txn *Transaction, scope cloneGCScope, names ...string) error {
-	if txn.isCloneTxn {
+	if txn.engine.cloneTxnCache != nil {
 		names = readutil.RemoveIf(names, func(name string) bool {
 			txnID := txn.op.Txn().ID
+			// TrackLoadFiles owns the same protection even when no other
+			// clone operation has marked this transaction as a clone.
 			if txn.engine.cloneTxnCache.IsSharedFile(txnID, name) {
 				return true
 			}
-			return scope == cloneGCIntermediate &&
+			return txn.isCloneTxn.Load() && scope == cloneGCIntermediate &&
 				txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txnID, name)
 		})
 	}
+
+	names = txn.deferPinnedObjectGC(names)
+	return gcUnpinnedFiles(txn, names...)
+}
+
+// Called only after clone protection and statement-view pins relinquish ownership.
+func gcUnpinnedFiles(txn *Transaction, names ...string) error {
 
 	if len(names) == 0 {
 		return nil
@@ -1242,6 +1286,10 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 	txn.op.EnterRollbackStmt()
 	defer txn.op.ExitRollbackStmt()
 	v2.TxnRollbackLastStatementCounter.Inc()
+	txn.Lock()
+	txn.invalidateStatementKeyViewsLocked()
+	txn.Unlock()
+
 	var (
 		beforeEntries int
 		afterEntries  int
@@ -1376,6 +1424,11 @@ type Entry struct {
 
 	// blockName for s3 file
 	fileName string
+	// cloneSourceObjects freezes the source-attachment fact when its file entry
+	// is admitted. Later clones can share more names while another worker sorts
+	// writes; the comparator must not consult that changing cache. This is only
+	// transaction-local ordering metadata, never a wire or persisted field.
+	cloneSourceObjects bool
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// accountedSize is the batch size currently included in workspaceSize.

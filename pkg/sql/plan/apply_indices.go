@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -158,6 +159,19 @@ func containsDynamicParam(expr *plan.Expr) bool {
 		}
 	}
 	return false
+}
+
+// copyScanForIndexPrefilter gives the qualified-PK producer its own bindings
+// and predicates. Keep the original scan intact until the rewrite is usable.
+func (builder *QueryBuilder) copyScanForIndexPrefilter(ctx *BindContext, scan *Node, filters []*Expr) int32 {
+	source := *scan
+	source.FilterList = filters
+	producer := DeepCopyNode(&source)
+	producer.ScanSnapshot = DeepCopySnapshot(scan.ScanSnapshot)
+	builder.rebindScanNode(producer)
+	id := builder.appendNode(producer, ctx)
+	builder.inheritIndexHints(id, scan.NodeId)
+	return id
 }
 
 func isRuntimeConstExpr(expr *plan.Expr) bool {
@@ -739,31 +753,9 @@ func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, co
 	}
 	// The generated filter also restricts the base scan. All three nodes
 	// must be private among reachable consumers; orphan rewrites do not count.
-	refs := map[int32]int{join.NodeId: 0, base.NodeId: 0, index.NodeId: 0}
-	seen := make(map[int32]bool)
-	var visit func(int32)
-	visit = func(id int32) {
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		for _, child := range builder.qry.Nodes[id].Children {
-			if _, tracked := refs[child]; tracked {
-				refs[child]++
-			}
-			visit(child)
-		}
-	}
-	for _, root := range builder.qry.Steps {
-		if _, tracked := refs[root]; tracked {
-			refs[root]++
-		}
-		visit(root)
-	}
-	for _, count := range refs {
-		if count != 1 {
-			return
-		}
+	uses := builder.nodeUseCounts(builder.qry.Steps)
+	if uses[join.NodeId] != 1 || uses[base.NodeId] != 1 || uses[index.NodeId] != 1 {
+		return
 	}
 	pkPos, found := base.TableDef.Name2ColIndex[base.TableDef.Pkey.PkeyColName]
 	if !found {
@@ -780,7 +772,7 @@ func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, co
 	}
 	var def *plan.IndexDef
 	for _, candidate := range base.TableDef.Indexes {
-		if usableRegularHintIndex(candidate) && strings.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
+		if usableRegularHintIndex(candidate) && sqlcompat.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
 			def = candidate
 			break
 		}
@@ -1151,16 +1143,14 @@ const (
 )
 
 type forceIndexRequirement struct {
-	scope      forceIndexScope
-	columns    []*plan.Expr
-	orderFlag  plan.OrderBySpec_OrderByFlag
-	limit      *plan.Expr
-	canPushLim bool
-	block      *BindContext
+	scope     forceIndexScope
+	columns   []*plan.Expr
+	orderFlag plan.OrderBySpec_OrderByFlag
+	block     *BindContext
 }
 
-func (builder *QueryBuilder) applyForceIndexHints(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
-	return builder.applyForceIndexHintsWithMemo(nodeID, requirements, colRefCnt, idxColMap, make(map[forceIndexMemoKey]int32))
+func (builder *QueryBuilder) applyScanOrderingAndHints(nodeID int32, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+	return builder.applyScanOrderingAndHintsWithMemo(nodeID, nil, colRefCnt, idxColMap, make(map[forceIndexMemoKey]int32), builder.singleConsumerCheck(nodeID))
 }
 
 type forceIndexMemoKey struct {
@@ -1172,10 +1162,7 @@ type forceIndexMemoKey struct {
 func forceIndexRequirementKey(requirements []forceIndexRequirement) string {
 	var key strings.Builder
 	for _, requirement := range requirements {
-		fmt.Fprintf(&key, "%d:%p:%d:%t:", requirement.scope, requirement.block, requirement.orderFlag, requirement.canPushLim)
-		if requirement.limit != nil {
-			fmt.Fprintf(&key, "limit=%s:", requirement.limit.String())
-		}
+		fmt.Fprintf(&key, "%d:%p:%d:", requirement.scope, requirement.block, requirement.orderFlag)
 		for _, expr := range requirement.columns {
 			if col := expr.GetCol(); col != nil {
 				fmt.Fprintf(&key, "%d/%d,", col.RelPos, col.ColPos)
@@ -1188,23 +1175,7 @@ func forceIndexRequirementKey(requirements []forceIndexRequirement) string {
 	return key.String()
 }
 
-// A reader LIMIT is safe only while the requirement crosses row-preserving
-// projections; joins, filters, aggregations and nested sorts may change which
-// rows survive to the original LIMIT.
-func clearForceIndexReaderLimits(requirements []forceIndexRequirement) []forceIndexRequirement {
-	for _, requirement := range requirements {
-		if requirement.canPushLim {
-			out := slices.Clone(requirements)
-			for i := range out {
-				out[i].canPushLim = false
-			}
-			return out
-		}
-	}
-	return requirements
-}
-
-func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, memo map[forceIndexMemoKey]int32) (int32, error) {
+func (builder *QueryBuilder) applyScanOrderingAndHintsWithMemo(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, memo map[forceIndexMemoKey]int32, singleConsumer func(int32) bool) (int32, error) {
 	node := builder.qry.Nodes[nodeID]
 	if node == nil {
 		return nodeID, nil
@@ -1212,13 +1183,9 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 	nodeBlock := builder.ctxByNode[nodeID]
 
 	localRequirements := requirements
-	if node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_TABLE_SCAN ||
-		(node.NodeType == plan.Node_PROJECT && (node.Limit != nil || node.Offset != nil || len(node.FilterList) > 0)) {
-		localRequirements = clearForceIndexReaderLimits(localRequirements)
-	}
 	switch node.NodeType {
 	case plan.Node_SORT:
-		if len(node.OrderBy) > 0 {
+		if len(builder.indexHintsByScan) > 0 && len(node.OrderBy) > 0 {
 			columns := make([]*plan.Expr, len(node.OrderBy))
 			flag := node.OrderBy[0].Flag
 			sameDirection := true
@@ -1233,11 +1200,11 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 			}
 			localRequirements = append(slices.Clone(localRequirements), forceIndexRequirement{
 				scope: forceIndexForOrder, columns: columns, orderFlag: flag,
-				limit: node.Limit, canPushLim: sameDirection && node.Offset == nil && node.RankOption == nil, block: nodeBlock,
+				block: nodeBlock,
 			})
 		}
 	case plan.Node_AGG:
-		if len(node.GroupBy) > 0 {
+		if len(builder.indexHintsByScan) > 0 && len(node.GroupBy) > 0 {
 			columns := make([]*plan.Expr, len(node.GroupBy))
 			for i, groupBy := range node.GroupBy {
 				columns[i] = DeepCopyExpr(groupBy)
@@ -1249,6 +1216,22 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 	}
 
 	key := forceIndexMemoKey{nodeID: nodeID, requirement: forceIndexRequirementKey(localRequirements)}
+	if node.NodeType != plan.Node_TABLE_SCAN {
+		if rewritten, ok := memo[key]; ok {
+			return rewritten, nil
+		}
+	}
+	if node.NodeType == plan.Node_SORT && (builder.optimizerHints == nil || builder.optimizerHints.applyIndices == 0) {
+		inputID, err := builder.applyScanOrder(node, colRefCnt, idxColMap, singleConsumer)
+		if err != nil {
+			return -1, err
+		}
+		if inputID != nodeID {
+			nodeID = inputID
+			node = builder.qry.Nodes[nodeID]
+		}
+	}
+
 	if node.NodeType == plan.Node_TABLE_SCAN {
 		scanKey := forceIndexMemoKey{nodeID: nodeID, scanWide: true}
 		if rewritten, ok := memo[scanKey]; ok {
@@ -1273,9 +1256,6 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 		}
 		return rewritten, err
 	}
-	if rewritten, ok := memo[key]; ok {
-		return rewritten, nil
-	}
 
 	childRequirements := localRequirements
 	if node.NodeType == plan.Node_PROJECT {
@@ -1291,14 +1271,14 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 		}
 		if node.NodeType == plan.Node_PROJECT && len(childRequirements) > 0 && childRequirements[0].block != nil &&
 			builder.ctxByNode[childID] != childRequirements[0].block {
-			newChildID, err := builder.applyForceIndexHintsWithMemo(childID, nil, colRefCnt, idxColMap, memo)
+			newChildID, err := builder.applyScanOrderingAndHintsWithMemo(childID, nil, colRefCnt, idxColMap, memo, singleConsumer)
 			if err != nil {
 				return -1, err
 			}
 			node.Children[i] = newChildID
 			continue
 		}
-		newChildID, err := builder.applyForceIndexHintsWithMemo(childID, childRequirements, colRefCnt, idxColMap, memo)
+		newChildID, err := builder.applyScanOrderingAndHintsWithMemo(childID, childRequirements, colRefCnt, idxColMap, memo, singleConsumer)
 		if err != nil {
 			return -1, err
 		}
@@ -1414,7 +1394,7 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 			if !usableRegularHintIndex(idxDef) || !matches {
 				continue
 			}
-			accessNodeID, idxNodeID, covering, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
+			accessNodeID, idxNodeID, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
 			if err != nil {
 				return -1, err
 			}
@@ -1428,9 +1408,6 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 					Expr: GetColExpr(idxNode.TableDef.Cols[0].Typ, idxNode.BindingTags[0], 0),
 					Flag: requirement.orderFlag,
 				}}
-				if covering && len(idxNode.FilterList) == 0 && requirement.limit != nil && requirement.canPushLim {
-					applyRegularIndexOrderedLimitParam(idxNode, idxNode.OrderBy[0], requirement.limit)
-				}
 			}
 			return accessNodeID, nil
 		}
@@ -1480,12 +1457,16 @@ func regularIndexesHaveFullValueParts(indexes []*IndexDef) bool {
 		if !usableRegularHintIndex(idxDef) {
 			continue
 		}
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
-		if err != nil || len(prefixLengths) > 0 {
+		if !regularIndexHasFullValueParts(idxDef) {
 			return false
 		}
 	}
 	return true
+}
+
+func regularIndexHasFullValueParts(idx *IndexDef) bool {
+	lengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+	return err == nil && len(lengths) == 0
 }
 
 func (builder *QueryBuilder) applyForcedCoveringAccess(scanNode *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, memo map[forceIndexMemoKey]int32) (int32, error) {
@@ -1498,7 +1479,7 @@ func (builder *QueryBuilder) applyForcedCoveringAccess(scanNode *plan.Node, colR
 		if !hintedIndexScanComplete(idxDef, scanNode) {
 			continue
 		}
-		access, err := builder.tryHintedCoveringIndexScan(idxDef, scanNode, colRefCnt, idxColMap)
+		access, err := builder.tryCoveringIndexScan(idxDef, scanNode, colRefCnt, idxColMap)
 		if err != nil {
 			return -1, err
 		}
@@ -1509,19 +1490,18 @@ func (builder *QueryBuilder) applyForcedCoveringAccess(scanNode *plan.Node, colR
 	return remember(scanNode.NodeId)
 }
 
-func (builder *QueryBuilder) tryHintedIndexAccess(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, int32, bool, error) {
+func (builder *QueryBuilder) tryHintedIndexAccess(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, int32, error) {
 	if !hintedIndexScanComplete(idxDef, node) {
-		return -1, -1, false, nil
+		return -1, -1, nil
 	}
-	idxNodeID, err := builder.tryHintedCoveringIndexScan(idxDef, node, colRefCnt, idxColMap)
+	idxNodeID, err := builder.tryCoveringIndexScan(idxDef, node, colRefCnt, idxColMap)
 	if err != nil {
-		return -1, -1, false, err
+		return -1, -1, err
 	}
 	if idxNodeID != -1 {
-		return idxNodeID, idxNodeID, true, nil
+		return idxNodeID, idxNodeID, nil
 	}
-	accessNodeID, idxNodeID, err := builder.buildHintedIndexBackfillJoin(idxDef, node)
-	return accessNodeID, idxNodeID, false, err
+	return builder.buildHintedIndexBackfillJoin(idxDef, node)
 }
 
 func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef, node *plan.Node) (int32, int32, error) {
@@ -1580,10 +1560,7 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 	return joinNodeID, idxNodeID, nil
 }
 
-func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
-	if !usableRegularHintIndex(idxDef) || node == nil || len(node.BindingTags) == 0 {
-		return -1, nil
-	}
+func indexCoversScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int) bool {
 	for i, col := range node.TableDef.Cols {
 		if colRefCnt[[2]int32{node.BindingTags[0], int32(i)}] == 0 {
 			continue
@@ -1599,8 +1576,15 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 			covered = true
 		}
 		if !covered {
-			return -1, nil
+			return false
 		}
+	}
+	return true
+}
+
+func (builder *QueryBuilder) tryCoveringIndexScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+	if !usableRegularHintIndex(idxDef) || node == nil || len(node.BindingTags) == 0 || !indexCoversScan(idxDef, node, colRefCnt) {
+		return -1, nil
 	}
 
 	snapshot := node.ScanSnapshot
@@ -1651,12 +1635,14 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 			Parts: slices.Clone(idxDef.Parts), IsUnique: idxDef.Unique, IndexTableName: idxDef.IndexTableName,
 		},
 		FilterList:   newFilters,
+		Limit:        node.Limit,
+		Offset:       node.Offset,
 		BindingTags:  []int32{idxTag},
 		ScanSnapshot: node.ScanSnapshot,
 		OriginViews:  append([]string(nil), node.OriginViews...),
 		DirectView:   node.DirectView,
 	}
-	builder.tightenHintedCoveringRange(idxDef, node, idxNode, colMap)
+	builder.tightenCoveringIndexRange(idxDef, node, idxNode, colMap)
 	idxNodeID := builder.appendNode(idxNode, builder.ctxByNode[node.NodeId])
 	builder.inheritIndexHints(idxNodeID, node.NodeId)
 	return idxNodeID, nil
@@ -1849,14 +1835,7 @@ func (builder *QueryBuilder) applyRegularIndexTopSort(ctx *regularIndexTopSortCo
 	projectHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, ctx.scanNode.BindingTags[0], 0)
 	projectHiddenKeyExpr.GetCol().Name = hiddenKeyName
 
-	sortProjectTag := ctx.sortProjectNode.BindingTags[0]
-	sortProjectColPos := int32(len(ctx.sortProjectNode.ProjectList))
-	ctx.sortProjectNode.ProjectList = append(ctx.sortProjectNode.ProjectList, projectHiddenKeyExpr)
-	builder.nameByColRef[[2]int32{sortProjectTag, sortProjectColPos}] = hiddenKeyName
-
-	sortHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, sortProjectTag, sortProjectColPos)
-	sortHiddenKeyExpr.GetCol().Name = hiddenKeyName
-	ctx.sortNode.OrderBy[0].Expr = sortHiddenKeyExpr
+	ctx.sortNode.OrderBy[0].Expr = builder.projectIndexSortKey(ctx.sortProjectNode, projectHiddenKeyExpr)
 
 	scanHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, ctx.scanNode.BindingTags[0], 0)
 	scanHiddenKeyExpr.GetCol().Name = ctx.scanNode.TableDef.Cols[0].Name
@@ -1864,7 +1843,7 @@ func (builder *QueryBuilder) applyRegularIndexTopSort(ctx *regularIndexTopSortCo
 		Expr: scanHiddenKeyExpr,
 		Flag: ctx.sortNode.OrderBy[0].Flag,
 	})
-	if ctx.sortNode.Offset == nil && ctx.sortNode.RankOption == nil && ctx.pushOrderedLimit {
+	if !builder.isForUpdate && !builder.sqlCalcFoundRows && ctx.sortNode.Offset == nil && ctx.sortNode.RankOption == nil && ctx.pushOrderedLimit {
 		applyRegularIndexOrderedLimitParam(ctx.scanNode, ctx.scanNode.OrderBy[len(ctx.scanNode.OrderBy)-1], ctx.sortNode.Limit)
 	}
 
@@ -2178,7 +2157,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	spatialIndexes = builder.filterIndexesByScanHints(node, spatialIndexes)
 	if candidates != nil {
 		indexes = slices.DeleteFunc(indexes, func(idx *plan.IndexDef) bool {
-			_, ok := candidates[strings.ToLower(idx.IndexName)]
+			_, ok := candidates[sqlcompat.ToLower(idx.IndexName)]
 			return !ok
 		})
 		spatialIndexes = nil
@@ -4233,7 +4212,7 @@ func (builder *QueryBuilder) applyForcedJoinFilterFallback(nodeID int32, node *p
 		if !hintedIndexScanComplete(idxDef, child) {
 			continue
 		}
-		access, err := builder.tryHintedCoveringIndexScan(idxDef, child, colRefCnt, idxColMap)
+		access, err := builder.tryCoveringIndexScan(idxDef, child, colRefCnt, idxColMap)
 		if err != nil {
 			return -1, err
 		}
@@ -4243,7 +4222,7 @@ func (builder *QueryBuilder) applyForcedJoinFilterFallback(nodeID int32, node *p
 	}
 	candidates := make(map[string]struct{}, len(indexes))
 	for _, idxDef := range indexes {
-		candidates[strings.ToLower(idxDef.IndexName)] = struct{}{}
+		candidates[sqlcompat.ToLower(idxDef.IndexName)] = struct{}{}
 	}
 	access := builder.applyIndicesForFiltersRegularIndexCandidates(child.NodeId, child, colRefCnt, idxColMap, candidates, false)
 	return publish(access)
@@ -4320,7 +4299,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 	}
 	if indexScan.IndexScanInfo.IsIndexScan {
 		for _, idxDef := range indexes {
-			if strings.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
+			if sqlcompat.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
 				return accessID, nil
 			}
 		}
@@ -4329,7 +4308,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 		if accessID == scan.NodeId && len(scan.FilterList) > 0 && !builder.isScanProtected(scan.NodeId) && !builder.scanHasMatchedFullTextFilter(scan) {
 			candidates := make(map[string]struct{}, len(indexes))
 			for _, idxDef := range indexes {
-				candidates[strings.ToLower(idxDef.IndexName)] = struct{}{}
+				candidates[sqlcompat.ToLower(idxDef.IndexName)] = struct{}{}
 			}
 			filtered := builder.applyIndicesForFiltersRegularIndexCandidates(scan.NodeId, scan, colRefCnt, idxColMap, candidates, false)
 			if filtered != scan.NodeId {

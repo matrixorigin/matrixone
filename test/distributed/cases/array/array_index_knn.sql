@@ -7,7 +7,7 @@ use vecdb3;
 
 -- 0.a  Verify Experimental Flag
 drop table if exists t6;
-create table t6(a int primary key,b vecf32(4), c varchar(3) );
+create table t6(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t6 values(1, "[1,0,0,0]" , "1");
 insert into t6 values(2, "[2,0,0,0]", "2");
 insert into t6 values(3, "[3,0,0,0]", "3");
@@ -22,7 +22,7 @@ select a, b from t6 order by l2_distance(b, "[1,0,0,0]") limit 4;
 
 -- 1.a KNN with pk and embedding alone
 drop table if exists t1;
-create table t1(a int primary key,b vecf32(4), c varchar(3) );
+create table t1(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t1 values(1, "[1,0,0,0]" , "1");
 insert into t1 values(2, "[2,0,0,0]", "2");
 insert into t1 values(3, "[3,0,0,0]", "3");
@@ -57,7 +57,7 @@ select a, b from t1 order by l2_distance(b, "[1111,1111,1111,1111]") limit 4;
 
 -- 2.a KNN with embedding alone (composite PK)
 drop table if exists t3;
-create table t2(a int,b vecf32(4), c varchar(3), d int, primary key(a,d));
+create table t2(a int,b vecf32(4) not null, c varchar(3), d int, primary key(a,d));
 insert into t2 values(1, "[1,0,0,0]" , "1", 1);
 insert into t2 values(2, "[2,0,0,0]", "2", 2);
 insert into t2 values(3, "[3,0,0,0]", "3", 3);
@@ -92,7 +92,7 @@ select a, b from t2 order by l2_distance(b, "[1111,1111,1111,1111]") limit 4;
 
 -- 3.a KNN with no PK and embedding alone
 drop table if exists t3;
-create table t3(a int,b vecf32(4), c varchar(3));
+create table t3(a int,b vecf32(4) not null, c varchar(3));
 insert into t3 values(1, "[1,0,0,0]" , "1");
 insert into t3 values(2, "[2,0,0,0]", "2");
 insert into t3 values(3, "[3,0,0,0]", "3");
@@ -143,10 +143,12 @@ select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 
 insert into t4 values(10, "[114,114,114,0]", "10");
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
+-- Explicit ANN search uses the probed lists and omits the NULL distance.
+select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4 by rank with option 'mode=post';
 
 -- 5.a Zero Vector
 drop table if exists t5;
-create table t5(a int primary key,b vecf32(4), c varchar(3) );
+create table t5(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t5 values(1, "[1,0,0,0]" , "1");
 insert into t5 values(2, "[2,0,0,0]", "2");
 insert into t5 values(3, "[3,0,0,0]", "3");

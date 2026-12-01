@@ -30,7 +30,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -40,6 +39,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
@@ -126,6 +127,7 @@ type TableColumn struct {
 	ClusterBy        bool
 	EnumValues       string
 	EnumEncoding     uint32
+	EnumCollation    uint32
 }
 
 type TableUniqueKey struct {
@@ -497,7 +499,7 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 		sb.WriteString("  ")
 		sb.WriteString(quoteDDLIdent(col.Name))
 		sqlType := renderColumnSQLType(col)
-		if col.EnumEncoding != 0 && sqlType == "" {
+		if (col.EnumEncoding != 0 || col.EnumCollation != 0) && sqlType == "" {
 			return ""
 		}
 		if sqlType != "" {
@@ -608,8 +610,9 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 func renderColumnSQLType(col TableColumn) string {
 	sqlType := strings.TrimSpace(col.SQLType)
 	upperType := strings.ToUpper(sqlType)
-	if col.EnumEncoding != 0 {
-		if upperType != "ENUM" {
+	if col.EnumEncoding != 0 || col.EnumCollation != types.EnumCollationLegacy {
+		collation := types.EnumCollationName(col.EnumCollation)
+		if upperType != "ENUM" || (col.EnumCollation != types.EnumCollationLegacy && collation == "") {
 			return ""
 		}
 		members, err := types.DecodeEnumMembers(col.EnumValues, col.EnumEncoding)
@@ -620,7 +623,11 @@ func renderColumnSQLType(col TableColumn) string {
 		for i, member := range members {
 			quoted[i] = sqlquote.String(member)
 		}
-		return "ENUM(" + strings.Join(quoted, ",") + ")"
+		sqlType = "ENUM(" + strings.Join(quoted, ",") + ")"
+		if collation != "" {
+			sqlType += " CHARACTER SET utf8mb4 COLLATE " + collation
+		}
+		return sqlType
 	}
 	enumValues := strings.TrimSpace(col.EnumValues)
 	if enumValues == "" {
@@ -771,11 +778,11 @@ func primaryKeyColumns(cols []TableColumn, primaryKey []string) []TableColumn {
 	}
 	byName := make(map[string]TableColumn, len(cols))
 	for _, col := range cols {
-		byName[strings.ToLower(col.Name)] = col
+		byName[sqlcompat.ToLower(col.Name)] = col
 	}
 	primary := make([]TableColumn, 0, 1)
 	for i, name := range primaryKey {
-		col, ok := byName[strings.ToLower(name)]
+		col, ok := byName[sqlcompat.ToLower(name)]
 		if !ok {
 			col = TableColumn{Name: name, Position: i + 1}
 		}
@@ -816,7 +823,7 @@ func normalizedUniqueKeys(keys []TableUniqueKey) []TableUniqueKey {
 		if name == "" && !isFullTextKey(key) {
 			name = cols[0]
 		}
-		signature := strconv.FormatBool(key.Unique) + "\x00" + strings.ToLower(name) + "\x00" + strings.ToLower(strings.Join(cols, "\x00"))
+		signature := strconv.FormatBool(key.Unique) + "\x00" + sqlcompat.ToLower(name) + "\x00" + sqlcompat.ToLower(strings.Join(cols, "\x00"))
 		if _, ok := seen[signature]; ok {
 			continue
 		}
@@ -846,9 +853,9 @@ func normalizedForeignKeys(keys []TableForeignKey) []TableForeignKey {
 		if name == "" {
 			name = cols[0]
 		}
-		signature := strings.ToLower(name) + "\x00" + strings.ToLower(strings.Join(cols, "\x00")) + "\x00" +
-			strings.ToLower(key.ReferDatabase) + "\x00" + strings.ToLower(key.ReferTable) + "\x00" +
-			strings.ToLower(strings.Join(referCols, "\x00"))
+		signature := sqlcompat.ToLower(name) + "\x00" + sqlcompat.ToLower(strings.Join(cols, "\x00")) + "\x00" +
+			sqlcompat.ToLower(key.ReferDatabase) + "\x00" + sqlcompat.ToLower(key.ReferTable) + "\x00" +
+			sqlcompat.ToLower(strings.Join(referCols, "\x00"))
 		if _, ok := seen[signature]; ok {
 			continue
 		}
@@ -1639,6 +1646,7 @@ func cloneTableSchema(schema *TableSchema) *TableSchema {
 				ClusterBy:        col.ClusterBy,
 				EnumValues:       strings.Clone(col.EnumValues),
 				EnumEncoding:     col.EnumEncoding,
+				EnumCollation:    col.EnumCollation,
 			}
 		}
 	}
@@ -1758,7 +1766,7 @@ func (r *CheckpointReader) listDatabasesFromMoTables(
 	seen := make(map[string]struct{})
 	databases := make([]TableCatalogEntry, 0, len(tables))
 	for _, t := range tables {
-		key := fmt.Sprintf("%d\x00%d\x00%s", t.AccountID, t.DatabaseID, strings.ToLower(t.DatabaseName))
+		key := catalogDatabaseEntryKey(t)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -1896,7 +1904,7 @@ func mergeCatalogDatabaseEntries(base []TableCatalogEntry, extra []TableCatalogE
 }
 
 func catalogDatabaseEntryKey(entry TableCatalogEntry) string {
-	return fmt.Sprintf("%d\x00%d\x00%s", entry.AccountID, entry.DatabaseID, strings.ToLower(entry.DatabaseName))
+	return fmt.Sprintf("%d\x00%d\x00%s", entry.AccountID, entry.DatabaseID, sqlcompat.ToLower(entry.DatabaseName))
 }
 
 func (r *CheckpointReader) listCatalogTablesFromProjectedMoTables(
@@ -3935,6 +3943,7 @@ func buildColumnsFromMoColumnsRowsAt(
 				var nativeType types.Type
 				if err := types.Decode([]byte(row[typCol]), &nativeType); err == nil && nativeType.Oid == types.T_enum {
 					col.EnumEncoding = nativeType.GetEnumEncoding()
+					col.EnumCollation = nativeType.GetEnumCollation()
 				}
 			} else {
 				typeDecodeFailures++
@@ -4472,7 +4481,7 @@ func buildCreateIndexStatementsFromMoIndexes(
 		}
 		name := dataRow[nameCol]
 		colName := dataRow[columnNameCol]
-		if name == "" || strings.EqualFold(name, "PRIMARY") || colName == "" || catalog.IsAlias(colName) {
+		if name == "" || sqlcompat.EqualFold(name, "PRIMARY") || colName == "" || catalog.IsAlias(colName) {
 			continue
 		}
 		info := byName[name]
@@ -5016,7 +5025,7 @@ func decodeUniqueKeysFromMoTablesConstraint(raw string) (keys []TableUniqueKey) 
 			continue
 		}
 		for _, index := range indexDef.Indexes {
-			if index == nil || strings.EqualFold(index.IndexName, "PRIMARY") {
+			if index == nil || sqlcompat.EqualFold(index.IndexName, "PRIMARY") {
 				continue
 			}
 			cols := make([]string, 0, len(index.Parts))

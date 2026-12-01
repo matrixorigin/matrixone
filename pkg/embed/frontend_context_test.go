@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,6 +86,65 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 				require.NoError(t, rows.Err())
 				require.Equal(t, len(tc.want), resultSet)
 			})
+		}
+	})
+}
+
+// SHOW PITR reads a system-owned catalog while filtering on the requesting
+// tenant. Planning must preserve that read scope through compilation without
+// carrying it into the next frontend request.
+func TestShowPitrPreservesTenantRouting(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		system, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer system.Close()
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			for _, statement := range []string{"drop account if exists pitr_scope_regression", "drop pitr if exists pitr_scope_sys"} {
+				if _, err := system.ExecContext(cleanup, statement); err != nil {
+					t.Errorf("%s: %v", statement, err)
+				}
+			}
+		}()
+		_, err = system.ExecContext(ctx, "create account pitr_scope_regression admin_name='admin' identified by '111'")
+		require.NoError(t, err)
+		_, err = system.ExecContext(ctx, "create pitr pitr_scope_sys for cluster range 1 'd'")
+		require.NoError(t, err)
+		tenant, err := sql.Open("mysql", fmt.Sprintf("pitr_scope_regression#admin#accountadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer tenant.Close()
+		conn, err := tenant.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "create pitr pitr_scope_tenant for account range 2 'd'")
+		require.NoError(t, err)
+		for _, query := range []string{"show pitr", "show pitr where pitr_name='pitr_scope_tenant'"} {
+			func() {
+				rows, err := conn.QueryContext(ctx, query)
+				require.NoError(t, err, query)
+				defer rows.Close()
+				var got []string
+				for rows.Next() {
+					var name, created, modified, level, account, database, table, length, unit string
+					require.NoError(t, rows.Scan(&name, &created, &modified, &level, &account, &database, &table, &length, &unit))
+					got = append(got, name+":"+level+":"+account+":"+database+":"+table+":"+length+":"+unit)
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, []string{"pitr_scope_tenant:account:pitr_scope_regression:*:*:2:d"}, got)
+			}()
+			var account string
+			require.NoError(t, conn.QueryRowContext(ctx, "select current_account_name()").Scan(&account))
+			require.Equal(t, "pitr_scope_regression", account)
+			_, err = conn.ExecContext(ctx, "select * from mo_catalog.mo_pitr")
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, uint16(moerr.ER_PARSE_ERROR), sqlErr.Number)
+			require.Contains(t, sqlErr.Message, `table "mo_pitr" does not exist`, "a later direct query must use the tenant catalog")
 		}
 	})
 }
