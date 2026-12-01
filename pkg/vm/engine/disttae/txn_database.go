@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -259,7 +258,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			"FIND_TABLE deleteTableError",
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
 				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
+				return batch.MoBatchToString(bat, 10)
 			})),
 			zap.String("sql", sql),
 			zap.String("txn", db.op.Txn().DebugString()),

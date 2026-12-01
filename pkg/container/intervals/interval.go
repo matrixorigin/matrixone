@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package intervals
 
 import (
 	"fmt"
-	"sync/atomic"
-	"unsafe"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 type ClosedInterval struct {
@@ -27,29 +25,15 @@ type ClosedInterval struct {
 }
 
 const (
-	CloseIntervalSize int64 = int64(unsafe.Sizeof(ClosedInterval{}))
+	CloseIntervalSize int64 = 16
 )
 
 func EncodeCloseInterval(i *ClosedInterval) []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(i)), CloseIntervalSize)
+	return util.UnsafeToBytes(i)
 }
 
 func (i *ClosedInterval) String() string {
 	return fmt.Sprintf("[%d,%d]", i.Start, i.End)
-}
-
-func (i *ClosedInterval) Append(id uint64) error {
-	if i.Start == i.End && i.Start == 0 {
-		i.Start = id
-		i.End = id
-		return nil
-	}
-	if id != i.End+1 {
-		// logutil.Debugf("invalid interval %v %v", i, id)
-		return moerr.NewInternalErrorNoCtx("invalid interval")
-	}
-	i.End = id
-	return nil
 }
 
 func (i *ClosedInterval) Contains(o ClosedInterval) bool {
@@ -78,20 +62,4 @@ func (i *ClosedInterval) TryMerge(o ClosedInterval) bool {
 	}
 
 	return true
-}
-
-func (i *ClosedInterval) IsCoveredByInt(idx uint64) bool {
-	return idx >= i.End
-}
-
-func (i *ClosedInterval) AtomicUpdateEnd(v uint64) {
-	atomic.StoreUint64(&i.End, v)
-}
-
-func (i *ClosedInterval) LT(o *ClosedInterval) bool {
-	return i.End < o.Start
-}
-
-func (i *ClosedInterval) GT(o *ClosedInterval) bool {
-	return i.Start < o.End
 }

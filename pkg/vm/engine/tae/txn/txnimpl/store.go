@@ -32,12 +32,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/entry"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 
 	"go.uber.org/zap"
@@ -254,7 +254,7 @@ func (store *txnStore) IncreateWriteCnt(caller string) (err error) {
 	return
 }
 
-func (store *txnStore) LogTxnEntry(dbId uint64, tableId uint64, entry txnif.TxnEntry, readedObject, readedTombstone []*common.ID) (err error) {
+func (store *txnStore) LogTxnEntry(dbId uint64, tableId uint64, entry txnif.TxnEntry, readedObject, readedTombstone []*model.ID) (err error) {
 	db, err := store.getOrSetDB(dbId)
 	if err != nil {
 		return
@@ -328,7 +328,7 @@ func (store *txnStore) AddDataFiles(
 }
 
 func (store *txnStore) RangeDelete(
-	id *common.ID, start, end uint32,
+	id *model.ID, start, end uint32,
 	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	if err = store.IncreateWriteCnt("RangeDelete"); err != nil {
@@ -342,7 +342,7 @@ func (store *txnStore) RangeDelete(
 }
 
 func (store *txnStore) DeleteByPhyAddrKeys(
-	id *common.ID,
+	id *model.ID,
 	rowIDVec, pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	if err = store.IncreateWriteCnt("DeleteByPhyAddrKeys"); err != nil {
@@ -356,7 +356,7 @@ func (store *txnStore) DeleteByPhyAddrKeys(
 }
 
 func (store *txnStore) AddPersistedTombstoneFile(
-	id *common.ID, stats objectio.ObjectStats,
+	id *model.ID, stats objectio.ObjectStats,
 ) (ok bool, err error) {
 	if err = store.IncreateWriteCnt("AddPersistedTombstoneFile"); err != nil {
 		return
@@ -369,7 +369,7 @@ func (store *txnStore) AddPersistedTombstoneFile(
 	return db.AddPersistedTombstoneFile(id, stats)
 }
 
-func (store *txnStore) GetByFilter(ctx context.Context, dbId, tid uint64, filter *handle.Filter) (id *common.ID, offset uint32, err error) {
+func (store *txnStore) GetByFilter(ctx context.Context, dbId, tid uint64, filter *handle.Filter) (id *model.ID, offset uint32, err error) {
 	db, err := store.getOrSetDB(dbId)
 	if err != nil {
 		return
@@ -381,7 +381,7 @@ func (store *txnStore) GetByFilter(ctx context.Context, dbId, tid uint64, filter
 	return db.GetByFilter(ctx, tid, filter)
 }
 
-func (store *txnStore) GetValue(id *common.ID, row uint32, colIdx uint16, skipCheckDelete bool) (v any, isNull bool, err error) {
+func (store *txnStore) GetValue(id *model.ID, row uint32, colIdx uint16, skipCheckDelete bool) (v any, isNull bool, err error) {
 	db, err := store.getOrSetDB(id.DbID)
 	if err != nil {
 		return
@@ -662,7 +662,7 @@ func (store *txnStore) GetRelationByID(dbId uint64, id uint64) (relation handle.
 	return db.GetRelationByID(id)
 }
 
-func (store *txnStore) GetObject(id *common.ID, isTombstone bool) (obj handle.Object, err error) {
+func (store *txnStore) GetObject(id *model.ID, isTombstone bool) (obj handle.Object, err error) {
 	var db *txnDB
 	if db, err = store.getOrSetDB(id.DbID); err != nil {
 		return
@@ -725,7 +725,7 @@ func (store *txnStore) getOrSetDB(id uint64) (db *txnDB, err error) {
 	store.dbs[id] = db
 	return
 }
-func (store *txnStore) UpdateObjectStats(id *common.ID, stats *objectio.ObjectStats, isTombstone bool) error {
+func (store *txnStore) UpdateObjectStats(id *model.ID, stats *objectio.ObjectStats, isTombstone bool) error {
 	if err := store.WantWrite("UpdateObjectStats"); err != nil {
 		return err
 	}
@@ -737,7 +737,7 @@ func (store *txnStore) UpdateObjectStats(id *common.ID, stats *objectio.ObjectSt
 	return nil
 }
 
-func (store *txnStore) SoftDeleteObject(isTombstone bool, id *common.ID) (err error) {
+func (store *txnStore) SoftDeleteObject(isTombstone bool, id *model.ID) (err error) {
 	if err = store.WantWrite("SoftDeleteObject"); err != nil {
 		return
 	}
@@ -748,7 +748,7 @@ func (store *txnStore) SoftDeleteObject(isTombstone bool, id *common.ID) (err er
 	return db.SoftDeleteObject(id, isTombstone)
 }
 
-func (store *txnStore) SoftDeleteObjectByCN(isTombstone bool, id *common.ID) (err error) {
+func (store *txnStore) SoftDeleteObjectByCN(isTombstone bool, id *model.ID) (err error) {
 	if err = store.WantWrite("SoftDeleteObjectByCN"); err != nil {
 		return
 	}
@@ -961,7 +961,7 @@ func (store *txnStore) CleanUp() {
 		db.CleanUp()
 	}
 }
-func (store *txnStore) FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
+func (store *txnStore) FillInWorkspaceDeletes(id *model.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
 	db, err := store.getOrSetDB(id.DbID)
 	if err != nil {
 		return err

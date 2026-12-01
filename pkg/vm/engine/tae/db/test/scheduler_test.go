@@ -19,9 +19,9 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -166,6 +166,6 @@ func TestSchedule1(t *testing.T) {
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
 	testutil.CompactBlocks(t, 0, db, "db", schema, false)
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 	db.Close()
 }

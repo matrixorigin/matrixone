@@ -22,16 +22,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
@@ -260,7 +261,7 @@ func (e *TestEngine) DeleteAll(skipConflict bool) error {
 		blkCnt := uint16(blk.BlkCnt())
 		for i := uint16(0); i < blkCnt; i++ {
 			var view *batch.BatchWithDeletes
-			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, engine.DefaultAllocator)
 			assert.NoError(e.T, err)
 			defer view.Close()
 			view.Compact()
@@ -316,9 +317,9 @@ func (e *TestEngine) TryDeleteByDeltaloc(vals []any) (ok bool, err error) {
 func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) (ok bool, err error) {
 	rel := e.GetRelationWithTxn(txn)
 
-	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
-	pks := vector.NewVec(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
-	var firstID *common.ID // TODO use table.AsCommonID
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), engine.DebugAllocator)
+	pks := vector.NewVec(e.schema.GetPrimaryKey().Type, engine.DebugAllocator)
+	var firstID *model.ID // TODO use table.AsCommonID
 	for i, val := range vals {
 		filter := handle.NewEQFilter(val)
 		id, offset, err := rel.GetByFilter(context.Background(), filter)
@@ -404,7 +405,7 @@ func (e *TestEngine) CheckCollectTombstoneInRange() {
 		for i := 0; i < blkCnt; i++ {
 			var deleteBatch *batch.BatchWithDeletes
 			err := meta.GetObjectData().Scan(
-				context.Background(), &deleteBatch, txn, e.schema, uint16(i), []int{0, 1}, common.DefaultAllocator,
+				context.Background(), &deleteBatch, txn, e.schema, uint16(i), []int{0, 1}, engine.DefaultAllocator,
 			)
 			assert.NoError(e.T, err)
 			pkDef := e.schema.GetPrimaryKey()

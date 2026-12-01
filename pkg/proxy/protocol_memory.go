@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"golang.org/x/sync/semaphore"
 )
@@ -467,44 +468,22 @@ type protocolMemoryLease struct {
 	limiter  *protocolMemoryLimiter
 	weighted *semaphore.Weighted
 	bytes    int64
-	refs     atomic.Int32
+	refs     refs.Count
 }
 
 // retain adds another concrete owner (for example, a pipelined prefix whose
 // lifetime extends beyond backend authentication). It is only called before
 // that owner becomes concurrently visible.
 func (l *protocolMemoryLease) retain() {
-	if l == nil {
-		return
-	}
-	for {
-		refs := l.refs.Load()
-		if refs <= 0 {
-			panic("retaining released proxy protocol memory lease")
-		}
-		if l.refs.CompareAndSwap(refs, refs+1) {
-			return
-		}
+	if l != nil {
+		l.refs.Retain()
 	}
 }
 
 func (l *protocolMemoryLease) release() {
-	if l == nil {
-		return
-	}
-	for {
-		refs := l.refs.Load()
-		if refs <= 0 {
-			panic("proxy protocol memory lease released more than retained")
-		}
-		if !l.refs.CompareAndSwap(refs, refs-1) {
-			continue
-		}
-		if refs == 1 {
-			l.limiter.used.Add(-l.bytes)
-			l.weighted.Release(l.bytes)
-		}
-		return
+	if l != nil && l.refs.Release() {
+		l.limiter.used.Add(-l.bytes)
+		l.weighted.Release(l.bytes)
 	}
 }
 

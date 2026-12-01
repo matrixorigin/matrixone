@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/moprobe"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
@@ -857,15 +857,15 @@ func (s *LogtailServer) publishEvent(ctx context.Context, e event) {
 			e.closeCB()
 		}
 	} else {
-		var refcount atomic.Int32
+		var refcount refs.Count
 		closeCB := func() {
-			if refcount.Add(-1) == 0 {
+			if refcount.TryRelease() {
 				if e.closeCB != nil {
 					e.closeCB()
 				}
 			}
 		}
-		refcount.Add(int32(len(sessions)))
+		refcount.Store(int32(len(sessions)))
 		for _, session := range sessions {
 			if err := session.Publish(ctx, from, to, closeCB, wraps...); err != nil {
 				s.logger.Error("fail to publish incremental logtail", zap.Error(err),

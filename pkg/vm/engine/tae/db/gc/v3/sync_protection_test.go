@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +32,7 @@ import (
 // Uses index.BloomFilter (xorfilter based) which is deterministic across processes
 func buildTestBF(t *testing.T, objects []string) string {
 	// Create a vector with all object names
-	vec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+	vec := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
 	defer vector.ReleaseVector(vec)
 
 	for _, obj := range objects {

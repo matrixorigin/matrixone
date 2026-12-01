@@ -28,9 +28,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -361,7 +361,7 @@ func TestScopedChangedTablesIncludesWALAtGlobalCheckpointEnd(t *testing.T) {
 	latest := h.db.BGCheckpointRunner.MaxCheckpoint()
 	require.True(t, latest.IsGlobal())
 	require.Equal(t, commit, latest.GetEnd())
-	_, markedEnd, have, err := taelogtail.ReadTableIDHistoryRange(ctx, latest.GetTableIDLocation(), common.CheckpointAllocator, h.db.Runtime.Fs)
+	_, markedEnd, have, err := taelogtail.ReadTableIDHistoryRange(ctx, latest.GetTableIDLocation(), engine.CheckpointAllocator, h.db.Runtime.Fs)
 	require.NoError(t, err)
 	require.True(t, have)
 	require.Equal(t, predecessorEnd, markedEnd)

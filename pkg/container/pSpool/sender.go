@@ -17,10 +17,10 @@ package pSpool
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 )
 
@@ -37,7 +37,7 @@ type PipelineSpool struct {
 	mu sync.RWMutex
 
 	shardPool  []pipelineSpoolMessage
-	shardRefs  []atomic.Int32
+	shardRefs  []refs.Count
 	doRefCheck []bool
 
 	// rs record all receivers' input data queue.
@@ -283,10 +283,10 @@ func (ps *PipelineSpool) sendToIdx(sharedPoolIndex uint32, idx int) {
 func (ps *PipelineSpool) releaseCurrentLocked(idx int) {
 	if last, hasLast := ps.rs[idx].getLastPop(); hasLast {
 		if ps.aborted {
-			if !ps.doRefCheck[last] || ps.shardRefs[last].Add(-1) == 0 {
+			if !ps.doRefCheck[last] || ps.shardRefs[last].TryRelease() {
 				ps.cleanSlotLocked(last)
 			}
-		} else if !ps.doRefCheck[last] || ps.shardRefs[last].Add(-1) == 0 {
+		} else if !ps.doRefCheck[last] || ps.shardRefs[last].TryRelease() {
 			msg := ps.shardPool[last]
 			ps.clearSlotLocked(last)
 			if msg.owned && msg.dataContent != nil {
@@ -300,7 +300,7 @@ func (ps *PipelineSpool) releaseCurrentLocked(idx int) {
 
 func (ps *PipelineSpool) abortLocked() {
 	if ps.shardRefs == nil {
-		ps.shardRefs = make([]atomic.Int32, len(ps.shardPool))
+		ps.shardRefs = make([]refs.Count, len(ps.shardPool))
 	}
 
 	// Abort has two cleanup classes:

@@ -35,7 +35,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
@@ -176,7 +175,6 @@ type TxnManager struct {
 	preWalQueue     sm.Queue
 	walQueue        sm.Queue
 	applyQueue      sm.Queue
-	IdAlloc         *common.TxnIDAllocator
 	MaxCommittedTS  atomic.Pointer[types.TS]
 	TxnStoreFactory TxnStoreFactory
 	TxnFactory      TxnFactory
@@ -225,7 +223,6 @@ func NewTxnManager(
 		txnFactory = DefaultTxnFactory
 	}
 	mgr := &TxnManager{
-		IdAlloc:         common.NewTxnIDAllocator(),
 		TxnStoreFactory: txnStoreFactory,
 		TxnFactory:      txnFactory,
 		Exception:       new(atomic.Value),
@@ -345,7 +342,7 @@ func (mgr *TxnManager) GetTxnSkipFlags() TxnSkipFlag {
 func (mgr *TxnManager) OpenOfflineTxn(
 	ts types.TS,
 ) txnif.AsyncTxn {
-	txnId := mgr.IdAlloc.Alloc()
+	txnId := NewTxnID()
 	store := mgr.TxnStoreFactory()
 	txn := mgr.TxnFactory(nil, store, txnId, ts, types.TS{})
 	store.BindTxn(txn, true)
@@ -365,7 +362,7 @@ func (mgr *TxnManager) StartTxn(info []byte) (txn txnif.AsyncTxn, err error) {
 		logutil.Warnf("StartTxn: %v", err)
 		return
 	}
-	txnId := mgr.IdAlloc.Alloc()
+	txnId := NewTxnID()
 	startTs := *mgr.MaxCommittedTS.Load()
 
 	store := mgr.TxnStoreFactory()
@@ -385,7 +382,7 @@ func (mgr *TxnManager) StartTxnWithStartTSAndSnapshotTS(
 		return
 	}
 	store := mgr.TxnStoreFactory()
-	txnId := mgr.IdAlloc.Alloc()
+	txnId := NewTxnID()
 	txn = mgr.TxnFactory(mgr, store, txnId, startTS, snapshotTS)
 	offline := mgr.storeTxn(txn, TxnFlag_Normal)
 	store.BindTxn(txn, offline)
@@ -529,7 +526,7 @@ func (mgr *TxnManager) newHeartbeatOpTxn(ctx context.Context) *OpTxn {
 		return nil
 	}
 	startTs := mgr.Now()
-	txnId := mgr.IdAlloc.Alloc()
+	txnId := NewTxnID()
 	store := &heartbeatStore{}
 	txn := DefaultTxnFactory(mgr, store, txnId, startTs, types.TS{})
 	store.BindTxn(txn, false)
@@ -561,8 +558,8 @@ func (mgr *TxnManager) onPrePrepare(op *OpTxn) {
 	now := time.Now()
 	op.Txn.SetError(op.Txn.PrePrepare(op.ctx))
 	v2.TxnTNPrePrepareDurationHistogram.Observe(time.Since(now).Seconds())
-	common.DoIfDebugEnabled(func() {
-		logutil.Debug("[PrePrepare]", TxnField(op.Txn), common.DurationField(time.Since(now)))
+	logutil.DoIfDebugEnabled(func() {
+		logutil.Debug("[PrePrepare]", TxnField(op.Txn), zap.Duration("duration", time.Since(now)))
 	})
 }
 
@@ -669,7 +666,7 @@ func (mgr *TxnManager) on1PCApply(op *OpTxn) {
 		isAbort = true
 		if err = op.Txn.ApplyRollback(); err != nil {
 			mgr.OnException(err)
-			logutil.Warn("[ApplyRollback]", TxnField(op.Txn), common.ErrorField(err))
+			logutil.Warn("[ApplyRollback]", TxnField(op.Txn), zap.Error(err))
 		}
 	}
 	mgr.OnCommitTxn(op.Txn)
@@ -798,11 +795,11 @@ func (mgr *TxnManager) onApply(items ...any) {
 			mgr.on1PCApply(op)
 		})
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug("[onApply]",
-			common.NameSpaceField("txns"),
-			common.CountField(len(items)),
-			common.DurationField(time.Since(now)))
+			zap.Namespace("txns"),
+			zap.Int("count", len(items)),
+			zap.Duration("duration", time.Since(now)))
 	})
 }
 

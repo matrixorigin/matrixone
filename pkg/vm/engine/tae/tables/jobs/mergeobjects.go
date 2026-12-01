@@ -34,12 +34,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/txnentries"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -271,7 +273,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	} else {
 		err = obj.HybridScan(
@@ -279,7 +281,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	}
 	if err != nil {
@@ -294,7 +296,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			objectID := rowID.BorrowObjectID()
 			obj, err := task.tableEntry.GetObjectByID(objectID, false)
 			if err != nil || canPruneTombstoneTarget(obj, mergeStartTS) {
-				data.Delete(row, common.MergeAllocator)
+				data.Delete(row, engine.MergeAllocator)
 				return nil
 			}
 			return nil
@@ -480,7 +482,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		logutil.Warn(
 			"[MERGE-SLOW-SCHED]",
 			zap.String("task", task.Name()),
-			common.AnyField("duration", time.Since(task.createAt)),
+			zap.Any("duration", time.Since(task.createAt)),
 		)
 	}
 
@@ -545,7 +547,7 @@ func HandleMergeEntryInTxn(
 
 	mergedObjs := make([]*catalog.ObjectEntry, 0, len(entry.MergedObjs))
 	createdObjs = make([]*catalog.ObjectEntry, 0, len(entry.CreatedObjs))
-	ids := make([]*common.ID, 0, len(entry.MergedObjs)*2)
+	ids := make([]*model.ID, 0, len(entry.MergedObjs)*2)
 
 	// drop merged blocks and objects
 	for _, item := range entry.MergedObjs {
@@ -576,7 +578,7 @@ func HandleMergeEntryInTxn(
 		objstats := objectio.NewObjectStatsWithObjectID(objID, false, sorted, false)
 		err := objectio.SetObjectStats(objstats, &stats)
 		// another site to SetLevel is in commiting append in table space
-		if entry.Level > 0 || objstats.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		if entry.Level > 0 || objstats.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 			// for layzer > 0, bump up level
 			// for layzer 0, only bump up level when the produced object's origin size > 90MB
 			if entry.Level < 7 {

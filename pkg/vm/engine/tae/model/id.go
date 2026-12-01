@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package model
 
 import (
 	"fmt"
-	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -36,12 +36,10 @@ type ID struct {
 	BlockID types.Blockid
 }
 
-const (
-	IDSize int64 = int64(unsafe.Sizeof(ID{}))
-)
+var IDSize = int64(util.UnsafeSizeOf[ID]())
 
 func EncodeID(id *ID) []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(id)), IDSize)
+	return util.UnsafeToBytes(id)
 }
 
 func (id *ID) SegmentID() *types.Segmentid {

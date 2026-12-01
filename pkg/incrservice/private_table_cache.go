@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
@@ -34,7 +35,7 @@ type lazyPrivateTableCache struct {
 
 	lifecycle struct {
 		sync.Mutex
-		users   int
+		users   refs.LockedCount
 		retired bool
 		closed  bool
 	}
@@ -138,12 +139,12 @@ func (c *lazyPrivateTableCache) columns() []AutoColumn {
 }
 func (c *lazyPrivateTableCache) acquire() {
 	c.lifecycle.Lock()
-	c.lifecycle.users++
+	c.lifecycle.users.Retain()
 	c.lifecycle.Unlock()
 }
 func (c *lazyPrivateTableCache) release() {
 	c.lifecycle.Lock()
-	c.lifecycle.users--
+	c.lifecycle.users.TryRelease()
 	c.lifecycle.Unlock()
 }
 func (c *lazyPrivateTableCache) retire() {
