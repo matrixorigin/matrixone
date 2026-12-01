@@ -22,9 +22,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
@@ -46,7 +46,7 @@ func (counter *tombstoneScanCounter) CollectObjectTombstoneInRange(
 	_ *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	_ *mpool.MPool,
-	_ *containers.VectorPool,
+	_ *vector.VectorPool,
 ) error {
 	counter.scans++
 	if counter.batch != nil && counter.scans == counter.batchOnScan {
@@ -124,7 +124,7 @@ func TestTombstoneRangeScanClosesPartialBatchOnError(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 	partial := batch.NewBatchWithDeletes(0)
 	defer partial.Close()
-	values := containers.MakeVector(types.T_int64.ToType(), mp)
+	values := vector.NewVec(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
 	partial.AddVector(values)
 

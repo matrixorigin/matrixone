@@ -43,7 +43,6 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -127,7 +126,7 @@ type s3WriterDelegate struct {
 
 	// per-table batch free lists that persist across sortAndSync calls,
 	// so pre-allocated vector capacity is reused instead of re-allocated.
-	insertFreeLists []*containers.BatchFreeList
+	insertFreeLists []*batch.FreeList
 	// sinkMP is the writer's own pool: the persistent insert sinkers and
 	// their free lists outlive a single execution and allocate from it.
 	sinkMP *mpool.MPool
@@ -181,7 +180,7 @@ func newS3Writer(
 		insertBlockInfo:     make([]*batch.Batch, tableCount),
 		insertBlockRowCount: make([]uint64, tableCount),
 		deleteBlockMap:      make([]map[types.Blockid]*deleteBlockData, tableCount),
-		insertFreeLists:     make([]*containers.BatchFreeList, tableCount),
+		insertFreeLists:     make([]*batch.FreeList, tableCount),
 		rejectZeroTemporal:  update.RejectZeroTemporal,
 		fillInsertOwned:     update.insertNotNullFillOwned(),
 		addAffectedRows:     update.addAffectedRowsFunc,
@@ -190,7 +189,7 @@ func newS3Writer(
 		admitSeenGrowth:     update.admitSeenTargetRowsGrowth,
 	}
 	for i := range writer.insertFreeLists {
-		writer.insertFreeLists[i] = containers.NewBatchFreeList(nil, true)
+		writer.insertFreeLists[i] = batch.NewFreeList()
 	}
 
 	if throttler, ok := runtime.ServiceRuntime(sid).GetGlobalVariables(runtime.CNMemoryThrottler); !ok {

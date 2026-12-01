@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const DefaultCheckpointBlockRows = 10000
@@ -368,12 +367,12 @@ func LoadBlkColumnsByMeta(
 		bat := batch.NewBatchWithDeletes(0)
 		for i := range idxs {
 			pkgVec := ioResult.Vecs[i]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(colTypes[i], mp)
+				vec = vector.NewVec(colTypes[i], mp)
 			} else {
 				srcVec := pkgVec
-				defer containers.ReleaseVector(srcVec)
+				defer vector.ReleaseVector(srcVec)
 				if vec, err = srcVec.CloneWindow(0, srcVec.Length(), mp); err != nil {
 					for _, b := range bats {
 						b.Close()

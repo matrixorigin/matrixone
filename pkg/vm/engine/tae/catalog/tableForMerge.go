@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -117,11 +116,12 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 }
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
-	bat := containers.BuildBatchWithPool(
-		[]types.Type{types.T_Rowid.ToType()},
-		8192,
-		t.GetObjectData().GetRuntime().VectorPool.Transient,
+	bat, err := batch.NewBatchWithDeletesFromPool(
+		[]types.Type{types.T_Rowid.ToType()}, 8192, t.GetObjectData().GetRuntime().VectorPool.Transient,
 	)
+	if err != nil {
+		panic(err)
+	}
 	return bat, bat.Close
 }
 
@@ -145,7 +145,7 @@ func (t TNTombstoneItem) ForeachRowid(
 		); err != nil {
 			return err
 		}
-		err := containers.ForeachVector(bufferBatch.Vecs[0], each, nil)
+		err := vector.ForeachFixed(bufferBatch.Vecs[0], nil, each)
 		if err != nil {
 			return err
 		}

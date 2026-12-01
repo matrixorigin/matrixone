@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/require"
@@ -85,7 +84,7 @@ func TestGetFlushTS(t *testing.T) {
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	bats := bat.Split(10)
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), schema.Attrs())
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(ctxWithTimeout)
@@ -146,7 +145,7 @@ func TestGetFlushTS(t *testing.T) {
 	require.NoError(t, err)
 
 	// Insert some data into table
-	err = rel4.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), schema.Attrs())
+	err = rel4.Write(ctxWithTimeout, bats[1].AsBatch(), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn4.Commit(ctxWithTimeout)

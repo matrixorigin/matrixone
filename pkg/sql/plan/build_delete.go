@@ -118,6 +118,12 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	builder.replaceLegacyDMLSourceStep(sourceOutputStep)
 	reduceSinkSinkScanNodes(query)
 	builder.tempOptimizeForDML()
+	if len(builder.irregularDeleteRuntimeFilters) > 0 {
+		// Legacy multi-target DELETE appends irregular-index maintenance after
+		// createQuery as well. Finalize its late scan filters only after the
+		// maintenance joins have their final statistics and placement.
+		builder.determineShuffleForDMLSteps()
+	}
 	applyLockTableFallback(builder)
 	if err = builder.refreshCorrelationBindings(); err != nil {
 		return nil, err

@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
@@ -592,9 +591,7 @@ func CopyBlockData(
 	}
 	defer release()
 
-	if err = containers.CopyBatch(
-		&cacheBat, outputBat, mp,
-	); err != nil {
+	if err = outputBat.CopyFrom(&cacheBat, mp); err != nil {
 		return
 	}
 	if deletes != nil && !deletes.IsEmpty() {

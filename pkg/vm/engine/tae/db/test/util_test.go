@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
@@ -59,7 +58,7 @@ func TestAOT2(t *testing.T) {
 	schema := catalog.MockSchemaAll(14, 3)
 	factory := func(_ *batch.BatchWithDeletes) *model.BatchBlock {
 		id := common.NextGlobalSeqNum()
-		return model.NewBatchBlock(id, schema.Types(), containers.Options{})
+		return model.NewBatchBlock(id, schema.Types(), common.DefaultAllocator)
 	}
 	aot := model.NewAOT(
 		10,

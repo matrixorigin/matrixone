@@ -22,11 +22,12 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -141,10 +142,7 @@ func runReplayPromotionLateSettings(t *testing.T, tc replayPromotionCase) {
 			require.NoError(t, err)
 			encoded, err := types.EncodeJson(jsonValue)
 			require.NoError(t, err)
-			bat := containers.BuildBatch(
-				[]types.Type{types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_uint32.ToType(), types.T_json.ToType(), types.T_varchar.ToType()},
-				containers.Options{},
-			)
+			bat := batch.NewBatchWithDeletesTypes([]types.Type{types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_uint32.ToType(), types.T_json.ToType(), types.T_varchar.ToType()}, common.DefaultAllocator)
 			t.Cleanup(bat.Close)
 			bat.Vecs[0].MustAppendValue(uint32(0), false)
 			bat.Vecs[1].MustAppendValue(rel.ID(), false)
