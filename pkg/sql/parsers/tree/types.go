@@ -248,7 +248,11 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 			ctx.WriteByte(')')
 		}
 	default:
-		if node.Scale > 0 {
+		// FLOAT(p,0) and FLOAT(p) can select different widths. DOUBLE
+		// and REAL also distinguish an explicit zero scale from omission.
+		explicitZeroScale := ctx.preserveExecutableSyntax && node.Scale == 0 && node.DisplayWith > 0 &&
+			(fs == "float" || fs == "double" || fs == "real")
+		if node.Scale > 0 || explicitZeroScale {
 			ctx.WriteByte('(')
 			if node.DisplayWith == -1 {
 				ctx.WriteString(strconv.FormatInt(int64(0), 10))

@@ -1299,7 +1299,10 @@ func TestRewriteCloneStarlarkSQLPreservesStoredStringValues(t *testing.T) {
 
 func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 	ctx := context.Background()
-	for _, target := range []string{"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned"} {
+	for _, target := range []string{
+		"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned",
+		"float(25, 0)", "float(25)", "double(25, 0)", "real(25, 0)",
+	} {
 		t.Run(target, func(t *testing.T) {
 			query := "select cast(v as " + target + ") from source_db.probe"
 			rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
@@ -1316,6 +1319,8 @@ func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 			require.Equal(t, original.Oid, actual.Oid)
 			require.Equal(t, original.Width, actual.Width)
 			require.Equal(t, original.Unsigned, actual.Unsigned)
+			require.Equal(t, original.DisplayWith, actual.DisplayWith)
+			require.Equal(t, original.Scale, actual.Scale)
 		})
 	}
 }

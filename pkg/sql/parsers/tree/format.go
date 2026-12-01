@@ -17,6 +17,7 @@ package tree
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
@@ -323,6 +324,9 @@ func (ctx *FmtCtx) WriteValue(t P_TYPE, v string) (int, error) {
 }
 
 func (ctx *FmtCtx) WriteStringQuote(v string) (int, error) {
+	if ctx.preserveExecutableSyntax && !utf8.ValidString(v) {
+		return fmt.Fprintf(ctx, "_utf8mb4 X'%x'", v)
+	}
 	if ctx.quoteString {
 		return ctx.WriteString(fmt.Sprintf("%q", v))
 	}

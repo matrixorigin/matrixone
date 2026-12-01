@@ -333,6 +333,11 @@ func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) erro
 	if rewritten == query {
 		return nil
 	}
+	// Starlark strings cannot quote invalid UTF-8 bytes. Reject SQL that
+	// still contains raw bytes after executable literal formatting.
+	if !utf8.ValidString(rewritten) {
+		return r.unsupportedMoSQL(literal, "cannot preserve non-UTF-8 bytes in rewritten SQL")
+	}
 	start, err := cloneStarlarkByteOffset(r.body, syntax.Start(literal))
 	if err != nil {
 		return err

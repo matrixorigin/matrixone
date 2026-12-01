@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
@@ -188,6 +189,18 @@ func NewNumVal[T bool | int64 | uint64 | float64 | string](val T, originString s
 }
 
 func (node *NumVal) Format(ctx *FmtCtx) {
+	if ctx.preserveExecutableSyntax && !utf8.ValidString(node.origString) {
+		switch node.ValType {
+		case P_ScoreBinary:
+			ctx.WriteString("_binary ")
+			fallthrough
+		case P_char:
+			// The introducer decodes hex as a STRING token, so this
+			// preserves the text/binary-string distinction and width.
+			fmt.Fprintf(ctx, "_utf8mb4 X'%x'", node.origString)
+			return
+		}
+	}
 	if node.ValType == P_ScoreBinaryHexnum && (ctx.preserveBinaryHexLiterals || ctx.ModeIndependentStringLiterals()) {
 		fmt.Fprintf(ctx, "_binary %s", node.origString)
 		return

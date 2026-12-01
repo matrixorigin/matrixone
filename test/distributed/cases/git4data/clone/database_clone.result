@@ -270,6 +270,18 @@ $$
 rows, err = mo.sql("select interval(5, length('abc'), 20) from db_join_clone_src.interval_probe")
 out_answer = -1 if err != None else int(rows[0][0])
 $$;
+create table db_join_clone_src.literal_probe(id int);
+insert into db_join_clone_src.literal_probe values (1);
+create procedure db_join_clone_src.p_float_scale(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select cast(cast(id+16777216 as float(25,0)) as signed) from db_join_clone_src.literal_probe")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
+create procedure db_join_clone_src.p_encoded_literal(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select hex(_utf8mb4 X'ff5c'), hex(_binary _utf8mb4 X'ff5c') from db_join_clone_src.literal_probe")
+out_answer = ":".join(rows[0]) if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -350,6 +362,16 @@ call db_join_clone_dst.p_interval(@interval_target);
 select @interval_source, @interval_target;
 @interval_source    @interval_target
 1    1
+call db_join_clone_src.p_float_scale(@float_source);
+call db_join_clone_dst.p_float_scale(@float_target);
+select @float_source, @float_target;
+@float_source    @float_target
+16777216    16777216
+call db_join_clone_src.p_encoded_literal(@encoded_source);
+call db_join_clone_dst.p_encoded_literal(@encoded_target);
+select @encoded_source, @encoded_target;
+@encoded_source    @encoded_target
+FF5C:FF5C    FF5C:FF5C
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

@@ -6620,6 +6620,28 @@ func TestCharsetIntroducerLiteralValue(t *testing.T) {
 	require.True(t, clause.Exprs[0].As.Empty())
 }
 
+func TestExecutableSQLPreservesNonUTF8StringLiterals(t *testing.T) {
+	ctx := context.Background()
+	const sql = "select _utf8mb4 X'ff5c', _binary _utf8mb4 X'ff5c'"
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+		stmt, err := ParseOneWithSQLMode(ctx, sql, 1, mode)
+		require.NoError(t, err)
+		formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
+		stmt.Free()
+		require.Equal(t, sql, formatted)
+
+		reparsed, err := ParseOneWithSQLMode(ctx, formatted, 1, mode)
+		require.NoError(t, err)
+		defer reparsed.Free()
+		clause := reparsed.(*tree.Select).Select.(*tree.SelectClause)
+		for i, kind := range []tree.P_TYPE{tree.P_char, tree.P_ScoreBinary} {
+			literal := clause.Exprs[i].Expr.(*tree.NumVal)
+			require.Equal(t, kind, literal.ValType)
+			require.Equal(t, "\xff\\", literal.String())
+		}
+	}
+}
+
 func TestCharsetIntroducerHexLiteralValue(t *testing.T) {
 	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
 		for _, sql := range []string{
