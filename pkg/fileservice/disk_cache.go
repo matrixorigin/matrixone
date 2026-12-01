@@ -40,6 +40,9 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
+// One permit per creator or publisher; retirement and directory cleanup need all.
+const directoryExclusive int64 = 1 << 60
+
 type DiskCache struct {
 	path               string
 	cacheDataAllocator CacheDataAllocator
@@ -58,9 +61,9 @@ type DiskCache struct {
 	dirEntries   bool
 	// held counts the holds on entry directories.
 	held                         dirHolds
-	directoryMu                  sync.RWMutex
+	directoryGate                *semaphore.Weighted
 	rangeStateIO                 *semaphore.Weighted // serializes state-file writes; waiting callers can cancel
-	rangeRefsMu                  sync.Mutex          // guards stripe transitions and delete refs, never held across I/O
+	rangeRefsMu                  sync.RWMutex        // guards stripe transitions and delete refs, never held across I/O
 	rangeStatePath               string
 	rangeNamespace               [16]byte
 	rangeNamespaceInitialized    atomic.Bool
@@ -188,7 +191,7 @@ func newDiskCache(
 	initialCapacity := capacity()
 	capacityBytes.Set(float64(initialCapacity))
 	// Reserve the fixed state file only when it leaves at least as much room
-	// for useful cache data. A valid existing state is still loaded below.
+	// for useful cache data, including when reopening with a smaller capacity.
 	rangeStatePersistenceEnabled := !opts.dirEntries && initialCapacity >= 2*int64(rangeCacheStateBytes)
 	if n := GlobalDiskCacheSizeHint.Load(); n > 0 && !opts.dirEntries {
 		rangeStatePersistenceEnabled = n >= 2*int64(rangeCacheStateBytes)
@@ -214,6 +217,7 @@ func newDiskCache(
 		path:               path,
 		rangeStatePath:     filepath.Join(path, rangeCacheStateFile),
 		rangeStateIO:       semaphore.NewWeighted(1),
+		directoryGate:      semaphore.NewWeighted(directoryExclusive),
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
@@ -406,7 +410,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 			if d.beforeLoadDirectoryCleanup != nil {
 				d.beforeLoadDirectoryCleanup(path)
 			}
-			d.removeEmptyDirectory(path)
+			d.removeEmptyDirectory(ctx, path)
 			return nil
 
 		} else {
@@ -825,9 +829,11 @@ func (d *DiskCache) writeEntry(
 	}
 	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, false, cachePublication{claim: claim, stripe: fence.stripe}, notWholeFill)
+	}, false, cachePublication{claim: claim, directoryGate: d.directoryGate}, notWholeFill)
 	if writeErr != nil {
-		d.removeEmptyDirectory(filepath.Dir(diskPath))
+		// Temp creation may have succeeded before cancellation. Finish the
+		// same empty-directory cleanup as an ordinary failed publication.
+		d.removeEmptyDirectory(context.WithoutCancel(ctx), filepath.Dir(diskPath))
 	}
 	if stale && writeErr == context.Canceled {
 		return false, nil // Only the optional cache fill was invalidated.
@@ -852,9 +858,11 @@ func (d *DiskCache) writeFile(
 	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, cachePublication{}, notWholeFill)
 }
 
-func (d *DiskCache) removeEmptyDirectory(path string) {
-	d.directoryMu.Lock()
-	defer d.directoryMu.Unlock()
+func (d *DiskCache) removeEmptyDirectory(ctx context.Context, path string) {
+	if err := d.directoryGate.Acquire(ctx, directoryExclusive); err != nil {
+		return
+	}
+	defer d.directoryGate.Release(directoryExclusive)
 	// os.Remove will not delete a non-empty directory.
 	_ = os.Remove(path)
 }
@@ -923,9 +931,11 @@ func (d *DiskCache) filesystemExhausted(wantBytes int64) bool {
 	return stat.totalInodes > 0 && stat.freeInodes*100 < stat.totalInodes
 }
 
-func (d *DiskCache) createCacheTempFile(dir string) (*os.File, error) {
-	d.directoryMu.RLock()
-	defer d.directoryMu.RUnlock()
+func (d *DiskCache) createCacheTempFile(ctx context.Context, dir string) (*os.File, error) {
+	if err := d.directoryGate.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer d.directoryGate.Release(1)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
@@ -1002,7 +1012,7 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	}
 
 	// write data
-	f, err := d.createCacheTempFile(filepath.Dir(diskPath))
+	f, err := d.createCacheTempFile(ctx, filepath.Dir(diskPath))
 	if err != nil {
 		return false, err
 	}
@@ -1076,14 +1086,16 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 }
 
 type cachePublication struct {
-	claim  func() bool
-	stripe *rangeCacheStripe
+	claim         func() bool
+	directoryGate *semaphore.Weighted
 }
 
 func (p cachePublication) rename(ctx context.Context, src, dst string) error {
-	if p.stripe != nil {
-		p.stripe.publish.RLock()
-		defer p.stripe.publish.RUnlock()
+	if p.directoryGate != nil {
+		if err := p.directoryGate.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer p.directoryGate.Release(1)
 	}
 	if p.claim != nil {
 		if !p.claim() {

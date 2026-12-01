@@ -27,7 +27,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -36,7 +35,6 @@ import (
 )
 
 type rangeCacheStripe struct {
-	publish       sync.RWMutex // only the final range rename races retirement, not file.Sync
 	mayHaveRanges atomic.Bool
 	state         atomic.Uint64
 	// Process-local identity of decodes and in-flight reads. Unlike the
@@ -58,6 +56,10 @@ type rangeCacheFence struct {
 func (d *DiskCache) rangeFence(path string) rangeCacheFence {
 	path = canonicalFilePath(path)
 	stripe := &d.rangeStripes[diskCacheShardNumber(path)]
+	return stripe.fence()
+}
+
+func (stripe *rangeCacheStripe) fence() rangeCacheFence {
 	state := stripe.state.Load()
 	return rangeCacheFence{
 		stripe:    stripe,
@@ -74,11 +76,22 @@ func (f rangeCacheFence) current() bool {
 // Published disk entries and memory entries are invalidated by exact path.
 // A delete on the same stripe does not invalidate a neighbor's cached bytes.
 func (d *DiskCache) readFence(path string) rangeCacheFence {
-	f := d.rangeFence(path)
+	path = canonicalFilePath(path)
+	stripe := &d.rangeStripes[diskCacheShardNumber(path)]
+	return d.readFenceAtEpoch(path, stripe, stripe.readEpoch.Load())
+}
+
+func (d *DiskCache) readFenceAtEpoch(path string, stripe *rangeCacheStripe, entryEpoch uint64) rangeCacheFence {
+	d.rangeRefsMu.RLock()
+	defer d.rangeRefsMu.RUnlock()
+	f := stripe.fence()
+	if f.readEpoch != entryEpoch {
+		// A delete crossed admission. Don't share this read with the new
+		// generation or publish its bytes to either cache.
+		return rangeCacheFence{stripe: stripe, active: true, readEpoch: entryEpoch}
+	}
 	if f.active {
-		d.rangeRefsMu.Lock()
-		f.otherPath = d.deletingPaths[canonicalFilePath(path)] == 0
-		d.rangeRefsMu.Unlock()
+		f.otherPath = d.deletingPaths[path] == 0
 	}
 	return f
 }
@@ -110,10 +123,25 @@ func (d *DiskCache) loadRangeCacheState() error {
 		return nil
 	}
 	_ = os.Remove(d.rangeStatePath + rangeCacheStateTempSuffix)
+	if !d.rangeStatePersistenceEnabled {
+		// A smaller cache cannot afford the old namespace. Make its removal
+		// durable before admitting deletes in process-local mode. Sync even
+		// on ENOENT: a previous startup may have unlinked it but failed Sync.
+		if err := os.Remove(d.rangeStatePath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := syncRangeDir(d.path); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(rand.Reader, d.rangeNamespace[:]); err != nil {
+			return err
+		}
+		d.rangeNamespaceInitialized.Store(true)
+		return nil
+	}
 	data, err := os.ReadFile(d.rangeStatePath)
 	switch {
 	case err == nil && validRangeCacheState(data):
-		d.rangeStatePersistenceEnabled = true
 		d.rangeStateStored.Store(true)
 		copy(d.rangeNamespace[:], data[len(rangeCacheStateMagic):rangeCacheStateHeaderBytes])
 		for i := range d.rangeStripes {
@@ -141,7 +169,6 @@ func (d *DiskCache) loadRangeCacheState() error {
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		// A temporarily unreadable state could become readable on reopen.
 		// Treat it like persisted state until we can durably replace it.
-		d.rangeStatePersistenceEnabled = true
 		d.rangeStateStored.Store(true)
 		logutil.Warn("read disk-cache range state; starting a cold range namespace", zap.Error(err))
 	}
@@ -150,9 +177,6 @@ func (d *DiskCache) loadRangeCacheState() error {
 	}
 	for i := range d.rangeStripes {
 		d.rangeStripes[i].state.Store(0)
-	}
-	if !d.rangeStatePersistenceEnabled {
-		d.rangeNamespaceInitialized.Store(true)
 	}
 	return nil
 }
@@ -245,13 +269,15 @@ func (d *DiskCache) writeRangeCacheState(durable bool) error {
 	if !durable {
 		return nil
 	}
-	dir, err := os.Open(d.path)
+	return syncRangeDir(d.path)
+}
+
+func syncRangeDir(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	syncErr = dir.Sync()
-	closeErr = dir.Close()
-	return errors.Join(syncErr, closeErr)
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 type rangeCacheDelete struct {
@@ -364,20 +390,21 @@ func (retired *rangeCacheDelete) release(rollback map[uint32]uint64) {
 		d.deletingPaths = nil
 	}
 	for _, index := range retired.stripes {
-		// A read started during invalidation can still hold old bytes.
-		// Isolate it from reads after this delete, not just the last owner.
-		d.rangeStripes[index].readEpoch.Add(1)
 		d.rangeDeleteRefs[index]--
 		if d.rangeDeleteRefs[index] == 0 {
 			// Roll back only a stripe first retired by a failed admission.
 			// A prior successful owner may have finished during this write.
 			if old, ok := rollback[index]; ok {
 				d.rangeStripes[index].state.Store(old)
-				continue
+			} else {
+				state := d.rangeStripes[index].state.Load()
+				d.rangeStripes[index].state.Store(((state >> 1) + 1) << 1)
 			}
-			state := d.rangeStripes[index].state.Load()
-			d.rangeStripes[index].state.Store(((state >> 1) + 1) << 1)
 		}
+		// Readers sample this before taking rangeRefsMu. Advance it only
+		// after removing the path and transitioning the stripe, even if
+		// another delete still owns the stripe.
+		d.rangeStripes[index].readEpoch.Add(1)
 	}
 }
 
@@ -405,11 +432,13 @@ func (d *DiskCache) retireRangeDirs(ctx context.Context, paths []string) error {
 		dir := d.rangeDir(path)
 		shard := filepath.Dir(dir)
 		shards[shard] = struct{}{}
-		stripe.publish.Lock()
-		d.directoryMu.Lock() // do not move a directory between MkdirAll and CreateTemp
+		// Excludes both final range publication and MkdirAll/CreateTemp.
+		// Cancellation while waiting releases the enclosing state I/O slot.
+		if err := d.directoryGate.Acquire(ctx, directoryExclusive); err != nil {
+			return err
+		}
 		trash, err := trashCacheDir(dir)
-		d.directoryMu.Unlock()
-		stripe.publish.Unlock()
+		d.directoryGate.Release(directoryExclusive)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -425,14 +454,11 @@ func (d *DiskCache) retireRangeDirs(ctx context.Context, paths []string) error {
 	}
 	if d.rangeStateStored.Load() {
 		for shard := range shards {
-			f, err := os.Open(shard)
+			err := syncRangeDir(shard)
 			if os.IsNotExist(err) {
 				continue // writeRangeCacheState syncs the cache root below
 			}
 			if err != nil {
-				return err
-			}
-			if err := errors.Join(f.Sync(), f.Close()); err != nil {
 				return err
 			}
 		}

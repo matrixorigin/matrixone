@@ -14,6 +14,12 @@ cache publication; the underlying object is untouched. Once persistent range
 state exists, failure to durably retire it or the affected directories fails
 the delete before object storage is changed.
 
+Reopening with less than twice the range-state file size (currently 72 KiB
+total cache capacity) switches ranges to process-local mode. It retires the
+old cache namespace durably before serving requests, so all configured space
+is available for data. Increasing capacity later starts a cold range namespace;
+it does not reactivate ranges from before the reduction.
+
 **Before starting an older binary**, stop the service being replaced and
 configure a fresh, empty local `disk-path` for each affected FileService disk
 cache. Verify the mount and resolved directory on every instance being rolled

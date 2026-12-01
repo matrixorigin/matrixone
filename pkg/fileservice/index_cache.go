@@ -453,7 +453,7 @@ func (c *IndexFileCache) Close(ctx context.Context) {
 // CreateTempFile creates a file on the cache's filesystem, for Put to move into an
 // entry. remove deletes whatever is left of it; call it after Put.
 func (c *IndexFileCache) CreateTempFile() (f *os.File, remove func(), err error) {
-	dir, err := c.disk.createCacheTempDir(c.disk.path)
+	dir, err := c.disk.createCacheTempDir(context.Background(), c.disk.path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -791,7 +791,7 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 		return false, err
 	}
 
-	tmp, err := d.createCacheTempDir(filepath.Dir(diskPath))
+	tmp, err := d.createCacheTempDir(ctx, filepath.Dir(diskPath))
 	if err != nil {
 		return false, err
 	}
@@ -851,9 +851,11 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 	return true, nil
 }
 
-func (d *DiskCache) createCacheTempDir(dir string) (string, error) {
-	d.directoryMu.RLock()
-	defer d.directoryMu.RUnlock()
+func (d *DiskCache) createCacheTempDir(ctx context.Context, dir string) (string, error) {
+	if err := d.directoryGate.Acquire(ctx, 1); err != nil {
+		return "", err
+	}
+	defer d.directoryGate.Release(1)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
 	}
@@ -1054,7 +1056,7 @@ func (d *DiskCache) removeCachePath(path string) error {
 		shard := filepath.Dir(dir)
 		if strings.HasPrefix(filepath.Base(dir), rangeDirPrefix) &&
 			isDiskCacheShard(filepath.Base(shard)) && filepath.Dir(shard) == filepath.Clean(d.path) {
-			d.removeEmptyDirectory(dir)
+			d.removeEmptyDirectory(context.Background(), dir)
 		}
 	}
 	return err

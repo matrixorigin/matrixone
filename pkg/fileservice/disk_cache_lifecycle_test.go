@@ -1363,7 +1363,7 @@ func TestDiskCacheLoadCacheKeepsForegroundDirectory(t *testing.T) {
 	}, 1)
 	go func() {
 		defer close(writerDone)
-		file, err := cache.createCacheTempFile(foregroundDir)
+		file, err := cache.createCacheTempFile(t.Context(), foregroundDir)
 		writerResult <- struct {
 			file *os.File
 			err  error
