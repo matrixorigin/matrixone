@@ -32,7 +32,6 @@ import (
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/stretchr/testify/require"
 )
@@ -296,7 +295,7 @@ func TestTransferredTombstoneSinkRetriesRealPersistedObject(t *testing.T) {
 	bat.Vecs[objectio.TombstoneAttr_Rowid_Idx].MustAppendValue(rowID, false)
 	bat.Vecs[objectio.TombstoneAttr_PK_Idx].MustAppendValue(int32(1), false)
 
-	require.NoError(t, sink.write(ctx, containers.ToCNBatch(bat)))
+	require.NoError(t, sink.write(ctx, bat.AsBatch()))
 	require.NoError(t, raw.Sync(ctx))
 	stats, tail := raw.GetResult()
 	require.NotEmpty(t, stats, "the test must create a persisted spill")
@@ -349,7 +348,7 @@ func TestTransferredTombstoneSinkCleansAmbiguousSyncObject(t *testing.T) {
 	bat.Vecs[objectio.TombstoneAttr_Rowid_Idx].MustAppendValue(rowID, false)
 	bat.Vecs[objectio.TombstoneAttr_PK_Idx].MustAppendValue(int32(1), false)
 
-	require.NoError(t, sink.write(ctx, containers.ToCNBatch(bat)))
+	require.NoError(t, sink.write(ctx, bat.AsBatch()))
 	opErr := sink.publish(ctx, func(...objectio.ObjectStats) {
 		t.Fatal("an ambiguous Sync failure must not publish object stats")
 	})

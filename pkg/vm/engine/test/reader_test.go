@@ -46,7 +46,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -112,7 +111,7 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -303,7 +302,7 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		defer bat.Close()
 		require.NoError(
 			t,
-			testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), schema.Attrs(), false, true),
+			testutil.WriteToRelation(ctx, txn, relation, bat.AsBatch(), schema.Attrs(), false, true),
 		)
 
 		reader, err := testutil.GetRelationReader(

@@ -2239,13 +2239,6 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if ses != nil && ses.GetCmd() == COM_STMT_CLOSE {
-		if _, ok := stmt.(*tree.Deallocate); ok {
-			// Protocol cleanup is not a new SQL statement. Drivers may close an
-			// implicit prepared statement before inspecting its diagnostics.
-			return
-		}
-	}
 	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
 		limit := ses.beginWarningDiagnostics()
 		execCtx.reqCtx = process.ContextWithWarningRetentionLimit(execCtx.reqCtx, limit)
@@ -6038,9 +6031,7 @@ func executeStmtWithWorkspace(ses FeSession,
 		if finishTxnOnReturn {
 			err = finishTxnFunc(ses, err, execCtx)
 		}
-		if owner, ok := ses.(*Session); ok && owner.GetTxnHandler().GetTxn() == nil {
-			owner.cleanupRetiredTempTables(execCtx.reqCtx)
-		}
+		cleanupRetiredTempTablesAfterTxn(ses, execCtx)
 	}()
 
 	_, _, _ = fault.TriggerFault("executeStmtWithWorkspace_panic")
@@ -6592,18 +6583,29 @@ func countUpdateChangedRows(ses *Session) bool {
 // guard below makes this a no-op for the errors finishTxnFunc handled, rather
 // than rolling back twice.
 func rollbackWholeTxnOnPreExecutionError(ses FeSession, execCtx *ExecCtx, retErr error) {
-	if !sessionRollsBackTxnOnError(ses, retErr) {
+	if !sessionRollsBackTxnOnError(ses, retErr) || isTxnCommitResultUnknown(retErr) {
 		return
 	}
 	txnHandler := ses.GetTxnHandler()
 	if txnHandler == nil || !txnHandler.InMultiStmtTransactionMode() || !txnHandler.InActiveTxn() {
 		return
 	}
+	ses.cleanCache()
+	// The failed request may have no statement boundary of its own. A
+	// statement rollback here can rewind the preceding successful statement.
+	execCtx.txnOpt.byRollback = true
 	if rbErr := txnHandler.Rollback(execCtx); rbErr != nil {
 		// The statement's own error is what the client asked about; a failure
 		// to roll back is logged, not substituted for it.
 		ses.Error(execCtx.reqCtx, "rollback whole txn on error failed",
 			zap.Error(rbErr), zap.Error(retErr))
+	}
+	cleanupRetiredTempTablesAfterTxn(ses, execCtx)
+}
+
+func cleanupRetiredTempTablesAfterTxn(ses FeSession, execCtx *ExecCtx) {
+	if owner, ok := ses.(*Session); ok && owner.GetTxnHandler().GetTxn() == nil {
+		owner.cleanupRetiredTempTables(execCtx.reqCtx)
 	}
 }
 
@@ -7557,6 +7559,11 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}()
 	}
 
+	// These rejections occur before doComQuery can apply the session error policy.
+	preExecutionError := func(cause error) *Response {
+		rollbackWholeTxnOnPreExecutionError(ses, execCtx, cause)
+		return NewGeneralErrorResponse(req.GetCmd(), ses.GetTxnHandler().GetServerStatus(), cause)
+	}
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
 	ses.SetCmd(req.GetCmd())
@@ -7575,7 +7582,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if rewriteErr != nil {
 			ses.beginWarningDiagnostics()
 			markRowCountFailed(ses, ses.GetProc())
-			resp = NewGeneralErrorResponse(COM_QUERY, ses.GetTxnHandler().GetServerStatus(), rewriteErr)
+			resp = preExecutionError(rewriteErr)
 			return resp, nil
 		}
 		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(commonutil.Abbreviate(query, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))))
@@ -7636,7 +7643,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			if rewriteErr != nil {
 				ses.beginWarningDiagnostics()
 				markRowCountFailed(ses, ses.GetProc())
-				resp = NewGeneralErrorResponse(COM_STMT_PREPARE, ses.GetTxnHandler().GetServerStatus(), rewriteErr)
+				resp = preExecutionError(rewriteErr)
 				return resp, nil
 			}
 			if rewritePolicy.enabled {
@@ -7646,7 +7653,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if err = validateNativePrepareJSONHints(execCtx.reqCtx, sql, parserLowerCaseTableNames(ses)); err != nil {
 			ses.beginWarningDiagnostics()
 			markRowCountFailed(ses, ses.GetProc())
-			resp = NewGeneralErrorResponse(COM_STMT_PREPARE, ses.GetTxnHandler().GetServerStatus(), err)
+			resp = preExecutionError(err)
 			return resp, nil
 		}
 		ses.addSqlCount(1)
@@ -7687,7 +7694,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// This parse failure never reaches doComQuery, so the error defer there
 			// does not run; set the state explicitly here.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err), nil
+			return preExecutionError(err), nil
 		}
 		cursorRequested := prepareStmt.cursorRequested
 		// A new execute invalidates any rows retained by the previous cursor,
@@ -7698,8 +7705,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 				ses.beginWarningDiagnostics()
 				prepareStmt.clearBinaryParamState(ses.GetProc())
 				markRowCountFailed(ses, ses.GetProc())
-				return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(),
-					moerr.NewNotSupported(execCtx.reqCtx, "server-side cursors require a SELECT statement")), nil
+				return preExecutionError(moerr.NewNotSupported(execCtx.reqCtx, "server-side cursors require a SELECT statement")), nil
 			}
 		}
 		if cursorRequested {
@@ -7725,6 +7731,14 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		resp, err = executeStmtFetch(execCtx.reqCtx, ses, req.GetData().([]byte))
 		if err != nil || resp != nil && resp.category == ErrorResponse {
 			markRowCountFailed(ses, ses.GetProc())
+			if resp != nil && resp.category == ErrorResponse {
+				if respErr, ok := resp.GetData().(error); ok {
+					return preExecutionError(respErr), nil
+				}
+			}
+			if err != nil {
+				rollbackWholeTxnOnPreExecutionError(ses, execCtx, err)
+			}
 		}
 		return resp, err
 
@@ -7736,44 +7750,15 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		return nil, nil
 
 	case COM_STMT_CLOSE:
-		// rewrite to "deallocate Prepare stmt_name"
-		savedRowCount := ses.GetLastAffectedRows()
 		data := req.GetData().([]byte)
 		if len(data) < 4 {
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
 			return NewGeneralErrorResponse(COM_STMT_CLOSE, ses.GetTxnHandler().GetServerStatus(),
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_CLOSE packet")), nil
 		}
-		stmtID := binary.LittleEndian.Uint32(data[0:4])
-		var preStmt *PrepareStmt
-		stmtName := getPrepareStmtName(stmtID)
-		// Closing an invalidated handle must remain possible. Execution paths use
-		// GetPrepareStmt, which rejects the handle before any retained state is
-		// consumed; COM_STMT_CLOSE is the explicit cleanup/reprepare escape hatch.
-		preStmt, err = ses.getPrepareStmtAllowInvalidated(execCtx.reqCtx, stmtName)
-		if err != nil {
-			// A valid COM_STMT_CLOSE is response-free even when the handle was
-			// already closed. Drivers do not read a reply to this command.
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
-			return nil, nil
-		}
-		preStmt.closeCursor()
-		preStmt.resetBinaryParamState()
-		prefix := ""
-		if preStmt.IsCloudNonuser {
-			prefix = "/* cloud_nonuser */"
-		}
-		sql = fmt.Sprintf("%sdeallocate prepare %s", prefix, stmtName)
-		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
-
-		// COM_STMT_CLOSE never changes ROW_COUNT(), including deallocation errors.
-		err = doComQuery(ses, execCtx, &UserInput{sql: sql})
-		if err != nil {
-			// The SQL cleanup path retains its own error bookkeeping. Sending its
-			// error to a binary client would desynchronize the next command.
-			ses.Error(execCtx.reqCtx, "failed to close binary prepared statement", zap.Error(err))
-		}
-		restoreRowCount(ses, ses.GetProc(), savedRowCount)
+		// CLOSE only releases a session-owned handle, including an invalidated
+		// one. A valid request sends no response, even if the handle is gone.
+		stmtID := binary.LittleEndian.Uint32(data[:4])
+		ses.RemovePrepareStmt(getPrepareStmtName(stmtID))
 		return nil, nil
 
 	case COM_STMT_RESET:
@@ -7783,7 +7768,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// A malformed (too short) packet is a failed statement: reset
 			// ROW_COUNT() to -1 and return an error instead of panicking on the slice.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(),
+			return preExecutionError(
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_RESET packet")), nil
 		}
 		stmtID := binary.LittleEndian.Uint32(data[0:4])
@@ -7794,7 +7779,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// MySQL semantics: a failed statement makes the next ROW_COUNT() return -1.
 			// This early return never reaches doComQuery, so set the state here.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(), err), nil
+			return preExecutionError(err), nil
 		}
 		preStmt.closeCursor()
 		preStmt.resetBinaryParamState()

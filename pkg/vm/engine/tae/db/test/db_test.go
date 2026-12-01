@@ -55,7 +55,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
@@ -694,7 +693,7 @@ func TestNonAppendableBlock(t *testing.T) {
 		name := objectio.BuildObjectNameWithObjectID(obj.GetID())
 		writer, err := ioutil.NewBlockWriterNew(dataBlk.GetFs(), name, 0, nil, false)
 		assert.Nil(t, err)
-		_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+		_, err = writer.WriteBatch(bat.AsBatch())
 		assert.Nil(t, err)
 		_, _, err = writer.Sync(context.Background())
 		assert.Nil(t, err)
@@ -715,7 +714,7 @@ func TestNonAppendableBlock(t *testing.T) {
 		view = nil
 
 		pkDef := schema.GetPrimaryKey()
-		pkVec := containers.MakeVector(pkDef.Type, common.DefaultAllocator)
+		pkVec := vector.NewVec(pkDef.Type, common.DefaultAllocator)
 		val1, _, err := dataBlk.GetValue(ctx, txn, schema, 0, 1, pkDef.Idx, false, common.DefaultAllocator)
 		assert.NoError(t, err)
 		pkVec.MustAppendValue(val1, false)
@@ -869,17 +868,17 @@ func TestAddObjsWithMetaLoc(t *testing.T) {
 		schema.Extra.ObjectMaxBlocks = 2
 		txn, _, rel := testutil.CreateRelationNoCommit(t, db, "db", schema, false)
 		txn.SetDedupType(txnif.DedupPolicy_SkipWorkspace)
-		vec1 := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+		vec1 := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 		vec1.MustAppendValue(stats1[:], false)
-		defer containers.ReleaseVector(vec1)
+		defer vector.ReleaseVector(vec1)
 		err := rel.AddDataFiles(context.Background(), vec1)
 		assert.Nil(t, err)
 		err = rel.Append(context.Background(), bats[0])
 		assert.Nil(t, err)
 
-		vec2 := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+		vec2 := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 		vec2.MustAppendValue(stats2[:], false)
-		defer containers.ReleaseVector(vec1)
+		defer vector.ReleaseVector(vec1)
 		err = rel.AddDataFiles(context.Background(), vec2)
 		assert.Nil(t, err)
 		err = rel.Append(context.Background(), bats[1])
@@ -901,10 +900,10 @@ func TestAddObjsWithMetaLoc(t *testing.T) {
 		err = rel.Append(context.Background(), bats[1])
 		assert.NotNil(t, err)
 
-		vec3 := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+		vec3 := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 		vec3.MustAppendValue(stats1[:], false)
 		vec3.MustAppendValue(stats2[:], false)
-		defer containers.ReleaseVector(vec1)
+		defer vector.ReleaseVector(vec1)
 		err = rel.AddDataFiles(context.Background(), vec3)
 		assert.NotNil(t, err)
 
@@ -1043,8 +1042,8 @@ func TestFlushTableMergeOrder(t *testing.T) {
 
 	// new bacth for aa and bb vector, and fill aa and bb with some random values
 	bat := batch.NewBatchWithDeletes(0)
-	bat.AddVector(containers.MakeVector(types.T_int64.ToType(), nil))
-	bat.AddVector(containers.MakeVector(types.T_int32.ToType(), nil))
+	bat.AddVector(vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator))
+	bat.AddVector(vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator))
 
 	dedup := make(map[int32]bool)
 
@@ -1114,8 +1113,8 @@ func TestFlushTableMergeOrderPK(t *testing.T) {
 
 	// new bacth for aa and bb vector, and fill aa and bb with some random values
 	bat := batch.NewBatchWithDeletes(0)
-	bat.AddVector(containers.MakeVector(types.T_int64.ToType(), nil))
-	bat.AddVector(containers.MakeVector(types.T_int32.ToType(), nil))
+	bat.AddVector(vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator))
+	bat.AddVector(vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator))
 
 	dedup := make(map[int32]bool)
 
@@ -3201,9 +3200,9 @@ func TestNull1(t *testing.T) {
 	// bats are windows of bat: update a copy
 	nullable, err := bats[0].Vecs[3].Dup(bat.Vecs[3].MPool())
 	assert.NoError(t, err)
-	defer containers.ReleaseVector(nullable)
+	defer vector.ReleaseVector(nullable)
 	bats[0].Vecs[3] = nullable
-	containers.UpdateValue(nullable, uint32(2), nil, true, nullable.MPool())
+	require.NoError(t, vector.UpdateAny(nullable, 2, nil, true, nullable.MPool()))
 	tae.CreateRelAndAppend(bats[0], true)
 
 	txn, rel := tae.GetRelation()
@@ -3699,7 +3698,7 @@ func TestImmutableIndexInAblk(t *testing.T) {
 	_, _, err = rel.GetByFilter(context.Background(), filter)
 	assert.NoError(t, err)
 
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	for i := 0; i < bat.Length(); i++ {
 		rowIDs.MustAppendValue(nil, true)
 	}
@@ -3707,15 +3706,19 @@ func TestImmutableIndexInAblk(t *testing.T) {
 		context.Background(), txn, bat.Vecs[1], nil, types.TS{}, types.MaxTs(), rowIDs, common.DefaultAllocator,
 	)
 	assert.NoError(t, err)
-	err = meta.GetObjectData().Contains(context.Background(), txn, rowIDs, nil, common.DebugAllocator)
+	nulls := rowIDs.NullCount()
+	tombstone := testutil.GetOneTombstoneMeta(rel)
+	err = tombstone.GetObjectData().Contains(context.Background(), txn, rowIDs, nil, common.DebugAllocator)
 	assert.NoError(t, err)
+	// the one deleted row is in the tombstone
+	assert.Equal(t, nulls+1, rowIDs.NullCount())
 	duplicate := false
-	containers.ForeachVectorWindow(rowIDs, 0, rowIDs.Length(), nil, func(v any, isNull bool, row int) error {
+	require.NoError(t, vector.ForeachFixed(rowIDs, nil, func(_ types.Rowid, isNull bool, _ int) error {
 		if !isNull {
 			duplicate = true
 		}
 		return nil
-	}, nil)
+	}))
 
 	assert.True(t, duplicate)
 }
@@ -4116,11 +4119,11 @@ func TestTransferredTombstonesSyncFailureRollsBack(t *testing.T) {
 		*id.ObjectID(), id.BlockID.Sequence(), offset,
 	)
 	stats := func() objectio.ObjectStats {
-		pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-		defer containers.ReleaseVector(pkVec)
+		pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+		defer vector.ReleaseVector(pkVec)
 		pkVec.MustAppendValue(pk, false)
-		rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-		defer containers.ReleaseVector(rowIDVec)
+		rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+		defer vector.ReleaseVector(rowIDVec)
 		rowIDVec.MustAppendValue(rowID, false)
 		stats, writeErr := testutil.MockCNDeleteInS3(
 			tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
@@ -4209,14 +4212,14 @@ func TestTransferredTombstonesPublishedBeforeConflictRollBack(t *testing.T) {
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(
 		*id.ObjectID(), id.BlockID.Sequence(), offset,
 	)
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
 	pkVec.MustAppendValue(pk, false)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
 	rowIDVec.MustAppendValue(rowID, false)
 	stats, err := testutil.MockCNDeleteInS3(tae.Runtime.Fs, rowIDVec, pkVec, schema, txn)
 	require.NoError(t, err)
-	containers.ReleaseVector(pkVec)
-	containers.ReleaseVector(rowIDVec)
+	vector.ReleaseVector(pkVec)
+	vector.ReleaseVector(rowIDVec)
 	require.False(t, stats.IsZero())
 
 	tae.MergeBlocks(true)
@@ -4406,8 +4409,8 @@ func TestV9PersistedTombstoneContainsSkipsRollback(t *testing.T) {
 	it.Close()
 	require.NotNil(t, persisted)
 
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(rowIDs)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(rowIDs)
 	rowIDs.MustAppendValue(target, false)
 	require.NoError(t, persisted.GetObjectData().Contains(ctx, readTxn, rowIDs, nil, common.DebugAllocator))
 	require.False(t, rowIDs.IsNull(0), "a rolled-back v9 tombstone must not hide its data row")
@@ -4477,14 +4480,14 @@ func TestIncrementalDedupChecksCNCreatedObject(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, name, 0, nil, false)
 	require.NoError(t, err)
 	writer.SetPrimaryKey(uint16(schema.GetSingleSortKeyIdx()))
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	require.NoError(t, err)
 	_, _, err = writer.Sync(ctx)
 	require.NoError(t, err)
 	stats := writer.GetObjectStats(objectio.WithCNCreated())
 	require.True(t, stats.GetCNCreated())
-	statsVec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(statsVec)
+	statsVec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(statsVec)
 	statsVec.MustAppendValue(stats[:], false)
 
 	insertTxn, insertRel := tae.GetRelation()
@@ -4755,9 +4758,9 @@ func TestTruncateZonemap(t *testing.T) {
 	trickyMinv := mockBytes(0, 33)                                               // smaller than minv, not in mut index but in immut index
 	maxv := mockBytes(0xff, 35, Mod{0, 0x61}, Mod{1, 0x62}, Mod{2, 0x63})        // abc0xff0xff...
 	trickyMaxv := []byte("abd")                                                  // bigger than maxv, not in mut index but in immut index
-	containers.UpdateValue(bat.Vecs[12], uint32(8), maxv, false, bat.Vecs[12].MPool())
-	containers.UpdateValue(bat.Vecs[12], uint32(11), minv, false, bat.Vecs[12].MPool())
-	containers.UpdateValue(bat.Vecs[12], uint32(22), []byte("abcc"), false, bat.Vecs[12].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 8, maxv, false, bat.Vecs[12].MPool()))
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 11, minv, false, bat.Vecs[12].MPool()))
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 22, []byte("abcc"), false, bat.Vecs[12].MPool()))
 	defer bat.Close()
 
 	checkMinMax := func(rel handle.Relation, minvOffset, maxvOffset uint32) {
@@ -5836,7 +5839,7 @@ func TestICKPPreservesTableIDHistoryWhileGCKPIntentIsPending(t *testing.T) {
 
 	secondBat := testutils.MockSchemaBatch(schema, 4)
 	for i := 0; i < secondBat.Length(); i++ {
-		containers.UpdateValue(secondBat.Vecs[1], uint32(i), int16(i+10), false, secondBat.Vecs[1].MPool())
+		require.NoError(t, vector.UpdateAny(secondBat.Vecs[1], i, int16(i+10), false, secondBat.Vecs[1].MPool()))
 	}
 	t.Cleanup(secondBat.Close)
 	secondCommit := testutil.AppendWithCommitTS(
@@ -5940,7 +5943,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 			tae.BindSchema(schema)
 			bat := testutils.MockSchemaBatch(schema, 1)
 			defer bat.Close()
-			containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
+			require.NoError(t, vector.UpdateAny(bat.Vecs[1], 0, uint32(0), false, bat.Vecs[1].MPool()))
 			tae.CreateRelAndAppend2(bat, true)
 			if transferred {
 				tae.CompactBlocks(false)
@@ -5959,7 +5962,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 				require.NoError(t, rel.RangeDelete(id, offset, offset, handle.DT_Normal))
 				clone := bat.CloneWindow(0, 1, common.DefaultAllocator)
 				defer clone.Close()
-				containers.UpdateValue(clone.Vecs[1], uint32(0), uint32(1), false, clone.Vecs[1].MPool())
+				require.NoError(t, vector.UpdateAny(clone.Vecs[1], 0, uint32(1), false, clone.Vecs[1].MPool()))
 				require.NoError(t, rel.Append(ctx, clone))
 			}
 			stage(firstRel)
@@ -6020,7 +6023,7 @@ func TestDelete4(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
 	bat := testutils.MockSchemaBatch(schema, 1)
-	containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[1], 0, uint32(0), false, bat.Vecs[1].MPool()))
 	defer bat.Close()
 	// Persist the system-catalog rows as well as the user row. Without them a
 	// restart cannot resolve the table and the replay test exercises an invalid
@@ -6061,7 +6064,7 @@ func TestDelete4(t *testing.T) {
 					cloneBat.Close()
 					continue
 				}
-				containers.UpdateValue(cloneBat.Vecs[1], uint32(0), newV, false, cloneBat.Vecs[1].MPool())
+				require.NoError(t, vector.UpdateAny(cloneBat.Vecs[1], 0, newV, false, cloneBat.Vecs[1].MPool()))
 				if err := rel.Append(context.Background(), cloneBat); err != nil {
 					_ = txn.Rollback(context.Background())
 					cloneBat.Close()
@@ -6441,7 +6444,7 @@ func TestUpdate(t *testing.T) {
 
 	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
-	containers.UpdateValue(bat.Vecs[2], uint32(0), int32(0), false, bat.Vecs[2].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[2], 0, int32(0), false, bat.Vecs[2].MPool()))
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -6466,7 +6469,7 @@ func TestUpdate(t *testing.T) {
 		tuples := bat.CloneWindow(0, 1, common.DefaultAllocator)
 		defer tuples.Close()
 		updatedV := v.(int32) + 1
-		containers.UpdateValue(tuples.Vecs[2], uint32(0), updatedV, false, tuples.Vecs[2].MPool())
+		require.NoError(t, vector.UpdateAny(tuples.Vecs[2], 0, updatedV, false, tuples.Vecs[2].MPool()))
 		err = rel.Append(context.Background(), tuples)
 		assert.NoError(t, err)
 
@@ -6517,15 +6520,15 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, objName1, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err := writer.Sync(context.Background())
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(blocks))
-	statsVec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+	statsVec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 	ss := writer.GetObjectStats()
 	statsVec.MustAppendValue(ss[:], false)
-	defer containers.ReleaseVector(statsVec)
+	defer vector.ReleaseVector(statsVec)
 	{
 		txn, _ := tae.StartTxn(nil)
 		txn.SetDedupType(txnif.DedupPolicy_CheckIncremental)
@@ -6553,7 +6556,7 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 				_ = txn.Rollback(context.Background())
 				return
 			}
-			containers.UpdateValue(tuples.Vecs[3], uint32(0), int64(x), false, tuples.Vecs[3].MPool())
+			require.NoError(t, vector.UpdateAny(tuples.Vecs[3], 0, int64(x), false, tuples.Vecs[3].MPool()))
 			err = rel.Append(context.Background(), tuples)
 			assert.NoError(t, err)
 			assert.NoError(t, txn.Commit(context.Background()))
@@ -6605,8 +6608,7 @@ func TestAppendBat(t *testing.T) {
 
 	run := func() {
 		defer wg.Done()
-		b := containers.BuildBatch(schema.Types(), containers.Options{
-			Allocator: common.DefaultAllocator})
+		b := batch.NewBatchWithDeletesTypes(schema.Types(), common.DefaultAllocator)
 		defer b.Close()
 		for i := 0; i < bat.Length(); i++ {
 			w := bat.Window(i, 1)
@@ -6953,11 +6955,14 @@ func TestAlterFakePk(t *testing.T) {
 		require.NotNil(t, view)
 		defer view.Close()
 		require.Len(t, view.Vecs, 1)
-		err = containers.ForeachVectorWindow(view.Vecs[0], 0, view.Vecs[0].Length(), nil, func(v any, isNull bool, row int) error {
+		err = vector.ForeachRaw(view.Vecs[0], 0, view.Vecs[0].Length(), func(_ []byte, isNull bool, row int) error {
+			if !sels.Contains(uint64(row)) {
+				return nil
+			}
 			assert.True(t, isNull)
 			rows = append(rows, row)
 			return nil
-		}, sels)
+		})
 
 		require.NoError(t, err)
 		assert.Equal(t, []int{1, 3}, rows)
@@ -6983,7 +6988,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	dataObjectBat, err := batch.ViewBinary(resp.Commands[0].Bat.Bytes())
 	assert.NoError(t, err)
-	tnDataObjectBat := containers.ToTNBatch(dataObjectBat)
+	tnDataObjectBat := batch.NewBatchWithDeletesOf(dataObjectBat)
 	t.Log(resp.Commands[0].Attrs)
 	assert.Equal(t, 10, len(tnDataObjectBat.Vecs))
 	for _, v := range tnDataObjectBat.Vecs {
@@ -6992,7 +6997,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	tombstoneObjectBat, err := batch.ViewBinary(resp.Commands[1].Bat.Bytes())
 	assert.NoError(t, err)
-	tnTombstoneObjectBat := containers.ToTNBatch(tombstoneObjectBat)
+	tnTombstoneObjectBat := batch.NewBatchWithDeletesOf(tombstoneObjectBat)
 	t.Log(resp.Commands[1].Attrs)
 	assert.Equal(t, 10, len(tnTombstoneObjectBat.Vecs)) // 1 fake pk + 1 rowid + 1 committs
 	for _, v := range tnTombstoneObjectBat.Vecs {
@@ -7001,7 +7006,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	insBat, err := batch.ViewBinary(resp.Commands[2].Bat.Bytes())
 	assert.NoError(t, err)
-	tnInsBat := containers.ToTNBatch(insBat)
+	tnInsBat := batch.NewBatchWithDeletesOf(insBat)
 	t.Log(resp.Commands[2].Attrs)
 	assert.Equal(t, len(tnInsBat.Vecs), len(resp.Commands[2].Attrs))
 	assert.Equal(t, 6, len(tnInsBat.Vecs)) // 3 col + 1 fake pk + 1 rowid + 1 committs
@@ -7012,7 +7017,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	delBat, err := batch.ViewBinary(resp.Commands[3].Bat.Bytes())
 	assert.NoError(t, err)
-	tnDelBat := containers.ToTNBatch(delBat)
+	tnDelBat := batch.NewBatchWithDeletesOf(delBat)
 	assert.Equal(t, []string{
 		objectio.TombstoneAttr_Rowid_Attr, objectio.TombstoneAttr_CommitTs_Attr,
 		objectio.TombstoneAttr_PK_Attr, pkgcatalog.Row_ID,
@@ -7712,7 +7717,7 @@ func appendSnapshotRecord(
 		types.T_uint64.ToType(),
 		types.T_uint64.ToType(),
 	}
-	data := containers.BuildBatch(vecTypes, containers.Options{})
+	data := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 	defer data.Close()
 	data.Vecs[0].MustAppendValue(uint64(0), false)
 	data.Vecs[1].MustAppendValue(uint64(0), false)
@@ -8015,9 +8020,7 @@ func TestSnapshotMeta(t *testing.T) {
 			types.T_uint64.ToType(), types.T_int64.ToType(),
 			types.T_enum.ToType(), types.T_uint64.ToType(), types.T_uint64.ToType(),
 			types.T_uint64.ToType(), types.T_uint64.ToType()}
-		opt := containers.Options{}
-		opt.Capacity = 0
-		data1 := containers.BuildBatch(vecTypes, opt)
+		data1 := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 		data1.Vecs[0].MustAppendValue(uint64(0), false)
 		data1.Vecs[1].MustAppendValue(uint64(0), false)
 		data1.Vecs[2].MustAppendValue(snapshot, false)
@@ -8147,9 +8150,7 @@ func TestPitrMeta(t *testing.T) {
 		types.T_uint8.ToType(), types.T_varchar.ToType()}
 	appendPitr := func(name string, id uint64) {
 		for i := 0; i < 4; i++ {
-			opt := containers.Options{}
-			opt.Capacity = 0
-			data := containers.BuildBatch(vecTypes, opt)
+			data := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 			data.Vecs[0].MustAppendValue([]byte("db"), false)
 			data.Vecs[1].MustAppendValue([]byte("rel"), false)
 			data.Vecs[2].MustAppendValue(uint64(0), false)
@@ -8395,8 +8396,6 @@ func TestIscpMeta(t *testing.T) {
 	jobStatusBytes, err := types.EncodeJson(jobStatus)
 	require.NoError(t, err)
 	appendIscpRecord := func(accountID uint32, tableID uint64, jobName string, jobID uint64, watermark string, isDropped bool) {
-		opt := containers.Options{}
-		opt.Capacity = 0
 
 		vecTypes := []types.Type{
 			types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_varchar.ToType(), types.T_uint64.ToType(),
@@ -8404,7 +8403,7 @@ func TestIscpMeta(t *testing.T) {
 			types.T_varchar.ToType(), types.T_varchar.ToType(),
 		}
 
-		data := containers.BuildBatch(vecTypes, opt)
+		data := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 		defer data.Close()
 
 		data.Vecs[0].MustAppendValue(accountID, false)                           // account_id
@@ -9976,7 +9975,7 @@ func TestCommitS3Blocks(t *testing.T) {
 	tae.CreateRelAndAppend(datas[0], true)
 	datas = datas[1:]
 
-	statsVecs := make([]containers.Vector, 0, len(datas))
+	statsVecs := make([]*vector.Vector, 0, len(datas))
 	for _, bat := range datas {
 		nobjid := objectio.NewObjectid()
 		name := objectio.BuildObjectNameWithObjectID(&nobjid)
@@ -9984,15 +9983,15 @@ func TestCommitS3Blocks(t *testing.T) {
 		assert.Nil(t, err)
 		writer.SetPrimaryKey(3)
 		for i := 0; i < 50; i++ {
-			_, err := writer.WriteBatch(containers.ToCNBatch(bat))
+			_, err := writer.WriteBatch(bat.AsBatch())
 			assert.Nil(t, err)
 			//offset++
 		}
 		blocks, _, err := writer.Sync(context.Background())
 		assert.Nil(t, err)
 		assert.Equal(t, 50, len(blocks))
-		statsVec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-		defer containers.ReleaseVector(statsVec)
+		statsVec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+		defer vector.ReleaseVector(statsVec)
 		ss := writer.GetObjectStats()
 		statsVec.MustAppendValue(ss[:], false)
 		statsVecs = append(statsVecs, statsVec)
@@ -10061,13 +10060,13 @@ func TestDedupSnapshot2(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, name, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(data))
+	_, err = writer.WriteBatch(data.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err := writer.Sync(context.Background())
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(blocks))
-	statsVec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(statsVec)
+	statsVec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(statsVec)
 	ss := writer.GetObjectStats()
 	statsVec.MustAppendValue(ss[:], false)
 
@@ -10076,13 +10075,13 @@ func TestDedupSnapshot2(t *testing.T) {
 	writer, err = ioutil.NewBlockWriterNew(tae.Runtime.Fs, name2, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(data))
+	_, err = writer.WriteBatch(data.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err = writer.Sync(context.Background())
 	assert.Nil(t, err)
 	assert.Equal(t, 1, len(blocks))
-	statsVec2 := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(statsVec2)
+	statsVec2 := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(statsVec2)
 	ss = writer.GetObjectStats()
 	statsVec2.MustAppendValue(ss[:], false)
 
@@ -10239,13 +10238,13 @@ func TestDeduplication(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, blk1Name, 0, nil, false)
 	assert.NoError(t, err)
 	writer.SetPrimaryKey(3)
-	writer.WriteBatch(containers.ToCNBatch(bats[0]))
+	writer.WriteBatch(bats[0].AsBatch())
 	blocks, _, err := writer.Sync(context.TODO())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(blocks))
 
-	statsVec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(statsVec)
+	statsVec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(statsVec)
 	ss := writer.GetObjectStats()
 	statsVec.MustAppendValue(ss[:], false)
 
@@ -11118,14 +11117,14 @@ func TestCollectDeletesInRange2(t *testing.T) {
 
 	txn, rel := tae.GetRelation()
 	blk := testutil.GetOneObject(rel)
-	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
 	expectedRowIDs := make([]types.Rowid, 4)
 	for i := 0; i < 4; i++ {
 		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*blk.GetID(), 0, uint32(i))
 		expectedRowIDs[i] = rowID
 		rowidVec.MustAppendValue(rowID, false)
 	}
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
 	expectedPKs := make([]any, 4)
 	for i := 0; i < 4; i++ {
 		pk, _, err := rel.GetValue(blk.Fingerprint(), uint32(i), uint16(schema.GetPrimaryKey().Idx), true)
@@ -11137,8 +11136,8 @@ func TestCollectDeletesInRange2(t *testing.T) {
 		tae.Runtime.Fs, rowidVec, pkVec, schema, txn)
 	assert.NoError(t, err)
 	assert.NoError(t, txn.Commit(context.Background()))
-	containers.ReleaseVector(pkVec)
-	containers.ReleaseVector(rowidVec)
+	vector.ReleaseVector(pkVec)
+	vector.ReleaseVector(rowidVec)
 	assert.Equal(t, debugBaseline, common.DebugAllocator.CurrNB())
 
 	txn, rel = tae.GetRelation()
@@ -11907,11 +11906,11 @@ func TestPersistedDeleteTransfersWhenSourceDropsAfterTxnStart(t *testing.T) {
 	oldRowID := types.NewRowIDWithObjectIDBlkNumAndRowID(
 		*id.ObjectID(), id.BlockID.Sequence(), offset,
 	)
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
 	pkVec.MustAppendValue(pk, false)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	rowIDVec.MustAppendValue(oldRowID, false)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
@@ -12236,11 +12235,11 @@ func TestFreezePersistedStaleRowIDAfterConcurrentUpdateReturnsWW(t *testing.T) {
 	require.NoError(t, winnerTxn.Commit(ctx))
 	tae.CompactBlocks(true)
 
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
 	pkVec.MustAppendValue(pk, false)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	rowIDVec.MustAppendValue(oldRowID, false)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, victimTxn,
@@ -12852,16 +12851,16 @@ func TestTryDeleteByDeltaloc2(t *testing.T) {
 	id, offset, err := rel.GetByFilter(ctx, filter)
 	assert.NoError(t, err)
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*id.ObjectID(), id.BlockID.Sequence(), offset)
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
 	pkVec.MustAppendValue(v1, false)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
 	rowIDVec.MustAppendValue(rowID, false)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, txn)
 	assert.NoError(t, err)
 	require.False(t, stats.IsZero())
-	containers.ReleaseVector(pkVec)
-	containers.ReleaseVector(rowIDVec)
+	vector.ReleaseVector(pkVec)
+	vector.ReleaseVector(rowIDVec)
 	assert.Equal(t, debugBaseline, common.DebugAllocator.CurrNB())
 
 	tae.MergeBlocks(true)
@@ -12954,10 +12953,10 @@ func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
 	require.NoError(t, err)
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -13081,10 +13080,10 @@ func TestMergeBlocksWithTombstoneMergeCommittedInsideTransferRange(t *testing.T)
 	require.NoError(t, err)
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -13156,10 +13155,10 @@ func TestMergeBlocksWithTombstoneMergeAfterCNDeleteRollback(t *testing.T) {
 	require.NoError(t, err)
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -13236,10 +13235,10 @@ func TestMergeBlocksWithCNRewrittenTombstoneInsideTransferRange(t *testing.T) {
 	require.NoError(t, err)
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(pkVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -13357,14 +13356,14 @@ func TestMergeBlocksWithCNRewriteAcrossTransferPhases(t *testing.T) {
 	require.NoError(t, err)
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	sourcePKVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(sourcePKVec)
-	sourceRowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(sourceRowIDVec)
-	replacementPKVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(replacementPKVec)
-	replacementRowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(replacementRowIDVec)
+	sourcePKVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(sourcePKVec)
+	sourceRowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(sourceRowIDVec)
+	replacementPKVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer vector.ReleaseVector(replacementPKVec)
+	replacementRowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer vector.ReleaseVector(replacementRowIDVec)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -13666,9 +13665,9 @@ func TestDeleteByPhyAddrKeys(t *testing.T) {
 	db.DropRelationByName(schema.Name)
 	obj := testutil.GetOneBlockMeta(rel)
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*obj.ID(), 0, 0)
-	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
 	rowidVec.MustAppendValue(rowID, false)
-	defer containers.ReleaseVector(rowidVec)
+	defer vector.ReleaseVector(rowidVec)
 	pkVec, err := bat.Vecs[0].CloneWindow(0, 1, bat.Vecs[0].MPool())
 	require.NoError(t, err)
 	err = rel.DeleteByPhyAddrKeys(rowidVec, pkVec, handle.DT_Normal)
@@ -14525,10 +14524,10 @@ func TestRW3(t *testing.T) {
 	var wg sync.WaitGroup
 
 	txn, rel = tae.GetRelation()
-	pkVec := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	pkVec := vector.NewVec(types.T_uint64.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(pkVec)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(rowIDVec)
 	for i, obj := range objs {
 		rowID := objectio.NewRowIDWithObjectIDBlkNumAndRowID(*obj.ID(), 0, 0)
 		rowIDVec.MustAppendValue(rowID, false)
@@ -16101,7 +16100,7 @@ func TestFlushLegacyAnyReturnsErrorAndWorkerContinues(t *testing.T) {
 	metas := testutil.GetAllBlockMetas(rel, false)
 	require.Len(t, metas, 1)
 	legacy := batch.NewBatchWithDeletes(0)
-	allocated := containers.MakeVector(types.T_int64.ToType(), ownedMP)
+	allocated := vector.NewVec(types.T_int64.ToType(), ownedMP)
 	allocated.MustAppendValue(int64(7), false)
 	legacy.AddVector(allocated)
 	legacy.AddVector(vector.NewConstNull(types.T_any.ToType(), 1, ownedMP))

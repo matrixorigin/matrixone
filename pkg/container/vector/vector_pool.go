@@ -238,6 +238,16 @@ func (p *VectorPool) String() string {
 	return str
 }
 
+// Clone returns a copy of src in a vector lent by the pool.
+func (p *VectorPool) Clone(src *Vector) (*Vector, error) {
+	vec := p.GetVector(src.GetType())
+	if err := src.CloneWindowTo(vec, 0, src.Length(), p.GetMPool()); err != nil {
+		ReleaseVector(vec)
+		return nil, err
+	}
+	return vec, nil
+}
+
 // GetVector lends a vector of type t; release it with ReleaseVector, which
 // returns it to the pool.
 func (p *VectorPool) GetVector(t *types.Type) *Vector {

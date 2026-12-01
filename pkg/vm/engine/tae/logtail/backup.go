@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
@@ -622,8 +621,8 @@ func appendValToBatch(
 // Need to format the loaded batch, otherwise panic may occur when WriteBatch.
 func formatData(data *batch.Batch) *batch.Batch {
 	if data.Vecs[0].Length() > 0 {
-		tmp := containers.ToTNBatch(data)
-		data = containers.ToCNBatch(tmp)
+		tmp := batch.NewBatchWithDeletesOf(data)
+		data = tmp.AsBatch()
 	}
 	return data
 }
@@ -922,7 +921,7 @@ func ReWriteCheckpointAndBlockFromKey(
 			if err = objectData.data[0].OwnReadOnlyVectors(common.DebugAllocator); err != nil {
 				return err
 			}
-			sortData := containers.ToTNBatch(objectData.data[0])
+			sortData := batch.NewBatchWithDeletesOf(objectData.data[0])
 
 			if objectData.sortKey != math.MaxUint16 {
 				_, err = mergesort.SortBlockColumns(sortData.Vecs, int(objectData.sortKey), backupPool)
@@ -931,7 +930,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				}
 			}
 
-			objectData.data[0] = containers.ToCNBatch(sortData)
+			objectData.data[0] = sortData.AsBatch()
 			_, err = writer.WriteBatch(objectData.data[0])
 			if err != nil {
 				return err
@@ -1088,26 +1087,28 @@ func ReWriteCheckpointAndBlockFromKey(
 						if insertObjData[i] != nil {
 							if !insertObjData[i].appendable {
 								row := newMeta.RowCount() - 1
-								containers.UpdateValue(
-									newMeta.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], uint32(row), types.TS{}, false, common.CheckpointAllocator,
-								)
+								if err := vector.UpdateFixedAt(newMeta.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], row, types.TS{}); err != nil {
+									return err
+								}
 							} else {
 								if err := appendValToBatch(account, dbid, tid, objectType2, objectStats, create, delete, encoder, newMeta, common.CheckpointAllocator); err != nil {
 									return err
 								}
 								row := newMeta.RowCount() - 1
 								objectio.WithSorted()(insertObjData[i].stats)
-								containers.UpdateValue(
-									newMeta.Vecs[ckputil.TableObjectsAttr_ID_Idx], uint32(row), insertObjData[i].stats[:], false, common.CheckpointAllocator,
-								)
-								containers.UpdateValue(
-									newMeta.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], uint32(row), types.TS{}, false, common.CheckpointAllocator,
-								)
+								if err := vector.UpdateAny(
+									newMeta.Vecs[ckputil.TableObjectsAttr_ID_Idx], row, insertObjData[i].stats[:], false, common.CheckpointAllocator,
+								); err != nil {
+									return err
+								}
+								if err := vector.UpdateFixedAt(newMeta.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], row, types.TS{}); err != nil {
+									return err
+								}
 								_, sarg, _ := fault.TriggerFault("back up UT")
 								if sarg == "" {
-									containers.UpdateValue(
-										newMeta.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], uint32(row), create, false, common.CheckpointAllocator,
-									)
+									if err := vector.UpdateFixedAt(newMeta.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], row, create); err != nil {
+										return err
+									}
 								}
 							}
 						}

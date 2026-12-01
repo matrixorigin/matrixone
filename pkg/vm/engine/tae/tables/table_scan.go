@@ -23,11 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
@@ -187,7 +187,7 @@ func TombstoneRangeScanByObject(
 	objectID objectio.ObjectId,
 	start, end types.TS,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (bat *batch.BatchWithDeletes, err error) {
 	tableEntry.WaitTombstoneObjectCommitted(end)
 	snapshot := tableEntry.MakeTombstoneObjectSnapshot()

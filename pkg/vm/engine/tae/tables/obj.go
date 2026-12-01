@@ -21,10 +21,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -80,10 +80,10 @@ func (obj *object) CoarseCheckAllRowsCommittedBefore(ts types.TS) bool {
 func (obj *object) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	from, to types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	defer func() {
@@ -128,7 +128,7 @@ func (obj *object) ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.AsyncT
 func (obj *object) Contains(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	mp *mpool.MPool) (err error) {
 	defer func() {

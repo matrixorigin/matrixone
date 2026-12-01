@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -329,7 +328,7 @@ func TestHandleGetChangedList(t *testing.T) {
 
 	dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer dbBatch.Close()
-	bat := containers.ToCNBatch(dbBatch)
+	bat := dbBatch.AsBatch()
 	batAttrs := schema.Attrs()
 
 	dbName := "db1"
