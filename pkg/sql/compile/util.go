@@ -138,7 +138,7 @@ var (
 	insertIntoSecondaryIndexTableWithPKeyFormat = "insert into  `%s`.`%s` select serial_full(%s), %s from `%s`.`%s`;"
 	insertIntoSingleIndexTableWithoutPKeyFormat = "insert into  `%s`.`%s` select (%s) from `%s`.`%s` where (%s) is not null;"
 	insertIntoIndexTableWithoutPKeyFormat       = "insert into  `%s`.`%s` select serial(%s) from `%s`.`%s` where serial(%s) is not null;"
-	insertIntoMasterIndexTableFormat            = "insert into  `%s`.`%s` select serial_full('%s', %s, %s), %s from `%s`.`%s`;"
+	insertIntoMasterIndexTableFormat            = "insert into  %s.%s select serial_full('%s', %s, %s), %s from %s.%s;"
 )
 
 var (
@@ -217,7 +217,7 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 		}
 		pKeyMsg += ")"
 	} else {
-		pKeyMsg = quoteMySQLQualifiedIdent(pkeyName)
+		pKeyMsg = quoteMySQLIdent(pkeyName)
 	}
 
 	colSeqNumMap := make(map[string]string)
@@ -231,8 +231,8 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 	for i, part := range indexDef.Parts {
 		resolvedPart := catalog.ResolveAlias(part)
 		insertSQLs[i] = fmt.Sprintf(insertIntoMasterIndexTableFormat,
-			DBName, indexDef.IndexTableName,
-			colSeqNumMap[resolvedPart], quoteMySQLQualifiedIdent(resolvedPart), pKeyMsg, pKeyMsg, DBName, originTableDef.Name)
+			quoteMySQLIdent(DBName), quoteMySQLIdent(indexDef.IndexTableName),
+			colSeqNumMap[resolvedPart], quoteMySQLIdent(resolvedPart), pKeyMsg, pKeyMsg, quoteMySQLIdent(DBName), quoteMySQLIdent(originTableDef.Name))
 	}
 
 	return insertSQLs

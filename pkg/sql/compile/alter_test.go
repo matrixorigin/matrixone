@@ -86,6 +86,38 @@ func TestAlterCopySQLAtLineageSnapshot(t *testing.T) {
 	}))
 }
 
+func TestAlterCopyMasterOptions(t *testing.T) {
+	source := &plan.TableDef{
+		TblId: 8, Version: 2,
+		Cols:          []*plan.ColDef{{Name: "a", Seqnum: 0}, {Name: "b", Seqnum: 5}},
+		Name2ColIndex: map[string]int32{"a": 0, "b": 1},
+		Indexes: []*plan.IndexDef{
+			{IndexName: "plain"}, {IndexName: "ma", IndexAlgo: "master", Parts: []string{"a"}},
+			{IndexName: "mb", IndexAlgo: "master", Parts: []string{"b"}},
+		},
+	}
+	replica := &plan.TableDef{
+		Cols:          []*plan.ColDef{{Name: "a", Seqnum: 0}, {Name: "b", Seqnum: 1}},
+		Name2ColIndex: source.Name2ColIndex,
+	}
+	opt := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"plain": true}}
+	effective, err := alterCopyMasterOptions(t.Context(), opt, source, replica, nil)
+	require.NoError(t, err)
+	require.Same(t, opt, effective)
+
+	opt.SkipIndexesCopy["ma"], opt.SkipIndexesCopy["mb"] = true, true
+	read := func(context.Context) *plan.TableDef { return source }
+	effective, err = alterCopyMasterOptions(t.Context(), opt, source, replica, read)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"plain": true, "ma": true}, effective.SkipIndexesCopy)
+	require.True(t, opt.SkipIndexesCopy["mb"], "a prepared plan must survive the execution")
+
+	_, err = alterCopyMasterOptions(t.Context(), opt, source, replica, func(context.Context) *plan.TableDef {
+		return &plan.TableDef{TblId: source.TblId, Version: source.Version + 1}
+	})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+}
+
 func TestAlterCopySameStatementColumnReplacement(t *testing.T) {
 	tableDef := &plan2.TableDef{Cols: []*plan2.ColDef{
 		{Name: "a", ColId: 1, Seqnum: 0},

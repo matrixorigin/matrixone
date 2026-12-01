@@ -91,4 +91,30 @@ select id,u from mo_catalog.alter_copy_owner_cluster force index(uq) where u in(
 2  ¦  20  𝄀
 3  ¦  30
 drop table mo_catalog.alter_copy_owner_cluster;
+create table copy_master(a varchar(30), v int, index mi using master(a));
+insert into copy_master values ('x',11),('y',22);
+alter table copy_master algorithm=copy, add column lead_col int default 7 first;
+select a,v,lead_col from copy_master force index(mi) where a='x';
+➤ a[12,-1,0]  ¦  v[4,32,0]  ¦  lead_col[4,32,0]  𝄀
+x  ¦  11  ¦  7
+select a,v,lead_col from copy_master ignore index(mi) where a='x';
+➤ a[12,-1,0]  ¦  v[4,32,0]  ¦  lead_col[4,32,0]  𝄀
+x  ¦  11  ¦  7
+create table copy_part(id int primary key, a varchar(20)) partition by hash(id) partitions 2;
+insert into copy_part values (1,'x'),(2,'x'),(3,'y');
+alter table copy_part add index mi using master(a);
+alter table copy_part algorithm=copy, add column extra int;
+select id from copy_part force index(mi) where a='x' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+alter table copy_part algorithm=copy, add column lead_col int default 7 first;
+select id,lead_col from copy_part force index(mi) where a='x' order by id;
+➤ id[4,32,0]  ¦  lead_col[4,32,0]  𝄀
+1  ¦  7  𝄀
+2  ¦  7
+select id,lead_col from copy_part ignore index(mi) where a='x' order by id;
+➤ id[4,32,0]  ¦  lead_col[4,32,0]  𝄀
+1  ¦  7  𝄀
+2  ¦  7
 drop database alter_copy_ownership_42;

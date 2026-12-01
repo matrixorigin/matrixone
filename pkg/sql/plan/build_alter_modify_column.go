@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -61,7 +62,7 @@ func updateNewColumnInTableDef(
 	}
 
 	// Check new column foreign key constraints
-	if err = checkColumnForeignkeyConstraint(cctx, tableDef, oCol, nCol); err != nil {
+	if err = checkAlterChildColumnType(cctx, tableDef, oCol, nCol); err != nil {
 		return err
 	}
 
@@ -219,80 +220,112 @@ func isSupportedDDLTargetJSONCast(source types.T) bool {
 	}
 }
 
-// checkColumnForeignkeyConstraint check for table column foreign key dependencies, including
-// the foreign keys of the table itself and being dependent on foreign keys of other tables
-func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, originalCol, newCol *ColDef) error {
-	if newCol.Typ.GetId() == originalCol.Typ.GetId() &&
-		newCol.Typ.GetWidth() == originalCol.Typ.GetWidth() &&
-		newCol.Typ.GetAutoIncr() == originalCol.Typ.GetAutoIncr() {
+// A child column may widen while it still references the same parent type.
+// Incoming and self references are checked once against the final COPY schema.
+func checkAlterChildColumnType(ctx CompilerContext, table *TableDef, original, target *ColDef) error {
+	if len(table.Fkeys) == 0 || alterCopyTypeValueUnchanged(original, target, false) {
 		return nil
 	}
-
-	for _, fkInfo := range tbInfo.Fkeys {
-		for i, colId := range fkInfo.Cols {
-			if colId == originalCol.ColId {
-				// Check if the parent table of the foreign key exists
-				_, referTableDef, err := ctx.ResolveById(fkInfo.ForeignTbl, nil)
-				if err != nil {
-					return err
-				}
-				if referTableDef == nil {
-					continue
-				}
-
-				referCol := FindColumnByColId(referTableDef.Cols, fkInfo.ForeignCols[i])
-				if referCol == nil {
-					continue
-				}
-				if newCol.Typ.GetId() != referCol.Typ.GetId() {
-					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
-				}
-
-				if newCol.Typ.GetWidth() < referCol.Typ.GetWidth() ||
-					newCol.Typ.GetWidth() < originalCol.Typ.GetWidth() {
-					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
-				}
-			}
+	for _, fk := range table.Fkeys {
+		if fk.ForeignTbl == 0 || fk.ForeignTbl == table.TblId {
+			continue
 		}
-	}
-
-	for _, referredTblId := range tbInfo.RefChildTbls {
-		refObjRef, refTableDef, err := ctx.ResolveById(referredTblId, nil)
+		pos := slices.Index(fk.Cols, original.ColId)
+		if pos < 0 {
+			continue
+		}
+		_, parent, err := ctx.ResolveById(fk.ForeignTbl, nil)
 		if err != nil {
 			return err
 		}
-		if refTableDef == nil {
-			return moerr.NewInternalErrorf(ctx.GetContext(), "The reference foreign key table %d does not exist", referredTblId)
+		if parent == nil || pos >= len(fk.ForeignCols) {
+			return moerr.NewInternalErrorf(ctx.GetContext(), "missing parent column for foreign key %q", fk.Name)
 		}
-		var referredFK *ForeignKeyDef
-		for _, fkInfo := range refTableDef.Fkeys {
-			if fkInfo.ForeignTbl == tbInfo.TblId {
-				referredFK = fkInfo
-				break
+		col := FindColumnByColId(parent.Cols, fk.ForeignCols[pos])
+		if col == nil || target.Typ.Id != col.Typ.Id || target.Typ.Width < col.Typ.Width ||
+			target.Typ.Width < original.Typ.Width || target.Typ.Scale != original.Typ.Scale ||
+			!sameTypeMemberDomain(&target.Typ, &original.Typ) {
+			return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), original.Name, fk.Name)
+		}
+	}
+	return nil
+}
+
+// COPY rechecks outgoing references as it inserts the replacement rows. Existing
+// children and self-references need their keys to keep the same stored values.
+func checkAlterCopyReferencedColumns(ctx CompilerContext, old, target *TableDef, alterCtx *AlterTableContext, preserved map[string]bool) error {
+	if len(old.RefChildTbls) == 0 && !slices.ContainsFunc(old.Fkeys, func(fk *ForeignKeyDef) bool {
+		return fk.ForeignTbl == 0 || fk.ForeignTbl == old.TblId
+	}) {
+		return nil
+	}
+	targetCols := make(map[string]*ColDef, len(target.Cols))
+	for _, col := range target.Cols {
+		targetCols[col.Name] = col
+	}
+	changed := make(map[uint64]alterReferencedColumn)
+	for _, col := range old.Cols {
+		if col.Hidden {
+			continue
+		}
+		dst := targetCols[alterCtx.changColDefMap[col.ColId].GetName()]
+		if dst != nil && (preserved[dst.Name] || AlterCopyKeyColumnValueUnchanged(col, dst, false)) {
+			continue
+		}
+		changed[col.ColId] = alterReferencedColumn{source: col, target: dst}
+	}
+	return checkAlterReferencedColumnChanges(ctx, old, changed)
+}
+
+type alterReferencedColumn struct {
+	source, target *ColDef
+}
+
+// Existing children retain their values across a table-definition change.
+func checkAlterReferencedColumnChanges(ctx CompilerContext, old *TableDef, changed map[uint64]alterReferencedColumn) error {
+	if len(changed) == 0 {
+		return nil
+	}
+	// Non-self child references are checked by the COPY INSERT against the
+	// parent. A self-reference would be checked against the old table, so it
+	// must not be allowed to change during the replacement.
+	for _, fk := range old.Fkeys {
+		if fk.ForeignTbl != 0 && fk.ForeignTbl != old.TblId {
+			continue
+		}
+		for _, id := range fk.Cols {
+			if col, ok := changed[id]; ok {
+				return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), col.source.Name, fk.Name)
 			}
 		}
-
-		for i := range referredFK.Cols {
-			if referredFK.ForeignCols[i] == originalCol.ColId {
-				if originalCol.Name != newCol.Name {
-					return moerr.NewErrAlterOperationNotSupportedReasonFkRename(ctx.GetContext())
-				} else {
-					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx.GetContext(), originalCol.Name, referredFK.Name, refObjRef.SchemaName+"."+refTableDef.Name)
+		for _, id := range fk.ForeignCols {
+			if col, ok := changed[id]; ok {
+				return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), col.source.Name, fk.Name)
+			}
+		}
+	}
+	for _, tableID := range old.RefChildTbls {
+		if tableID == 0 || tableID == old.TblId {
+			continue
+		}
+		obj, child, err := ctx.ResolveById(tableID, nil)
+		if err != nil {
+			return err
+		}
+		if child == nil || obj == nil {
+			return moerr.NewInternalErrorf(ctx.GetContext(), "foreign key child table %d does not exist", tableID)
+		}
+		for _, fk := range child.Fkeys {
+			if fk.ForeignTbl != old.TblId {
+				continue
+			}
+			for _, id := range fk.ForeignCols {
+				if col, ok := changed[id]; ok {
+					if col.target != nil && col.target.Name != col.source.Name {
+						return moerr.NewErrAlterOperationNotSupportedReasonFkRename(ctx.GetContext())
+					}
+					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx.GetContext(), col.source.Name, fk.Name, obj.SchemaName+"."+child.Name)
 				}
-
-				//childCol := FindColumnByColId(refTableDef.Cols, colId)
-				//if childCol == nil {
-				//	continue
-				//}
-				//
-				//if newCol.Typ.GetId() != childCol.Typ.GetId() {
-				//	return moerr.NewErrFKIncompatibleColumns(ctx.GetContext(), childCol.Name, originalCol.Name, referredFK.Name)
-				//}
-				//
-				//if newCol.Typ.GetWidth() < childCol.Typ.GetWidth() ||
-				//	newCol.Typ.GetWidth() < originalCol.Typ.GetWidth() {
-				//	return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx.GetContext(), originalCol.Name, referredFK.Name, refObjRef.SchemaName+"."+refTableDef.Name)
-				//}
 			}
 		}
 	}

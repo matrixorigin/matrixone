@@ -188,14 +188,16 @@ func (s *Scope) handleMasterIndexTable(
 	if c.isCCPRTaskTransaction() && isTableFromPublication(originalTableDef) {
 		return nil
 	}
-	if mainTableID == 0 {
+	return c.populateMasterIndexTable(qryDatabase, originalTableDef, indexDef, mainTableID)
+}
+
+func (c *Compile) populateMasterIndexTable(dbName string, table *plan.TableDef, index *plan.IndexDef, sourceID uint64) error {
+	if sourceID == 0 {
 		return moerr.NewInternalError(c.proc.Ctx, "index backfill source table ID is missing")
 	}
-
-	insertSQLs := genInsertIndexTableSqlForMasterIndex(originalTableDef, indexDef, qryDatabase)
-	for _, insertSQL := range insertSQLs {
-		err = c.runSqlWithOptions(insertSQL, executor.StatementOption{}.WithIndexBackfillSourceID(mainTableID))
-		if err != nil {
+	opt := executor.StatementOption{}.WithIndexBackfillSourceID(sourceID)
+	for _, sql := range genInsertIndexTableSqlForMasterIndex(table, index, dbName) {
+		if err := c.runSqlWithOptions(sql, opt); err != nil {
 			return err
 		}
 	}

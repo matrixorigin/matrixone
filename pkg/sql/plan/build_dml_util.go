@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -2008,11 +2009,12 @@ func appendSelfReferCascadeSource(
 	return appendAggNodeForFkJoin(builder, bindCtx, lastNodeID), nil
 }
 
-// COPY either clones plugin indexes or rebuilds them after the base rows are
-// copied. Maintaining them during the INSERT would duplicate the rebuild.
-func skipAlterCopyIndexMaintenance(opt *plan.AlterCopyOpt, index *plan.IndexDef) bool {
+// COPY populates plugin indexes and partition-local MASTER indexes after the
+// base rows have been routed. Cloned indexes already have their rows.
+func skipAlterCopyIndexMaintenance(opt *plan.AlterCopyOpt, table *TableDef, index *plan.IndexDef) bool {
 	return opt != nil && (opt.SkipIndexesCopy[index.IndexName] ||
-		(!index.Unique && indexplugin.IsPluginAlgo(index.IndexAlgo)))
+		(!index.Unique && indexplugin.IsPluginAlgo(index.IndexAlgo)) ||
+		(features.IsPartitioned(table.FeatureFlag) && catalog.IsMasterIndexAlgo(index.IndexAlgo)))
 }
 
 // buildInsertPlansWithRelatedHiddenTable build insert plan recursively for origin table
@@ -2039,7 +2041,7 @@ func buildInsertPlansWithRelatedHiddenTable(
 				continue
 			}
 
-			if skipAlterCopyIndexMaintenance(alterCopyOpt, indexdef) {
+			if skipAlterCopyIndexMaintenance(alterCopyOpt, tableDef, indexdef) {
 				continue
 			}
 

@@ -274,7 +274,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	}
 
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
-	if err = checkAlterCopyGeneratedForeignKeys(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
+	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
 	}
 	// Prove cloning from the final schema and actual source projection,

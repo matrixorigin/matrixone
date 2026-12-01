@@ -38,4 +38,27 @@ create table chain_ok (id decimal(10,0) primary key, src decimal(10,0) not null,
 insert into chain_ok values (1,8,10),(2,9,20);
 alter table chain_ok algorithm=copy, drop primary key, add primary key(src), drop column id, rename column src to mid, rename column mid to id;
 select id,payload from chain_ok order by id;
+
+-- A second FK from the same child references a key whose decimal scale can change.
+set @saved_mode=@@session.sql_mode;
+set session sql_mode='';
+create table fk_parent (id int primary key, amount decimal(10,2) unique);
+create table fk_child (id int, amount decimal(10,2), constraint fk_id foreign key(id) references fk_parent(id), constraint fk_amount foreign key(amount) references fk_parent(amount));
+insert into fk_parent values (1,-1.23);
+insert into fk_child values (1,-1.23);
+alter table fk_parent algorithm=copy, modify amount decimal(10,1);
+select id,amount from fk_parent;
+select count(*) as orphans from fk_child c left join fk_parent p on c.amount=p.amount where p.id is null;
+alter table fk_child algorithm=copy, modify amount decimal(10,1);
+alter table fk_parent algorithm=copy, add column payload int default 0;
+insert into fk_parent(id,amount,payload) values(1,-1.23,8) on duplicate key update payload=values(payload);
+select id,amount,payload from fk_parent;
+set session sql_mode=@saved_mode;
+
+-- A metadata-only width increase still checks the incoming FK, while its child may widen.
+create table fk_text_parent (k varchar(8) primary key);
+create table fk_text_child (k varchar(8), constraint fk_text foreign key(k) references fk_text_parent(k));
+alter table fk_text_parent algorithm=inplace, modify k varchar(16);
+alter table fk_text_child algorithm=inplace, modify k varchar(16);
+select table_name,character_maximum_length from information_schema.columns where table_schema='alter_copy_source_42' and table_name in ('fk_text_parent','fk_text_child') and column_name='k' order by table_name;
 drop database alter_copy_source_42;

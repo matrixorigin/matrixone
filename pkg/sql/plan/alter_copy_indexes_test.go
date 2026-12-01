@@ -88,8 +88,8 @@ func TestCopyIndexMaintenanceKeepsDedupSeparate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := &pb.IndexDef{IndexName: "idx", Unique: tc.unique, IndexAlgo: tc.algo}
 			opts := &pb.AlterCopyOpt{SkipUniqueIdxDedup: map[string]bool{"idx": true}, SkipIndexesCopy: map[string]bool{"idx": tc.clone}}
-			require.Equal(t, tc.want, skipAlterCopyIndexMaintenance(opts, idx))
-			require.False(t, skipAlterCopyIndexMaintenance(nil, idx), "ordinary INSERT still owns its maintenance")
+			require.Equal(t, tc.want, skipAlterCopyIndexMaintenance(opts, &TableDef{}, idx))
+			require.False(t, skipAlterCopyIndexMaintenance(nil, &TableDef{}, idx), "ordinary INSERT still owns its maintenance")
 		})
 	}
 }

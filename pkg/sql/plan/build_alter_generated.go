@@ -17,7 +17,6 @@ package plan
 import (
 	"strings"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -112,79 +111,4 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 	}
 	return result
-}
-
-// A recomputed generated column can change existing foreign-key values during
-// COPY. Guard incoming and self-references before replacing the table; other
-// child references are checked by the COPY INSERT.
-func checkAlterCopyGeneratedForeignKeys(ctx CompilerContext, old, target *TableDef, alterCtx *AlterTableContext, preserved map[string]bool) error {
-	if len(old.Fkeys) == 0 && len(old.RefChildTbls) == 0 {
-		return nil
-	}
-	changed := make(map[uint64]*ColDef)
-	for _, col := range old.Cols {
-		if col == nil {
-			continue
-		}
-		mapped := alterCtx.changColDefMap[col.ColId]
-		var targetName string
-		if mapped != nil {
-			targetName = mapped.Name
-		}
-		targetGenerated := false
-		// A changed ordinary column may itself become generated.
-		// The caller's map only contains columns whose identity survived.
-		if targetName != "" {
-			if targetCol := FindColumn(target.Cols, targetName); targetCol != nil {
-				targetGenerated = targetCol.GeneratedCol != nil
-			}
-		}
-		if (col.GeneratedCol != nil || targetGenerated) && !preserved[targetName] {
-			changed[col.ColId] = col
-		}
-	}
-	if len(changed) == 0 {
-		return nil
-	}
-	// Non-self child references are checked by the COPY INSERT against the
-	// parent. A self-reference would be checked against the old table, so it
-	// must not be allowed to change during the replacement.
-	for _, fk := range old.Fkeys {
-		if fk.ForeignTbl != 0 {
-			continue
-		}
-		for _, id := range fk.Cols {
-			if col := changed[id]; col != nil {
-				return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), col.Name, fk.Name)
-			}
-		}
-		for _, id := range fk.ForeignCols {
-			if col := changed[id]; col != nil {
-				return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), col.Name, fk.Name)
-			}
-		}
-	}
-	for _, tableID := range old.RefChildTbls {
-		if tableID == 0 || tableID == old.TblId {
-			continue
-		}
-		obj, child, err := ctx.ResolveById(tableID, nil)
-		if err != nil {
-			return err
-		}
-		if child == nil || obj == nil {
-			return moerr.NewInternalErrorf(ctx.GetContext(), "foreign key child table %d does not exist", tableID)
-		}
-		for _, fk := range child.Fkeys {
-			if fk.ForeignTbl != old.TblId {
-				continue
-			}
-			for _, id := range fk.ForeignCols {
-				if col := changed[id]; col != nil {
-					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx.GetContext(), col.Name, fk.Name, obj.SchemaName+"."+child.Name)
-				}
-			}
-		}
-	}
-	return nil
 }

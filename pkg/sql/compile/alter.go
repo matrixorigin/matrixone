@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -924,24 +926,52 @@ func alterCopyDedupColName(pkCols []string) string {
 	return "(" + strings.Join(pkCols, ",") + ")"
 }
 
-func cloneAlterCopyOpt(opt *plan.AlterCopyOpt) *plan.AlterCopyOpt {
-	if opt == nil {
-		return nil
+// A MASTER key embeds the catalog sequence number of its column. CREATE may
+// assign different numbers than those carried by the logical replacement plan.
+func alterCopyMasterOptions(
+	ctx context.Context, opt *plan.AlterCopyOpt, planned, replica *plan.TableDef,
+	sourceDef func(context.Context) *plan.TableDef,
+) (*plan.AlterCopyOpt, error) {
+	if len(opt.GetSkipIndexesCopy()) == 0 {
+		return opt, nil
 	}
-	clone := *opt
-	if opt.SkipUniqueIdxDedup != nil {
-		clone.SkipUniqueIdxDedup = make(map[string]bool, len(opt.SkipUniqueIdxDedup))
-		for k, v := range opt.SkipUniqueIdxDedup {
-			clone.SkipUniqueIdxDedup[k] = v
+	effective := opt
+	var source *plan.TableDef
+	for _, index := range planned.Indexes {
+		if !opt.SkipIndexesCopy[index.IndexName] || !catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+			continue
+		}
+		// Partition index rows are populated from each replacement partition.
+		if !features.IsPartitioned(replica.FeatureFlag) {
+			if source == nil {
+				source = sourceDef(ctx)
+				if source == nil || source.TblId != planned.TblId || source.Version != planned.Version {
+					return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+			}
+			if masterIndexSeqnumsMatch(index, source, replica) {
+				continue
+			}
+		}
+		if effective == opt {
+			copyOpt := *opt
+			copyOpt.SkipIndexesCopy = maps.Clone(opt.SkipIndexesCopy)
+			effective = &copyOpt
+		}
+		delete(effective.SkipIndexesCopy, index.IndexName)
+	}
+	return effective, nil
+}
+
+func masterIndexSeqnumsMatch(index *plan.IndexDef, from, to *plan.TableDef) bool {
+	for _, name := range index.Parts {
+		a, okA := from.Name2ColIndex[name]
+		b, okB := to.Name2ColIndex[name]
+		if !okA || !okB || from.Cols[a].Seqnum != to.Cols[b].Seqnum {
+			return false
 		}
 	}
-	if opt.SkipIndexesCopy != nil {
-		clone.SkipIndexesCopy = make(map[string]bool, len(opt.SkipIndexesCopy))
-		for k, v := range opt.SkipIndexesCopy {
-			clone.SkipIndexesCopy[k] = v
-		}
-	}
-	return &clone
+	return true
 }
 
 func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.AlterTable) (*plan.AlterCopyOpt, error) {
@@ -990,12 +1020,12 @@ func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.Alt
 		return nil, moerr.NewDuplicateEntry(c.proc.Ctx, formatAlterCopyPkValue(values), alterCopyDedupColName(pkCols))
 	}
 
-	opt := cloneAlterCopyOpt(qry.Options)
+	opt := *qry.Options
 	if opt.TargetTableName == "" {
 		opt.TargetTableName = qry.CopyTableDef.GetName()
 	}
 	opt.SkipPkDedup = true
-	return opt, nil
+	return &opt, nil
 }
 
 // Preserve index properties which cannot be represented by the CREATE TABLE
@@ -1362,6 +1392,10 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
+	alterCopyOpt, err = alterCopyMasterOptions(c.proc.Ctx, alterCopyOpt, qry.TableDef, newTmpTableDef, originRel.GetTableDef)
+	if err != nil {
+		return err
+	}
 	sourceAutoCols := mapCloneAutoIncrColumns(qry.TableDef, qry.CopyTableDef, true)
 	opt := executor.StatementOption{}.WithAlterTableCopy(dbName, alterCopyOpt, sourceAutoCols)
 	insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
@@ -1403,8 +1437,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 
 	//6. copy on writing unaffected index table
 	if err = cloneUnaffectedIndexes(
-		c, dbName, qry.Options.SkipIndexesCopy, newRel, qry.TableDef, nil,
+		c, dbName, alterCopyOpt.GetSkipIndexesCopy(), newRel, qry.TableDef, nil,
 	); err != nil {
+		return err
+	}
+
+	if err = c.populateAlterCopyPartitionMasters(dbName, dbSource, newTmpTableDef); err != nil {
 		return err
 	}
 
@@ -1509,7 +1547,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			if !indexDef.Unique && indexplugin.IsPluginAlgo(indexDef.IndexAlgo) {
 				// vector (ivf/hnsw/cagra/ivfpq) or fulltext index
 
-				if qry.Options.SkipIndexesCopy[indexDef.IndexName] {
+				if alterCopyOpt.GetSkipIndexesCopy()[indexDef.IndexName] {
 					// column not affected means index already cloned in cloneUnaffectedIndexes()
 
 					if unaffectedIndexProcessed[indexDef.IndexName] {
@@ -2102,6 +2140,46 @@ func notifyParentTableFkTableIdChange(
 	}
 	reconcileParentRefChildTableID(oldCt, oldTableID, newTableID)
 	return fatherRelation.UpdateConstraint(c.proc.Ctx, oldCt)
+}
+
+// Partitioned DML routes the base rows into their physical relations. Populate
+// the matching hidden MASTER tables there, after the rows are visible in this txn.
+func (c *Compile) populateAlterCopyPartitionMasters(dbName string, db engine.Database, replica *plan.TableDef) error {
+	if !features.IsPartitioned(replica.FeatureFlag) || !slices.ContainsFunc(replica.Indexes, func(index *plan.IndexDef) bool {
+		return catalog.IsMasterIndexAlgo(index.IndexAlgo)
+	}) {
+		return nil
+	}
+	ctx := c.proc.Ctx
+	metadata, err := c.proc.GetPartitionService().GetPartitionMetadata(ctx, replica.TblId, c.proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	if len(metadata.Partitions) == 0 {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY found no partitions for MASTER index backfill on %q", replica.Name)
+	}
+	for _, part := range metadata.Partitions {
+		rel, err := db.Relation(ctx, part.PartitionTableName, nil)
+		if err != nil {
+			return err
+		}
+		physical := rel.GetTableDef(ctx)
+		for _, master := range replica.Indexes {
+			if !catalog.IsMasterIndexAlgo(master.IndexAlgo) {
+				continue
+			}
+			i := slices.IndexFunc(physical.GetIndexes(), func(index *plan.IndexDef) bool {
+				return index.IndexName == master.IndexName && index.TableExist && catalog.IsMasterIndexAlgo(index.IndexAlgo)
+			})
+			if i < 0 || !slices.Equal(physical.Indexes[i].Parts, master.Parts) || !masterIndexSeqnumsMatch(master, replica, physical) {
+				return moerr.NewInternalErrorf(ctx, "ALTER COPY MASTER index %q does not match partition %q", master.IndexName, part.PartitionTableName)
+			}
+			if err = c.populateMasterIndexTable(dbName, physical, physical.Indexes[i], physical.TblId); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func cloneUnaffectedIndexes(

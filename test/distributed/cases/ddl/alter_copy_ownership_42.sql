@@ -48,4 +48,21 @@ insert into mo_catalog.alter_copy_owner_cluster(id,u,account_id) values(3,10,0);
 insert into mo_catalog.alter_copy_owner_cluster(id,u,account_id) values(3,30,0);
 select id,u from mo_catalog.alter_copy_owner_cluster force index(uq) where u in(10,20,30) order by id;
 drop table mo_catalog.alter_copy_owner_cluster;
+
+-- MASTER encodes the physical column sequence number. COPY may assign a new one.
+create table copy_master(a varchar(30), v int, index mi using master(a));
+insert into copy_master values ('x',11),('y',22);
+alter table copy_master algorithm=copy, add column lead_col int default 7 first;
+select a,v,lead_col from copy_master force index(mi) where a='x';
+select a,v,lead_col from copy_master ignore index(mi) where a='x';
+
+-- Both physical partitions own rows, including when the MASTER key format is unchanged.
+create table copy_part(id int primary key, a varchar(20)) partition by hash(id) partitions 2;
+insert into copy_part values (1,'x'),(2,'x'),(3,'y');
+alter table copy_part add index mi using master(a);
+alter table copy_part algorithm=copy, add column extra int;
+select id from copy_part force index(mi) where a='x' order by id;
+alter table copy_part algorithm=copy, add column lead_col int default 7 first;
+select id,lead_col from copy_part force index(mi) where a='x' order by id;
+select id,lead_col from copy_part ignore index(mi) where a='x' order by id;
 drop database alter_copy_ownership_42;

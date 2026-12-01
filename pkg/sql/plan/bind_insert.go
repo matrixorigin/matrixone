@@ -528,7 +528,7 @@ func (builder *QueryBuilder) buildIrregularIndexMaintenance(bindCtx *BindContext
 		if !indexdef.TableExist {
 			continue
 		}
-		if skipAlterCopyIndexMaintenance(alterCopyOpt, indexdef) {
+		if skipAlterCopyIndexMaintenance(alterCopyOpt, tableDef, indexdef) {
 			continue
 		}
 		switch {
