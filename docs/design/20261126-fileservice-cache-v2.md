@@ -390,7 +390,12 @@ So nothing waits in a cycle, whatever callers do.
   component of the object's path and `.mofscache` (10 bytes) to the last, so a component the
   additions push past the file system's 255-byte limit leaves those reads and
   prefetches uncached; the read itself works, from object storage. A single-component
-  name of up to 255 - 10 - len(`r<offset>-<size>_`) bytes is cached. MatrixOne names its
+  name of up to 255 - 10 - len(`r<offset>-<size>_`) bytes is cached: always up to 210 bytes
+  (the largest tag, `r7fffffffffffffff-7fffffffffffffff_`, is 35 bytes), and up to 226 bytes
+  for objects under 4 GiB (`rffffffff-ffffffff_`, 19 bytes). A data object is named
+  `<segment UUID>_<5 digits>` (42 bytes): a column at offset 128,000 of 16 KiB is
+  `r1f400-4000_0193c3c6-6b1e-7a2f-9c4d-1a2b3c4d5e6f_00000.mofscache` (64 bytes), and with the
+  largest tag the name is 87 bytes. MatrixOne names its
   objects far below this.
 - **Kept files of main are not charged to the disk cache.** A file of main whose object
   the restore could not write stays on disk, outside the capacity, until a delete of its
