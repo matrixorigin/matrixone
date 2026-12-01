@@ -6,6 +6,7 @@
 import json
 import math
 import ssl
+import weakref
 
 import pymysql
 from pymysql.constants import CLIENT
@@ -82,31 +83,127 @@ def connect_required_tls(dialect, record, args, params):
 # server autocommit (standalone DDL, MERGE/PICK).
 STATEMENT_AUTOCOMMIT = 'matrixone_statement_autocommit'
 
+# Engines whose Sessions should emit a server BEGIN. The listener is on the
+# Session class, not the Engine, so engine.connect() / create_table stay in
+# statement autocommit.
+_SDK_SESSION_POOLS = weakref.WeakSet()
+_SESSION_BEGIN_INSTALLED = False
+
+# MySQL SERVER_STATUS_IN_TRANS; PyMySQL and aiomysql expose this after BEGIN.
+_SERVER_STATUS_IN_TRANS = 0x0001
+
+
+def _sdk_pool(engine):
+    return getattr(engine, 'sync_engine', engine).pool
+
+
+def _driver_connection(connection):
+    """Unwrap SQLAlchemy / asyncio adapters to the DBAPI connection."""
+    seen = []
+    current = connection
+    for _ in range(8):
+        if current is None or current in seen:
+            break
+        seen.append(current)
+        if any(hasattr(current, name) for name in ('in_transaction', 'server_status', '_server_status')) and not hasattr(current, 'exec_driver_sql'):
+            return current
+        for name in ('dbapi_connection', 'driver_connection', 'sync_connection', 'connection', '_connection'):
+            nxt = getattr(current, name, None)
+            if nxt is not None and nxt is not current:
+                current = nxt
+                break
+        else:
+            break
+    return getattr(connection, 'connection', None)
+
+
+def connection_has_server_transaction(connection):
+    """True when the checkout already owns an active server transaction.
+
+    SQLAlchemy's connection.in_transaction() is the logical transaction that
+    has just begun when after_begin fires, so it cannot be used here. A sticky
+    connection.info flag would also be wrong: after session.commit() the same
+    checkout must be allowed to BEGIN again.
+    """
+    dbapi = _driver_connection(connection)
+    if dbapi is None:
+        return False
+    in_txn = getattr(dbapi, 'in_transaction', None)
+    if callable(in_txn):
+        try:
+            if in_txn():
+                return True
+        except Exception:
+            pass
+    elif in_txn:
+        return True
+    status = getattr(dbapi, 'server_status', None)
+    if status is None:
+        status = getattr(dbapi, '_server_status', None)
+    return isinstance(status, int) and bool(status & _SERVER_STATUS_IN_TRANS)
+
+
+def _begin_server_transaction(connection, sdk_pool):
+    if getattr(connection, 'engine', None) is None or connection.engine.pool is not sdk_pool:
+        return
+    if connection_has_server_transaction(connection):
+        return
+    connection.exec_driver_sql('BEGIN')
+
+
+def _session_class_after_begin(_session, transaction, connection):
+    if getattr(transaction, 'nested', False):
+        return
+    pool = getattr(getattr(connection, 'engine', None), 'pool', None)
+    if pool not in _SDK_SESSION_POOLS:
+        return
+    _begin_server_transaction(connection, pool)
+
+
+def install_engine_session_transactions(engine):
+    """Send BEGIN for Sessions bound to this engine, including sessionmaker.
+
+    The hook is Session-class scoped and filtered by pool, so it covers
+    ``sessionmaker(bind=client.get_sqlalchemy_engine())`` and
+    ``client.session()`` without restoring an engine-wide begin hook.
+    Standalone ``engine.connect()`` and ``create_table`` are unchanged.
+    """
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    global _SESSION_BEGIN_INSTALLED
+    _SDK_SESSION_POOLS.add(_sdk_pool(engine))
+    if not _SESSION_BEGIN_INSTALLED:
+        event.listen(Session, 'after_begin', _session_class_after_begin)
+        _SESSION_BEGIN_INSTALLED = True
+
 
 def start_server_transactions(session, engine):
     """Make every transaction of one SDK-owned session a real server transaction.
 
     With physical DBAPI autocommit on, SQLAlchemy's logical begin sends nothing
     to the server, so session writes would commit one by one and a later
-    rollback could not undo them. Only ``Client.session()`` /
-    ``AsyncClient.session()`` install this, on their own Session object: each
-    time that session starts a (non-nested) transaction on a connection of the
-    SDK ``engine`` (or an ``execution_options()`` view of it), including again after a manual ``commit()``, ``BEGIN`` is
-    sent first (as session() already did for its first transaction). Other
-    binds routed through the session are left alone. Engines are never
-    hooked, so standalone checkouts (``engine.connect()``, SDK DDL such as
-    ``create_table``) keep server statement autocommit.
+    rollback could not undo them. ``install_engine_session_transactions`` covers
+    every Session bound to the SDK engine, including ``sessionmaker``. This
+    per-session helper remains for ``Client.session()`` / ``AsyncClient.session()``
+    and for tests that hook one Session: each time that session starts a
+    (non-nested) transaction on a connection of the SDK ``engine`` (or an
+    ``execution_options()`` view of it), including again after a manual
+    ``commit()``, ``BEGIN`` is sent first unless the connection already owns a
+    server transaction. Other binds routed through the session are left alone.
+    Engines are never hooked, so standalone checkouts (``engine.connect()``,
+    SDK DDL such as ``create_table``) keep server statement autocommit.
     """
     from sqlalchemy import event
 
     target = getattr(session, 'sync_session', session)
     sdk_engine = getattr(engine, 'sync_engine', engine)
+    sdk_pool = sdk_engine.pool
 
     def after_begin(_session, transaction, connection):
-        # Same pool == the SDK engine or an execution_options() view of it.
-        if getattr(transaction, 'nested', False) or connection.engine.pool is not sdk_engine.pool:
+        if getattr(transaction, 'nested', False):
             return
-        connection.exec_driver_sql('BEGIN')
+        _begin_server_transaction(connection, sdk_pool)
 
     event.listen(target, 'after_begin', after_begin)
 

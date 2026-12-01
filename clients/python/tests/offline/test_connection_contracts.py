@@ -747,3 +747,93 @@ def test_session_begin_covers_sdk_engine_views_but_not_foreign_binds(tmp_path):
     sdk_statements = [statement for pool, statement in seen if pool is sdk.pool]
     at = sdk_statements.index('SAVEPOINT sa_savepoint_1')
     assert sdk_statements[at - 1 : at + 2] == ['BEGIN', 'SAVEPOINT sa_savepoint_1', 'SELECT 3'], seen
+
+
+def test_sessionmaker_flush_rollback_on_default_engine(monkeypatch, tmp_path):
+    """#32572 P1: sessionmaker(bind=get_sqlalchemy_engine()) must undo a flush."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        engine = client.get_sqlalchemy_engine()
+        session = sessionmaker(bind=engine)()
+        session.execute(text('INSERT INTO t VALUES (1)'))
+        session.flush()
+        session.rollback()
+        session.close()
+        assert _count(engine) == 0
+    finally:
+        client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_async_sessionmaker_flush_rollback_on_default_engine(monkeypatch, tmp_path):
+    """#32572 P1: the same sessionmaker rollback contract on the async engine."""
+    pytest.importorskip('aiosqlite')
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine as real_create_async_engine
+
+    import matrixone.async_client as async_module
+
+    path = tmp_path / 'async_sessionmaker.db'
+    monkeypatch.setattr(
+        async_module,
+        'create_async_engine',
+        lambda url, **kwargs: real_create_async_engine(
+            'sqlite+aiosqlite:///%s' % path, connect_args={'isolation_level': None}
+        ),
+    )
+    monkeypatch.setattr('matrixone._local_infile.configure_engine', lambda *args, **kwargs: None)
+    monkeypatch.setattr('matrixone.sqlalchemy_ext.dialect.adapt_engine_dialect', lambda engine: None)
+    client = AsyncClient(logger=Mock())
+    monkeypatch.setattr(client, '_initialize_vector_managers', lambda: None)
+    await client.connect(database='test', on_connect=[])
+    try:
+        async with client._engine.begin() as connection:
+            await connection.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+        engine = client.get_sqlalchemy_engine()
+        try:
+            from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+            session = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)()
+        except ImportError:
+            from sqlalchemy.orm import sessionmaker
+            from sqlalchemy.ext.asyncio import AsyncSession
+
+            session = sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)()
+        await session.execute(text('INSERT INTO t VALUES (1)'))
+        await session.flush()
+        await session.rollback()
+        await session.close()
+        async with engine.connect() as connection:
+            assert (await connection.exec_driver_sql('SELECT COUNT(*) FROM t')).scalar() == 0
+    finally:
+        await client.disconnect()
+
+
+def test_session_does_not_begin_over_caller_owned_connection(tmp_path):
+    """#32572 P1: join a caller-owned server transaction; do not BEGIN again."""
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import Session
+
+    from matrixone._connection_options import start_server_transactions
+
+    sdk = create_engine('sqlite:///' + str(tmp_path / 'owned.sqlite'), isolation_level=None)
+    seen = []
+    event.listen(sdk, 'before_cursor_execute', lambda c, cur, statement, *a: seen.append(statement))
+    with sdk.connect() as conn:
+        conn.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+        conn.exec_driver_sql('BEGIN')
+        conn.exec_driver_sql('INSERT INTO t VALUES (1)')
+        session = Session()
+        start_server_transactions(session, sdk)
+        view = conn.execution_options(marker=1)
+        session.execute(text('INSERT INTO t VALUES (2)'), bind_arguments={'bind': view})
+        begins = [statement for statement in seen if statement == 'BEGIN']
+        assert begins == ['BEGIN'], seen
+        session.rollback()
+        session.close()
+        remaining = [row[0] for row in conn.exec_driver_sql('SELECT id FROM t ORDER BY id')]
+        assert remaining == [], remaining
+

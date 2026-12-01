@@ -722,6 +722,9 @@ class Client(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine)
+        from ._connection_options import install_engine_session_transactions
+
+        install_engine_session_transactions(engine)
 
         # Initialize managers after engine is set
         client._initialize_managers()
@@ -812,8 +815,10 @@ class Client(BaseMatrixOneClient):
         )
 
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
+        from ._connection_options import install_engine_session_transactions
 
         adapt_engine_dialect(engine)
+        install_engine_session_transactions(engine)
 
         return engine
 
@@ -1662,6 +1667,9 @@ class Client(BaseMatrixOneClient):
         assert_not_in_hook(self)
         if not self._engine:
             raise ConnectionError("Not connected to database")
+        from ._connection_options import install_engine_session_transactions
+
+        install_engine_session_transactions(self._engine)
         return self._engine
 
     def query(self, *columns, snapshot: str = None):

@@ -650,6 +650,9 @@ class AsyncClient(BaseMatrixOneClient):
 
         adapt_engine_dialect(engine.sync_engine)
         client._engine = engine
+        from ._connection_options import install_engine_session_transactions
+
+        install_engine_session_transactions(engine)
 
         # Initialize vector managers after engine is set
         client._initialize_vector_managers()
@@ -728,6 +731,9 @@ class AsyncClient(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine.sync_engine)
+        from ._connection_options import install_engine_session_transactions
+
+        install_engine_session_transactions(engine)
 
         return engine
 
@@ -827,6 +833,9 @@ class AsyncClient(BaseMatrixOneClient):
         assert_not_in_hook(self)
         if not self._engine:
             raise ConnectionError("Not connected to database")
+        from ._connection_options import install_engine_session_transactions
+
+        install_engine_session_transactions(self._engine)
         return self._engine
 
     async def create_all(self, base_class=None):
