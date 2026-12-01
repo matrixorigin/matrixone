@@ -22,7 +22,8 @@ type collectChangesPreserveAllVersionsKey struct{}
 // every row version while replaying a non-empty change range instead of
 // coalescing operations on the same primary key to their net effect. This is
 // intended for metadata consumers that need an historical boundary, such as
-// the first commit of a catalog row.
+// the first commit of a catalog row. Bounded net-effect replay cannot supply
+// that history.
 func WithCollectChangesPreserveAllVersions(ctx context.Context) context.Context {
 	if ctx == nil {
 		return nil

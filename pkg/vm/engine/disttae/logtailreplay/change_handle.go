@@ -3354,6 +3354,10 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 			"change range MaxInMemoryRows requires MaxInMemoryBytes to bound variable-width persisted columns",
 		)
 	}
+	preserveAllVersions := engine.CollectChangesPreserveAllVersionsFromContext(ctx)
+	if preserveAllVersions && rangeLimit.Enabled() {
+		return nil, moerr.NewNotSupportedNoCtx("bounded change replay only supports net effects")
+	}
 	stateStart := state.GetStart()
 	spillConfig := engine.ChangeRangeSpillFromContext(ctx)
 	if stateStart.GT(&start) {
@@ -3383,7 +3387,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 		maxInMemoryRows:          rangeLimit.MaxInMemoryRows,
 		maxInMemoryBytes:         rangeLimit.MaxInMemoryBytes,
 		spillConfig:              spillConfig,
-		preserveAllVersions:      engine.CollectChangesPreserveAllVersionsFromContext(ctx),
+		preserveAllVersions:      preserveAllVersions,
 		debugLabel:               engine.CollectChangesDebugLabelFromContext(ctx),
 		retainRowID:              engine.RetainRowIDFromContext(ctx),
 	}

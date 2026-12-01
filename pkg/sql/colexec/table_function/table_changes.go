@@ -169,7 +169,6 @@ func (s *tableChangesState) start(
 		return err
 	}
 	if s.isAccountFiltered {
-		s.isAccountFiltered = true
 		idx, ok := s.tableDef.Name2ColIndex["account_id"]
 		if !ok {
 			return moerr.NewInternalError(proc.Ctx, "account-filtered table has no account_id column")
@@ -201,7 +200,7 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 		}
 		handle, err := s.relation.CollectChanges(ctx, s.from, s.to, false, proc.Mp())
 		if err != nil {
-			return vm.CancelResult, err
+			return vm.CancelResult, tableChangesReadError(err)
 		}
 		s.handle = handle
 	}
@@ -212,7 +211,7 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 		data, tombstone, _, err := s.handle.Next(proc.Ctx, proc.Mp())
 		if err != nil {
 			cleanTableChangesSource(data, tombstone, proc)
-			return vm.CancelResult, err
+			return vm.CancelResult, tableChangesReadError(err)
 		}
 		if data == nil && tombstone == nil {
 			s.called = true
@@ -236,6 +235,18 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 			return vm.CallResult{Status: vm.ExecNext, Batch: s.batch}, nil
 		}
 	}
+}
+
+func tableChangesReadError(err error) error {
+	source, ok := err.(*moerr.Error)
+	if !ok || source.ErrorCode() != moerr.ErrFileNotFound {
+		return err
+	}
+	// A shared storage error can reach several readers. Attach the hint to this query only.
+	report := *source
+	const hint = "discard any partial table_changes result and retry with the same watermarks"
+	report.SetDetail(strings.TrimSpace(source.Detail() + " " + hint))
+	return &report
 }
 
 func tableChangesSpillConfig(proc *process.Process) engine.ChangeRangeSpillConfig {

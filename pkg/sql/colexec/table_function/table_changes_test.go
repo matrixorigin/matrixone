@@ -625,14 +625,28 @@ func TestValidateTableChangesSchemaIdentity(t *testing.T) {
 
 func TestTableChangesCleansBatchesReturnedWithError(t *testing.T) {
 	proc := testutil.NewProc(t)
-	state := &tableChangesState{handle: &errorWithBatchChangesHandle{}}
+	defer proc.Free()
+	source := moerr.NewInternalErrorNoCtx("allocated read failure")
+	handle := &errorWithBatchChangesHandle{err: source}
+	state := &tableChangesState{handle: handle}
 
 	_, err := state.call(&TableFunction{}, proc)
-	require.EqualError(t, err, "internal error: allocated read failure")
+	require.Same(t, source, err)
+	require.Zero(t, proc.Mp().CurrNB())
+
+	missing := moerr.NewFileNotFoundNoCtx("object-42")
+	missing.SetDetail("reading block 3")
+	handle.err = missing
+	_, err = state.call(&TableFunction{}, proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	require.Contains(t, err.Error(), "object-42")
+	require.Contains(t, err.Error(), "reading block 3")
+	require.Contains(t, err.Error(), "retry with the same watermarks")
+	require.Equal(t, "reading block 3", missing.Detail())
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-type errorWithBatchChangesHandle struct{}
+type errorWithBatchChangesHandle struct{ err error }
 
 func (h *errorWithBatchChangesHandle) Next(
 	_ context.Context,
@@ -644,8 +658,7 @@ func (h *errorWithBatchChangesHandle) Next(
 		return data, nil, engine.ChangesHandle_Tail_done, err
 	}
 	data.SetRowCount(1)
-	return data, nil, engine.ChangesHandle_Tail_done,
-		moerr.NewInternalErrorNoCtx("allocated read failure")
+	return data, nil, engine.ChangesHandle_Tail_done, h.err
 }
 
 func (h *errorWithBatchChangesHandle) Close() error { return nil }

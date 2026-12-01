@@ -114,13 +114,14 @@ type PartitionChangesHandle struct {
 	toTs   types.TS
 	tbl    *txnTable
 
-	skipDeletes        bool
-	primarySeqnum      int
-	changeSchema       *engine.CollectChangesSchema
-	snapshotReadPolicy engine.SnapshotReadPolicy
-	mp                 *mpool.MPool
-	outputMP           *mpool.MPool
-	fs                 fileservice.FileService
+	skipDeletes         bool
+	primarySeqnum       int
+	changeSchema        *engine.CollectChangesSchema
+	preserveAllVersions bool
+	snapshotReadPolicy  engine.SnapshotReadPolicy
+	mp                  *mpool.MPool
+	outputMP            *mpool.MPool
+	fs                  fileservice.FileService
 
 	bufferedBatches     []queuedChangeBatch
 	currentRangeDrained bool
@@ -154,6 +155,7 @@ func NewPartitionChangesHandle(
 		skipDeletes:         skipDeletes,
 		primarySeqnum:       tbl.primarySeqnum,
 		changeSchema:        changeSchema,
+		preserveAllVersions: engine.CollectChangesPreserveAllVersionsFromContext(ctx),
 		snapshotReadPolicy:  snapshotReadPolicy,
 		mp:                  mp,
 		fs:                  tbl.getTxn().engine.fs,
@@ -210,7 +212,10 @@ func collectChangesSchema(tableDef *plan2.TableDef) (*engine.CollectChangesSchem
 	return schema, nil
 }
 
-func (h *PartitionChangesHandle) withChangeSchema(ctx context.Context) context.Context {
+func (h *PartitionChangesHandle) withReplayOptions(ctx context.Context) context.Context {
+	if h.preserveAllVersions {
+		ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	}
 	return engine.WithCollectChangesSchema(ctx, h.changeSchema)
 }
 
@@ -227,8 +232,8 @@ func (h *PartitionChangesHandle) Next(ctx context.Context, mp *mpool.MPool) (dat
 			"partition changes cannot switch output mpool",
 		)
 	}
-	// The normal path keeps the existing replay behavior. The VisibleState
-	// policy enables snapshot-recovery on FileNotFound (via SnapshotStateRange).
+	// Unbounded visible-state reads can discard a buffered range and rebuild it.
+	// Bounded reads already use the end snapshot and may have delivered batches.
 	if h.snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState && !h.boundedVisibleState {
 		return h.nextWithSnapshotRecovery(ctx, mp)
 	}
@@ -426,7 +431,6 @@ func (h *PartitionChangesHandle) loadCheckpointEntries(
 }
 
 func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end bool, err error) {
-	ctx = h.withChangeSchema(ctx)
 	if h.currentPSTo.EQ(&h.toTs) {
 		return true, nil
 	}
@@ -443,6 +447,7 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 		}
 		return false, nil
 	}
+	ctx = h.withReplayOptions(ctx)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	state, err := h.tbl.getPartitionState(ctxWithTimeout)
@@ -597,10 +602,10 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 }
 
 func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx context.Context) (err error) {
-	ctx = h.withChangeSchema(ctx)
 	if h.snapshotReadPolicy != engine.SnapshotReadPolicyVisibleState {
 		return nil
 	}
+	ctx = h.withReplayOptions(ctx)
 	snapshotTbl, err := h.getTxnTableAt(ctx, h.currentPSTo)
 	if err != nil {
 		return err
@@ -624,7 +629,6 @@ func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx conte
 		pkFilter := engine.PKFilterFromContext(ctx)
 		debugLabel := engine.CollectChangesDebugLabelFromContext(ctx)
 		retainRowID := engine.RetainRowIDFromContext(ctx)
-		schema := h.changeSchema
 		seqnums := append([]uint16(nil), snapshotTbl.seqnums...)
 		from, to := h.currentPSFrom, h.currentPSTo
 		h.currentChangeHandle = &deferredChangesHandle{build: func(nextCtx context.Context) (engine.ChangesHandle, error) {
@@ -633,7 +637,7 @@ func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx conte
 			nextCtx = engine.WithPKFilter(nextCtx, pkFilter)
 			nextCtx = engine.WithCollectChangesDebugLabel(nextCtx, debugLabel)
 			nextCtx = engine.WithRetainRowID(nextCtx, retainRowID)
-			nextCtx = engine.WithCollectChangesSchema(nextCtx, schema)
+			nextCtx = h.withReplayOptions(nextCtx)
 			return logtailreplay.NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 				nextCtx, state, from, to, h.skipDeletes, objectio.BlockMaxRows,
 				snapshotTbl.primarySeqnum, snapshotTbl.primaryIdx, seqnums, h.mp, h.fs,

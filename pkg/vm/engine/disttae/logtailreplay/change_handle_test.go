@@ -1274,6 +1274,13 @@ func TestNewChangesHandlerPreservesAllVersionsPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, handle.preserveAllVersions)
 	require.NoError(t, handle.Close())
+
+	bounded := engine.WithChangeRangeLimit(ctx, engine.ChangeRangeLimit{MaxInMemoryBytes: 1 << 20})
+	handle, err = NewChangesHandlerWithPartitionStateRange(
+		bounded, state, types.BuildTS(1, 0), types.BuildTS(10, 0), false, objectio.BlockMaxRows, 0, mp, nil,
+	)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	require.Nil(t, handle)
 	require.Zero(t, mp.CurrNB())
 }
 
