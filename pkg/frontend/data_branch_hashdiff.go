@@ -3123,7 +3123,7 @@ func emitPreviouslyPresentPickKeys(
 			keys.CleanOnlyData()
 			return false, nil
 		}
-		if err = shrinkVectorByRowList(keys, missing, ses.proc.Mp()); err != nil {
+		if err = keys.ShrinkByRows(missing, ses.proc.Mp()); err != nil {
 			return false, err
 		}
 	}
@@ -5094,26 +5094,7 @@ func projectDataBranchBatchToTarget(
 // rows, which may be in any order and may repeat. The lists here come from
 // probe queries and conflict checks, so they are turned into a mask once.
 func shrinkBatchByRowList(bat *batch.Batch, rows []int64, negate bool, mp *mpool.MPool) error {
-	var mask bitmap.Bitmap
-	mask.Init(mp)
-	defer mask.Free()
-	if err := initDataBranchRowListMask(&mask, int64(bat.RowCount()), rows, mp); err != nil {
-		return err
-	}
-	return bat.ShrinkByMask(&mask, negate, 0, mp)
-}
-
-func shrinkVectorByRowList(vec *vector.Vector, rows []int64, mp *mpool.MPool) error {
-	var mask bitmap.Bitmap
-	mask.Init(mp)
-	defer mask.Free()
-	if err := initDataBranchRowListMask(&mask, int64(vec.Length()), rows, mp); err != nil {
-		return err
-	}
-	return vec.ShrinkByMask(&mask, false, 0, mp)
-}
-
-func initDataBranchRowListMask(mask *bitmap.Bitmap, length int64, rows []int64, mp *mpool.MPool) error {
+	length := int64(bat.RowCount())
 	for _, row := range rows {
 		if row < 0 {
 			return moerr.NewInternalErrorNoCtxf("negative row index %d", row)
@@ -5122,5 +5103,11 @@ func initDataBranchRowListMask(mask *bitmap.Bitmap, length int64, rows []int64, 
 			length = row + 1
 		}
 	}
-	return mask.InitWithRows(length, rows, mp)
+	var mask bitmap.Bitmap
+	mask.Init(mp)
+	defer mask.Free()
+	if err := mask.InitWithRows(length, rows, mp); err != nil {
+		return err
+	}
+	return bat.ShrinkByMask(&mask, negate, 0, mp)
 }

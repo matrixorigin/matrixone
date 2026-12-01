@@ -420,7 +420,7 @@ func (h *pickForkHistory) emitMissingConflicts(
 		return false, nil
 	}
 	if len(missing) != keys.Length() {
-		if err = shrinkVectorByRowList(keys, missing, ses.proc.Mp()); err != nil {
+		if err = keys.ShrinkByRows(missing, ses.proc.Mp()); err != nil {
 			return false, err
 		}
 	}
