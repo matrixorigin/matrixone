@@ -24,11 +24,16 @@ object at the same key also acknowledges that upload. The request rotates
 failed retries and can publish its own batch while earlier
 uploads remain pending. The retry buffer holds up to 16 files and 4 MiB
 of payload per account and table, with an exception for one oversized
-batch. At capacity the publisher reports failure before allocating a
-sequence for the new batch. Each writer factory uses a separate publisher
-identity per account and table. A restart uses a new identity. Any missing
-uploads from the previous process can leave at most one gap per pending file
-in the previous publisher's delivered ranges.
+batch. A new request still attempts its own upload at capacity. If that
+upload also fails, the active writer keeps its existing buffer and the stream
+slot while retrying the same key and sequence. Pending uploads still rotate.
+The active request ends when its upload is acknowledged, retry capacity opens,
+or its context is canceled. This leaves at most one active upload in addition
+to the retry queue per stream. The metric collector gives graceful shutdown
+ten seconds to drain before canceling its workers. Each writer factory uses a
+separate publisher identity per account and table. A restart uses a new
+identity, and a missing upload can leave one gap per pending or active file
+in the retired publisher's delivered ranges.
 
 Both write paths insert the UUID into the primary key of
 system_metrics.metric_batch_receipt and load the rows in the same transaction.
