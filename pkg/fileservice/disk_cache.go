@@ -462,7 +462,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 		} else {
 			// plain files
-			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) {
+			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) && !strings.HasSuffix(entry.Name(), legacyCacheFileSuffix) {
 				// not cache file
 				if strings.HasSuffix(entry.Name(), cacheFileTempSuffix) {
 					numTempFiles++
@@ -1296,9 +1296,12 @@ func (d *DiskCache) Flush(ctx context.Context) {
 }
 
 const (
-	cacheFileSuffix = ".mofscache"
-	// A range file is named rangeFilePrefix, its offset, "-", its size,
-	// rangeFileSeparator and its object path.
+	cacheFileSuffix = ".mfc"
+	// legacyCacheFileSuffix ends the names of files cached by main.
+	legacyCacheFileSuffix = ".mofscache"
+	// A range file is named rangeFilePrefix, its offset in lowercase hexadecimal, "-",
+	// its size in lowercase hexadecimal, rangeFileSeparator, its object path and
+	// cacheFileSuffix.
 	rangeFilePrefix     = "r"
 	rangeFileSeparator  = "_"
 	cacheFileTempSuffix = cacheFileSuffix + ".tmp"
@@ -1361,7 +1364,7 @@ func (d *DiskCache) pathForIOEntry(path string, entry IOEntry) string {
 	return filepath.Join(
 		d.path,
 		diskCacheShard(path),
-		fmt.Sprintf("%s%d-%d%s%s%s", rangeFilePrefix, entry.Offset, entry.Size, rangeFileSeparator, toOSPath(path), cacheFileSuffix),
+		fmt.Sprintf("%s%x-%x%s%s%s", rangeFilePrefix, entry.Offset, entry.Size, rangeFileSeparator, toOSPath(path), cacheFileSuffix),
 	)
 }
 
@@ -1726,15 +1729,15 @@ func parseNamedRange(root, shard, rest string, length int64) (key string, offset
 		return "", 0, 0, false
 	}
 	sizeDigits, object, ok := strings.Cut(rest, rangeFileSeparator)
-	if !ok || !allDigits(offsetDigits) || !allDigits(sizeDigits) {
+	if !ok {
 		return "", 0, 0, false
 	}
-	offset, err := strconv.ParseInt(offsetDigits, 10, 64)
-	if err != nil {
+	offset, ok = parseCanonicalHex(offsetDigits)
+	if !ok {
 		return "", 0, 0, false
 	}
-	size, err = strconv.ParseInt(sizeDigits, 10, 64)
-	if err != nil || size != length {
+	size, ok = parseCanonicalHex(sizeDigits)
+	if !ok || size != length {
 		return "", 0, 0, false
 	}
 	if strings.TrimSuffix(object, cacheFileSuffix) == "" || diskCacheShard(fromOSPath(strings.TrimSuffix(object, cacheFileSuffix))) != shard {
@@ -1743,17 +1746,14 @@ func parseNamedRange(root, shard, rest string, length int64) (key string, offset
 	return filepath.Join(root, shard, object), offset, size, true
 }
 
-// allDigits reports whether s is a non-empty run of decimal digits.
-func allDigits(s string) bool {
-	if s == "" {
-		return false
+// parseCanonicalHex parses s, a non-negative int64 in lowercase hexadecimal without
+// leading zeros.
+func parseCanonicalHex(s string) (int64, bool) {
+	v, err := strconv.ParseInt(s, 16, 64)
+	if err != nil || v < 0 || strconv.FormatInt(v, 16) != s {
+		return 0, false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return v, true
 }
 
 // add indexes the range file at diskPath under root, if it is one.

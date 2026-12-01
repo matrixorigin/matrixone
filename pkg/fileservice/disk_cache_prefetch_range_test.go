@@ -2703,10 +2703,10 @@ func TestStartupRemovesFilesNotNamedAsRanges(t *testing.T) {
 				return path
 			}
 			old := []string{
-				write(filepath.Join(diskCacheShard("obj"), "fullobj"+cacheFileSuffix), "whole"),
-				write(filepath.Join(diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix), "whole"),
-				write("fullfoo"+cacheFileSuffix, "whole"),
-				write(filepath.Join(diskCacheShard("obj"), "0-3obj"+cacheFileSuffix), "abc"),
+				write(filepath.Join(diskCacheShard("obj"), "fullobj"+legacyCacheFileSuffix), "whole"),
+				write(filepath.Join(diskCacheShard("dir/obj"), "fulldir", "obj"+legacyCacheFileSuffix), "whole"),
+				write("fullfoo"+legacyCacheFileSuffix, "whole"),
+				write(filepath.Join(diskCacheShard("obj"), "0-3obj"+legacyCacheFileSuffix), "abc"),
 			}
 			rangeName := func(object string) string {
 				return filepath.Join(diskCacheShard(object), rangeFilePrefix+"0-3"+rangeFileSeparator+object+cacheFileSuffix)
@@ -2774,7 +2774,7 @@ func TestFixMissingRestoresFromLegacyFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cacheDir := t.TempDir()
-			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix)
+			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+legacyCacheFileSuffix)
 			require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0o755))
 			require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 			if tc.flag {
@@ -2833,7 +2833,7 @@ func (g *gatedWriteStorage) Write(ctx context.Context, key string, r io.Reader, 
 func keepLegacyFiles(t *testing.T, fs *S3FS, objects ...string) {
 	fs.diskCache.legacy.keep = true
 	for _, object := range objects {
-		legacy := filepath.Join(fs.diskCache.path, "full"+object+cacheFileSuffix)
+		legacy := filepath.Join(fs.diskCache.path, "full"+object+legacyCacheFileSuffix)
 		require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 		require.True(t, fs.diskCache.keepLegacyFile(legacy))
 	}
@@ -2901,7 +2901,7 @@ func TestFixMissingLegacyFileAfterFailedWriteAndDelete(t *testing.T) {
 	fs := newFixMissingFS(t, cacheDir, false)
 	<-fs.diskCache.load.done
 	fs.diskCache.legacy.keep = true
-	legacy := filepath.Join(cacheDir, "fullobj"+cacheFileSuffix)
+	legacy := filepath.Join(cacheDir, "fullobj"+legacyCacheFileSuffix)
 	require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 	require.True(t, fs.diskCache.keepLegacyFile(legacy))
 	raw := fs.server.raw
@@ -4451,7 +4451,7 @@ func TestFixMissingRepeatedDeleteRemovesKeptFile(t *testing.T) {
 			fs := newFixMissingFS(t, cacheDir, false)
 			<-fs.diskCache.load.done
 			keepLegacyFiles(t, fs, "deleted")
-			legacy := filepath.Join(cacheDir, "fulldeleted"+cacheFileSuffix)
+			legacy := filepath.Join(cacheDir, "fulldeleted"+legacyCacheFileSuffix)
 			require.FileExists(t, legacy)
 
 			held, release := holdPublisher(t, fs.diskCache)
@@ -4550,7 +4550,7 @@ func TestFixMissingCanceledDeleteRemovesKeptFile(t *testing.T) {
 			release()
 			waitClosed(t, fs.restore.done, "restore to stop")
 			fs.FlushCache(t.Context())
-			legacy := filepath.Join(cacheDir, "fullrestoring"+cacheFileSuffix)
+			legacy := filepath.Join(cacheDir, "fullrestoring"+legacyCacheFileSuffix)
 			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 				t.Errorf("after %s and publisher drain, legacy file stat error = %v, want file removed", name, err)
 			}
@@ -4586,6 +4586,50 @@ func TestFixMissingCloseAdmitsNoRequest(t *testing.T) {
 			if err := fs.Read(ctx, bystander); !errors.Is(err, errServerClosed) {
 				t.Errorf("bystander read after Close started: data = %q, error = %v; want server closed", bystander.Entries[0].Data, err)
 			}
+		})
+	}
+}
+
+// A whole prefetch of an object whose name takes up to 255 bytes with its range prefix
+// and the cache file suffix is cached; one byte more and it is not, while reads of the
+// object, also with a name of 255 bytes with the suffix alone, still work.
+func TestS3FSLongObjectNameBoundary(t *testing.T) {
+	const size = 4096
+	prefix := fmt.Sprintf("%s%x-%x%s", rangeFilePrefix, 0, size, rangeFileSeparator)
+	require.Equal(t, "r0-1000_", prefix)
+	fits := 255 - len(cacheFileSuffix) - len(prefix)
+	require.Equal(t, 243, fits)
+	for _, c := range []struct {
+		length int
+		cached bool
+	}{
+		{fits, true},
+		{fits + 1, false},
+		{255 - len(cacheFileSuffix), false},
+	} {
+		t.Run(fmt.Sprint(c.length), func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 0)
+			name := strings.Repeat("n", c.length)
+			data := rangeTestData(size)
+			size64 := int64(size)
+			require.NoError(t, fs.rawStorage.Write(ctx, fs.pathToKey(name), bytes.NewReader(data), &size64, nil))
+
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: name, Size: size}))
+			waitObjectsEnd(fs.diskCache, name)
+			flushPublishers(fs)
+			if c.cached {
+				require.Equal(t, []string{fs.diskCache.wholePath(name, size)}, fs.diskCache.objectFiles(name))
+				require.Equal(t, 255, len(filepath.Base(fs.diskCache.wholePath(name, size))))
+			} else {
+				require.Empty(t, fs.diskCache.objectFiles(name))
+			}
+
+			vec := &IOVector{FilePath: name, Policy: SkipMemoryCache,
+				Entries: []IOEntry{{Offset: 100, Size: 50}}}
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, data[100:150], vec.Entries[0].Data)
+			vec.Release()
 		})
 	}
 }

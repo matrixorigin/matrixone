@@ -269,8 +269,11 @@ So nothing waits in a cycle, whatever callers do.
 
 ## Compatibility and operations
 
-- No persisted data format changes. Range files are named so that one name cannot belong
-  to two objects. A cache file not named so (one cached by main) is removed at startup,
+- No persisted data format changes. A range file is named
+  `r<offset>-<size>_<object path>.mfc`, offset and size in lowercase hexadecimal without
+  leading zeros, so that one name cannot belong to two objects and one range has one
+  name. Main's cache files end in `.mofscache`. A cache file not named as a range file
+  (one cached by main, or any other) is removed at startup,
   so the table-data cache starts cold after an upgrade and refills on use. With
   fix-missing on, main's whole-object files are kept until the restore has written their
   objects (or found them present), then removed; a delete of the object removes them.
@@ -383,9 +386,11 @@ So nothing waits in a cycle, whatever callers do.
   startup, when no size is known yet, so in practice it restores from main's whole-object
   files only; ranges count only for sizes learned in the running process.
 - **An object name that does not fit in a range file's name is not cached.** The range
-  file name adds the range's offset and size to the last component of the object's name,
-  so a component close to the file system's 255-byte limit leaves its reads and
-  prefetches uncached; the read itself works, from object storage. MatrixOne names its
+  file name adds `r<offset>-<size>_` (at least 5 bytes, at most 35) to the first
+  component of the object's path and `.mfc` (4 bytes) to the last, so a component the
+  additions push past the file system's 255-byte limit leaves those reads and
+  prefetches uncached; the read itself works, from object storage. A single-component
+  name of up to 255 - 4 - len(`r<offset>-<size>_`) bytes is cached. MatrixOne names its
   objects far below this.
 - **Kept files of main are not charged to the disk cache.** A file of main whose object
   the restore could not write stays on disk, outside the capacity, until a delete of its

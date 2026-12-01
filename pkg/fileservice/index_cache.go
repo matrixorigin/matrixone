@@ -973,7 +973,9 @@ func (d *DiskCache) pathForDir(name string) (string, error) {
 			strings.HasSuffix(part, cacheDirTempSuffix) ||
 			strings.HasSuffix(part, cacheDirTrashSuffix) ||
 			strings.HasSuffix(part, cacheFileSuffix) ||
-			strings.HasSuffix(part, cacheFileTempSuffix) {
+			strings.HasSuffix(part, cacheFileTempSuffix) ||
+			strings.HasSuffix(part, legacyCacheFileSuffix) ||
+			strings.HasSuffix(part, legacyCacheFileSuffix+".tmp") {
 			return "", moerr.NewInvalidInputNoCtxf("invalid index cache entry name %q", name)
 		}
 	}

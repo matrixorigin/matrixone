@@ -381,7 +381,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 	failures := make([]bool, 0, 2)
 	for _, mode := range []string{"ordinary", "replay"} {
 		fs := newReplayWriteTestFS(t)
-		cacheFile := fs.diskCache.wholePath("readonly.mofscache/object", 4)
+		cacheFile := fs.diskCache.wholePath("readonly"+cacheFileSuffix+"/object", 4)
 		// The cache loader retains this suffix; a regular file cannot be a parent directory.
 		blocker := filepath.Dir(cacheFile)
 		require.Eventually(t, func() bool {
@@ -390,7 +390,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 			}
 			return os.WriteFile(blocker, []byte("block"), 0600) == nil
 		}, 5*time.Second, 10*time.Millisecond)
-		vector := IOVector{FilePath: "readonly.mofscache/object", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
+		vector := IOVector{FilePath: "readonly" + cacheFileSuffix + "/object", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
 		var writeErr error
 		if mode == "ordinary" {
 			writeErr = fs.Write(ctx, vector)
@@ -400,7 +400,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 		_, cacheErr := os.Stat(cacheFile)
 		require.Error(t, cacheErr)
 		failures = append(failures, writeErr != nil)
-		r, err := fs.server.raw.Read(ctx, fs.pathToKey("readonly.mofscache/object"), nil, nil)
+		r, err := fs.server.raw.Read(ctx, fs.pathToKey("readonly"+cacheFileSuffix+"/object"), nil, nil)
 		require.NoError(t, err)
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)

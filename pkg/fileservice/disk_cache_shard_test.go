@@ -123,9 +123,13 @@ func TestDiskCacheOldLayoutFilesAreRemovedAtStartup(t *testing.T) {
 	content := []byte("foobar")
 
 	old := []string{
-		filepath.Join(dir, "fullfoo"+cacheFileSuffix),
-		filepath.Join(dir, "0-3foo"+cacheFileSuffix),
+		filepath.Join(dir, "fullfoo"+legacyCacheFileSuffix),
+		filepath.Join(dir, "0-3foo"+legacyCacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+legacyCacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), rangeFilePrefix+"0-6"+rangeFileSeparator+"foo"+legacyCacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), rangeFilePrefix+"00-6"+rangeFileSeparator+"foo"+cacheFileSuffix),
 		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+cacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+legacyCacheFileSuffix+".tmp"),
 	}
 	for _, path := range old {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
