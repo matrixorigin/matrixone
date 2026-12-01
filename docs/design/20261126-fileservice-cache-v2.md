@@ -269,7 +269,9 @@ So nothing waits in a cycle, whatever callers do.
   at startup, in the background after the cache loads, the file service writes the
   objects missing from object storage of which the disk cache holds the whole, through
   its object storage server: from main's whole-object files, and from cached ranges that
-  cover `[0, size)` for the size the disk cache knows.
+  cover `[0, size)` for the size the disk cache knows. Close stops the restore and waits for it
+  to end. A delete of an object the restore is writing waits for that write, then
+  deletes, so the delete wins.
 - New setting: `object-storage-memory`. Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
@@ -359,6 +361,10 @@ So nothing waits in a cycle, whatever callers do.
   tell whether `n` is the object's size, and sizes are not persisted. The restore runs at
   startup, when no size is known yet, so in practice it restores from main's whole-object
   files only; ranges count only for sizes learned in the running process.
+- **Kept files of main are not charged to the disk cache.** A file of main whose object
+  the restore could not write stays on disk, outside the capacity, until a delete of its
+  object or a later startup: with fix-missing the restore retries it, without it the file
+  is removed.
 
 ## Open questions
 

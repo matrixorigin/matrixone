@@ -50,6 +50,8 @@ type S3FS struct {
 	server     *objectStorageServer
 	rawStorage ObjectStorage
 	keyPrefix  string
+	// restore is the restore from the disk cache that fix-missing starts.
+	restore restoreRun
 
 	memCache *MemCache
 	// memCachePostSet is set when the memory cache runs PostSet callbacks in its updates.
@@ -2304,6 +2306,11 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			s.diskCache.dropFills(file)
 		}
 	}
+	for _, file := range files {
+		if err := s.restore.deleting(ctx, pathpkg.Clean(file)); err != nil {
+			return err
+		}
+	}
 
 	_, err := s.server.Do(ctx, deleteRequest{keys: keys})
 	return errors.Join(
@@ -2345,6 +2352,7 @@ func (s *S3FS) Close(ctx context.Context) {
 	// The server closes first, so the room a stopped fill frees admits no request; then
 	// the idle connections close and every fill stops, before the caches wait for the
 	// reads in flight, so a read waiting for a fill ends.
+	s.stopRestore(ctx)
 	s.server.close()
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {

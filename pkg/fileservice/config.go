@@ -191,8 +191,7 @@ func newS3FileService(
 	}
 
 	if fixMissing {
-		//TODO use context.WithoutCancel(ctx)
-		go fs.restoreFromDiskCache(context.Background())
+		fs.startRestore()
 	}
 
 	return fs, nil

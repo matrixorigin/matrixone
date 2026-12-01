@@ -2806,6 +2806,93 @@ func (failWriteStorage) Write(context.Context, string, io.Reader, *int64, *time.
 	return moerr.NewInternalErrorNoCtx("write failed")
 }
 
+// gatedWriteStorage holds each write until its context ends or release closes, then
+// writes it.
+type gatedWriteStorage struct {
+	ObjectStorage
+	entered chan string
+	release chan struct{}
+	writes  atomic.Int64
+}
+
+func newGatedWriteStorage(raw ObjectStorage) *gatedWriteStorage {
+	return &gatedWriteStorage{ObjectStorage: raw, entered: make(chan string, 64), release: make(chan struct{})}
+}
+
+func (g *gatedWriteStorage) Write(ctx context.Context, key string, r io.Reader, size *int64, expire *time.Time) error {
+	g.writes.Add(1)
+	g.entered <- key
+	select {
+	case <-ctx.Done():
+	case <-g.release:
+	}
+	return g.ObjectStorage.Write(context.Background(), key, r, size, expire)
+}
+
+// keepLegacyFiles writes and keeps a file cached by main for each of objects.
+func keepLegacyFiles(t *testing.T, fs *S3FS, objects ...string) {
+	fs.diskCache.legacy.keep = true
+	for _, object := range objects {
+		legacy := filepath.Join(fs.diskCache.path, "full"+object+cacheFileSuffix)
+		require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
+		require.True(t, fs.diskCache.keepLegacyFile(legacy))
+	}
+}
+
+// Close stops the restore: no write starts after it, and it does not wait for a write
+// held by object storage.
+func TestFixMissingCloseStopsRestore(t *testing.T) {
+	fs := newFixMissingFS(t, t.TempDir(), false)
+	<-fs.diskCache.load.done
+	objects := make([]string, 16)
+	for i := range objects {
+		objects[i] = fmt.Sprintf("obj%d", i)
+	}
+	keepLegacyFiles(t, fs, objects...)
+	g := newGatedWriteStorage(fs.server.raw)
+	fs.server.raw = g
+	defer close(g.release)
+	fs.startRestore()
+	<-g.entered
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		fs.Close(context.Background())
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close hangs")
+	}
+	select {
+	case <-fs.restore.done:
+	default:
+		t.Fatal("the restore runs after Close")
+	}
+	require.Equal(t, int64(1), g.writes.Load())
+}
+
+// A delete of an object the restore is writing ends after that write, so the object
+// stays deleted.
+func TestFixMissingDeleteWinsOverRestoreWrite(t *testing.T) {
+	ctx := context.Background()
+	fs := newFixMissingFS(t, t.TempDir(), false)
+	<-fs.diskCache.load.done
+	keepLegacyFiles(t, fs, "obj")
+	g := newGatedWriteStorage(fs.server.raw)
+	fs.server.raw = g
+	fs.startRestore()
+	<-g.entered
+
+	require.NoError(t, fs.Delete(ctx, "obj"))
+	close(g.release)
+	<-fs.restore.done
+	fs.server.raw = g.ObjectStorage
+	_, err := readWhole(t, fs, "obj")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+}
+
 // A file cached by main whose object the restore fails to write stays for a later
 // restore; a delete of the object removes it, and a later restore writes nothing.
 func TestFixMissingLegacyFileAfterFailedWriteAndDelete(t *testing.T) {
