@@ -2184,6 +2184,17 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
 			return nil, err
 		}
+		if part := c.windowGroupPartition(node, nodes); part != nil {
+			ss, err = c.compilePlanScope(step, part.Children[0], nodes)
+			if err != nil {
+				return nil, err
+			}
+			joinDop := 0
+			if project := nodes[part.Children[0]]; project.NodeType == plan.Node_PROJECT {
+				joinDop = int(nodes[project.Children[0]].Stats.Dop)
+			}
+			return c.compileGroupPartitionWindow(node, part, ss, joinDop), nil
+		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
