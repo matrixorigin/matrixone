@@ -174,18 +174,16 @@ func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
 	cns := make(map[string]struct{})
 	// emptyCNs are the fallback CN UUIDs that used to serve the connections when there is no CN match the label hash
 	emptyCNs := make(map[string]struct{})
-
-	notEmptyCns := make(map[string]struct{})
+	// liveCNs keeps plugin-selected sources eligible even when their labels do
+	// not match the built-in route. Removed or draining sources must still move.
+	liveCNs := make(map[string]struct{})
 
 	selector := li.genSelector(clusterservice.EQ_Globbing)
 	appendFn := func(s *metadata.CNService) {
-		if s.WorkState != metadata.WorkState_Working {
+		if s.WorkState != metadata.WorkState_Working && s.WorkState != metadata.WorkState_Unknown {
 			return
 		}
 		cns[s.ServiceID] = struct{}{}
-		if len(s.Labels) > 0 {
-			notEmptyCns[s.ServiceID] = struct{}{}
-		}
 	}
 	if li.isSuperTenant() {
 		route.RouteForSuperTenant(r.sid, selector, "", nil, appendFn)
@@ -193,22 +191,24 @@ func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
 		route.RouteForCommonTenant(r.sid, selector, nil, appendFn)
 	}
 
-	r.mc.GetCNService(selector, func(s metadata.CNService) bool {
-		if s.WorkState != metadata.WorkState_Working {
+	r.mc.GetCNService(clusterservice.NewSelector(), func(s metadata.CNService) bool {
+		if s.WorkState != metadata.WorkState_Working && s.WorkState != metadata.WorkState_Unknown {
 			return true
 		}
+		liveCNs[s.ServiceID] = struct{}{}
 		if len(s.Labels) == 0 {
 			emptyCNs[s.ServiceID] = struct{}{}
 		}
 		return true
 	})
 
-	// we expect all conns are served by the selected CNs
-	desiredCnCount := len(cns)
-	if desiredCnCount == 0 {
-		// no CN selected, fallback to re-balance session across empty CNs
-		desiredCnCount = len(emptyCNs)
+	// The current routing set determines which CNs may keep existing tunnels.
+	selectedCNs := cns
+	if len(selectedCNs) == 0 {
+		// Preserve the shared-CN fallback when no CN was selected.
+		selectedCNs = emptyCNs
 	}
+	desiredCnCount := len(selectedCNs)
 	if desiredCnCount == 0 {
 		return nil
 	}
@@ -230,13 +230,35 @@ func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
 	// For each CN server, pick the tunnels that need to move to other
 	// CN servers.
 	for uuid, ts := range tuns {
+		if _, selected := selectedCNs[uuid]; !selected {
+			if _, live := liveCNs[uuid]; !live {
+				// A removed or draining source cannot keep any tunnel, including
+				// one that was originally selected by a plugin.
+				ret = append(ret, pickTunnels(ts, ts.count())...)
+				continue
+			}
+			var pluginTunnels tunnelSet
+			for tun, origin := range ts {
+				if origin == routeOriginPlugin {
+					if pluginTunnels == nil {
+						pluginTunnels = make(tunnelSet)
+					}
+					pluginTunnels.addWithOrigin(tun, origin)
+				} else {
+					// The built-in route no longer selects this source.
+					ret = append(ret, tun)
+				}
+			}
+			// Preserve load balancing for plugin-selected connections without
+			// overriding the plugin merely because its labels differ.
+			if num := pluginTunnels.countWithoutIntent(); num > upperLimit {
+				ret = append(ret, pickTunnels(pluginTunnels, num-upperLimit)...)
+			}
+			continue
+		}
 		num := ts.countWithoutIntent()
 		if num > upperLimit {
 			ret = append(ret, pickTunnels(ts, num-upperLimit)...)
-		}
-		if _, ok := emptyCNs[uuid]; ok && len(notEmptyCns) > 0 {
-			// when there ARE selected CNs, migrate tunnels (if any) in empty CNs to the selected CNs
-			ret = append(ret, pickTunnels(ts, ts.count())...)
 		}
 	}
 	return ret
