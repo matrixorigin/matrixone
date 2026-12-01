@@ -15,9 +15,11 @@
 package embed
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -689,6 +691,9 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	ctx := t.Context()
+	// Create two materializations with explicit flushes. Table size is not
+	// used as the trigger for either flush or the subsequent forced merge.
+	const baseRows, appendedRows = 64, 8
 	exec := func(stmt string) {
 		t.Helper()
 		_, err = db.ExecContext(ctx, stmt)
@@ -698,7 +703,7 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 		"create database bd_boundary_gc",
 		"use bd_boundary_gc",
 		"create table m1(k int primary key, v int)",
-		"insert into m1 select result, result from generate_series(1, 5000) g",
+		fmt.Sprintf("insert into m1 select result, result from generate_series(1, %d) g", baseRows),
 		"data branch create table m2 from m1",
 		"alter table m2 add column extra int default 0, algorithm=copy",
 		"select mo_ctl('dn','flush','bd_boundary_gc.m2')",
@@ -719,34 +724,18 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 		return names
 	}()
 	require.NotEmpty(t, initial)
+	for _, name := range initial {
+		_, err := os.Stat(filepath.Join(c.(*cluster).options.dataPath, "s3", name))
+		require.NoError(t, err, "copy materialization object %s must exist before merge", name)
+	}
 	exec("update m2 set v=10000 where k=1")
-	exec("insert into m2 select result, result, 0 from generate_series(5001, 6000) g")
+	exec(fmt.Sprintf("insert into m2 select result, result, 0 from generate_series(%d, %d) g", baseRows+1, baseRows+appendedRows))
 	exec("select mo_ctl('dn','flush','bd_boundary_gc.m2')")
 	exec("select mo_ctl('dn','inspect','merge trigger -t bd_boundary_gc.m2 --kind l0 --l0-oneshot')")
 	const diff = "data branch diff m2 against m1 output count"
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
-	require.Equal(t, 1001, count)
-	deadline := time.Now().Add(90 * time.Second)
-	for {
-		exec("select mo_ctl('dn','globalcheckpoint','')")
-		exec("select mo_ctl('dn','diskcleaner','force_gc')")
-		reclaimed := true
-		for _, name := range initial {
-			_, err := os.Stat(c.(*cluster).options.dataPath + "/s3/" + name)
-			if !os.IsNotExist(err) {
-				reclaimed = false
-			}
-		}
-		if reclaimed {
-			break
-		}
-		require.True(t, time.Now().Before(deadline), "copy materialization objects %v were not reclaimed", initial)
-		time.Sleep(2 * time.Second)
-	}
-	t.Logf("copy materialization objects reclaimed: %v", initial)
-	require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
-	require.Equal(t, 1001, count)
+	require.Equal(t, appendedRows+1, count)
 
 	exec("create table clear_root(k int primary key, v int)")
 	exec("insert into clear_root values (1,10),(2,20),(3,30)")
@@ -771,9 +760,16 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 			query("select k,v from bd_boundary_gc.clear_root order by k", 2))
 	}
 	assertTruncateDiff(queryBeforeRestart)
-	assertDiskGCReclaimsProbe(t, ctx, db, c, branchRestartScenario{
+	// The copy's obsolete objects and the truncate probe can be checked in
+	// the same GC cycle. Both sets are recorded while the files exist.
+	gcCtx, cancelGC := context.WithTimeout(ctx, 90*time.Second)
+	defer cancelGC()
+	assertDiskGCReclaimsProbe(t, gcCtx, db, c, branchRestartScenario{
 		database: "bd_boundary_gc", reclaimProbeTable: "truncate_gc_probe",
-	})
+	}, initial...)
+	cancelGC()
+	require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
+	require.Equal(t, appendedRows+1, count)
 	assertTruncateDiff(queryBeforeRestart)
 	require.NoError(t, db.Close())
 	require.NoError(t, c.Stop())
@@ -785,10 +781,10 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 	_, query := branchClearSQL(t, restarted)
 	assertTruncateDiff(query)
 	rows := query("data branch diff bd_boundary_gc.m2 against bd_boundary_gc.m1", 5)
-	require.Len(t, rows, 1001)
-	want := make(map[string][]string, 1001)
+	require.Len(t, rows, appendedRows+1)
+	want := make(map[string][]string, appendedRows+1)
 	want["1"] = []string{"m2", "UPDATE", "1", "10000"}
-	for id := 5001; id <= 6000; id++ {
+	for id := baseRows + 1; id <= baseRows+appendedRows; id++ {
 		k := strconv.Itoa(id)
 		want[k] = []string{"m2", "INSERT", k, k}
 	}
@@ -797,7 +793,7 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 		delete(want, row[2])
 	}
 	require.Empty(t, want)
-	t.Log("after restart: 1 update, 1000 inserts, 0 deletes")
+	t.Logf("after restart: 1 update, %d inserts, 0 deletes", appendedRows)
 }
 
 func branchClearSQL(t *testing.T, db *sql.DB) (exec func(string), query func(string, int) [][]string) {
