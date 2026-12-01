@@ -6620,15 +6620,15 @@ func TestCharsetIntroducerLiteralValue(t *testing.T) {
 	require.True(t, clause.Exprs[0].As.Empty())
 }
 
-func TestExecutableSQLPreservesEmptyByteLiterals(t *testing.T) {
+func TestExecutableSQLPreservesHexAndBitLiterals(t *testing.T) {
 	ctx := context.Background()
-	const query = "select X'', B'', _binary X'', X'ff'"
+	const query = "select X'', B'', _binary X'', X'ff', X'Ff', _binary X'FF', 0xAbc"
 	stmt, err := ParseOne(ctx, query, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 
 	executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax(), tree.WithPreserveBinaryHexLiterals())
-	require.Equal(t, "select X'', B'', _binary X'', 0xff", executable)
+	require.Equal(t, "select X'', B'', _binary X'', 0xff, X'Ff', _binary X'FF', 0xabc", executable)
 	reparsed, err := ParseOne(ctx, executable, 1)
 	require.NoError(t, err)
 	defer reparsed.Free()

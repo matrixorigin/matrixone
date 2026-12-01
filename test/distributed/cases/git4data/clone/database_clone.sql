@@ -257,6 +257,10 @@ $$
 rows, err = mo.sql("select count(*) from (select (select 'ordinary') collate utf8mb4_bin from db_join_clone_src.t1) x natural join db_join_clone_src.collate_saved")
 out_answer = -1 if err != None else int(rows[0][0])
 $$;
+create procedure db_join_clone_src.p_hex_heading() language 'starlark'
+$$
+rows, err = mo.sql("prepare clone_hex_heading from select BIT_COUNT(X'FF') from db_join_clone_src.literal_probe")
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -336,6 +340,14 @@ select @star_source, @star_target;
 call db_join_clone_src.p_collate_heading(@collate_source);
 call db_join_clone_dst.p_collate_heading(@collate_target);
 select @collate_source, @collate_target;
+call db_join_clone_src.p_hex_heading();
+-- @metacmp(true)
+execute clone_hex_heading;
+deallocate prepare clone_hex_heading;
+call db_join_clone_dst.p_hex_heading();
+-- @metacmp(true)
+execute clone_hex_heading;
+deallocate prepare clone_hex_heading;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

@@ -190,14 +190,18 @@ func NewNumVal[T bool | int64 | uint64 | float64 | string](val T, originString s
 
 func (node *NumVal) Format(ctx *FmtCtx) {
 	if ctx.preserveExecutableSyntax {
-		// The scanner stores empty quoted literals as bare prefixes, which
-		// reparse as identifiers. Preserve their literal kind in stored SQL.
-		if node.origString == "0x" && (node.ValType == P_hexnum || node.ValType == P_ScoreBinaryHexnum) {
-			if node.ValType == P_ScoreBinaryHexnum {
-				ctx.WriteString("_binary ")
+		if (node.ValType == P_hexnum || node.ValType == P_ScoreBinaryHexnum) &&
+			strings.HasPrefix(node.origString, "0x") && len(node.origString)%2 == 0 {
+			digits := node.origString[2:]
+			// Bare 0x parses as an identifier, and the unquoted hex
+			// syntax folds uppercase digits, changing implicit headings.
+			if digits == "" || strings.ContainsAny(digits, "ABCDEF") {
+				if node.ValType == P_ScoreBinaryHexnum {
+					ctx.WriteString("_binary ")
+				}
+				fmt.Fprintf(ctx, "X'%s'", digits)
+				return
 			}
-			ctx.WriteString("X''")
-			return
 		}
 		if node.ValType == P_bit && node.origString == "0b" {
 			ctx.WriteString("B''")
