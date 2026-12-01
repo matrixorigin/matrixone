@@ -1358,3 +1358,66 @@ func TestPersistedDependentProgramRequiresV119(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, defines.MORPCVersion122, version, "new result contract composes above all main capabilities")
 }
+
+func TestJSONTableViewProtocolAdmission(t *testing.T) {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	proc := ctx.GetProcess()
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+	oldFloor, hadFloor := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor)
+	t.Cleanup(func() {
+		if hadProtocol {
+			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
+		} else {
+			rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
+		}
+		if hadFloor {
+			rt.SetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor, oldFloor)
+		} else if current, ok := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor); ok {
+			rt.CompareAndDeleteGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor, current)
+		}
+	})
+	const createSQL = "create view v_jt as select jt.n from json_table('[1]', '$[*]' columns(n int path '$')) jt"
+	build := func(floor int64) (*Plan, error) {
+		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion135)
+		rt.SetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor, floor)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, createSQL, 1)
+		if err != nil {
+			return nil, err
+		}
+		defer stmt.Free()
+		return BuildPlan(&rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}, stmt, false, nil)
+	}
+	_, err := build(defines.MORPCVersion133)
+	require.ErrorContains(t, err, "protocol version 135")
+	created, err := build(defines.MORPCVersion134)
+	require.NoError(t, err)
+	var viewData ViewData
+	require.NoError(t, json.Unmarshal([]byte(created.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &viewData))
+	require.NotNil(t, viewData.RequiredProtocolVersion)
+	require.Equal(t, defines.MORPCVersion135, *viewData.RequiredProtocolVersion)
+}
+
+func TestJSONTableViewReadProtocolAdmission(t *testing.T) {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	proc := ctx.GetProcess()
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor} {
+		old, existed := rt.GetGlobalVariables(key)
+		t.Cleanup(func() {
+			if existed {
+				rt.SetGlobalVariables(key, old)
+			} else if current, ok := rt.GetGlobalVariables(key); ok {
+				rt.CompareAndDeleteGlobalVariables(key, current)
+			}
+		})
+	}
+	rt.SetGlobalVariables(moruntime.PersistedExpressionProtocolFloor, defines.MORPCVersion134)
+	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion134)
+	require.ErrorContains(t, RequirePersistedProtocolVersion(t.Context(), proc, defines.MORPCVersion135), "protocol version 135")
+	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion135)
+	require.NoError(t, RequirePersistedProtocolVersion(t.Context(), proc, defines.MORPCVersion135))
+	rt.SetGlobalVariables(moruntime.PersistedExpressionProtocolFloor, defines.MORPCVersion133)
+	require.Error(t, RequirePersistedProtocolVersion(t.Context(), proc, defines.MORPCVersion135))
+	require.Error(t, RequirePersistedProtocolVersion(t.Context(), proc, defines.MORPCVersion134))
+}

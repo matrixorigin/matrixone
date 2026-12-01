@@ -340,24 +340,40 @@ a failed or cancelled statement; a new statement receives a new scope.
 
 ### Compatibility and rollout
 
-The feature introduces no catalog or protobuf migration. During a rolling
-upgrade, a statement using JSON_TABLE is accepted only when the executing CNs
-understand payload version 1; an older CN returns a deterministic unsupported
-feature/version error rather than misinterpreting the plan. The same gate
-applies to `CREATE VIEW` and `ALTER VIEW` containing JSON_TABLE.
+The feature introduces no catalog or protobuf migration. The base table-function
+payload stays at version 1. Correlated LEFT JOIN plans with APPLY predicates
+use payload version 2. A receiver that only implements version 1 rejects the
+new payload before evaluating it. A receiver that accepts version 2 validates
+the predicate expressions and their column references.
 
-Views are a deliberate compatibility boundary: MatrixOne persists the view SQL
-inside `ViewData.Stmt`/`plan.ViewDef.View`, and `bindView()` reparses that SQL on
-the next read. An older binary therefore cannot read a JSON_TABLE view. The
-supported downgrade rule is fail-closed: a downgrade preflight must reject the
-downgrade while any view definition contains JSON_TABLE, and the operator must
-drop or replace those views with syntax understood by the target version before
-retrying. There is no automatic SQL rewrite and no claim that catalog-format
-compatibility makes the view semantically downgrade-safe. If an environment
-cannot inventory views, downgrade with JSON_TABLE views is unsupported. The
-testing contract includes create view, restart/read on the new version, an old
-version read that returns the deterministic unsupported-feature error, and the
-successful drop/replace prerequisite before downgrade.
+Views persist the SQL inside `ViewData.Stmt` / `plan.ViewDef.View` and record
+protocol 135 in `required_protocol_version` when the definition uses JSON_TABLE.
+Binding, definition regeneration and restore check that requirement before
+using the definition. Creating or altering such a view also requires the
+existing catalog admission fence. Automatic cluster-wide activation remains at
+134, so a protocol-134 CN on the same compatible storage and Raft format can
+serve ordinary views. That CN rejects a view whose definition requires 135.
+
+Before rolling a deployment back to protocol 134, quiesce view DDL and
+enumerate the active views in **every** tenant. Run the following as an
+administrator of each tenant and substitute the tenant ID.
+
+```sql
+SELECT reldatabase, relname,
+       json_extract(viewdef, '$.required_protocol_version') AS required_protocol
+FROM mo_catalog.mo_tables
+WHERE relkind = 'v' AND account_id = <tenant_id>
+ORDER BY reldatabase, relname;
+```
+
+Block the downgrade if any definition requires a version above 134, any
+metadata is invalid, or any tenant could not be checked. An absent marker on a
+valid legacy definition is allowed. Replace or drop the incompatible views,
+then repeat the inventory while view DDL is still quiesced. A snapshot that
+contains such a view must be restored on a version that supports the view.
+This check only covers the JSON_TABLE definition contract. The target binary
+also needs compatible storage and Raft formats, including command types
+already persisted by LogService.
 
 ## Drawbacks
 

@@ -67,6 +67,12 @@ func (apply *Apply) Prepare(proc *process.Process) (err error) {
 	if apply.Source == nil {
 		return moerr.NewInvalidState(proc.Ctx, "apply operator missing parameterized source")
 	}
+	if len(apply.Conditions) > 0 && len(apply.ctr.conditionExecutors) == 0 {
+		apply.ctr.conditionExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, apply.Conditions)
+		if err != nil {
+			return err
+		}
+	}
 
 	apply.ctr.preserveSourceBatch = false
 	if source, ok := apply.Source.(interface{ ApplyPreserveBatch() bool }); ok {
@@ -187,16 +193,20 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 				ctr.tfFinish = true
 				break
 			}
+			selected, err := ctr.selectRows(tfResult.Batch, i, proc)
+			if err != nil {
+				return err
+			}
+			rowCountIncrease := len(selected)
+			if rowCountIncrease == 0 {
+				continue
+			}
 			ctr.tfNull = false
-			rowCountIncrease := tfResult.Batch.RowCount()
 			for j, rp := range ap.Result {
 				if rp.Rel == 0 {
 					err = ctr.rbat.Vecs[j].UnionMulti(ctr.inbat.Vecs[rp.Pos], int64(i), rowCountIncrease, proc.Mp())
 				} else {
-					for len(ctr.sels) < rowCountIncrease {
-						ctr.sels = append(ctr.sels, int64(len(ctr.sels)))
-					}
-					err = ctr.rbat.Vecs[j].Union(tfResult.Batch.Vecs[rp.Pos], ctr.sels[:rowCountIncrease], proc.Mp())
+					err = ctr.rbat.Vecs[j].Union(tfResult.Batch.Vecs[rp.Pos], selected, proc.Mp())
 				}
 				if err != nil {
 					return err
@@ -217,4 +227,50 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 	}
 	result.Batch = ctr.rbat
 	return nil
+}
+
+// selectRows returns right rows whose ON predicates all evaluate to TRUE.
+func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.Process) ([]int64, error) {
+	rowCount := right.RowCount()
+	if rowCount == 0 {
+		return nil, nil
+	}
+	for len(ctr.sels) < rowCount {
+		ctr.sels = append(ctr.sels, int64(len(ctr.sels)))
+	}
+	if len(ctr.conditionExecutors) == 0 {
+		return ctr.sels[:rowCount], nil
+	}
+
+	// Broadcast the current left row as constant vectors. A large JSON source
+	// must not be physically copied once per expanded right row.
+	left, setters := colexec.NewJoinBatch(ctr.inbat, proc.Mp())
+	defer left.Clean(proc.Mp())
+	if err := colexec.SetJoinBatchValues(left, ctr.inbat, int64(leftRow), rowCount, setters); err != nil {
+		return nil, err
+	}
+	selected := append([]int64(nil), ctr.sels[:rowCount]...)
+	for _, executor := range ctr.conditionExecutors {
+		vec, err := executor.Eval(proc, []*batch.Batch{left, right}, nil)
+		if err != nil {
+			return nil, err
+		}
+		if vec == nil || !vec.GetType().IsBoolean() {
+			return nil, moerr.NewInvalidInput(proc.Ctx, "APPLY condition is not boolean")
+		}
+		values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
+		kept := selected[:0]
+		for _, row := range selected {
+			value, isNull := values.GetValue(uint64(row))
+			if !isNull && value {
+				kept = append(kept, row)
+			}
+		}
+		selected = kept
+		if len(selected) == 0 {
+			break
+		}
+	}
+
+	return selected, nil
 }

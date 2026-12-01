@@ -1395,7 +1395,7 @@ func (l *store) tryEnableViewMetadataAdmission(
 	}
 	if admission.Enabled && !admission.Pending &&
 		!admission.PersistedExpressionProtocolActivationPending &&
-		admission.RequiredProtocolVersion >= uint64(defines.MORPCLatestVersion) {
+		admission.RequiredProtocolVersion >= uint64(defines.PersistedExpressionAutoFloor) {
 		return true, nil
 	}
 	if state == nil {
@@ -1435,8 +1435,8 @@ func (l *store) tryEnableViewMetadataAdmission(
 		cfg := l.cfg.GetHAKeeperConfig()
 		cfg.Fill()
 		requiredProtocol := admission.RequiredProtocolVersion
-		if requiredProtocol < uint64(defines.MORPCLatestVersion) {
-			requiredProtocol = uint64(defines.MORPCLatestVersion)
+		if requiredProtocol < uint64(defines.PersistedExpressionAutoFloor) {
+			requiredProtocol = uint64(defines.PersistedExpressionAutoFloor)
 		}
 		hasLiveCN := false
 		for _, info := range state.CNState.Stores {
@@ -1454,8 +1454,8 @@ func (l *store) tryEnableViewMetadataAdmission(
 	cmd := hakeeper.GetEnableViewMetadataAdmissionCmd()
 	if !admission.Preparing && !admission.Enabled {
 		requiredProtocol := admission.RequiredProtocolVersion
-		if requiredProtocol < uint64(defines.MORPCLatestVersion) {
-			requiredProtocol = uint64(defines.MORPCLatestVersion)
+		if requiredProtocol < uint64(defines.PersistedExpressionAutoFloor) {
+			requiredProtocol = uint64(defines.PersistedExpressionAutoFloor)
 		}
 		cmd = hakeeper.GetEnableViewMetadataAdmissionCmdForConfigWithProtocol(
 			l.cfg.GetHAKeeperConfig(), requiredProtocol)
@@ -1474,12 +1474,12 @@ func (l *store) tryEnableViewMetadataAdmission(
 			cmd = hakeeper.GetEnableViewMetadataAdmissionCmdForConfig(
 				l.cfg.GetHAKeeperConfig())
 		} else if admission.PersistedExpressionProtocolActivationPending ||
-			admission.RequiredProtocolVersion < uint64(defines.MORPCLatestVersion) {
+			admission.RequiredProtocolVersion < uint64(defines.PersistedExpressionAutoFloor) {
 			if !l.viewMetadataAdmissionLogStoresReadyWithProtocol(state, true) {
 				return false, nil
 			}
 			cmd = hakeeper.GetEnableViewMetadataAdmissionCmdForConfigWithProtocol(
-				l.cfg.GetHAKeeperConfig(), uint64(defines.MORPCLatestVersion))
+				l.cfg.GetHAKeeperConfig(), uint64(defines.PersistedExpressionAutoFloor))
 		} else {
 			cmd = hakeeper.GetEnableViewMetadataAdmissionCmdForConfig(
 				l.cfg.GetHAKeeperConfig())

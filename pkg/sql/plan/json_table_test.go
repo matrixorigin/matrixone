@@ -139,11 +139,22 @@ func TestJSONTableCorrelatedJoinConditions(t *testing.T) {
 	}
 }
 
+func TestJSONTableLeftJoinOnTrue(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `SELECT n.n_name,jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON true`)
+	require.NoError(t, err)
+	for _, node := range p.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_APPLY {
+			require.Equal(t, planpb.Node_OUTERAPPLY, node.ApplyType)
+			return
+		}
+	}
+	t.Fatal("missing OUTER APPLY")
+}
+
 func TestJSONTableCoreFailClosed(t *testing.T) {
 	for _, tc := range []struct{ sql, errorText string }{
-		{`SELECT * FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON true`, "requires INNER or CROSS JOIN"},
+		{`SELECT * FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON jt.v IN (SELECT 1)`, "subquery in correlated"},
 		{`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(v INT PATH '$' NULL ON ERROR NULL ON EMPTY)) jt`, "require parse-time diagnostics"},
-		{`CREATE VIEW jt_core_view AS SELECT * FROM JSON_TABLE('[1]','$[*]' COLUMNS(v INT PATH '$')) jt`, "require the view compatibility gate"},
 		{`SELECT * FROM JSON_TABLE(1,'$[*]' COLUMNS(v INT PATH '$')) jt`, "source must be JSON, text or DATALINK"},
 	} {
 		t.Run(tc.errorText, func(t *testing.T) {
@@ -151,4 +162,39 @@ func TestJSONTableCoreFailClosed(t *testing.T) {
 			require.ErrorContains(t, err, tc.errorText)
 		})
 	}
+}
+
+func TestJSONTableLeftJoinPredicateOnlyColumn(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		"SELECT jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey = jt.v")
+	require.NoError(t, err)
+	nodes := p.GetQuery().Nodes
+	for _, n := range nodes {
+		if n.NodeType != planpb.Node_APPLY || n.ApplyType != planpb.Node_OUTERAPPLY {
+			continue
+		}
+		var spec jsonvalue.TableSpec
+		require.NoError(t, json.Unmarshal(nodes[n.Children[1]].TableDef.TblFunc.Param, &spec))
+		require.Equal(t, len(nodes[n.Children[0]].ProjectList), spec.ApplyLeftWidth)
+		require.Len(t, spec.ApplyConditions, 1)
+		var predicate planpb.Expr
+		require.NoError(t, predicate.Unmarshal(spec.ApplyConditions[0]))
+		args := predicate.GetF().GetArgs()
+		require.Len(t, args, 2)
+		for _, arg := range args {
+			ref := arg.GetCol()
+			require.NotNil(t, ref)
+			if ref.RelPos == 0 {
+				require.GreaterOrEqual(t, ref.ColPos, int32(0))
+				require.Less(t, int(ref.ColPos), spec.ApplyLeftWidth)
+				for _, out := range n.ProjectList {
+					if projected := out.GetCol(); projected != nil && projected.RelPos == ref.RelPos {
+						require.NotEqual(t, ref.ColPos, projected.ColPos)
+					}
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("missing left predicate column")
 }

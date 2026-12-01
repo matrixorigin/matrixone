@@ -41,11 +41,16 @@ select t.id,jt.n from jt_sources t,json_table(t.doc, '$[*]' columns(n int path '
 select t.id,jt.n from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on t.id=jt.n order by t.id,jt.n;
 select count(*) as rejected_rows from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n<0;
 select id from jt_sources t join json_table(t.doc, '$[*]' columns(id int path '$')) jt using(id) order by id;
+select t.id,jt.ord from jt_sources t left join json_table(t.doc, '$[*]' columns(ord for ordinality,v int path '$.missing' null on empty)) jt on jt.v=jt.v where t.id=1 order by jt.ord;
 select id from jt_sources t natural join json_table(t.doc, '$[*]' columns(id int path '$')) jt order by id;
--- G3 LEFT/reversed syntax/view compatibility are explicitly rejected.
-select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on true;
+-- Unconditional LEFT preserves empty inputs. Conditional LEFT preserves rows when all candidates fail ON.
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on true order by t.id,jt.n;
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id and jt.n>1 order by t.id,jt.n;
+insert into jt_sources values(5,concat('[',repeat('null,',8192),'5]')),(6,concat('[',repeat('null,',8192),'null]'));
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id where t.id>=5 order by t.id;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
-create view jt_unsupported_view as select * from json_table('[1]', '$[*]' columns(n int path '$')) jt;
+create view jt_values_view as select * from json_table('[1]', '$[*]' columns(n int path '$')) jt;
+select n from jt_values_view;
 -- Default admission cannot depend on whether a source row will be emitted.
 select jt.n from json_table('[{}]', '$[*]' columns(n int path '$.n' default '7' on empty)) jt;
 select jt.n from json_table('["bad"]', '$[*]' columns(n int path '$' default '8' on error)) jt;

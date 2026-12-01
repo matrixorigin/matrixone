@@ -48,13 +48,15 @@ type container struct {
 	tfNull              bool
 	preserveSourceBatch bool
 	sels                []int64
+	conditionExecutors  []colexec.ExpressionExecutor
 }
 
 type Apply struct {
-	ctr       container
-	ApplyType int
-	Result    []colexec.ResultPos
-	Typs      []types.Type
+	ctr        container
+	Conditions []*plan.Expr
+	ApplyType  int
+	Result     []colexec.ResultPos
+	Typs       []types.Type
 
 	TableFunction   *table_function.TableFunction
 	IndexSearchScan *plan.IndexSearchScan
@@ -120,6 +122,9 @@ func (apply *Apply) Reset(proc *process.Process, pipelineFailed bool, err error)
 	ctr := &apply.ctr
 
 	ctr.inbat = nil
+	for _, exec := range ctr.conditionExecutors {
+		exec.ResetForNextQuery()
+	}
 	if apply.Source != nil {
 		apply.Source.Reset(proc, pipelineFailed, err)
 	} else if apply.TableFunction != nil {
@@ -135,6 +140,10 @@ func (apply *Apply) Free(proc *process.Process, pipelineFailed bool, err error) 
 
 	ctr.cleanBatch(proc.Mp())
 	ctr.sels = nil
+	for _, exec := range ctr.conditionExecutors {
+		exec.Free()
+	}
+	ctr.conditionExecutors = nil
 
 	if apply.Source != nil {
 		apply.Source.Free(proc, pipelineFailed, err)

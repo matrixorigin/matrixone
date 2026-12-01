@@ -953,7 +953,7 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 		require.NoError(t, err)
 		admission, err = s.store.getViewMetadataAdmissionState(ctx)
 		require.NoError(t, err)
-		require.Equal(t, uint64(defines.MORPCLatestVersion), admission.RequiredProtocolVersion)
+		require.Equal(t, uint64(defines.MORPCVersion134), admission.RequiredProtocolVersion)
 		require.True(t, admission.Pending)
 
 		state, err = s.store.getCheckerStateWithContext(ctx)
@@ -971,7 +971,7 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 		admission, err = s.store.getViewMetadataAdmissionState(ctx)
 		require.NoError(t, err)
 		require.False(t, admission.Pending)
-		require.Equal(t, uint64(defines.MORPCLatestVersion), admission.RequiredProtocolVersion)
+		require.Equal(t, uint64(defines.MORPCVersion134), admission.RequiredProtocolVersion)
 		ingressReady = true
 		routable := cnHeartbeat(11, newEpoch, newEpoch)
 		require.True(t, routable.CommandBatch.ViewMetadataAdmission.Ready)

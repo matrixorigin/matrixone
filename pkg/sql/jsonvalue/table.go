@@ -23,12 +23,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
+const (
+	TableSpecVersion = 1
+	// TableSpecApplyVersion carries ON predicates that old APPLY receivers
+	// cannot evaluate. They reject this version before returning rows.
+	TableSpecApplyVersion = 2
+)
+
 // TableSpec is the immutable, versioned FUNCTION_SCAN payload. Column positions
 // refer to the full dynamic table schema, even when projection prunes columns.
 type TableSpec struct {
-	Version  int           `json:"version"`
-	RootPath string        `json:"root_path"`
-	Columns  []TableColumn `json:"columns"`
+	ApplyLeftWidth  int           `json:"apply_left_width,omitempty"`
+	ApplyConditions [][]byte      `json:"apply_conditions,omitempty"`
+	Version         int           `json:"version"`
+	RootPath        string        `json:"root_path"`
+	Columns         []TableColumn `json:"columns"`
 }
 
 type TableResponse struct {

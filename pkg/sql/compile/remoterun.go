@@ -20,6 +20,7 @@ import (
 	"maps"
 	"time"
 
+	"encoding/json"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -80,6 +81,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
+	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -1802,8 +1804,18 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 				return nil, err
 			}
 		}
+		var conditions []*plan.Expr
+		if opr.TableFunction != nil && opr.TableFunction.Name == "json_table" {
+			var err error
+			conditions, err = decodeJSONTableApplyConditions(opr.TableFunction.Params,
+				min(len(opr.TableFunction.Attrs), len(opr.TableFunction.Rets)))
+			if err != nil {
+				return nil, err
+			}
+		}
 		arg := apply.NewArgument()
 		t := opr.GetApply()
+		arg.Conditions = conditions
 		arg.ApplyType = int(t.ApplyType)
 		arg.Result = convertToResultPos(t.RelList, t.ColList)
 		arg.Typs = convertToTypes(t.Types)
@@ -2247,4 +2259,70 @@ func DecodeMergeGroup(merge *group.MergeGroup, pipe *pipeline.Group) {
 		merge.PartialResults[i] = vector.ValueFromRaw(oid, data[:size])
 		data = data[size:]
 	}
+}
+
+func decodeJSONTableApplyConditions(param []byte, rightWidth int) ([]*plan.Expr, error) {
+	var spec jsonvalue.TableSpec
+	if err := json.Unmarshal(param, &spec); err != nil {
+		return nil, err
+	}
+	switch spec.Version {
+	case jsonvalue.TableSpecVersion:
+		if len(spec.ApplyConditions) != 0 {
+			return nil, moerr.NewInvalidInputNoCtx("JSON_TABLE APPLY predicates require the versioned payload")
+		}
+		return nil, nil
+	case jsonvalue.TableSpecApplyVersion:
+		if len(spec.ApplyConditions) == 0 {
+			return nil, moerr.NewInvalidInputNoCtx("missing JSON_TABLE APPLY predicates")
+		}
+	default:
+		return nil, moerr.NewNotSupportedf(context.Background(), "JSON_TABLE plan version %d", spec.Version)
+	}
+	var conditions []*plan.Expr
+	for _, raw := range spec.ApplyConditions {
+		expr := new(plan.Expr)
+		if err := expr.Unmarshal(raw); err != nil {
+			return nil, err
+		}
+		if expr.Typ.Id != int32(types.T_bool) {
+			return nil, moerr.NewInvalidInputNoCtx("JSON_TABLE APPLY predicate must be boolean")
+		}
+		if err := validateJSONTableApplyExpr(expr, [2]int{spec.ApplyLeftWidth, rightWidth}); err != nil {
+			return nil, err
+		}
+		conditions = append(conditions, expr)
+	}
+	return conditions, nil
+}
+
+func validateJSONTableApplyExpr(expr *plan.Expr, widths [2]int) error {
+	if expr == nil || expr.Expr == nil {
+		return moerr.NewInvalidInputNoCtx("empty JSON_TABLE APPLY predicate expression")
+	}
+	var children []*plan.Expr
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		col := e.Col
+		if col == nil || col.RelPos < 0 || int(col.RelPos) >= len(widths) ||
+			col.ColPos < 0 || int(col.ColPos) >= widths[col.RelPos] {
+			return moerr.NewInvalidInputNoCtx("JSON_TABLE APPLY predicate column outside input")
+		}
+	case *plan.Expr_F:
+		if e.F.GetFunc() == nil {
+			return moerr.NewInvalidInputNoCtx("missing JSON_TABLE APPLY predicate function")
+		}
+		children = e.F.Args
+	case *plan.Expr_List:
+		children = e.List.GetList()
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T, *plan.Expr_Vec:
+	default:
+		return moerr.NewInvalidInputNoCtx("unsupported JSON_TABLE APPLY predicate expression")
+	}
+	for _, child := range children {
+		if err := validateJSONTableApplyExpr(child, widths); err != nil {
+			return err
+		}
+	}
+	return nil
 }
