@@ -1,11 +1,46 @@
-# FULLTEXT2 #28005 cache test matrix
+# FULLTEXT2 #28005 cache contract and test matrix
 
-This matrix covers the cache contract added for #28005. It separates the
-developer executable checks from deployment and QA checks that require a live
-CN/Proxy topology. The tests are test-only; no product code or protocol is
-changed.
+## Current contract
 
-## Frozen inputs
+A reader uses an immutable FULLTEXT2 index generation. An ordinary, successful
+CDC flush that commits new tail segments may retire the current cache entry on
+the CN running the consumer when the entry is idle. A later search loads the new
+generation from durable index storage. An empty flush or a failed transaction
+does not trigger this eviction. A search already using the cached generation
+can finish on it, and ordinary CDC leaves named-snapshot entries alone.
+
+If the current entry is busy at commit, it can remain warm until a later
+successful non-empty flush finds it idle or normal cache maintenance retires
+it. A different querying CN does not receive this eviction. Its warm entry can
+converge through generation checks during cache maintenance or through normal
+replacement. A query immediately after the application commits an INSERT,
+UPDATE, or DELETE can still observe the previous indexed state while CDC
+applies the change. Measure visibility from both the application commit and
+the subsequent tail commit. The single-CN #30401 checkpoint is an observation
+for that deployment, without a latency guarantee across CNs.
+
+## Current acceptance matrix
+
+| Scenario | Existing automated assertion | Remaining deployment evidence |
+| --- | --- | --- |
+| Non-empty commit and local idle entry | `TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush` drives the consumer, observes a warm read during the blocked commit, and checks retirement and replacement after commit. | On the consumer CN, identify the loaded generation before and after the tail commits. For INSERT, UPDATE, and DELETE, check exact matching IDs and disappearance of old matches. |
+| Busy reader and named snapshot | `TestEvictIdleCache` and `TestRemoveIdleEvictsIdleButKeepsBusyAndSnapshots` exercise cache eviction and reader ownership. | Hold a search on the warm generation across a real commit. Check the old search result, later local convergence, and the same historical result for a named snapshot. |
+| No-op and failed flush | The consumer reaches the eviction branch only after a successful transaction with non-empty segments. | Force an empty batch and a failed flush. Verify the generation and watermark, then retry a valid flush and check its terminal results. |
+| Remote CN and routine replacement | FULLTEXT2 `IsStale` checks both the loaded base timestamp and tail generation. | Warm both CNs and identify the consumer CN. Record when the other CN first loads the new generation, and verify expiry or stale replacement and exact results there and through Proxy. |
+| MERGE, REBUILD, restart and cancellation | See the historical matrix below for component test references. | Record operation return, the first correct query on both CNs, recovery after CN and Proxy restart, and resource release after cancellation and load failure. |
+
+Record the immutable build, topology, reader and consumer placement,
+configuration, observed generation, and SQL results. The assertions above
+identify existing coverage. They do not record new execution or deployment
+acceptance.
+
+## Historical strict-retention tests
+
+The material below records the earlier contract and its original test
+environment. The earlier expected retention of an idle cache after a
+successful non-empty flush has been superseded by the current contract.
+
+### Frozen inputs
 
 | Item | Value |
 | --- | --- |
@@ -18,7 +53,7 @@ changed.
 | Cache key | The writer's exact `w.cfg.IndexTable`, `__store` in the unit fixture |
 | CDC input | A non-empty `Fulltext2SqlWriter` INSERT encoded by `ToSql`, decoded and tokenized by the real `RunFulltext2`/`TailBuilder` |
 
-## Acceptance mapping
+### Acceptance mapping
 
 | Case ID | Acceptance requirement | Executable entry and assertion | Developer result | QA remaining |
 | --- | --- | --- | --- | --- |
@@ -29,7 +64,7 @@ changed.
 | FT2-28005-CACHE-005 | MERGE, REBUILD, CN restart, Proxy restart, query cancellation, and load failure must recover and return a correct first query. | Existing TKE lifecycle harness is the required entry; this worktree adds no fake substitute for those deployment transitions. | **NOT_RUN**. | Run each operation with an operation return, service recovery, and first-correct-query terminal record. |
 | FT2-28005-CACHE-006 | 129 may report warm-read performance; CDC concurrency and lifecycle stay in integration. | mo-load/129 workload and adapter. No 129 changes are in this cache worktree. | **NOT_RUN**. | Establish the fixed-corpus warm-read baseline and report drift/ratio; do not claim a performance acceptance from this unit case. |
 
-## Commands and evidence
+### Commands and evidence
 
 The candidate-local CGo wrapper was used so its repository identity resolves to
 this worktree. Raw output is retained in the paths above.
@@ -65,7 +100,7 @@ joins `RunFulltext2` before destroying the test cache. The Linux mmap case has
 the same explicit one-second observation deadline. No test infers cache
 invalidation, mmap release, or correctness from elapsed time or RSS.
 
-## Final consolidated execution
+### Final consolidated execution
 
 After the cleanup-order review repair, focused CGo execution exited 0 (`/tmp/ft2-cache-cgo-final7-20260911.log`). The final test file SHA256 is `ec4559a6e17622fbe73983f9b7bf988b4fbabc90189751793f852bb924fae29c`. Focused race sampling, 100 repetitions of the exact test under race, and the owning `pkg/iscp` race package all exited 0. Evidence: `/tmp/ft2-cache-adaptive-sample-20260911.jsonl`, `/tmp/ft2-cache-adaptive-stress-20260911.log`, `/tmp/ft2-consolidated-iscp-race-20260911.log`. The sample's per-test elapsed value rounded to zero; the adaptive count used its cap of 100 for the 30-second budget. Earlier focused logs above are historical, not the final cleanup revision's race binding.
 
