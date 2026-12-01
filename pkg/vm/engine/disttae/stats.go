@@ -1700,6 +1700,11 @@ func (gs *GlobalStats) refreshStatsWithMode(
 		return nil, moerr.NewInternalErrorNoCtxf("failed to subscribe table: %v", err)
 	}
 
+	if !gs.canServeCatalogForAccount(key.AccId) {
+		logutil.Infof("skip stats refresh before catalog ready, key=%v", key)
+		return nil, moerr.NewInternalErrorNoCtxf("catalog is not ready for account %d", key.AccId)
+	}
+
 	// Get table definition
 	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
 	if tableDef == nil {
@@ -2168,7 +2173,26 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 	return published, nil
 }
 
+func (gs *GlobalStats) canServeCatalogForAccount(accountID uint32) bool {
+	if gs.engine.pClient.lazyCatalog == nil || !gs.engine.pClient.lazyCatalog.isEnabled() {
+		return true
+	}
+
+	latestTS := gs.engine.pClient.LatestLogtailAppliedTime()
+	if latestTS.IsEmpty() {
+		return false
+	}
+	cache := gs.engine.GetLatestCatalogCache()
+	return cache.CanServe(types.TimestampToTS(latestTS)) &&
+		gs.engine.pClient.CanServeAccount(accountID, latestTS)
+}
+
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
+	if !gs.canServeCatalogForAccount(key.AccId) {
+		logutil.Infof("skip stats update before catalog ready, key=%v", key)
+		return false, 0
+	}
+
 	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
 	if tableDef == nil {
 		logutil.Errorf("cannot get table by ID %v", key)
