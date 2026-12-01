@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/shuffle"
 )
 
 const (
@@ -3195,7 +3194,9 @@ func unionFixedSelected[T types.FixedSizeT](target, source []byte, sels []int64)
 	width := int(unsafe.Sizeof(value))
 	src := util.UnsafeSlice[T](unsafe.Pointer(unsafe.SliceData(source)), len(source)/width)
 	dst := util.UnsafeSlice[T](unsafe.Pointer(unsafe.SliceData(target)), len(sels))
-	shuffle.FixedLengthShuffle(src, dst, sels)
+	for i, sel := range sels {
+		dst[i] = src[sel]
+	}
 }
 
 // UnionBatch may partially modify the destination on failure. To preserve it
