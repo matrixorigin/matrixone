@@ -1763,6 +1763,8 @@ create table dst_skip(k int primary key,v int);
 create snapshot pick_original_catalog for account sys;
 alter table dst_fail algorithm=inplace, rename column v to w;
 alter table dst_fail algorithm=inplace, rename column w to v;
+alter table dst_fail algorithm=copy, modify column v int;
+truncate table dst_skip;
 create snapshot pick_window_lo for account sys;
 insert into src values(3,80);
 create snapshot pick_window_hi for account sys;
@@ -1773,6 +1775,7 @@ data branch pick src into dst_fail between snapshot pick_window_lo and pick_wind
 select k,v from dst_fail order by k;
 alter table src algorithm=inplace, rename column v to w;
 alter table src algorithm=inplace, rename column w to v;
+alter table src algorithm=copy, modify column v int;
 data branch pick src into dst_skip between snapshot pick_window_lo and pick_window_hi when conflict skip;
 select k,v from dst_skip order by k;
 drop snapshot pick_window_hi;

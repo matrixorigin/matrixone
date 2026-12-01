@@ -4417,6 +4417,7 @@ func readTableCatalogCommitTS(
 	tableID uint64,
 	snapshotTS types.TS,
 	catalogKey []byte,
+	predecessors ...uint64,
 ) (ts types.TS, original bool, err error) {
 	mp := ses.proc.Mp()
 
@@ -4433,6 +4434,11 @@ func readTableCatalogCommitTS(
 		defer filterVec.Free(mp)
 		if err := vector.AppendFixed(filterVec, tableID, false, mp); err != nil {
 			return types.TS{}, false, err
+		}
+		for _, id := range predecessors {
+			if err := vector.AppendFixed(filterVec, id, false, mp); err != nil {
+				return types.TS{}, false, err
+			}
 		}
 		filterExpr, err = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
 	}
@@ -4462,7 +4468,7 @@ func readTableCatalogCommitTS(
 				versions = vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
 			}
 			for i, id := range ids {
-				if id != tableID || bat.Vecs[1].IsNull(uint64(i)) {
+				if (id != tableID && !slices.Contains(predecessors, id)) || bat.Vecs[1].IsNull(uint64(i)) {
 					continue
 				}
 				if !found || cts[i].LT(&ts) {
@@ -4488,9 +4494,8 @@ func readTableCatalogCommitTS(
 
 // readOriginalTableCatalogCommitTS proves the creation of a physical table.
 func readOriginalTableCatalogCommitTS(
-	ctx context.Context, ses *Session, ident branchIdentity, rel engine.Relation, snapshot types.TS,
+	ctx context.Context, ses *Session, ident branchIdentity, rel engine.Relation, tableID uint64, snapshot types.TS,
 ) (types.TS, error) {
-	tableID := rel.GetTableID(ctx)
 	key := packMoTablesCPKey(ident.account, rel.GetTableDef(ctx).GetDbName(), rel.GetTableName())
 	created, original, err := readTableCatalogCommitTS(ctx, ses, tableID, snapshot, key)
 	if err == nil && original && !created.IsEmpty() {

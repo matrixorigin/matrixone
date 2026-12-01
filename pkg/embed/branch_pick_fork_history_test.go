@@ -98,6 +98,87 @@ func TestBoundedPickWithRestoredForkAndIndependentTable(t *testing.T) {
 	})
 }
 
+func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+
+		for _, tc := range []struct {
+			name    string
+			rebuild []string
+		}{
+			{"copy_target", []string{
+				"alter table dst_fail algorithm=copy, modify column v int",
+				"alter table dst_skip algorithm=copy, modify column v int",
+			}},
+			{"truncate_target", []string{"truncate table dst_fail", "truncate table dst_skip"}},
+			{"copy_source", []string{"alter table src algorithm=copy, modify column v int"}},
+			{"rebuild_both", []string{
+				"alter table src algorithm=copy, modify column v int",
+				"alter table parent algorithm=copy, modify column v int",
+				"alter table dst_fail algorithm=copy, modify column v int",
+				"truncate table dst_skip",
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				run := func(stmts ...string) {
+					t.Helper()
+					for _, stmt := range stmts {
+						_, err := conn.ExecContext(ctx, stmt)
+						require.NoError(t, err, stmt)
+					}
+				}
+				checkRows := func(table, want string) {
+					t.Helper()
+					var rows string
+					require.NoError(t, conn.QueryRowContext(ctx,
+						"select group_concat(concat_ws(':',k,v) order by k) from "+table).Scan(&rows))
+					require.Equal(t, want, rows)
+				}
+				run("create database pick_rebuild", "use pick_rebuild")
+				t.Cleanup(func() {
+					for _, stmt := range []string{
+						"drop snapshot if exists rebuild_hi",
+						"drop snapshot if exists rebuild_lo",
+						"drop snapshot if exists rebuild_catalog",
+						"drop snapshot if exists rebuild_restore",
+						"drop database if exists pick_rebuild",
+					} {
+						_, err := conn.ExecContext(context.Background(), stmt)
+						require.NoError(t, err, stmt)
+					}
+				})
+				run("create table parent(k int primary key, v int)", "insert into parent values(1,10),(2,20)",
+					"data branch create table src from parent", "delete from parent where k=2",
+					"create snapshot rebuild_restore for table pick_rebuild src",
+					"restore table pick_rebuild.src {snapshot=rebuild_restore}",
+					"create table dst_fail(k int primary key, v int)", "create table dst_skip(k int primary key, v int)",
+					"create snapshot rebuild_catalog for account sys")
+				run(tc.rebuild...)
+				run("create snapshot rebuild_lo for account sys", "update src set v=52 where k=2",
+					"insert into src values(3,80)", "create snapshot rebuild_hi for account sys")
+
+				const window = " between snapshot rebuild_lo and rebuild_hi"
+				for _, policy := range []string{" when conflict fail", " when conflict skip"} {
+					_, err := conn.ExecContext(ctx, "data branch pick src into parent"+window+policy)
+					require.ErrorContains(t, err, "branch history unavailable after restore")
+					checkRows("parent", "1:10")
+				}
+				run("data branch pick src into dst_fail"+window+" when conflict fail",
+					"data branch pick src into dst_skip"+window+" when conflict skip")
+				checkRows("dst_fail", "2:52,3:80")
+				checkRows("dst_skip", "2:52,3:80")
+			})
+		}
+	})
+}
+
 func TestBoundedPickWithRestoredBranchCatalog(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

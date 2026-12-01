@@ -427,10 +427,10 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 		source, target := tables.endpointIdentities(ctx, ses)
 		var independent bool
 		switch {
-		case targetFlags&features.BranchRestoreFlags == 0 && len(info.pathFromLCAToBase) == 1:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, source, tables.tarRel, target, tables.baseRel)
-		case sourceFlags&features.BranchRestoreFlags == 0 && len(info.pathFromLCAToTar) == 1:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, target, tables.baseRel, source, tables.tarRel)
+		case targetFlags&features.BranchRestoreFlags == 0:
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, dag, source, tables.tarRel, target, tables.baseRel, info.pathFromLCAToBase)
+		case sourceFlags&features.BranchRestoreFlags == 0:
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, dag, target, tables.baseRel, source, tables.tarRel, info.pathFromLCAToTar)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -501,29 +501,34 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	return nil
 }
 
-// The caller has ruled out restore provenance and incoming DAG edges on the
-// independent side. Its original catalog row must postdate a committed row
-// for the restored physical table. A surviving parent can also have a
-// single-node path, so the lack of a common ancestor alone does not suffice.
+// The independent side must have a complete path of physical rebuilds from
+// its original table. Its original catalog row must postdate a committed row
+// of the restored table or one of its earlier physical generations.
 func independentPickEndpointCreatedAfterRestore(
 	ctx context.Context,
 	ses *Session,
+	dag *databranchutils.DataBranchDAG,
 	restoredOwner branchIdentity,
 	restored engine.Relation,
 	independentOwner branchIdentity,
 	independent engine.Relation,
+	independentPath []uint64,
 ) bool {
+	independentCtx := identityCtx(ctx, independentOwner)
+	originalID := independentPath[0]
+	if independent.GetTableDef(independentCtx).GetLogicalId() != originalID {
+		return false
+	}
+	for _, id := range independentPath[1:] {
+		if !dag.IsLineageOnly(id) {
+			return false
+		}
+	}
+
 	handler := ses.GetTxnHandler()
 	txn := handler.GetTxn()
 	snapshot := types.TimestampToTS(txn.SnapshotTS())
-	independentCtx := identityCtx(ctx, independentOwner)
-	independentID := independent.GetTableID(independentCtx)
-	def := independent.GetTableDef(independentCtx)
-	if def.GetLogicalId() != independentID {
-		// A rebuild can create a new physical table for an older identity.
-		return false
-	}
-	created, err := readOriginalTableCatalogCommitTS(independentCtx, ses, independentOwner, independent, snapshot)
+	created, err := readOriginalTableCatalogCommitTS(independentCtx, ses, independentOwner, independent, originalID, snapshot)
 	if err != nil || created.IsEmpty() {
 		return false
 	}
@@ -533,10 +538,14 @@ func independentPickEndpointCreatedAfterRestore(
 	key := packMoTablesCPKey(restoredOwner.account, restored.GetTableDef(restoredCtx).GetDbName(), restored.GetTableName())
 	visible, _, err := readTableCatalogCommitTS(restoredCtx, ses, restoredID, snapshot, key)
 	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-		// A later in-place ALTER can replace the visible row while keeping
-		// the physical ID. The same table must already be visible before
-		// the independent table's creation commit.
-		visible, _, err = readTableCatalogCommitTS(restoredCtx, ses, restoredID, created.Prev(), nil)
+		// An ALTER can replace the catalog row or the physical table. A
+		// generation on the same rebuild chain must predate the independent
+		// table. Never use an ancestor reached through a logical fork.
+		generations := dag.RebuildChain(restoredID)
+		if len(generations) > 0 {
+			generations = generations[1:]
+		}
+		visible, _, err = readTableCatalogCommitTS(restoredCtx, ses, restoredID, created.Prev(), nil, generations...)
 		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
 			return false
 		}
