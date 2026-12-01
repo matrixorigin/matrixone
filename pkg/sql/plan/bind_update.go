@@ -1373,16 +1373,18 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 	}
 
-	// IGNORE can discard a candidate at a primary or unique key check.
-	// Its old and new images must reach FK planning only after those checks.
-	fkAfterDedup := false
-	if stmt.Ignore && updatedTargetCount == 1 && mayDependOnForeignKeys {
-		fkAfterDedup, err = IsForeignKeyChecksEnabled(builder.compCtx)
-		if err != nil {
-			return 0, err
-		}
+	foreignKeyChecksEnabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
+	if err != nil {
+		return 0, err
 	}
+	// Each writable target has its own selected rows in the shared stream.
+	// Under IGNORE, use the rows that survive key admission for FK checks
+	// and actions as well as for the writer.
+	fkAfterDedup := stmt.Ignore && mayDependOnForeignKeys && foreignKeyChecksEnabled
 	appendForeignKeyChecks := func() error {
+		if !foreignKeyChecksEnabled {
+			return nil
+		}
 		var checkErr error
 		lastNodeID, selectNodeTag, selectNode, checkErr = builder.appendUpdateForeignKeyChecks(
 			bindCtx,
@@ -1492,14 +1494,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			Children:    []int32{lastNodeID},
 			BindingTags: []int32{newProjTag},
 		}
-		lastNodeID = builder.appendNode(newProjNode, bindCtx)
-		var acceptingJoins []*plan.Node
-		appendDedupJoin := func(node *plan.Node) {
-			lastNodeID = builder.appendNode(node, bindCtx)
-			if fkAfterDedup {
-				acceptingJoins = append(acceptingJoins, node)
-			}
-		}
+		dedupInputID := builder.appendNode(newProjNode, bindCtx)
+		lastNodeID = dedupInputID
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
@@ -1696,7 +1692,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					},
 				}
 
-				appendDedupJoin(dedupJoinNode)
+				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
 			}
 
 			idxScanNodes[i] = make([]*plan.Node, len(tableDef.Indexes))
@@ -1954,20 +1950,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					},
 				}
 
-				appendDedupJoin(dedupJoinNode)
+				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
 			}
 		}
 
 		selectNodeTag = newProjTag
 		selectNode = newProjNode
-		// Every DEDUP emits the same candidate columns as its right child.
-		// Build the projection after all composite key columns are attached.
-		for _, join := range acceptingJoins {
-			join.ProjectList = make([]*plan.Expr, len(newProjNode.ProjectList))
-			for i, expr := range newProjNode.ProjectList {
-				join.ProjectList[i] = GetColExpr(expr.Typ, newProjTag, int32(i))
-			}
-			selectNode = join
+		if fkAfterDedup && lastNodeID != dedupInputID {
+			// DEDUP preserves its input columns. Expose the layout at the
+			// final join for the FK planner, after all key columns are bound.
+			selectNode = builder.qry.Nodes[lastNodeID]
+			selectNode.ProjectList = getProjectionByLastNodeWithTag(builder, dedupInputID, newProjTag)
 		}
 	}
 	if fkAfterDedup {

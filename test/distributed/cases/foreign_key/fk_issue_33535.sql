@@ -85,12 +85,25 @@ select id, k, slot from child_two_keys order by id;
 create table joined_parent (id int primary key, k int unique);
 create table joined_child (id int primary key, k int,
     foreign key (k) references joined_parent(k) on update set null);
-create table changes (id int primary key, proposed int);
+create table changes (id int primary key, proposed int, slot int unique);
 insert into joined_parent values (1, 10), (2, 20), (3, 30);
 insert into joined_child values (1, 10), (2, 20), (3, 30);
-insert into changes values (1, 20), (3, 40);
+insert into changes values (1, 20, 100), (3, 40, 300);
 update ignore changes s join joined_parent p on p.id = s.id set p.k = s.proposed;
 select id, k from joined_parent order by id;
 select id, k from joined_child order by id;
+
+-- Each target may accept a row that the other target skips.
+-- The child follows only the accepted parent transition.
+insert into changes values (2, 20, 200);
+update joined_child set k = 40 where id = 3;
+update ignore changes s join joined_parent p on p.id = s.id
+set p.k = case p.id when 1 then 20 else 50 end,
+    s.slot = case s.id when 1 then 110 else 200 end
+where s.id in (1, 3);
+select row_count();
+select id, k from joined_parent order by id;
+select id, k from joined_child order by id;
+select id, slot from changes order by id;
 
 drop database fk_issue_33535;

@@ -57,14 +57,6 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 	physicalTargetActivePos []int32,
 	deferRepeatedPhysicalTargetMerge bool,
 ) (int32, int32, *plan.Node, error) {
-	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	if !enabled {
-		return lastNodeID, selectNodeTag, selectNode, nil
-	}
-
 	targetCountByTableID := make(map[uint64]int)
 	for i, updateCols := range dmlCtx.updateCol2Expr {
 		if len(updateCols) > 0 {
@@ -91,6 +83,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 
 		alias := dmlCtx.aliases[i]
 		var targetSelected *plan.Expr
+		var err error
 		if canonicalRepeatedTarget {
 			var canonicalErr error
 			lastNodeID, selectNodeTag, selectNode, targetSelected, canonicalErr =
