@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
@@ -26,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -142,12 +143,12 @@ func (e *TestEngine) Close() error {
 	return err
 }
 
-func (e *TestEngine) CreateRelAndAppend(bat *containers.Batch, createDB bool) {
+func (e *TestEngine) CreateRelAndAppend(bat *batch.BatchWithDeletes, createDB bool) {
 	clonedSchema := e.schema.Clone()
 	CreateRelationAndAppend(e.T, e.tenantID, e.DB, DefaultTestDB, clonedSchema, bat, createDB)
 }
 
-func (e *TestEngine) CreateRelAndAppend2(bat *containers.Batch, createDB bool) {
+func (e *TestEngine) CreateRelAndAppend2(bat *batch.BatchWithDeletes, createDB bool) {
 	clonedSchema := e.schema.Clone()
 	CreateRelationAndAppend2(e.T, e.tenantID, e.DB, DefaultTestDB, clonedSchema, bat, createDB)
 }
@@ -212,14 +213,14 @@ func (e *TestEngine) GetTestDB() (txn txnif.AsyncTxn, db handle.Database) {
 	return e.GetDB(DefaultTestDB)
 }
 
-func (e *TestEngine) DoAppend(bat *containers.Batch) {
+func (e *TestEngine) DoAppend(bat *batch.BatchWithDeletes) {
 	txn, rel := e.GetRelation()
 	err := rel.Append(context.Background(), bat)
 	assert.NoError(e.T, err)
 	assert.NoError(e.T, txn.Commit(context.Background()))
 }
 
-func (e *TestEngine) DoAppendWithTxn(bat *containers.Batch, txn txnif.AsyncTxn, skipConflict bool) (err error) {
+func (e *TestEngine) DoAppendWithTxn(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn, skipConflict bool) (err error) {
 	rel := e.GetRelationWithTxn(txn)
 	err = rel.Append(context.Background(), bat)
 	if !skipConflict {
@@ -228,7 +229,7 @@ func (e *TestEngine) DoAppendWithTxn(bat *containers.Batch, txn txnif.AsyncTxn, 
 	return
 }
 
-func (e *TestEngine) TryAppend(bat *containers.Batch) {
+func (e *TestEngine) TryAppend(bat *batch.BatchWithDeletes) {
 	txn, err := e.DB.StartTxn(nil)
 	txn.BindAccessInfo(e.tenantID, 0, 0)
 	assert.NoError(e.T, err)
@@ -258,7 +259,7 @@ func (e *TestEngine) DeleteAll(skipConflict bool) error {
 		defer blk.Close()
 		blkCnt := uint16(blk.BlkCnt())
 		for i := uint16(0); i < blkCnt; i++ {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
 			assert.NoError(e.T, err)
 			defer view.Close()
@@ -315,8 +316,8 @@ func (e *TestEngine) TryDeleteByDeltaloc(vals []any) (ok bool, err error) {
 func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) (ok bool, err error) {
 	rel := e.GetRelationWithTxn(txn)
 
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	pks := containers.MakeVector(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	pks := vector.NewVec(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
 	var firstID *common.ID // TODO use table.AsCommonID
 	for i, val := range vals {
 		filter := handle.NewEQFilter(val)
@@ -335,8 +336,8 @@ func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) 
 	s3stats, err := MockCNDeleteInS3(e.Runtime.Fs, rowIDs, pks, e.schema, txn)
 	stats := objectio.NewObjectStatsWithObjectID(s3stats.ObjectName().ObjectId(), false, true, true)
 	objectio.SetObjectStats(stats, &s3stats)
-	containers.ReleaseVector(pks)
-	containers.ReleaseVector(rowIDs)
+	vector.ReleaseVector(pks)
+	vector.ReleaseVector(rowIDs)
 	assert.NoError(e.T, err)
 	require.False(e.T, stats.IsZero())
 	ok, err = rel.AddPersistedTombstoneFile(firstID, *stats)
@@ -401,7 +402,7 @@ func (e *TestEngine) CheckCollectTombstoneInRange() {
 		meta := obj.GetMeta().(*catalog.ObjectEntry)
 		blkCnt := obj.BlkCnt()
 		for i := 0; i < blkCnt; i++ {
-			var deleteBatch *containers.Batch
+			var deleteBatch *batch.BatchWithDeletes
 			err := meta.GetObjectData().Scan(
 				context.Background(), &deleteBatch, txn, e.schema, uint16(i), []int{0, 1}, common.DefaultAllocator,
 			)

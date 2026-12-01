@@ -322,7 +322,7 @@ const externalTableUnsupportedDMLCause = "external table"
 // moerr.NewUnsupportedDML formats it ("unsupported DML: %s").
 const externalTableUnsupportedDMLMsg = "unsupported DML: " + externalTableUnsupportedDMLCause
 
-// noPkOnDupUpdateCause is the cause bindInsert raises for ON DUPLICATE KEY
+// noPkOnDupUpdateCause is the cause bindInsert raises for strict ON DUPLICATE KEY
 // UPDATE on a table with neither a primary key nor a unique key: the modern
 // dedup+MULTI_UPDATE has no key to represent the upsert, so this degenerate
 // corner (semantically a plain INSERT) is deferred to the legacy planner. The

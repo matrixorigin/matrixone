@@ -16,11 +16,10 @@ package tables
 
 import (
 	"context"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -138,7 +137,7 @@ func (appender *objectAppender) ReserveAppend(offset, rows uint32) {
 	}
 }
 func (appender *objectAppender) ReplayAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	if from, err = appender.ApplyAppend(bat, txn); err != nil {
 		return
@@ -148,7 +147,7 @@ func (appender *objectAppender) ReplayAppend(
 	return
 }
 func (appender *objectAppender) ApplyAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	n := appender.obj.PinNode()
 	defer n.Unref()
@@ -173,7 +172,7 @@ func (appender *objectAppender) ApplyAppend(
 }
 
 func (appender *objectAppender) ApplyAppendAt(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	offset uint32,
 	txn txnif.AsyncTxn,
 ) (err error) {
@@ -188,8 +187,7 @@ func (appender *objectAppender) ApplyAppendAt(
 		if !colDef.IsRealPrimary() || schema.IsSecondaryIndexTable() {
 			continue
 		}
-		srcPos := slices.Index(bat.Attrs, colDef.Name)
-		if srcPos < 0 {
+		if !hasColumn(bat, colDef.Idx) {
 			continue
 		}
 		// A replayed append may be the first payload for an object.  In that
@@ -218,12 +216,11 @@ func (appender *objectAppender) ApplyAppendAt(
 			continue
 		}
 		if colDef.IsRealPrimary() && !schema.IsSecondaryIndexTable() {
-			srcPos := slices.Index(bat.Attrs, colDef.Name)
-			if srcPos < 0 {
+			if !hasColumn(bat, colDef.Idx) {
 				continue
 			}
 			if err = node.pkIndex.BatchUpsert(
-				bat.Vecs[srcPos], int(offset)); err != nil {
+				bat.Vecs[colDef.Idx], int(offset)); err != nil {
 				panic(err)
 			}
 		}

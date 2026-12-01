@@ -15,7 +15,6 @@
 package embed
 
 import (
-	"bufio"
 	"database/sql"
 	"fmt"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -50,6 +50,8 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
 
+	// The full statement matrices in merge_issue_32003.sql and
+	// branch_rebuild_lifecycle.sql run in distributed BVT.
 	for i, tc := range []struct {
 		name    string
 		clear   string
@@ -75,6 +77,18 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 			exec("insert into m1 values (1,'a'),(2,'b')")
 			exec("data branch create table m2 from m1")
 			before := query(idsSQL, 2)
+			checkTruncateLifecycle := tc.name == "fresh_src_truncate"
+			if checkTruncateLifecycle {
+				tx, err := db.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = tx.ExecContext(t.Context(), tc.clear)
+				require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
+				require.NoError(t, tx.Rollback())
+				require.Equal(t, before, query(idsSQL, 2))
+				require.Equal(t, [][]string{{"table"}}, query(
+					"select level from mo_catalog.mo_branch_metadata where table_id="+before[1][1]+" and not table_deleted", 1))
+			}
 			if tc.merged {
 				exec("insert into m2 values (3,'new')")
 				exec("update m2 set v='mod' where k=1")
@@ -133,7 +147,15 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 			default:
 				assert.ElementsMatch(t, [][]string{{"m1", "DELETE", "1", "a"}, {"m1", "DELETE", "2", "b"}}, diff)
 			}
-			exec("data branch delete table m2")
+			if checkTruncateLifecycle {
+				snapshots := fmt.Sprintf("select count(*) from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_%s','__mo_branch_%s')",
+					before[1][1], after[1][1])
+				require.Equal(t, [][]string{{"2"}}, query(snapshots, 1))
+				exec("data branch delete table m2")
+				require.Equal(t, [][]string{{"0"}}, query(snapshots, 1))
+			} else {
+				exec("data branch delete table m2")
+			}
 			exec("drop database " + dbName)
 		})
 	}
@@ -286,48 +308,46 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 		exec("use branch_clear_inherited_update")
 		exec("create table ancestor (k int primary key, v varchar(10))")
 		exec("data branch create table src from ancestor")
-		exec("insert into src values (4,'old')")
-		exec("insert into ancestor values (4,'inherited')")
+		exec("insert into src values (4,'old'),(5,'old')")
+		exec("insert into ancestor values (4,'inherited'),(5,'inherited')")
 
-		cases := []struct {
-			dst      string
-			strategy string
-			modified bool
-			wantErr  bool
-			want     string
-		}{
-			{"inherited_fail", "fail", false, false, "new"},
-			{"inherited_skip", "skip", false, false, "new"},
-			{"inherited_accept", "accept", false, false, "new"},
-			{"modified_fail", "fail", true, true, "local"},
-			{"modified_skip", "skip", true, false, "local"},
-			{"modified_accept", "accept", true, false, "new"},
-		}
-		for _, tc := range cases {
-			exec("data branch create table " + tc.dst + " from ancestor")
-			if tc.modified {
-				exec("update " + tc.dst + " set v='local' where k=4")
-			}
+		strategies := []string{"fail", "skip", "accept"}
+		for _, strategy := range strategies {
+			dst := "dst_" + strategy
+			exec("data branch create table " + dst + " from ancestor")
+			exec("update " + dst + " set v='local' where k=5")
 		}
 		exec("create snapshot clear_inherited_update_lo for account sys")
 		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_update_lo") })
 		exec("truncate table src")
-		exec("insert into src values (4,'new')")
+		exec("insert into src values (4,'new'),(5,'new')")
 		exec("create snapshot clear_inherited_update_hi for account sys")
 		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_update_hi") })
 
-		for _, tc := range cases {
-			t.Run(tc.dst, func(t *testing.T) {
-				_, query := branchClearSQL(t, db)
-				pick := "data branch pick src into " + tc.dst +
-					" between snapshot clear_inherited_update_lo and clear_inherited_update_hi keys(4) when conflict " + tc.strategy
-				_, err := db.ExecContext(t.Context(), pick)
-				if tc.wantErr {
-					require.ErrorContains(t, err, "conflict: src INSERT and "+tc.dst+" INSERT on pk(4) with different values")
+		for _, strategy := range strategies {
+			t.Run(strategy, func(t *testing.T) {
+				exec, query := branchClearSQL(t, db)
+				dst := "dst_" + strategy
+				pick := "data branch pick src into " + dst +
+					" between snapshot clear_inherited_update_lo and clear_inherited_update_hi"
+				rows := "select * from " + dst + " order by k"
+
+				// Use separate statements so a rejected conflict cannot undo the
+				// successful PICK of the untouched inherited row.
+				exec(pick + " keys(4) when conflict " + strategy)
+				require.Equal(t, [][]string{{"4", "new"}, {"5", "local"}}, query(rows, 2))
+
+				_, err := db.ExecContext(t.Context(), pick+" keys(5) when conflict "+strategy)
+				if strategy == "fail" {
+					require.ErrorContains(t, err, "conflict: src INSERT and "+dst+" INSERT on pk(5) with different values")
 				} else {
-					require.NoError(t, err, "%s", pick)
+					require.NoError(t, err)
 				}
-				require.Equal(t, [][]string{{"4", tc.want}}, query("select * from "+tc.dst, 2))
+				want := "local"
+				if strategy == "accept" {
+					want = "new"
+				}
+				require.Equal(t, [][]string{{"4", "new"}, {"5", want}}, query(rows, 2))
 			})
 		}
 	})
@@ -535,20 +555,18 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 		exec("create database branch_clear_key_filter")
 		exec("use branch_clear_key_filter")
 		exec("create table dst (k int primary key, v int)")
-		exec("insert into dst select result,result from generate_series(1,32768) g")
+		// Keep a full input batch plus the target key and its successor in
+		// the next batch. Extra full batches do not exercise another path.
+		const key = objectio.BlockMaxRows + 1
+		const rows = key + 1
+		exec(fmt.Sprintf("insert into dst select result,result from generate_series(1,%d) g", rows))
 		exec("data branch create table src from dst")
 		exec("truncate table src")
-		exec("data branch pick src into dst keys(7)")
-		require.Equal(t, [][]string{{"32767"}}, query("select count(*) from dst", 1))
-		require.Empty(t, query("select k from dst where k=7", 1))
-		require.Equal(t, [][]string{{"6"}, {"8"}}, query("select k from dst where k between 6 and 8 order by k", 1))
+		exec(fmt.Sprintf("data branch pick src into dst keys(%d)", key))
+		require.Equal(t, [][]string{{strconv.Itoa(rows - 1)}}, query("select count(*) from dst", 1))
+		require.Equal(t, [][]string{{strconv.Itoa(key - 1)}, {strconv.Itoa(key + 1)}},
+			query(fmt.Sprintf("select k from dst where k between %d and %d order by k", key-1, key+1), 1))
 		exec("drop database branch_clear_key_filter")
-	})
-	t.Run("merge_fixture", func(t *testing.T) {
-		assertBranchClearFixture(t, db, "../../test/distributed/cases/git4data/branch/merge/merge_issue_32003")
-	})
-	t.Run("lifecycle_fixture", func(t *testing.T) {
-		assertBranchClearFixture(t, db, "../../test/distributed/cases/git4data/branch/metadata/branch_rebuild_lifecycle")
 	})
 	t.Run("pick_destination_clear_only", func(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
@@ -817,81 +835,4 @@ func branchClearSQL(t *testing.T, db *sql.DB) (exec func(string), query func(str
 			require.NoError(t, rows.Err(), "%s", stmt)
 			return result
 		}
-}
-
-// Execute the two branch fixtures through the isolated cluster and match
-// their recorded statement sequence, rows, and transaction rejection.
-func assertBranchClearFixture(t *testing.T, db *sql.DB, path string) {
-	t.Helper()
-	sqlData, err := os.ReadFile(path + ".sql")
-	require.NoError(t, err)
-	resultFile, err := os.Open(path + ".result")
-	require.NoError(t, err)
-	defer resultFile.Close()
-	result := bufio.NewScanner(resultFile)
-	var buffered string
-	var hasBuffered bool
-	peekLine := func() string {
-		if !hasBuffered && result.Scan() {
-			buffered, hasBuffered = strings.TrimSpace(result.Text()), true
-		}
-		if hasBuffered {
-			return buffered
-		}
-		return ""
-	}
-	nextLine := func() string {
-		t.Helper()
-		line := peekLine()
-		require.True(t, hasBuffered, "unexpected end of %s", path+".result")
-		hasBuffered = false
-		return line
-	}
-	var sqlText strings.Builder
-	for line := range strings.SplitSeq(string(sqlData), "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
-			sqlText.WriteString(line)
-			sqlText.WriteByte('\n')
-		}
-	}
-	exec, query := branchClearSQL(t, db)
-	for text := range strings.SplitSeq(sqlText.String(), ";") {
-		stmt := strings.TrimSpace(text)
-		if stmt == "" {
-			continue
-		}
-		lines := []string{nextLine()}
-		for !strings.HasSuffix(lines[len(lines)-1], ";") {
-			lines = append(lines, nextLine())
-		}
-		require.Equal(t, strings.Fields(stmt+";"), strings.Fields(strings.Join(lines, " ")))
-		switch {
-		case strings.HasPrefix(peekLine(), "-- @regex("):
-			nextLine()
-			want := nextLine()
-			_, err := db.ExecContext(t.Context(), stmt)
-			require.ErrorContains(t, err, want)
-		case strings.HasPrefix(stmt, "select "), strings.HasPrefix(stmt, "data branch diff "):
-			header := nextLine()
-			require.True(t, strings.HasPrefix(header, "➤"), "%s", stmt)
-			width := 1 + strings.Count(header, "¦")
-			want := make([][]string, 0)
-			for line := header; strings.HasSuffix(line, "𝄀"); {
-				line = nextLine()
-				row := strings.Split(strings.TrimSuffix(line, "𝄀"), "¦")
-				for i := range row {
-					row[i] = strings.TrimSpace(row[i])
-				}
-				want = append(want, row)
-			}
-			rows := query(stmt, width)
-			require.Equal(t, want, rows, "%s", stmt)
-			t.Logf("%s -> %v", strings.Join(strings.Fields(stmt), " "), rows)
-		default:
-			exec(stmt)
-		}
-	}
-	line := peekLine()
-	require.False(t, hasBuffered, "unexpected remaining result line %q", line)
-	require.NoError(t, result.Err())
 }

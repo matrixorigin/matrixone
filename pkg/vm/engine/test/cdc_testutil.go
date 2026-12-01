@@ -21,14 +21,14 @@ import (
 	"time"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/assert"
-
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func execSql(
@@ -62,6 +62,9 @@ func execSql(
 	return result, nil
 }
 
+// cnConsumerAttrs names the columns of CreateDBAndTableForCNConsumerAndGetAppendData.
+var cnConsumerAttrs = []string{"id", "name", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11"}
+
 func CreateDBAndTableForCNConsumerAndGetAppendData(
 	t *testing.T,
 	de *testutil.TestDisttaeEngine,
@@ -69,7 +72,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	databaseName string,
 	tableName string,
 	rowCount int,
-) *containers.Batch {
+) *batch.BatchWithDeletes {
 	createDBSql := fmt.Sprintf("create database if not exists %s", databaseName)
 	createTableSql := fmt.Sprintf(
 		`create table %s.%s (
@@ -100,7 +103,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	_, err = exec.Exec(ctx, createTableSql, executor.Options{})
 	assert.NoError(t, err)
 
-	return containers.MockBatchWithAttrs(
+	return testutils.MockBatch(
 		[]types.Type{
 			types.T_int32.ToType(),
 			types.T_varchar.ToType(),
@@ -116,7 +119,6 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 			types.T_uint32.ToType(),
 			types.T_uint64.ToType(), //i11
 		},
-		[]string{"id", "name", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11"},
 		rowCount,
 		0,
 		nil,

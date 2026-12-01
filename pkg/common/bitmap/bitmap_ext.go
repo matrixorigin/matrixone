@@ -479,30 +479,9 @@ func (n *Bitmap) Unmarshal(data []byte) error {
 	return nil
 }
 
-// UnmarshalV1 decodes the legacy version-1 layout written by MarshalV1,
-// copying into n's pool when it has one and referencing data otherwise. The
-// leading 4-byte reserved word is skipped and popCount is recomputed.
-func (n *Bitmap) UnmarshalV1(data []byte) error {
-	if n.mp == nil {
-		n.UnmarshalNoCopyV1(data)
-		return nil
-	}
-	numBits := int64(types.DecodeUint64(data[4:12]))
-	size := int(types.DecodeUint64(data[12:20]))
-	if err := n.resetWords(size / 8); err != nil {
-		return err
-	}
-	copy(n.data, types.DecodeSlice[uint64](data[20:20+size]))
-	n.shift = 0
-	n.numBits = numBits
-	n.popCount = 0
-	for _, w := range n.data {
-		n.popCount += int64(bits.OnesCount64(w))
-	}
-	return nil
-}
-
-// UnmarshalNoCopyV1 makes n a read-only bitmap over a version-1 encoding.
+// UnmarshalNoCopyV1 makes n a read-only bitmap over the legacy version-1 layout
+// written by MarshalV1. The leading 4-byte reserved word is skipped and popCount
+// is recomputed.
 func (n *Bitmap) UnmarshalNoCopyV1(data []byte) {
 	n.Free()
 	n.mp = nil

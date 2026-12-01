@@ -27,8 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,7 +45,7 @@ func zonemapLowPrecCase[T types.LowPrecFloat](t *testing.T, oid types.T, from fu
 	require.InDelta(t, float32(-3.0), zm.GetMin().(T).ToFloat32(), 1e-6)
 	require.InDelta(t, float32(2.0), zm.GetMax().(T).ToFloat32(), 1e-6)
 
-	// Contains (via compute.Compare) is value-aware: -1.0 is inside [-3,2], the bounds
+	// Contains (via types.CompareRaw) is value-aware: -1.0 is inside [-3,2], the bounds
 	// are inclusive, and 6.0 is outside.
 	require.True(t, zm.Contains(from(-1.0)))
 	require.True(t, zm.Contains(from(-3.0)))
@@ -137,7 +136,7 @@ func TestTruncatedOverlap(t *testing.T) {
 	}
 
 	// Overlapped!
-	require.Positive(t, compute.CompareGeneric(zm1.GetMax(), zm2.GetMin(), types.T_varchar))
+	require.Positive(t, types.CompareValue(zm1.GetMax(), zm2.GetMin()))
 	require.True(t, zm1.FastIntersect(zm2))
 
 	// Not overlapped!
@@ -840,8 +839,8 @@ func testDecimal64Sum(t *testing.T) {
 }
 
 func BenchmarkZM(b *testing.B) {
-	vec := containers.MockVector(types.T_char.ToType(), 10000, true, nil)
-	defer containers.ReleaseVector(vec)
+	vec := testutils.MockVector(types.T_char.ToType(), 10000, true, nil)
+	defer vector.ReleaseVector(vec)
 	var bs [][]byte
 	for i := 0; i < vec.Length(); i++ {
 		bs = append(bs, vec.GetValue(i).([]byte))
@@ -861,8 +860,8 @@ func BenchmarkZM(b *testing.B) {
 		}
 	})
 
-	vec = containers.MockVector(types.T_float64.ToType(), 10000, true, nil)
-	defer containers.ReleaseVector(vec)
+	vec = testutils.MockVector(types.T_float64.ToType(), 10000, true, nil)
+	defer vector.ReleaseVector(vec)
 	var vs []float64
 	for i := 0; i < vec.Length(); i++ {
 		vs = append(vs, vec.GetValue(i).(float64))
@@ -886,8 +885,8 @@ func BenchmarkZM(b *testing.B) {
 
 func BenchmarkUpdateZMVector(b *testing.B) {
 	zm := NewZM(types.T_int64, 0)
-	tnVec := containers.MockVector(types.T_int64.ToType(), 10000, false, nil)
-	defer containers.ReleaseVector(tnVec)
+	tnVec := testutils.MockVector(types.T_int64.ToType(), 10000, false, nil)
+	defer vector.ReleaseVector(tnVec)
 	vec := tnVec
 
 	b.Run("update-vector", func(b *testing.B) {

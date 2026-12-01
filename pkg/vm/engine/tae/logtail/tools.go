@@ -16,24 +16,22 @@ package logtail
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
-	"go.uber.org/zap/zapcore"
 )
 
-func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrintOpt) string {
+func ToStringTemplate(vec *vector.Vector, printN int, opts ...common.TypePrintOpt) string {
 	var w bytes.Buffer
 	_, _ = w.WriteString(fmt.Sprintf("[%d]: ", vec.Length()))
 	if printN < 0 || printN > vec.Length() {
@@ -54,99 +52,85 @@ func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrin
 	return w.String()
 }
 
-func DebugBatchToString(name string, bat *containers.Batch, isSpecialRowID bool, lvl zapcore.Level) string {
-	if logutil.GetSkip1Logger().Core().Enabled(lvl) {
-		return BatchToString(name, bat, isSpecialRowID)
-	}
-	return "not required level"
-}
-
-func BatchToString(name string, bat *containers.Batch, isSpecialRowID bool) string {
-	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("[BatchName=%s]\n", name))
-	for i, vec := range bat.Vecs {
-		_, _ = w.WriteString(fmt.Sprintf("(attr=%s)", bat.Attrs[i]))
-		if bat.Attrs[i] == catalog.PhyAddrColumnName {
-			if isSpecialRowID {
-				_, _ = w.WriteString(ToStringTemplate(vec, common.DefaultMaxRowsToPrint, common.WithSpecialRowid{}))
-			} else {
-				_, _ = w.WriteString(ToStringTemplate(vec, common.DefaultMaxRowsToPrint))
-			}
-		} else {
-			_, _ = w.WriteString(ToStringTemplate(vec, common.DefaultMaxRowsToPrint, common.WithDoNotPrintBin{}))
-		}
-		_ = w.WriteByte('\n')
-	}
-	return w.String()
-}
-
 // make batch, append necessary field like commit ts
-func makeRespBatchFromSchema(schema *catalog.Schema, mp *mpool.MPool) *containers.Batch {
-	bat := containers.NewBatch()
+func makeRespBatchFromSchema(schema *catalog.Schema, mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(0)
 
-	bat.AddVector(
-		catalog.PhyAddrColumnName,
-		containers.MakeVector(types.T_Rowid.ToType(), mp),
-	)
-	bat.AddVector(
-		objectio.TombstoneAttr_CommitTs_Attr,
-		containers.MakeVector(types.T_TS.ToType(), mp),
-	)
-	// Types() is not used, then empty schema can also be handled here
-	typs := schema.AllTypes()
-	attrs := schema.AllNames()
-	for i, attr := range attrs {
-		if attr == catalog.PhyAddrColumnName {
+	bat.AddVector(vector.NewVec(types.T_Rowid.ToType(), mp))
+	bat.AddVector(vector.NewVec(types.T_TS.ToType(), mp))
+	for _, def := range schema.ColDefs {
+		if def.Name == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(
-			attr,
-			containers.MakeVector(typs[i], mp),
-		)
+		bat.AddVector(vector.NewVec(def.Type, mp))
 	}
 	return bat
 }
 
-// GetDataWindowForLogtail returns the batch according to the writeSchema.
-// columns are sorted by seqnum and vacancy is filled with zero value
-func DataChangeToLogtailBatch(src *containers.BatchWithVersion) (*containers.Batch, error) {
-	seqnums := src.Seqnums
-	if len(seqnums) != len(src.Vecs) {
-		panic("unmatched seqnums length")
-	}
-
-	filterAbortedLogtailRows(src)
-
-	// sort by seqnum
-	sort.Sort(src)
-
-	bat := containers.NewBatchWithCapacity(int(src.NextSeqnum) + 2)
-	rowIDPos, commitTSPos := -1, -1
-	for i, seqnum := range src.Seqnums {
-		switch seqnum {
-		case objectio.SEQNUM_ROWID:
-			rowIDPos = i
-		case objectio.SEQNUM_COMMITTS:
-			commitTSPos = i
+// respAttrs names the columns of makeRespBatchFromSchema(schema).
+func respAttrs(schema *catalog.Schema) []string {
+	attrs := make([]string, 0, respColumns+len(schema.ColDefs))
+	attrs = append(attrs, BaseAttr...)
+	for _, def := range schema.ColDefs {
+		if def.Name != catalog.PhyAddrColumnName {
+			attrs = append(attrs, def.Name)
 		}
 	}
+	return attrs
+}
+
+// respVector returns column attr of bat, made by makeRespBatchFromSchema(schema).
+func respVector(bat *batch.BatchWithDeletes, schema *catalog.Schema, attr string) *vector.Vector {
+	idx := schema.GetColIdx(attr)
+	if idx < 0 {
+		panic(fmt.Sprintf("schema %s has no column %s", schema.Name, attr))
+	}
+	return bat.Vecs[respColumns+idx]
+}
+
+// inMemorySeqnums returns the seqnums of a batch collected by ScanInMemory,
+// which has all the columns of schema, the commit timestamps and maybe the
+// abort flags.
+func inMemorySeqnums(src *batch.BatchWithDeletes, schema *catalog.Schema) []uint16 {
+	seqnums := append(schema.AllSeqnums(), objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
+	if len(src.Vecs) != len(seqnums) && len(src.Vecs) != len(seqnums)-1 {
+		panic(fmt.Sprintf("in-memory batch has %d columns, its schema %d", len(src.Vecs), len(schema.ColDefs)))
+	}
+	return seqnums[:len(src.Vecs)]
+}
+
+// DataChangeToLogtailBatch returns the batch of src, rows collected by
+// ScanInMemory from objects of schema, and its column names. The columns are
+// sorted by seqnum and vacancies are filled with placeholders.
+func DataChangeToLogtailBatch(
+	src *batch.BatchWithDeletes, schema *catalog.Schema,
+) (bat *batch.BatchWithDeletes, attrs []string, err error) {
+	seqnums := inMemorySeqnums(src, schema)
+	filterAbortedLogtailRows(src, seqnums)
+
+	rowIDPos := slices.Index(seqnums, objectio.SEQNUM_ROWID)
+	commitTSPos := slices.Index(seqnums, objectio.SEQNUM_COMMITTS)
 	// Abort is a storage-only column. Rolled-back rows were compacted above
 	// and are never emitted in logtail.
 	if rowIDPos == -1 || commitTSPos == -1 {
-		panic(fmt.Sprintf("missing required logtail seqnums in %v", src.Seqnums))
+		panic(fmt.Sprintf("missing required logtail seqnums in %v", seqnums))
 	}
-	bat.AddVector(src.Attrs[rowIDPos], src.Vecs[rowIDPos])
-	bat.AddVector(src.Attrs[commitTSPos], src.Vecs[commitTSPos])
+	bat = batch.NewBatchWithDeletes(len(seqnums) + 2)
+	bat.AddVector(src.Vecs[rowIDPos])
+	bat.AddVector(src.Vecs[commitTSPos])
+	attrs = append(attrs, schema.ColDefs[rowIDPos].Name, objectio.TombstoneAttr_CommitTs_Attr)
 
 	// converted holds the flat copies made here, released on failure.
-	var converted []containers.Vector
-	for i, seqnum := range seqnums {
+	var converted []*vector.Vector
+	for _, i := range columnsBySeqnum(seqnums) {
+		seqnum := seqnums[i]
 		if seqnum >= objectio.SEQNUM_UPPER {
 			// two special column has been moved
 			continue
 		}
 		for len(bat.Vecs) < 2+int(seqnum) {
 			bat.AppendPlaceholder()
+			attrs = append(attrs, "")
 		}
 		vec := src.Vecs[i]
 		if vec.IsConst() {
@@ -159,46 +143,63 @@ func DataChangeToLogtailBatch(src *containers.BatchWithVersion) (*containers.Bat
 			if err := flat.UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
 				flat.Free(mp)
 				for _, v := range converted {
-					containers.ReleaseVector(v)
+					vector.ReleaseVector(v)
 				}
-				return nil, err
+				return nil, nil, err
 			}
 			converted = append(converted, flat)
 			vec = flat
 		}
-		bat.AddVector(src.Attrs[i], vec)
+		bat.AddVector(vec)
+		attrs = append(attrs, schema.ColDefs[i].Name)
 	}
-	return bat, nil
+	return bat, attrs, nil
 }
 
-func TombstoneChangeToLogtailBatch(src *containers.BatchWithVersion) *containers.Batch {
-	seqnums := src.Seqnums
-	if len(seqnums) != len(src.Vecs) {
-		panic("unmatched seqnums length")
+// columnsBySeqnum returns the column positions in ascending seqnum order.
+func columnsBySeqnum(seqnums []uint16) []int {
+	order := make([]int, len(seqnums))
+	for i := range order {
+		order[i] = i
 	}
-	filterAbortedLogtailRows(src)
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(seqnums[a], seqnums[b]) })
+	return order
+}
 
-	bat := containers.NewBatchWithCapacity(3)
+// tombstoneLogtailAttrs names the columns of TombstoneChangeToLogtailBatch.
+var tombstoneLogtailAttrs = []string{
+	objectio.TombstoneAttr_Rowid_Attr,
+	objectio.TombstoneAttr_CommitTs_Attr,
+	objectio.TombstoneAttr_PK_Attr,
+	catalog.PhyAddrColumnName,
+}
 
-	for _, attr := range []string{
-		objectio.TombstoneAttr_Rowid_Attr,
-		objectio.TombstoneAttr_CommitTs_Attr,
-		objectio.TombstoneAttr_PK_Attr,
-		catalog.PhyAddrColumnName,
-	} {
-		vec := src.GetVectorByName(attr)
-		if vec == nil {
-			panic(fmt.Sprintf("missing tombstone logtail column %q in %v", attr, src.Attrs))
-		}
-		bat.AddVector(attr, vec)
+// TombstoneChangeToLogtailBatch is DataChangeToLogtailBatch for tombstones,
+// whose schema is fixed but for the type of the primary key.
+func TombstoneChangeToLogtailBatch(src *batch.BatchWithDeletes) *batch.BatchWithDeletes {
+	seqnums := []uint16{
+		objectio.TombstoneAttr_Rowid_SeqNum,
+		objectio.TombstoneAttr_PK_SeqNum,
+		objectio.SEQNUM_ROWID,
+		objectio.SEQNUM_COMMITTS,
+		objectio.SEQNUM_ABORT,
 	}
+	if len(src.Vecs) != len(seqnums) && len(src.Vecs) != len(seqnums)-1 {
+		panic(fmt.Sprintf("in-memory tombstone batch has %d columns", len(src.Vecs)))
+	}
+	filterAbortedLogtailRows(src, seqnums[:len(src.Vecs)])
 
+	bat := batch.NewBatchWithDeletes(len(tombstoneLogtailAttrs))
+	bat.AddVector(src.Vecs[objectio.TombstoneAttr_Rowid_Idx])
+	bat.AddVector(src.Vecs[objectio.TombstoneAttr_A_CommitTs_Idx])
+	bat.AddVector(src.Vecs[objectio.TombstoneAttr_PK_Idx])
+	bat.AddVector(src.Vecs[objectio.TombstoneAttr_A_PhyAddr_Idx])
 	return bat
 }
 
-func filterAbortedLogtailRows(src *containers.BatchWithVersion) {
+func filterAbortedLogtailRows(src *batch.BatchWithDeletes, seqnums []uint16) {
 	abortPos, commitTSPos := -1, -1
-	for i, seqnum := range src.Seqnums {
+	for i, seqnum := range seqnums {
 		switch seqnum {
 		case objectio.SEQNUM_ABORT:
 			abortPos = i
@@ -217,7 +218,7 @@ func filterAbortedLogtailRows(src *containers.BatchWithVersion) {
 	for row := 0; row < src.Length(); row++ {
 		if (row < len(aborts) && aborts[row]) ||
 			(row < len(commitTSs) && commitTSs[row].Equal(&txnif.UncommitTS)) {
-			src.Delete(row)
+			src.Delete(row, common.LogtailAllocator)
 		}
 	}
 	if src.HasDelete() {
@@ -225,17 +226,16 @@ func filterAbortedLogtailRows(src *containers.BatchWithVersion) {
 	}
 }
 
-// marshalContainersBatch encodes bat for an api.Entry, whose attrs are
-// bat.Attrs. The encoding borrows bat's buffers: the builders close their
+// marshalContainersBatch encodes bat for an api.Entry, The encoding borrows bat's buffers: the builders close their
 // batches only through the callback that runs after the response is sent.
 //
 // A dropped column's placeholder (AppendPlaceholder) is an empty vector; it
 // is encoded as a constant null of the batch's length, so every vector of
 // the entry holds its row count and the column keeps its seqnum position.
-func marshalContainersBatch(bat *containers.Batch) (api.EncodedBatch, error) {
-	cnBat := containers.ToCNBatch(bat)
+func marshalContainersBatch(bat *batch.BatchWithDeletes) (api.EncodedBatch, error) {
+	cnBat := bat.AsBatch()
 	for i, vec := range bat.Vecs {
-		if vec == containers.EMPTY_VECTOR {
+		if batch.IsPlaceholder(vec) {
 			cnBat.Vecs[i] = vector.NewConstNull(*vec.GetType(), bat.Length(), nil)
 		}
 	}

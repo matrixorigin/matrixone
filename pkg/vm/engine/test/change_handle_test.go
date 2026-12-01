@@ -51,12 +51,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
@@ -283,7 +283,7 @@ func TestChangesHandle1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -368,7 +368,7 @@ func TestChangesHandle2(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(10, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -444,7 +444,7 @@ func checkTombstoneBatch(bat *batch.Batch, pkType types.Type, t *testing.T) {
 	assert.Equal(t, bat.Vecs[0].Length(), bat.Vecs[1].Length())
 }
 
-func checkInsertBatch(userBatch *containers.Batch, bat *batch.Batch, t *testing.T) {
+func checkInsertBatch(userBatch *batch.BatchWithDeletes, bat *batch.Batch, t *testing.T) {
 	if bat == nil {
 		return
 	}
@@ -502,7 +502,7 @@ func TestChangesHandle3(t *testing.T) {
 	schema := catalog2.MockSchemaAll(23, 9)
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
-	bat := catalog2.MockBatch(schema, rowCount)
+	bat := testutils.MockSchemaBatch(schema, rowCount)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -622,7 +622,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 
 	blockCnt := 10
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(blockCnt)
 
 	// write table
@@ -631,7 +631,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), bats[idx].Attrs))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -728,7 +728,7 @@ func TestChangesHandle4(t *testing.T) {
 	blockCnt := 10
 	batchCount := blockCnt * 2
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(batchCount)
 
 	dntxn, dnrel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
@@ -746,7 +746,7 @@ func TestChangesHandle4(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 3; idx < batchCount; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), bats[idx].Attrs))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -852,7 +852,7 @@ func TestChangesHandle5(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -947,7 +947,7 @@ func TestChangesHandle6(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1044,7 +1044,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1077,7 +1077,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	)
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 	assert.NoError(t, err)
-	_, err = writer.Write(containers.ToCNBatch(bat))
+	_, err = writer.Write(bat.AsBatch())
 	assert.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
 	assert.NoError(t, err)
@@ -1150,7 +1150,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 
 	blockCnt := 10
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(blockCnt)
 
 	// write table
@@ -1159,7 +1159,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), bats[idx].Attrs))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -1201,7 +1201,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 			)
 			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 			assert.NoError(t, err)
-			_, err = writer.Write(containers.ToCNBatch(bat))
+			_, err = writer.Write(bat.AsBatch())
 			assert.NoError(t, err)
 			_, err = writer.WriteEnd(ctx)
 			assert.NoError(t, err)
@@ -1236,7 +1236,7 @@ func TestChangesHandleStaleFiles5(t *testing.T) {
 	schema := catalog2.MockSchemaAll(23, 9)
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
-	bat := catalog2.MockBatch(schema, rowCount)
+	bat := testutils.MockSchemaBatch(schema, rowCount)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -1320,7 +1320,7 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1450,7 +1450,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, -1)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1478,7 +1478,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 			defer blk.Close()
 			blkCnt := uint16(blk.BlkCnt())
 			for i := uint16(0); i < blkCnt; i++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -1548,7 +1548,7 @@ func TestChangesHandle7(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, -1)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 8192)
+	bat := testutils.MockSchemaBatch(schema, 8192)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1625,7 +1625,7 @@ func TestPartitionChangesHandle(t *testing.T) {
 	}()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -1994,7 +1994,7 @@ func TestISCPExecutor1(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2071,7 +2071,7 @@ func TestISCPExecutor1(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), bats[1].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2463,7 +2463,7 @@ func TestISCPExecutor3(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.Nil(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), bats[idx].Attrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2686,7 +2686,7 @@ func TestISCPExecutor4(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), bats[idx].Attrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2835,7 +2835,7 @@ func TestISCPExecutor5(t *testing.T) {
 	rows := 3
 	tableCount := 2
 	tableIDs := make([]uint64, tableCount)
-	bats := make([]*containers.Batch, tableCount)
+	bats := make([]*batch.BatchWithDeletes, tableCount)
 	for i := 0; i < tableCount; i++ {
 
 		tableName := fmt.Sprintf("src_table_%d", i)
@@ -3121,7 +3121,7 @@ func TestISCPExecutor7(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3523,7 +3523,7 @@ func TestISCPExecutor8(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3710,7 +3710,7 @@ func TestUpdateJobSpec(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, dbName, tableName)
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), bats[idx].Attrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3959,7 +3959,7 @@ func TestGCInMemoryJob(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4173,7 +4173,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table1")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat1), bat1.Attrs)
+	err = rel.Write(ctxWithTimeout, bat1.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4181,7 +4181,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table2")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat2), bat2.Attrs)
+	err = rel.Write(ctxWithTimeout, bat2.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	tableID2 := rel.GetTableID(ctxWithTimeout)
@@ -4447,7 +4447,7 @@ func TestInvalidTimestamp(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4776,7 +4776,7 @@ func TestStartFromNow(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4889,7 +4889,7 @@ func TestApplyISCPLog(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5015,7 +5015,7 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 	tableID := rel.GetTableID(ctxWithTimeout)
-	require.NoError(t, rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs))
+	require.NoError(t, rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs))
 	require.NoError(t, txn.Commit(ctxWithTimeout))
 	minimumRecoveredWatermark := taeHandler.GetDB().TxnMgr.Now()
 
@@ -5454,7 +5454,7 @@ func TestStaleRead(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5763,7 +5763,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5820,7 +5820,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), bats[1].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5870,7 +5870,7 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6035,7 +6035,7 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6179,7 +6179,7 @@ func TestISCPTableIDChange(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6266,7 +6266,7 @@ func TestISCPTableIDChange(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), bats[1].Attrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6351,7 +6351,7 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6458,7 +6458,7 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 

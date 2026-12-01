@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -27,29 +29,13 @@ func (builder *QueryBuilder) reduceSetMembershipJoins(rootID int32, step int) {
 	if builder.qry.Correlation != nil {
 		return
 	}
-	owners := make(map[int32]int)
+	roots := builder.qry.Steps
+	if step >= 0 && step < len(roots) && roots[step] != rootID {
+		roots = slices.Clone(roots)
+		roots[step] = rootID
+	}
+	owners := builder.nodeUseCounts(roots)
 	seen := make(map[int32]bool)
-	var count func(int32)
-	count = func(id int32) {
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		for _, child := range builder.qry.Nodes[id].Children {
-			// Count edges before deduplicating traversal: a shared Project can
-			// have a uniquely referenced JOIN that is nevertheless not ours.
-			owners[child]++
-			count(child)
-		}
-	}
-	for i, root := range builder.qry.Steps {
-		if i == step {
-			root = rootID // Earlier rewrites may have replaced this step's root.
-		}
-		owners[root]++
-		count(root)
-	}
-	clear(seen)
 	var visit func(int32)
 	visit = func(id int32) {
 		if seen[id] {

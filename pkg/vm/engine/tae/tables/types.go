@@ -18,14 +18,15 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
 	// "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -37,7 +38,7 @@ type NodeT interface {
 
 	Contains(
 		ctx context.Context,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 		txn txnif.TxnReader,
 		mp *mpool.MPool,
@@ -46,9 +47,9 @@ type NodeT interface {
 		ctx context.Context,
 		txn txnif.TxnReader,
 		lower, to types.TS,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
-		rowIDs containers.Vector,
+		rowIDs *vector.Vector,
 		mp *mpool.MPool,
 	) (err error)
 
@@ -56,7 +57,7 @@ type NodeT interface {
 
 	Scan(
 		ctx context.Context,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		txn txnif.TxnReader,
 		readSchema *catalog.Schema,
 		blkID uint16,
@@ -67,9 +68,9 @@ type NodeT interface {
 		ctx context.Context,
 		start, end types.TS,
 		objID *types.Objectid,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
-		vpool *containers.VectorPool,
+		vpool *vector.VectorPool,
 	) (err error)
 	FillBlockTombstones(
 		ctx context.Context,

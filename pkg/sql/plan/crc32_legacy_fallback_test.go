@@ -54,18 +54,20 @@ func addLegacyCRC32GeneratedFixture(t *testing.T, table *planpb.TableDef) {
 // controls establish which SQL shapes select the legacy planner.
 func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 	for _, tc := range []struct {
-		name, table, sql string
-		modern           bool
+		name, table, sql, withGeneratedInput string
 	}{
-		{"modern_load", "self_ref", "load data inline format='csv', data='1,1,x' into table self_ref fields terminated by ',' (id,parent_id,name)", true},
-		{"self_fk_load", "self_ref", "load data inline format='csv', data='1,1,x' into table self_ref fields terminated by ',' (id,parent_id,name)", false},
-		{"no_key_odku", "insert_fk_no_key_c", "insert into constraint_test.insert_fk_no_key_c(id,pid) values (1,1) on duplicate key update pid=values(pid)", false},
+		{"modern_load", "self_ref", "load data inline format='csv', data='1,1,x' into table self_ref fields terminated by ',' (id,parent_id,name)",
+			"load data inline format='csv', data='1,1,x,123' into table self_ref fields terminated by ',' (id,parent_id,name,crc_input)"},
+		{"self_fk_load", "self_ref", "load data inline format='csv', data='1,1,x' into table self_ref fields terminated by ',' (id,parent_id,name)", ""},
+		{"no_key_odku", "insert_fk_no_key_c", "insert into constraint_test.insert_fk_no_key_c(id,pid) values (1,1) on duplicate key update pid=values(pid)", ""},
+		{"no_key_ignore_odku", "insert_fk_no_key_c", "insert ignore into constraint_test.insert_fk_no_key_c(id,pid) values (1,1) on duplicate key update pid=values(pid)",
+			"insert ignore into constraint_test.insert_fk_no_key_c(id,pid,crc_input) select id,pid,crc_input from constraint_test.insert_fk_no_key_c on duplicate key update pid=values(pid)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true, newPlanTestProcess(t))
 			table := mock.ctxt.tables[tc.table]
 			require.NotNil(t, table)
-			if tc.modern {
+			if tc.name == "modern_load" {
 				table.Fkeys = nil
 			}
 			control, err := runOneStmt(mock, t, tc.sql)
@@ -75,7 +77,7 @@ func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 				modern = modern || node.NodeType == planpb.Node_MULTI_UPDATE
 				legacy = legacy || node.NodeType == planpb.Node_INSERT
 			}
-			if tc.modern {
+			if tc.withGeneratedInput != "" {
 				require.True(t, modern)
 			} else {
 				require.True(t, legacy)
@@ -83,13 +85,13 @@ func TestCRC32LegacyGeneratedFallbackRoutes(t *testing.T) {
 
 			addLegacyCRC32GeneratedFixture(t, table)
 			sql := tc.sql
-			if tc.modern {
+			if tc.withGeneratedInput != "" {
 				// Supply a real JSON input so the generated expression is not
 				// reduced to a constant NULL by the optimizer.
-				sql = "load data inline format='csv', data='1,1,x,123' into table self_ref fields terminated by ',' (id,parent_id,name,crc_input)"
+				sql = tc.withGeneratedInput
 			}
 			got, err := runOneStmt(mock, t, sql)
-			if !tc.modern {
+			if tc.withGeneratedInput == "" {
 				require.Nil(t, got)
 				require.ErrorContains(t, err, "legacy DML planner cannot write a legacy CRC32 JSON generated column")
 				return

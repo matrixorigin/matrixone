@@ -21,10 +21,11 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -107,7 +108,7 @@ func TestTxn1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	batchRows := schema.Extra.BlockMaxRows * 2 / 5
 	cnt := uint32(20)
-	bat := catalog.MockBatch(schema, int(batchRows*cnt))
+	bat := testutils.MockSchemaBatch(schema, int(batchRows*cnt))
 	defer bat.Close()
 	bats := bat.Split(20)
 	{
@@ -121,7 +122,7 @@ func TestTxn1(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	now := time.Now()
-	doAppend := func(b *containers.Batch) func() {
+	doAppend := func(b *batch.BatchWithDeletes) func() {
 		return func() {
 			defer wg.Done()
 			txn, _ := db.StartTxn(nil)
@@ -215,14 +216,14 @@ func TestTxn4(t *testing.T) {
 		txn, _ := db.StartTxn(nil)
 		database, _ := txn.CreateDatabase("db", "", "")
 		rel, _ := database.CreateRelation(schema)
-		pk := containers.MakeVector(schema.GetSingleSortKey().Type, common.DefaultAllocator)
-		defer containers.ReleaseVector(pk)
+		pk := vector.NewVec(schema.GetSingleSortKey().Type, common.DefaultAllocator)
+		defer vector.ReleaseVector(pk)
 		for _, v := range []int32{1, 2, 1} {
 			pk.MustAppendValue(v, false)
 		}
-		provider := containers.NewMockDataProvider()
+		provider := testutils.NewMockDataProvider()
 		provider.AddColumnProvider(schema.GetSingleSortKeyIdx(), pk)
-		bat := containers.MockBatchWithAttrs(schema.Types(), schema.Attrs(), 3, schema.GetSingleSortKeyIdx(), provider)
+		bat := testutils.MockBatch(schema.Types(), 3, schema.GetSingleSortKeyIdx(), provider)
 		defer bat.Close()
 		err := rel.Append(context.Background(), bat)
 		t.Log(err)
@@ -242,7 +243,7 @@ func TestTxn5(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint32(10)
 	rows := schema.Extra.BlockMaxRows / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -313,7 +314,7 @@ func TestTxn6(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint32(10)
 	rows := schema.Extra.BlockMaxRows / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -407,7 +408,7 @@ func TestTxn6(t *testing.T) {
 			for it.Next() {
 				obj := it.GetObject()
 				for j := 0; j < obj.BlkCnt(); j++ {
-					var view *containers.Batch
+					var view *batch.BatchWithDeletes
 					err := obj.HybridScan(ctx, &view, uint16(j), []int{schema.ColDefs[3].Idx}, common.DefaultAllocator)
 					assert.Nil(t, err)
 					defer view.Close()
@@ -434,10 +435,10 @@ func TestFlushAblkMerge(t *testing.T) {
 	col3Data := []int64{10, 8, 1, 6, 15, 7, 3, 12, 11, 4, 9, 5, 14, 13, 2}
 	// col3Data := []int64{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
 	pkData := []int32{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
-	pk := containers.MakeVector(schema.GetSingleSortKey().Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(pk)
-	col3 := containers.MakeVector(schema.ColDefs[3].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(col3)
+	pk := vector.NewVec(schema.GetSingleSortKey().Type, common.DefaultAllocator)
+	defer vector.ReleaseVector(pk)
+	col3 := vector.NewVec(schema.ColDefs[3].Type, common.DefaultAllocator)
+	defer vector.ReleaseVector(col3)
 	mapping := make(map[int32]int64)
 	for i, v := range pkData {
 		pk.MustAppendValue(v, false)
@@ -445,10 +446,10 @@ func TestFlushAblkMerge(t *testing.T) {
 		mapping[v] = col3Data[i]
 	}
 
-	provider := containers.NewMockDataProvider()
+	provider := testutils.NewMockDataProvider()
 	provider.AddColumnProvider(schema.GetSingleSortKeyIdx(), pk)
 	provider.AddColumnProvider(3, col3)
-	bat := containers.MockBatchWithAttrs(schema.Types(), schema.Attrs(), int(schema.Extra.BlockMaxRows*3), schema.GetSingleSortKeyIdx(), provider)
+	bat := testutils.MockBatch(schema.Types(), int(schema.Extra.BlockMaxRows*3), schema.GetSingleSortKeyIdx(), provider)
 	defer bat.Close()
 	{
 		txn, _ := db.StartTxn(nil)
@@ -507,7 +508,7 @@ func TestFlushAblkMerge(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				blk.HybridScan(ctx, &view, uint16(j), []int{3, schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				defer view.Close()
@@ -545,8 +546,8 @@ func TestMergeBlocks2(t *testing.T) {
 	// col3Data := []int64{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
 	pkData := []int32{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
 
-	pk := containers.MakeVector(schema.GetSingleSortKey().Type, common.DefaultAllocator)
-	col3 := containers.MakeVector(schema.ColDefs[3].Type, common.DefaultAllocator)
+	pk := vector.NewVec(schema.GetSingleSortKey().Type, common.DefaultAllocator)
+	col3 := vector.NewVec(schema.ColDefs[3].Type, common.DefaultAllocator)
 	mapping := make(map[int32]int64)
 	for i, v := range pkData {
 		pk.MustAppendValue(v, false)
@@ -554,10 +555,10 @@ func TestMergeBlocks2(t *testing.T) {
 		mapping[v] = col3Data[i]
 	}
 
-	provider := containers.NewMockDataProvider()
+	provider := testutils.NewMockDataProvider()
 	provider.AddColumnProvider(schema.GetSingleSortKeyIdx(), pk)
 	provider.AddColumnProvider(3, col3)
-	bat := containers.MockBatchWithAttrs(schema.Types(), schema.Attrs(), int(schema.Extra.BlockMaxRows*3), schema.GetSingleSortKeyIdx(), provider)
+	bat := testutils.MockBatch(schema.Types(), int(schema.Extra.BlockMaxRows*3), schema.GetSingleSortKeyIdx(), provider)
 	{
 		txn, _ := tae.StartTxn(nil)
 		database, _ := txn.CreateDatabase("db", "", "")
@@ -566,8 +567,8 @@ func TestMergeBlocks2(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
-	containers.ReleaseVector(pk)
-	containers.ReleaseVector(col3)
+	vector.ReleaseVector(pk)
+	vector.ReleaseVector(col3)
 	bat.Close()
 	start := time.Now()
 	testutils.WaitExpect(2000, func() bool {
@@ -591,7 +592,7 @@ func TestCompaction1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint32(2)
 	rows := schema.Extra.BlockMaxRows / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -610,7 +611,7 @@ func TestCompaction1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -635,7 +636,7 @@ func TestCompaction1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				blk.Scan(ctx, &view, uint16(0), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -658,7 +659,7 @@ func TestCompaction2(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint32(3)
 	rows := schema.Extra.BlockMaxRows
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -683,7 +684,7 @@ func TestCompaction2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -702,7 +703,7 @@ func TestCompaction2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()

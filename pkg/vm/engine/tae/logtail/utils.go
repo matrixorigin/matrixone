@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const DefaultCheckpointBlockRows = 10000
@@ -335,7 +334,7 @@ func (m *CheckpointMeta) String() string {
 }
 
 type CheckpointData struct {
-	bats [MaxIDX]*containers.Batch
+	bats [MaxIDX]*batch.BatchWithDeletes
 }
 
 func LoadBlkColumnsByMeta(
@@ -346,7 +345,7 @@ func LoadBlkColumnsByMeta(
 	id uint16,
 	reader *ioutil.BlockReader,
 	mp *mpool.MPool,
-) ([]*containers.Batch, error) {
+) ([]*batch.BatchWithDeletes, error) {
 	idxs := make([]uint16, len(colNames))
 	for i := range colNames {
 		idxs[i] = uint16(i)
@@ -363,17 +362,17 @@ func LoadBlkColumnsByMeta(
 	if err != nil {
 		return nil, err
 	}
-	bats := make([]*containers.Batch, 0)
+	bats := make([]*batch.BatchWithDeletes, 0)
 	for _, ioResult := range ioResults {
-		bat := containers.NewBatch()
-		for i, idx := range idxs {
+		bat := batch.NewBatchWithDeletes(0)
+		for i := range idxs {
 			pkgVec := ioResult.Vecs[i]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(colTypes[i], mp)
+				vec = vector.NewVec(colTypes[i], mp)
 			} else {
 				srcVec := pkgVec
-				defer containers.ReleaseVector(srcVec)
+				defer vector.ReleaseVector(srcVec)
 				if vec, err = srcVec.CloneWindow(0, srcVec.Length(), mp); err != nil {
 					for _, b := range bats {
 						b.Close()
@@ -382,9 +381,7 @@ func LoadBlkColumnsByMeta(
 					return nil, err
 				}
 			}
-			bat.AddVector(colNames[idx], vec)
-			bat.Vecs[i] = vec
-
+			bat.AddVector(vec)
 		}
 		bats = append(bats, bat)
 	}
@@ -420,7 +417,7 @@ type ObjectInfoJson struct {
 	Tables []TableInfoJson `json:"tables,omitempty"`
 }
 
-func formatBatch(bat *containers.Batch) {
+func formatBatch(bat *batch.BatchWithDeletes) {
 	length := bat.Length()
 	if length == 0 {
 		for _, vec := range bat.Vecs {

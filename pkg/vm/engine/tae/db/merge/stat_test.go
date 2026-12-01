@@ -22,15 +22,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -489,8 +491,8 @@ func TestVacuumOpts(t *testing.T) {
 
 	schema := catalog.MockSchema(3, 1)
 	schema.Name = "test"
-	batch := catalog.MockBatch(schema, 8192*4)
-	bats := batch.Split(4)
+	input := testutils.MockSchemaBatch(schema, 8192*4)
+	bats := input.Split(4)
 	names := []objectio.ObjectName{
 		objectio.BuildObjectName(objectio.NewSegmentid(), 0),
 		objectio.BuildObjectName(objectio.NewSegmentid(), 0),
@@ -502,7 +504,7 @@ func TestVacuumOpts(t *testing.T) {
 	for i, name := range names {
 		writer, err := ioutil.NewBlockWriterNew(fs, name, 1, nil, false)
 		require.NoError(t, err)
-		_, err = writer.WriteBatch(containers.ToCNBatch(bats[i]))
+		_, err = writer.WriteBatch(bats[i].AsBatch())
 		require.NoError(t, err)
 		blocks, _, err := writer.Sync(context.Background())
 		require.NoError(t, err)
@@ -514,14 +516,12 @@ func TestVacuumOpts(t *testing.T) {
 			break // only 3 objects have tombstone
 		}
 
-		bat := containers.NewBatch()
+		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[0],
-			containers.MakeVector(types.T_Rowid.ToType(), nil),
+			vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator),
 		)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[1],
-			containers.MakeVector(types.T_int32.ToType(), nil),
+			vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator),
 		)
 
 		for j := 2000 * i; j < 2000*(i+1); j++ {
@@ -537,7 +537,7 @@ func TestVacuumOpts(t *testing.T) {
 			true,
 		)
 		require.NoError(t, err)
-		tombwriter.WriteBatch(containers.ToCNBatch(bat))
+		tombwriter.WriteBatch(bat.AsBatch())
 		blocks, _, err = tombwriter.Sync(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, 1, len(blocks))

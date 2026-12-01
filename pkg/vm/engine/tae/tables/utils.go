@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -26,21 +27,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
 )
 
 func PreparePhyAddrData(
-	id *objectio.Blockid, startRow, length uint32, pool *containers.VectorPool,
-) (col containers.Vector, err error) {
+	id *objectio.Blockid, startRow, length uint32, pool *vector.VectorPool,
+) (col *vector.Vector, err error) {
 	col = pool.GetVector(&objectio.RowidType)
 	vec := col
 	m := col.MPool()
 	if err = objectio.ConstructRowidColumnTo(
 		vec, id, startRow, length, m,
 	); err != nil {
-		containers.ReleaseVector(col)
+		vector.ReleaseVector(col)
 		col = nil
 	}
 	return
@@ -56,10 +56,10 @@ func LoadPersistedColumnData(
 	mp *mpool.MPool,
 	tsForAppendable *types.TS,
 	needCopy bool,
-) ([]containers.Vector, *nulls.Nulls, func(), error) {
+) ([]*vector.Vector, *nulls.Nulls, func(), error) {
 	cols := make([]uint16, 0, len(colIdxs))
 	typs := make([]types.Type, 0, len(colIdxs))
-	vectors := make([]containers.Vector, len(colIdxs))
+	vectors := make([]*vector.Vector, len(colIdxs))
 	outputPositions := make([]int, 0, len(colIdxs))
 	commitTSIdx := -1
 	abortIdx := -1
@@ -85,7 +85,7 @@ func LoadPersistedColumnData(
 			if err != nil {
 				for _, existing := range vectors {
 					if existing != nil {
-						containers.ReleaseVector(existing)
+						vector.ReleaseVector(existing)
 					}
 				}
 				return nil, deletes, nil, err
@@ -114,7 +114,7 @@ func LoadPersistedColumnData(
 	if len(cols) == 0 {
 		return vectors, deletes, nil, nil
 	}
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	var release func()
 	var err error
 	vecs, release, err = ioutil.LoadColumns2(
@@ -128,7 +128,7 @@ func LoadPersistedColumnData(
 	if err != nil {
 		for _, vec := range vectors {
 			if vec != nil {
-				containers.ReleaseVector(vec)
+				vector.ReleaseVector(vec)
 			}
 		}
 		return nil, deletes, nil, err
@@ -149,12 +149,12 @@ func LoadPersistedColumnData(
 							release()
 						}
 						for _, vec := range vecs {
-							containers.ReleaseVector(vec)
+							vector.ReleaseVector(vec)
 						}
 						// Vectors made before the load, e.g. row IDs.
 						for _, vec := range vectors {
 							if vec != nil {
-								containers.ReleaseVector(vec)
+								vector.ReleaseVector(vec)
 							}
 						}
 						return nil, nil, nil, err
@@ -167,7 +167,7 @@ func LoadPersistedColumnData(
 	for i, vec := range vecs {
 		outputPos := outputPositions[i]
 		if outputPos == -1 {
-			containers.ReleaseVector(vec)
+			vector.ReleaseVector(vec)
 			continue
 		}
 		vectors[outputPos] = vec
@@ -190,16 +190,16 @@ func MakeImmuIndex(
 // appendTombstoneRow appends one tombstone row (rowID, row pkRow of pk,
 // commitTS) to a batch made by catalog.NewTombstoneBatchByPKType.
 func appendTombstoneRow(
-	bat *containers.Batch, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
+	bat *batch.BatchWithDeletes, rowID types.Rowid, pk *vector.Vector, pkRow int, commitTS types.TS,
 ) error {
-	rowIDs := bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr)
+	rowIDs := bat.Vecs[objectio.TombstoneAttr_Rowid_Idx]
 	if err := vector.AppendFixed(rowIDs, rowID, false, rowIDs.MPool()); err != nil {
 		return err
 	}
-	pks := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+	pks := bat.Vecs[objectio.TombstoneAttr_PK_Idx]
 	if err := pks.UnionOne(pk, int64(pkRow), pks.MPool()); err != nil {
 		return err
 	}
-	commitTSs := bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr)
+	commitTSs := bat.Vecs[objectio.TombstoneAttr_NA_CommitTs_Idx]
 	return vector.AppendFixed(commitTSs, commitTS, false, commitTSs.MPool())
 }

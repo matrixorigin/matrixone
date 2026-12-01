@@ -20,13 +20,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"go.uber.org/zap"
@@ -34,7 +35,7 @@ import (
 
 type flushObjTask struct {
 	*tasks.BaseTask
-	data      *containers.Batch
+	data      *batch.BatchWithDeletes
 	meta      *catalog.ObjectEntry
 	fs        fileservice.FileService
 	schemaVer uint32
@@ -55,7 +56,7 @@ func NewFlushObjTask(
 	seqnums []uint16,
 	fs fileservice.FileService,
 	meta *catalog.ObjectEntry,
-	data *containers.Batch,
+	data *batch.BatchWithDeletes,
 	parentTask string,
 ) *flushObjTask {
 
@@ -63,10 +64,7 @@ func NewFlushObjTask(
 		// [data rowId, pk, tombstone rowId, commitTS]
 		// remove the `tombstone rowId`
 		seqnums = append(seqnums[:2], seqnums[3:]...)
-		delete(data.Nameidx, data.Attrs[2])
-		data.Attrs = append(data.Attrs[:2], data.Attrs[3:]...)
-
-		containers.ReleaseVector(data.Vecs[2])
+		vector.ReleaseVector(data.Vecs[2])
 		data.Vecs = append(data.Vecs[:2], data.Vecs[3:]...)
 	}
 
@@ -111,7 +109,7 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	waitT := time.Since(task.createAt)
 	seg := task.meta.ID().Segment()
 	name := objectio.BuildObjectName(seg, 0)
-	cnBatch := containers.ToCNBatch(data)
+	cnBatch := data.AsBatch()
 	arena := objectio.GetArena(objectio.ArenaSmall)
 	defer func() {
 		arena.Reset()

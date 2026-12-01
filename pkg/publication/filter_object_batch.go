@@ -17,7 +17,6 @@ package publication
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"math"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -32,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func decompressObjectColumnExtent(
@@ -205,7 +203,7 @@ func convertObjectToBatch(
 	snapshotTS types.TS,
 	localFS fileservice.FileService,
 	mp *mpool.MPool,
-) (*containers.Batch, error) {
+) (*batch.BatchWithDeletes, error) {
 	decompressedMetaBytes, err := readObjectMetadataBytes(ctx, objectContent, stats)
 	if err != nil {
 		return nil, err
@@ -216,7 +214,7 @@ func convertObjectToBatch(
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	blkCnt := dataMeta.BlockCount()
 	if blkCnt == 0 {
-		return containers.NewBatch(), nil
+		return batch.NewBatchWithDeletes(0), nil
 	}
 
 	// Reserve space for the commit and abort columns of appendable objects.
@@ -230,16 +228,16 @@ func convertObjectToBatch(
 
 	// Step 4: Read column data from ALL blocks and merge
 	// Initialize vectors for each column
-	vecs := make([]containers.Vector, len(cols))
+	vecs := make([]*vector.Vector, len(cols))
 	for i, typ := range typs {
-		vecs[i] = containers.MakeVector(typ, mp)
+		vecs[i] = vector.NewVec(typ, mp)
 	}
 	ownershipTransferred := false
 	defer func() {
 		if !ownershipTransferred {
 			for _, vec := range vecs {
 				if vec != nil {
-					containers.ReleaseVector(vec)
+					vector.ReleaseVector(vec)
 				}
 			}
 		}
@@ -310,63 +308,54 @@ func convertObjectToBatch(
 	}
 
 	// Step 5: Create batch with columns
-	bat := containers.NewBatch()
-	for i, vec := range vecs {
-		var attr string
-		if cols[i] == objectio.SEQNUM_COMMITTS {
-			attr = objectio.TombstoneAttr_CommitTs_Attr
-		} else if cols[i] == objectio.SEQNUM_ABORT {
-			attr = objectio.TombstoneAttr_Abort_Attr
-		} else {
-			attr = fmt.Sprintf("tmp_%d", i)
-		}
-		bat.AddVector(attr, vec)
+	bat := batch.NewBatchWithDeletes(len(vecs))
+	for _, vec := range vecs {
+		bat.AddVector(vec)
 	}
 
 	ownershipTransferred = true
 	return bat, nil
 }
 
+// mvccColumns returns the positions of the commit timestamps and the abort
+// flags of bat, a batch of convertObjectToBatch: its last two columns.
+func mvccColumns(ctx context.Context, bat *batch.BatchWithDeletes) (commitTSIdx, abortIdx int, err error) {
+	commitTSIdx, abortIdx = len(bat.Vecs)-2, len(bat.Vecs)-1
+	if commitTSIdx < 0 ||
+		bat.Vecs[commitTSIdx].GetType().Oid != types.T_TS ||
+		bat.Vecs[abortIdx].GetType().Oid != types.T_bool {
+		return 0, 0, moerr.NewInternalError(ctx, "batch does not end with the MVCC columns")
+	}
+	return
+}
+
 // filterBatchBySnapshotTS removes appendable-object rows that are not visible at
 // the snapshot, including rows whose persisted abort marker is set.
 func filterBatchBySnapshotTS(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	snapshotTS types.TS,
 	mp *mpool.MPool,
-) (*containers.Batch, []uint32, error) {
+) (*batch.BatchWithDeletes, []uint32, error) {
 	if bat == nil {
 		return nil, nil, nil
 	}
 
-	// Find the commit TS column
-	commitTSVec := bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr)
-	if commitTSVec == nil {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "commit TS column not found in batch")
-	}
-
-	// Verify the column type is TS
-	if commitTSVec.GetType().Oid != types.T_TS {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "commit TS column type mismatch: expected TS, got %s", commitTSVec.GetType().String())
+	commitTSIdx, abortIdx, err := mvccColumns(ctx, bat)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Get commit TS values
-	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)
-	var aborts []bool
-	if abortPos, ok := bat.Nameidx[objectio.TombstoneAttr_Abort_Attr]; ok {
-		abortVec := bat.Vecs[abortPos]
-		if abortVec.GetType().Oid != types.T_bool {
-			return nil, nil, moerr.NewInternalErrorf(ctx, "abort column has invalid type")
-		}
-		aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
-		if len(aborts) != len(commitTSs) {
-			return nil, nil, moerr.NewInternalErrorf(
-				ctx,
-				"abort column length %d does not match commit TS length %d",
-				len(aborts),
-				len(commitTSs),
-			)
-		}
+	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[commitTSIdx])
+	aborts := vector.MustFixedColWithTypeCheck[bool](bat.Vecs[abortIdx])
+	if len(aborts) != len(commitTSs) {
+		return nil, nil, moerr.NewInternalErrorf(
+			ctx,
+			"abort column length %d does not match commit TS length %d",
+			len(aborts),
+			len(commitTSs),
+		)
 	}
 
 	// Build a bitmap of rows hidden at the snapshot and retain the original
@@ -374,7 +363,7 @@ func filterBatchBySnapshotTS(
 	deletes := roaring.New()
 	originalRowOffsets := make([]uint32, 0, len(commitTSs))
 	for i, ts := range commitTSs {
-		if ts.GT(&snapshotTS) || (aborts != nil && aborts[i]) {
+		if ts.GT(&snapshotTS) || aborts[i] {
 			deletes.Add(uint32(i))
 			continue
 		}
@@ -414,7 +403,7 @@ func filterBatchBySnapshotTS(
 // Also returns rowOffsetMap: maps original rowoffset to new rowoffset after sorting
 func createObjectFromBatch(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	originalRowOffsets []uint32,
 	originalStats *objectio.ObjectStats,
 	snapshotTS types.TS,
@@ -441,7 +430,7 @@ func createObjectFromBatch(
 	}
 
 	// Step 1: Convert to CN batch for sorting
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	defer cnBat.Clean(mp)
 
 	// Step 2: Sort by primary key (first column, seqnum 0)
@@ -471,17 +460,9 @@ func createObjectFromBatch(
 	}
 
 	// Step 3: Remove appendable-only MVCC columns.
-	commitTSIdx, abortIdx := -1, -1
-	// cnBat's columns are named by the TN batch it shares vectors with.
-	for i, attr := range bat.Attrs {
-		if attr == objectio.TombstoneAttr_CommitTs_Attr {
-			commitTSIdx = i
-		} else if attr == objectio.TombstoneAttr_Abort_Attr {
-			abortIdx = i
-		}
-	}
-	if commitTSIdx == -1 || abortIdx == -1 {
-		return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "MVCC columns not found")
+	commitTSIdx, abortIdx, err := mvccColumns(ctx, bat)
+	if err != nil {
+		return objectio.ObjectStats{}, nil, err
 	}
 
 	// Create new batch without commit TS and abort.
@@ -559,7 +540,7 @@ func createObjectFromBatch(
 	// Write batch to appropriate schema
 	// WriteBatch will use isTombstone flag to write to correct schema (SchemaData or SchemaTombstone)
 	// and build objMetaBuilder and update zonemap
-	_, err := writer.WriteBatch(newBat)
+	_, err = writer.WriteBatch(newBat)
 	if err != nil {
 		return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "failed to write batch: %v", err)
 	}

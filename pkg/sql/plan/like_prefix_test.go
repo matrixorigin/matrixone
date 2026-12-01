@@ -541,7 +541,7 @@ func TestPrefixRangeExactnessAndResidualAgreement(t *testing.T) {
 	}
 }
 
-func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
+func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
@@ -566,8 +566,7 @@ func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
 		{name: "computed LIKE control", predicate: "a in ('abc1','abc2') and concat(a,'') like 'abc%'", projection: "b", backfill: true},
 		{name: "prefix first", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "b", backfill: true},
 		{name: "IN first", predicate: "a in ('abc1','abc2') and a like 'abc%'", projection: "b", backfill: true},
-		// Rebased main also chooses backfill for this serialized-key projection.
-		{name: "projected key baseline", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "a", backfill: true},
+		{name: "covering IN", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query, err := runOneStmt(optimizer, t, "select "+tc.projection+" from index_hint_t where "+tc.predicate)
@@ -577,19 +576,11 @@ func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
 			index := findFirstIndexScanNode(query)
 			require.NotNil(t, index)
 			require.Equal(t, "prefix_in", index.FilterList[0].GetF().Func.ObjName)
+			if !tc.backfill {
+				requireFuncNames(t, index.FilterList, "in", "prefix_eq")
+			}
 		})
 	}
-	// FORCE exercises the covering form without changing automatic ranking.
-	forced, err := runOneStmt(optimizer, t, "select a from index_hint_t force index(idx_a) where a like 'abc%' and a in ('abc1','abc2')")
-	require.NoError(t, err)
-	require.False(t, planHasIndexJoin(forced))
-	scan := findFirstIndexScanNode(forced)
-	require.NotNil(t, scan)
-	predicates := make([]string, 0, len(scan.FilterList))
-	for _, filter := range scan.FilterList {
-		predicates = append(predicates, filter.GetF().Func.ObjName)
-	}
-	require.ElementsMatch(t, []string{"prefix_in", "in", "prefix_eq"}, predicates)
 	for _, sql := range []string{
 		"select b from index_hint_t where a like 'abc%def' and a in ('abc1','abc2')",
 		"prepare guarded_in from 'select b from index_hint_t where a like ''abc%'' and a in (?,?)'",

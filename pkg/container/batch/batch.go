@@ -37,6 +37,64 @@ func NewWithSize(n int) *Batch {
 	}
 }
 
+// NewWithVectors returns a batch of n zero vectors; see InitVectors.
+func NewWithVectors(n int) *Batch {
+	bat := new(Batch)
+	bat.InitVectors(n)
+	return bat
+}
+
+// InitVectors makes bat, which must hold nothing, a batch of n zero vectors:
+// the form a reader fills column by column, with vectors of its pool or with
+// read-only references (objectio.MustVectorToCachedWithMpool). FreeColumns
+// empties it for the next read; Clean drops the vectors.
+//
+// Up to 8 vectors, the vectors and the pointers to them are one allocation,
+// and bat may be a local variable, so such a batch allocates no more often
+// than a []vector.Vector.
+func (bat *Batch) InitVectors(n int) {
+	var vecs []vector.Vector
+	bat.Vecs, vecs = newVectors(n)
+	for i := range vecs {
+		bat.Vecs[i] = &vecs[i]
+	}
+}
+
+type vectorSlab[V, P any] struct {
+	vecs V
+	ptrs P
+}
+
+func newVectors(n int) ([]*vector.Vector, []vector.Vector) {
+	switch n {
+	case 1:
+		s := new(vectorSlab[[1]vector.Vector, [1]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 2:
+		s := new(vectorSlab[[2]vector.Vector, [2]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 3:
+		s := new(vectorSlab[[3]vector.Vector, [3]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 4:
+		s := new(vectorSlab[[4]vector.Vector, [4]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 5:
+		s := new(vectorSlab[[5]vector.Vector, [5]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 6:
+		s := new(vectorSlab[[6]vector.Vector, [6]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 7:
+		s := new(vectorSlab[[7]vector.Vector, [7]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 8:
+		s := new(vectorSlab[[8]vector.Vector, [8]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	}
+	return make([]*vector.Vector, n), make([]vector.Vector, n)
+}
+
 // NewWithTypes returns a batch of empty vectors of attTypes, all from mp.
 func NewWithTypes(attTypes []types.Type, mp *mpool.MPool) *Batch {
 	bat := NewWithSize(len(attTypes))
@@ -1130,6 +1188,33 @@ func (bat *Batch) CloneSelectedColumnsTo(
 	return nil
 }
 
+// CopyFrom replaces bat's rows with a copy of src's in mp. A nil or read-only
+// vector of bat is replaced by one of mp; the others must be mp's.
+func (bat *Batch) CopyFrom(src *Batch, mp *mpool.MPool) error {
+	if len(src.Vecs) == 0 {
+		return nil
+	}
+	if err := requireCompacted("CopyFrom", src); err != nil {
+		return err
+	}
+	for i, vec := range src.Vecs {
+		if bat.Vecs[i] != nil && bat.Vecs[i].IsReadOnly() {
+			bat.Vecs[i].Free(nil)
+			bat.Vecs[i] = nil
+		}
+		if bat.Vecs[i] == nil {
+			bat.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		} else {
+			bat.Vecs[i].ResetWithNewType(vec.GetType())
+		}
+		if err := bat.Vecs[i].UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
+			return err
+		}
+	}
+	bat.SetRowCount(bat.Vecs[0].Length())
+	return nil
+}
+
 // ViewInto makes dst a view of bat: the same vectors, row count
 // and selection. dst owns nothing it references (no vectors, selection or
 // ExtraBuf); it is valid while bat is, and is released by dropping it.
@@ -1197,12 +1282,16 @@ func (bat *Batch) CleanOnlyData() {
 	bat.selection = nil
 }
 
+// FreeColumns releases the memory of every vector and leaves bat empty with
+// its vectors in place.
 func (bat *Batch) FreeColumns(m *mpool.MPool) {
 	for _, vec := range bat.Vecs {
 		if vec != nil {
 			vec.Free(m)
 		}
 	}
+	bat.rowCount = 0
+	bat.selection = nil
 }
 
 func (bat *Batch) String() string {

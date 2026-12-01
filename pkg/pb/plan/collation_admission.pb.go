@@ -172,6 +172,8 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkMongoScan(p)
 	case *Node:
 		return true, v.walkNode(p)
+	case *ODKUForeignKeyCheck:
+		return true, v.walkODKUForeignKeyCheck(p)
 	case *OnUpdate:
 		return true, v.walkOnUpdate(p)
 	case *OrderBySpec:
@@ -723,7 +725,20 @@ func (v *legacyCollationVisitor) walkDedupJoinCtx(p *DedupJoinCtx) error {
 	if p == nil {
 		return nil
 	}
+	if v.visited(p) {
+		return nil
+	}
 	for _, item0 := range p.UpdateColExprList {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.ForeignKeyChecks {
+		if err := v.walkODKUForeignKeyCheck(&item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.UpdateRowChecks {
 		if err := v.walkExpr(item0); err != nil {
 			return err
 		}
@@ -1102,6 +1117,9 @@ func (v *legacyCollationVisitor) walkNode(p *Node) error {
 	if p == nil {
 		return nil
 	}
+	if v.visited(p) {
+		return nil
+	}
 	for _, item0 := range p.ProjectList {
 		if err := v.walkExpr(item0); err != nil {
 			return err
@@ -1259,6 +1277,28 @@ func (v *legacyCollationVisitor) walkNode(p *Node) error {
 	}
 	return nil
 }
+func (v *legacyCollationVisitor) walkODKUForeignKeyCheck(p *ODKUForeignKeyCheck) error {
+	if p == nil {
+		return nil
+	}
+	if v.visited(p) {
+		return nil
+	}
+	if err := v.walkNode(p.ParentScan); err != nil {
+		return err
+	}
+	for _, item0 := range p.ParentKeys {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.ChildKeys {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (v *legacyCollationVisitor) walkOnUpdate(p *OnUpdate) error {
 	if p == nil {
 		return nil
@@ -1377,6 +1417,9 @@ func (v *legacyCollationVisitor) walkPreInsertUkCtx(p *PreInsertUkCtx) error {
 	if p == nil {
 		return nil
 	}
+	if v.visited(p) {
+		return nil
+	}
 	if err := v.walkType(&p.PkType); err != nil {
 		return err
 	}
@@ -1390,6 +1433,11 @@ func (v *legacyCollationVisitor) walkPreInsertUkCtx(p *PreInsertUkCtx) error {
 	}
 	for _, item0 := range p.KeyDiagnosticExprs {
 		if err := v.walkExprList(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.InsertForeignKeys {
+		if err := v.walkODKUForeignKeyCheck(&item0); err != nil {
 			return err
 		}
 	}

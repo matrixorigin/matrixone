@@ -19,21 +19,21 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
 
 type testPool struct {
-	pool *containers.VectorPool
+	pool *vector.VectorPool
 }
 
 func (p *testPool) GetVector(typ *types.Type) (ret *vector.Vector, release func()) {
 	v := p.pool.GetVector(typ)
-	return v, func() { containers.ReleaseVector(v) }
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (p *testPool) GetMPool() *mpool.MPool {
@@ -46,16 +46,15 @@ func TestReshapeBatches(t *testing.T) {
 	fromLayout := []uint32{2000, 4000, 6000}
 	toLayout := []uint32{8192, 3808}
 
-	batches := make([]*containers.Batch, len(fromLayout))
+	batches := make([]*batch.BatchWithDeletes, len(fromLayout))
 	for i := range fromLayout {
-		batches[i] = containers.NewBatch()
+		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < batchSize; j++ {
-			vec := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+			vec := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 			for k := uint32(0); k < fromLayout[i]; k++ {
 				vec.MustAppendValue(int32(k), false)
 			}
 			batches[i].Vecs = append(batches[i].Vecs, vec)
-			batches[i].Attrs = append(batches[i].Attrs, "")
 		}
 	}
 

@@ -31,8 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -210,21 +208,7 @@ func (c *CkpReplayer) readCheckpointEntries() (
 				allEntries = append(allEntries, loopEntries...)
 			}
 		}
-		allEntries = compute.SortAndDedup(
-			allEntries,
-			func(lh, rh **CheckpointEntry) bool {
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.LT(&rhEnd)
-			},
-			func(lh, rh **CheckpointEntry) bool {
-				lhStart, rhStart := (*lh).GetStart(), (*rh).GetStart()
-				if !lhStart.EQ(&rhStart) {
-					return false
-				}
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.EQ(&rhEnd)
-			},
-		)
+		allEntries = sortAndDedupEntries(allEntries)
 		for _, entry := range allEntries {
 			entry.sid = c.r.rt.SID()
 			logutil.Info(
@@ -234,6 +218,24 @@ func (c *CkpReplayer) readCheckpointEntries() (
 		}
 	}
 	return
+}
+
+// sortAndDedupEntries sorts entries by end and then start, and keeps one of the
+// entries with the same range. Ordering by start too puts them next to each
+// other.
+func sortAndDedupEntries(entries []*CheckpointEntry) []*CheckpointEntry {
+	compare := func(a, b *CheckpointEntry) int {
+		aEnd, bEnd := a.GetEnd(), b.GetEnd()
+		if order := aEnd.Compare(&bEnd); order != 0 {
+			return order
+		}
+		aStart, bStart := a.GetStart(), b.GetStart()
+		return aStart.Compare(&bStart)
+	}
+	slices.SortFunc(entries, compare)
+	return slices.CompactFunc(entries, func(a, b *CheckpointEntry) bool {
+		return compare(a, b) == 0
+	})
 }
 
 func (c *CkpReplayer) ReadCkpFiles() (err error) {
@@ -530,17 +532,16 @@ func MergeCkpMeta(
 			closeCB()
 		}
 	}()
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
-	colNames := CheckpointSchema.Attrs()
 	colTypes := CheckpointSchema.Types()
 	for i := range bats[0].Vecs {
 		if len(bats) == 0 {
 			continue
 		}
-		var vec containers.Vector
+		var vec *vector.Vector
 		if src := bats[0].Vecs[i]; src.Length() == 0 {
-			vec = containers.MakeVector(colTypes[i], common.CheckpointAllocator)
+			vec = vector.NewVec(colTypes[i], common.CheckpointAllocator)
 		} else if src.IsReadOnly() {
 			// rows are appended below: copy a cache-backed vector first
 			if vec, err = src.Dup(common.CheckpointAllocator); err != nil {
@@ -549,7 +550,7 @@ func MergeCkpMeta(
 		} else {
 			vec = src
 		}
-		bat.AddVector(colNames[i], vec)
+		bat.AddVector(vec)
 	}
 	last := bat.Vecs[0].Length() - 1
 	for _, col := range []struct {
@@ -560,14 +561,14 @@ func MergeCkpMeta(
 		{CheckpointAttr_EndTS, ts},
 		{CheckpointAttr_MetaLocation, []byte(cnLocation)},
 		{CheckpointAttr_EntryType, true},
-		{CheckpointAttr_Version, bat.GetVectorByName(CheckpointAttr_Version).GetValue(last)},
+		{CheckpointAttr_Version, MetadataVector(bat, CheckpointAttr_Version).GetValue(last)},
 		{CheckpointAttr_AllLocations, []byte(tnLocation)},
-		{CheckpointAttr_CheckpointLSN, bat.GetVectorByName(CheckpointAttr_CheckpointLSN).GetValue(last)},
-		{CheckpointAttr_TruncateLSN, bat.GetVectorByName(CheckpointAttr_TruncateLSN).GetValue(last)},
+		{CheckpointAttr_CheckpointLSN, MetadataVector(bat, CheckpointAttr_CheckpointLSN).GetValue(last)},
+		{CheckpointAttr_TruncateLSN, MetadataVector(bat, CheckpointAttr_TruncateLSN).GetValue(last)},
 		{CheckpointAttr_Type, int8(ET_Backup)},
 		{CheckpointAttr_TableIDLocation, []byte(tableIDLocation)},
 	} {
-		vec := bat.GetVectorByName(col.attr)
+		vec := MetadataVector(bat, col.attr)
 		if err = vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
 			return "", err
 		}
@@ -577,7 +578,7 @@ func MergeCkpMeta(
 	if err != nil {
 		return "", err
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return "", err
 	}
 
@@ -586,30 +587,30 @@ func MergeCkpMeta(
 	return name, err
 }
 
-func ReplayCheckpointEntries(bat *containers.Batch, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
+func ReplayCheckpointEntries(bat *batch.BatchWithDeletes, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
 	entries = make([]*CheckpointEntry, bat.Length())
 	for i := 0; i < bat.Length(); i++ {
-		start := bat.GetVectorByName(CheckpointAttr_StartTS).GetValue(i).(types.TS)
-		end := bat.GetVectorByName(CheckpointAttr_EndTS).GetValue(i).(types.TS)
-		cnLoc := objectio.Location(bat.GetVectorByName(CheckpointAttr_MetaLocation).GetValue(i).([]byte))
+		start := MetadataVector(bat, CheckpointAttr_StartTS).GetValue(i).(types.TS)
+		end := MetadataVector(bat, CheckpointAttr_EndTS).GetValue(i).(types.TS)
+		cnLoc := objectio.Location(MetadataVector(bat, CheckpointAttr_MetaLocation).GetValue(i).([]byte))
 		typ := ET_Global
 		if checkpointVersion > 2 {
-			typ = EntryType(bat.GetVectorByName(CheckpointAttr_Type).GetValue(i).(int8))
+			typ = EntryType(MetadataVector(bat, CheckpointAttr_Type).GetValue(i).(int8))
 		} else {
-			isIncremental := bat.GetVectorByName(CheckpointAttr_EntryType).GetValue(i).(bool)
+			isIncremental := MetadataVector(bat, CheckpointAttr_EntryType).GetValue(i).(bool)
 			if isIncremental {
 				typ = ET_Incremental
 			}
 		}
 		var tableIDLocation objectio.LocationSlice
 		if checkpointVersion > 3 {
-			tableIDLocation = objectio.LocationSlice(bat.GetVectorByName(CheckpointAttr_TableIDLocation).GetValue(i).([]byte))
+			tableIDLocation = objectio.LocationSlice(MetadataVector(bat, CheckpointAttr_TableIDLocation).GetValue(i).([]byte))
 		}
-		version := bat.GetVectorByName(CheckpointAttr_Version).GetValue(i).(uint32)
-		tnLoc := objectio.Location(bat.GetVectorByName(CheckpointAttr_AllLocations).GetValue(i).([]byte))
+		version := MetadataVector(bat, CheckpointAttr_Version).GetValue(i).(uint32)
+		tnLoc := objectio.Location(MetadataVector(bat, CheckpointAttr_AllLocations).GetValue(i).([]byte))
 		var ckpLSN, truncateLSN uint64
-		ckpLSN = bat.GetVectorByName(CheckpointAttr_CheckpointLSN).GetValue(i).(uint64)
-		truncateLSN = bat.GetVectorByName(CheckpointAttr_TruncateLSN).GetValue(i).(uint64)
+		ckpLSN = MetadataVector(bat, CheckpointAttr_CheckpointLSN).GetValue(i).(uint64)
+		truncateLSN = MetadataVector(bat, CheckpointAttr_TruncateLSN).GetValue(i).(uint64)
 		checkpointEntry := &CheckpointEntry{
 			start:           start,
 			end:             end,

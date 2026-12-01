@@ -240,7 +240,7 @@ func TestReadBlockBySearchAndTopNCallbackCannotMutateCache(t *testing.T) {
 				t.Context(), []uint16{0}, []types.Type{types.T_varchar.ToType()},
 				[]uint16{0}, []types.Type{types.T_varchar.ToType()}, []*vector.Vector{out},
 				2, types.T_array_float32.ToType(),
-				func(vectors []vector.Vector, out *bitmap.Bitmap) error {
+				func(vectors []*vector.Vector, out *bitmap.Bitmap) error {
 					require.Equal(t, "a0", vectors[0].GetStringAt(0))
 					if attempt == 0 {
 						vectors[0].GetBytesAt(0)[0] = 'X'
@@ -319,7 +319,7 @@ func TestReadFilterMembershipSecondaryLengthMismatch(t *testing.T) {
 			search := NewReadFilterMembership(tc.pk, member)
 			// A mismatched secondary column must not be probed as though it
 			// described the PK rows, nor silently turn a fail-open into no hits.
-			require.Equal(t, tc.rows, membershipSearchRows(search, []vector.Vector{*pk, *ids}, false))
+			require.Equal(t, tc.rows, membershipSearchRows(search, []*vector.Vector{pk, ids}, false))
 		})
 	}
 }
@@ -361,6 +361,7 @@ func BenchmarkReadFilterMembershipBinding(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var vectors [2]vector.Vector
+				columns := [2]*vector.Vector{&vectors[0], &vectors[1]}
 				for i := range vectors {
 					var err error
 					if scoped {
@@ -373,7 +374,7 @@ func BenchmarkReadFilterMembershipBinding(b *testing.B) {
 					}
 				}
 				out.Clear()
-				search.search(vectors[:], true, &out)
+				search.search(columns[:], true, &out)
 				if first, ok := out.First(); out.Count() != 100 || !ok || first != 0 || !out.Contains(99) {
 					b.Fatalf("unexpected membership rows: %v", bitmapRows(&out))
 				}
