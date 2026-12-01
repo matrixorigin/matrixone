@@ -3,7 +3,7 @@ drop database if exists vecdb3;
 create database vecdb3;
 use vecdb3;
 drop table if exists t6;
-create table t6(a int primary key,b vecf32(4), c varchar(3) );
+create table t6(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t6 values(1, "[1,0,0,0]" , "1");
 insert into t6 values(2, "[2,0,0,0]", "2");
 insert into t6 values(3, "[3,0,0,0]", "3");
@@ -19,7 +19,7 @@ a    b
 2    [2, 0, 0, 0]
 3    [3, 0, 0, 0]
 drop table if exists t1;
-create table t1(a int primary key,b vecf32(4), c varchar(3) );
+create table t1(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t1 values(1, "[1,0,0,0]" , "1");
 insert into t1 values(2, "[2,0,0,0]", "2");
 insert into t1 values(3, "[3,0,0,0]", "3");
@@ -79,7 +79,7 @@ a    b
 12    [1112, 1112, 1112, 1112]
 13    [1113, 1113, 1113, 1113]
 drop table if exists t3;
-create table t2(a int,b vecf32(4), c varchar(3), d int, primary key(a,d));
+create table t2(a int,b vecf32(4) not null, c varchar(3), d int, primary key(a,d));
 insert into t2 values(1, "[1,0,0,0]" , "1", 1);
 insert into t2 values(2, "[2,0,0,0]", "2", 2);
 insert into t2 values(3, "[3,0,0,0]", "3", 3);
@@ -150,7 +150,7 @@ a    b
 12    [1112, 1112, 1112, 1112]
 13    [1113, 1113, 1113, 1113]
 drop table if exists t3;
-create table t3(a int,b vecf32(4), c varchar(3));
+create table t3(a int,b vecf32(4) not null, c varchar(3));
 insert into t3 values(1, "[1,0,0,0]" , "1");
 insert into t3 values(2, "[2,0,0,0]", "2");
 insert into t3 values(3, "[3,0,0,0]", "3");
@@ -228,16 +228,24 @@ a    b
 create index idx4 using ivfflat on t4(b) lists=3 op_type "vector_l2_ops";
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 a    b
+9    null
 7    [111, 111, 111, 0]
 8    [112, 112, 112, 0]
+6    [13, 13, 0, 0]
 insert into t4 values(10, "[114,114,114,0]", "10");
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
+a    b
+9    null
+7    [111, 111, 111, 0]
+8    [112, 112, 112, 0]
+10    [114, 114, 114, 0]
+select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4 by rank with option 'mode=post';
 a    b
 7    [111, 111, 111, 0]
 8    [112, 112, 112, 0]
 10    [114, 114, 114, 0]
 drop table if exists t5;
-create table t5(a int primary key,b vecf32(4), c varchar(3) );
+create table t5(a int primary key,b vecf32(4) not null, c varchar(3) );
 insert into t5 values(1, "[1,0,0,0]" , "1");
 insert into t5 values(2, "[2,0,0,0]", "2");
 insert into t5 values(3, "[3,0,0,0]", "3");
