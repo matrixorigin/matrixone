@@ -1347,15 +1347,22 @@ func remapProcedureName(name *tree.ProcedureName, remap remapDbContext) {
 	}
 }
 
-// remapColumnName substitutes only the database component of a fully-qualified
-// column name. Two-part names are table/alias.column and must remain unchanged:
-// the first part can be a derived-table or CTE alias rather than a database.
+// remapColumnName substitutes the database component of a fully qualified
+// column or star. The AST counts name parts without the star, so db.table.*
+// has two name parts. Table aliases in table.column and table.* stay intact.
 func remapColumnName(name *tree.UnresolvedName, remap remapDbContext) {
-	if name == nil || name.NumParts < 3 {
+	if name == nil {
 		return
 	}
-	if target, ok := remap.lookup(name.DbName()); ok {
-		name.CStrParts[2] = tree.NewCStr(target, remap.lowerCaseTableNames)
+	databasePart := 2
+	if name.Star {
+		databasePart = 1
+	}
+	if name.NumParts <= databasePart {
+		return
+	}
+	if target, ok := remap.lookup(name.CStrParts[databasePart].Compare()); ok {
+		name.CStrParts[databasePart] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }
 

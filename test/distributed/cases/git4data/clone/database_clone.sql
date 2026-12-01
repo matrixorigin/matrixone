@@ -244,6 +244,12 @@ $$
 rows, err = mo.sql("select listagg(v, '-' order by k desc), listagg(v, '-') within group (order by k desc) from db_join_clone_src.agg_probe")
 out_answer = ":".join(rows[0]) if err == None else err
 $$;
+create procedure db_join_clone_src.p_qualified_star_sql() 'begin select db_join_clone_src.t1.* from db_join_clone_src.t1; end';
+create procedure db_join_clone_src.p_qualified_star_starlark(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select db_join_clone_src.t1.* from db_join_clone_src.t1")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -314,6 +320,12 @@ call db_join_clone_src.p_listagg_order(@listagg_source);
 call db_join_clone_dst.p_listagg_order(@listagg_target);
 select @listagg_source, @listagg_target;
 select count(*) as preserved_inline_sort from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_listagg_order' and body like '%, ''-'' order by `k` desc)%';
+select count(*) as remapped_qualified_stars from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name in ('p_qualified_star_sql', 'p_qualified_star_starlark') and body like '%select `db_join_clone_dst`.`t1`.* from `db_join_clone_dst`.`t1`%';
+call db_join_clone_src.p_qualified_star_sql();
+call db_join_clone_dst.p_qualified_star_sql();
+call db_join_clone_src.p_qualified_star_starlark(@star_source);
+call db_join_clone_dst.p_qualified_star_starlark(@star_target);
+select @star_source, @star_target;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
