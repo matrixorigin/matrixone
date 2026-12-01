@@ -3029,12 +3029,13 @@ func TestMergeBlocksIntoMultipleObjects(t *testing.T) {
 		assert.NoError(t, txn.Commit(context.Background()))
 	}
 
+	var original *catalog.ObjectEntry
 	{
 		t.Log("************split one object into two objects************")
 
 		txn, rel = tae.GetRelation()
-		obj := testutil.GetOneObject(rel).GetMeta().(*catalog.ObjectEntry)
-		objHandle, err := rel.GetObject(obj.ID(), false)
+		original = testutil.GetOneObject(rel).GetMeta().(*catalog.ObjectEntry)
+		objHandle, err := rel.GetObject(original.ID(), false)
 		assert.NoError(t, err)
 
 		objsToMerge := []*catalog.ObjectEntry{objHandle.GetMeta().(*catalog.ObjectEntry)}
@@ -3086,8 +3087,15 @@ func TestMergeBlocksIntoMultipleObjects(t *testing.T) {
 		testutil.CheckAllColRowsByScan(t, rel, 10, true)
 
 		objsToMerge := []*catalog.ObjectEntry{objHandle1.GetMeta().(*catalog.ObjectEntry), objHandle2.GetMeta().(*catalog.ObjectEntry)}
-		task, err := jobs.NewMergeObjectsTask(nil, txn, objsToMerge, tae.Runtime, 0, false)
-		assert.NoError(t, err)
+		// The split retired the original entry after it was captured. A named
+		// merge must reject the whole set even when its first input is live.
+		stale := []*catalog.ObjectEntry{objsToMerge[0], original}
+		task, err := jobs.NewMergeObjectsTaskExact(nil, txn, stale, tae.Runtime, 0, false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+		require.Nil(t, task)
+
+		task, err = jobs.NewMergeObjectsTaskExact(nil, txn, objsToMerge, tae.Runtime, 0, false)
+		require.NoError(t, err)
 		assert.NoError(t, task.OnExec(context.Background()))
 		assert.NoError(t, txn.Commit(context.Background()))
 		{
