@@ -255,6 +255,177 @@ func TestCollectTunnels_Mixed(t *testing.T) {
 	})
 }
 
+func TestCollectTunnelsSourceOutsideCurrentRoute(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("source-outside-route")
+	tenantLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	}
+	otherLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t2"}},
+	}
+	for _, tc := range []struct {
+		name           string
+		change         func(*mockHAKeeperClient)
+		withTarget     bool
+		wantMove       bool
+		pluginSelected bool
+	}{
+		{"source removed", func(hc *mockHAKeeperClient) {
+			hc.Lock()
+			hc.value.CNStores = hc.value.CNStores[1:]
+			hc.Unlock()
+		}, true, true, false},
+		{"plugin-selected source removed", func(hc *mockHAKeeperClient) {
+			hc.Lock()
+			hc.value.CNStores = hc.value.CNStores[1:]
+			hc.Unlock()
+		}, true, true, true},
+		{"source draining", func(hc *mockHAKeeperClient) {
+			hc.Lock()
+			hc.value.CNStores[0].WorkState = metadata.WorkState_Draining
+			hc.Unlock()
+		}, true, true, false},
+		{"plugin-selected source draining", func(hc *mockHAKeeperClient) {
+			hc.Lock()
+			hc.value.CNStores[0].WorkState = metadata.WorkState_Draining
+			hc.Unlock()
+		}, true, true, true},
+		{"source relabeled", func(hc *mockHAKeeperClient) {
+			hc.updateCN("source", "source-addr", otherLabels)
+		}, true, true, false},
+		{"plugin-selected source stays eligible", func(hc *mockHAKeeperClient) {
+			hc.updateCN("source", "source-addr", otherLabels)
+		}, true, false, true},
+		{"source is sole tenant target", func(hc *mockHAKeeperClient) {
+			hc.updateCN("source", "source-addr", tenantLabels)
+		}, false, false, false},
+		{"shared fallback remains eligible", func(_ *mockHAKeeperClient) {}, false, false, false},
+		{"no target", func(hc *mockHAKeeperClient) {
+			hc.Lock()
+			hc.value.CNStores = nil
+			hc.Unlock()
+		}, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &mockHAKeeperClient{}
+			mc := clusterservice.NewMOCluster("", hc, 3*time.Second)
+			defer mc.Close()
+			rt.SetGlobalVariables(runtime.ClusterService, mc)
+			source := prepareCN("source", hc, hash, labels, nil)
+			source.pluginSelected = tc.pluginSelected
+			if tc.withTarget {
+				prepareCN("target", hc, hash, labels, tenantLabels)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			re := &rebalancer{sid: "", mc: mc, connManager: newConnManager(), tolerance: 0}
+			tunnels := []*tunnel{newTunnel(ctx, rt.Logger(), nil), newTunnel(ctx, rt.Logger(), nil)}
+			for _, tun := range tunnels {
+				re.connManager.connect(source, tun)
+			}
+			tc.change(hc)
+			mc.ForceRefresh(true)
+			got := re.collectTunnels(hash)
+			if tc.wantMove {
+				require.Len(t, got, len(tunnels))
+				seen := make(map[*tunnel]bool, len(got))
+				for _, tun := range got {
+					require.False(t, seen[tun], "same tunnel selected twice")
+					seen[tun] = true
+				}
+				for _, tun := range tunnels {
+					require.True(t, seen[tun], "source tunnel was not selected")
+				}
+			} else {
+				require.Empty(t, got)
+			}
+		})
+	}
+}
+
+func TestCollectTunnelsUnknownWorkStateMatchesRouting(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("unknown-work-state")
+	tenantLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	}
+	for _, tc := range []struct {
+		name         string
+		sourceLabels map[string]metadata.LabelList
+		sourceState  metadata.WorkState
+		withTarget   bool
+		targetState  metadata.WorkState
+		wantMove     bool
+	}{
+		{"unknown matching source", tenantLabels, metadata.WorkState_Unknown, true, metadata.WorkState_Working, false},
+		{"unknown tenant target", nil, metadata.WorkState_Working, true, metadata.WorkState_Unknown, true},
+		{"unknown shared fallback", nil, metadata.WorkState_Unknown, false, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc := &mockHAKeeperClient{}
+			mc := clusterservice.NewMOCluster("", hc, 3*time.Second)
+			defer mc.Close()
+			rt.SetGlobalVariables(runtime.ClusterService, mc)
+			source := prepareCN("source", hc, hash, labels, tc.sourceLabels)
+			if tc.withTarget {
+				prepareCN("target", hc, hash, labels, tenantLabels)
+			}
+			hc.Lock()
+			hc.value.CNStores[0].WorkState = tc.sourceState
+			if tc.withTarget {
+				hc.value.CNStores[1].WorkState = tc.targetState
+			}
+			hc.Unlock()
+			mc.ForceRefresh(true)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tunnel := newTunnel(ctx, rt.Logger(), nil)
+			re := &rebalancer{sid: "", mc: mc, connManager: newConnManager()}
+			re.connManager.connect(source, tunnel)
+			got := re.collectTunnels(hash)
+			if tc.wantMove {
+				require.Len(t, got, 1)
+				require.True(t, got[0] == tunnel)
+			} else {
+				require.Empty(t, got)
+			}
+		})
+	}
+}
+
+func TestCollectTunnelsMixedRouteOrigins(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, 3*time.Second)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("mixed-route-origins")
+	source := prepareCN("source", hc, hash, labels, nil)
+	prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	re := &rebalancer{sid: "", mc: mc, connManager: newConnManager()}
+	builtin := newTunnel(ctx, rt.Logger(), nil)
+	pluginTunnel := newTunnel(ctx, rt.Logger(), nil)
+	re.connManager.connect(source, builtin)
+	pluginSource := *source
+	pluginSource.pluginSelected = true
+	re.connManager.connect(&pluginSource, pluginTunnel)
+	got := re.collectTunnels(hash)
+	require.Len(t, got, 1)
+	require.True(t, got[0] == builtin)
+}
+
 func TestDoRebalance(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 

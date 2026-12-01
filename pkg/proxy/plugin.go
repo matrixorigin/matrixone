@@ -49,11 +49,12 @@ func (r *pluginRouter) admittedPluginCN(
 		// Test/plugin adapters without the production cluster router retain the
 		// existing contract. Production always takes the branch below.
 		return &CNServer{
-			reqLabel: ci.labelInfo,
-			cnLabel:  selected.Labels,
-			uuid:     selected.ServiceID,
-			addr:     selected.SQLAddress,
-			hash:     ci.hash,
+			reqLabel:       ci.labelInfo,
+			cnLabel:        selected.Labels,
+			pluginSelected: true,
+			uuid:           selected.ServiceID,
+			addr:           selected.SQLAddress,
+			hash:           ci.hash,
 		}, true
 	}
 	var current metadata.CNService
@@ -74,6 +75,7 @@ func (r *pluginRouter) admittedPluginCN(
 	return &CNServer{
 		reqLabel:            ci.labelInfo,
 		cnLabel:             current.Labels,
+		pluginSelected:      true,
 		uuid:                current.ServiceID,
 		addr:                current.SQLAddress,
 		hash:                ci.hash,

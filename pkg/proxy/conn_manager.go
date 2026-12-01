@@ -41,14 +41,26 @@ func newPlaceholderTunnel() *tunnel {
 	return &tunnel{}
 }
 
-// tunnelSet defines the tunnels map type. map is the container
-// to contain all tunnels. It must be used within cnTunnels.
-type tunnelSet map[*tunnel]struct{}
+// The route origin belongs to a backend registration: one tunnel may briefly
+// have both old and new backend registrations during migration.
+type tunnelRouteOrigin uint8
+
+const (
+	routeOriginBuiltin tunnelRouteOrigin = iota
+	routeOriginPlugin
+)
+
+// tunnelSet contains tunnels and the route origin of each backend registration.
+type tunnelSet map[*tunnel]tunnelRouteOrigin
 
 // add adds a new tunnel to tunnelSet. This method needs lock in connManager.
 func (s tunnelSet) add(t *tunnel) {
+	s.addWithOrigin(t, routeOriginBuiltin)
+}
+
+func (s tunnelSet) addWithOrigin(t *tunnel, origin tunnelRouteOrigin) {
 	if _, ok := s[t]; !ok {
-		s[t] = struct{}{}
+		s[t] = origin
 	}
 }
 
@@ -91,13 +103,17 @@ func newCNTunnels() cnTunnels {
 // add adds a new tunnel to the CN server. This method needs lock in connManager.
 // Note: nil is not allowed, but placeholderTunnel is allowed.
 func (t cnTunnels) add(uuid string, tun *tunnel) {
+	t.addWithOrigin(uuid, tun, routeOriginBuiltin)
+}
+
+func (t cnTunnels) addWithOrigin(uuid string, tun *tunnel, origin tunnelRouteOrigin) {
 	if tun == nil {
 		return
 	}
 	if t[uuid] == nil {
 		t[uuid] = make(tunnelSet)
 	}
-	t[uuid].add(tun)
+	t[uuid].addWithOrigin(tun, origin)
 }
 
 // del deletes a tunnel from the CN server. This method needs lock in connManager.
@@ -252,29 +268,37 @@ func (m *connManager) selectOne(hash LabelHash, cns []*CNServer) *CNServer {
 	return ret
 }
 
+func routeOriginForCN(cn *CNServer) tunnelRouteOrigin {
+	if cn.pluginSelected {
+		return routeOriginPlugin
+	}
+	return routeOriginBuiltin
+}
+
 // connect adds a new connection to connection manager.
 // This method replaces the placeholder tunnel with the real tunnel.
 func (m *connManager) connect(cn *CNServer, t *tunnel) {
 	m.Lock()
 	defer m.Unlock()
+	origin := routeOriginForCN(cn)
 	if t != nil {
 		ci, ok := m.conns[cn.hash]
 		if !ok {
 			// This should not happen if selectOne was called first, but handle it gracefully.
 			m.conns[cn.hash] = newConnInfo(cn.reqLabel)
 			ci = m.conns[cn.hash]
-			ci.cnTunnels.add(cn.uuid, t)
+			ci.cnTunnels.addWithOrigin(cn.uuid, t, origin)
 		} else {
 			// Remove one placeholder tunnel and add the real tunnel.
 			// The placeholder was added in selectOne to reserve the connection slot.
 			ci.cnTunnels.delOnePlaceholder(cn.uuid)
-			ci.cnTunnels.add(cn.uuid, t)
+			ci.cnTunnels.addWithOrigin(cn.uuid, t, origin)
 		}
 
 		if _, ok := m.cnTunnels[cn.uuid]; !ok {
 			m.cnTunnels[cn.uuid] = make(tunnelSet)
 		}
-		m.cnTunnels[cn.uuid][t] = struct{}{}
+		m.cnTunnels[cn.uuid][t] = origin
 	}
 	m.connIDServers[cn.connID] = cn
 	eventProxyBackendConnected.DebugLazy(func() []zap.Field {
@@ -337,11 +361,11 @@ func (m *connManager) rebind(cn *CNServer, old, next *tunnel) {
 			ci = newConnInfo(cn.reqLabel)
 			m.conns[cn.hash] = ci
 		}
-		ci.cnTunnels.add(cn.uuid, next)
+		ci.cnTunnels.addWithOrigin(cn.uuid, next, routeOriginForCN(cn))
 		if m.cnTunnels[cn.uuid] == nil {
 			m.cnTunnels[cn.uuid] = make(tunnelSet)
 		}
-		m.cnTunnels[cn.uuid][next] = struct{}{}
+		m.cnTunnels[cn.uuid][next] = routeOriginForCN(cn)
 	}
 }
 
