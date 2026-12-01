@@ -18,9 +18,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -37,9 +39,19 @@ import (
 	"go.uber.org/zap"
 )
 
+type hdfsFileClient interface {
+	Create(string) (*hdfs.FileWriter, error)
+	MkdirAll(string, os.FileMode) error
+	Open(string) (*hdfs.FileReader, error)
+	Remove(string) error
+	Rename(string, string) error
+	Stat(string) (os.FileInfo, error)
+}
+
 type HDFS struct {
 	name            string
-	client          *hdfs.Client
+	client          hdfsFileClient
+	clientOptions   *hdfs.ClientOptions
 	rootPath        string
 	perfCounterSets []*perfcounter.CounterSet
 }
@@ -73,7 +85,7 @@ func NewHDFS(
 		return nil, err
 	}
 
-	client, err := hdfs.NewClient(hdfs.ClientOptions{
+	clientOptions := hdfs.ClientOptions{
 		Addresses: []string{
 			u.Host,
 		},
@@ -82,7 +94,8 @@ func NewHDFS(
 		DatanodeDialFunc:             httpDialer.DialContext,
 		KerberosServicePrincipleName: args.KerberosServicePrincipleName,
 		KerberosClient:               kerberosClient,
-	})
+	}
+	client, err := hdfs.NewClient(clientOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +108,7 @@ func NewHDFS(
 	ret := &HDFS{
 		name:            args.Name,
 		client:          client,
+		clientOptions:   &clientOptions,
 		rootPath:        rootPath,
 		perfCounterSets: perfCounterSets,
 	}
@@ -123,6 +137,69 @@ func NewHDFS(
 
 var _ ObjectStorage = new(HDFS)
 
+type hdfsOperationDeadlineKey struct{}
+
+// WithHDFSOperationDeadline binds the NameNode RPCs for background deletes
+// and unpublished-object cleanup to the caller's context.
+func WithHDFSOperationDeadline(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hdfsOperationDeadlineKey{}, true)
+}
+
+func (h *HDFS) hasOperationDeadline(ctx context.Context) bool {
+	return h.clientOptions != nil && ctx.Value(hdfsOperationDeadlineKey{}) != nil
+}
+
+func (h *HDFS) operationClient(ctx context.Context) (hdfsFileClient, func(), error) {
+	if !h.hasOperationDeadline(ctx) {
+		return h.client, func() {}, nil
+	}
+	// An HDFS SDK client serializes NameNode requests on one connection and
+	// exposes no per-request context. Closing its shared connection on
+	// cancellation would interrupt other operations.
+	operationCtx, cancel := context.WithCancel(ctx)
+	options := *h.clientOptions
+	options.NamenodeDialFunc = bindHDFSOperation(operationCtx, options.NamenodeDialFunc)
+	client, err := DoWithRetryContext(operationCtx, "HDFS: connect to NameNode", func() (*hdfs.Client, error) {
+		return hdfs.NewClient(options)
+	}, maxRetryAttemps, IsRetryableError)
+	if ctx.Err() != nil {
+		cancel()
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return client, func() {
+		cancel()
+		_ = client.Close()
+	}, nil
+}
+
+func bindHDFSOperation(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		return &hdfsOperationConn{Conn: conn, stop: stop}, nil
+	}
+}
+
+type hdfsOperationConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *hdfsOperationConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 func (h *HDFS) Delete(ctx context.Context, keys ...string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -131,17 +208,40 @@ func (h *HDFS) Delete(ctx context.Context, keys ...string) (err error) {
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Delete.Add(1)
 	}, h.perfCounterSets...)
+	if len(keys) == 0 {
+		return nil
+	}
+	client, release, err := h.operationClient(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	for _, key := range keys {
-		_, err := DoWithRetryContext(ctx, "HDFS: delete", func() (bool, error) {
-			return true, h.client.Remove(h.keyToPath(key))
+		filePath := h.keyToPath(key)
+		_, deleteErr := DoWithRetryContext(ctx, "HDFS: delete", func() (bool, error) {
+			removeErr := client.Remove(filePath)
+			if removeErr == nil {
+				// The SDK also returns nil for a false NameNode delete reply.
+				// Confirm absence before releasing the caller's ownership.
+				if _, removeErr = client.Stat(filePath); removeErr == nil {
+					return false, moerr.NewInternalErrorf(ctx, "HDFS file still exists after delete: %s", filePath)
+				}
+			}
+			if errors.Is(removeErr, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, removeErr
 		}, maxRetryAttemps, IsRetryableError)
-		if err != nil {
-			logutil.Warn("HDFS: delete file", zap.Error(err))
+		if deleteErr != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && deleteErr != nil {
+			err = deleteErr
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (h *HDFS) keyToPath(key string) string {
@@ -185,7 +285,6 @@ func (h *HDFS) Exists(ctx context.Context, key string) (bool, error) {
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Head.Add(1)
 	}, h.perfCounterSets...)
-
 	_, err := DoWithRetryContext(ctx, "HDFS: stat", func() (os.FileInfo, error) {
 		return h.client.Stat(h.keyToPath(key))
 	}, maxRetryAttemps, IsRetryableError)

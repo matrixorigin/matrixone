@@ -686,12 +686,19 @@ func (a *QCloudSDK) Delete(
 		if end > len(keys) {
 			end = len(keys)
 		}
-		if _, err := a.deleteObjects(ctx, keys[i:end]...); err != nil {
-			return err
+		partialErr, requestErr := a.deleteObjects(ctx, keys[i:end]...)
+		if requestErr != nil {
+			if err == nil {
+				return requestErr
+			}
+			return errors.Join(err, requestErr)
+		}
+		if err == nil {
+			err = partialErr
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (a *QCloudSDK) deleteSingle(ctx context.Context, key string) error {
@@ -865,13 +872,13 @@ func (a *QCloudSDK) deleteObject(ctx context.Context, key string) (bool, error) 
 	)
 }
 
-func (a *QCloudSDK) deleteObjects(ctx context.Context, keys ...string) (bool, error) {
+func (a *QCloudSDK) deleteObjects(ctx context.Context, keys ...string) (partialErr, requestErr error) {
 	ctx, task := gotrace.NewTask(ctx, "QCloudSDK.deleteObjects")
 	defer task.End()
-	return DoWithRetryContext(
+	result, err := DoWithRetryContext(
 		ctx,
 		"s3 delete objects",
-		func() (bool, error) {
+		func() (*cos.ObjectDeleteMultiResult, error) {
 			objects := make([]cos.Object, 0, len(keys))
 			for _, key := range keys {
 				objects = append(objects, cos.Object{
@@ -881,18 +888,24 @@ func (a *QCloudSDK) deleteObjects(ctx context.Context, keys ...string) (bool, er
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.DeleteMulti.Add(1)
 			}, a.perfCounterSets...)
-			_, _, err := a.client.Object.DeleteMulti(ctx, &cos.ObjectDeleteMultiOptions{
+			result, _, err := a.client.Object.DeleteMulti(ctx, &cos.ObjectDeleteMultiOptions{
 				Quiet:   true,
 				Objects: objects,
 			})
-			if err != nil {
-				return false, err
-			}
-			return true, nil
+			return result, err
 		},
 		maxRetryAttemps,
 		IsRetryableError,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.Errors) != 0 {
+		failure := result.Errors[0]
+		return moerr.NewInternalErrorf(ctx, "COS bulk delete failed for %q (%s): %s",
+			failure.Key, failure.Code, failure.Message), nil
+	}
+	return nil, nil
 }
 
 func (a *QCloudSDK) is404(err error) bool {

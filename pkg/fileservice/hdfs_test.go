@@ -16,14 +16,21 @@ package fileservice
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/colinmarc/hdfs/v2"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -171,4 +178,139 @@ func getHDFSTestAddr(t *testing.T) string {
 	}
 
 	return addr
+}
+
+type hdfsDeleteTestClient struct {
+	hdfsFileClient
+	files     map[string]bool
+	removeErr error
+	skip      string
+	removed   []string
+}
+
+func (c *hdfsDeleteTestClient) Remove(name string) error {
+	c.removed = append(c.removed, name)
+	switch {
+	case !c.files[name]:
+		return &os.PathError{Op: "remove", Path: name, Err: os.ErrNotExist}
+	case name == "/root/fail" && c.removeErr != nil:
+		return c.removeErr
+	case name != c.skip:
+		delete(c.files, name)
+	}
+	return nil
+}
+
+func (c *hdfsDeleteTestClient) Stat(name string) (os.FileInfo, error) {
+	if !c.files[name] {
+		return nil, &os.PathError{Op: "stat", Path: name, Err: os.ErrNotExist}
+	}
+	return nil, nil
+}
+
+func TestHDFSDeletePropagatesFailedRemovals(t *testing.T) {
+	removeErr := errors.New("injected NameNode delete failure")
+	client := &hdfsDeleteTestClient{
+		files:     map[string]bool{"/root/fail": true, "/root/success": true},
+		removeErr: removeErr,
+	}
+	h := &HDFS{rootPath: "/root", client: client}
+	require.ErrorIs(t, h.Delete(t.Context(), "absent", "fail", "success"), removeErr)
+	require.Equal(t, []string{"/root/absent", "/root/fail", "/root/success"}, client.removed)
+	require.Equal(t, map[string]bool{"/root/fail": true}, client.files)
+	client.removeErr = nil
+	require.NoError(t, h.Delete(t.Context(), "absent", "fail", "success"))
+	require.Empty(t, client.files)
+}
+
+func TestHDFSDeleteRequiresAbsenceAfterSDKSuccess(t *testing.T) {
+	client := &hdfsDeleteTestClient{
+		files: map[string]bool{"/root/file": true},
+		skip:  "/root/file",
+	}
+	h := &HDFS{rootPath: "/root", client: client}
+	require.ErrorContains(t, h.Delete(t.Context(), "file"), "HDFS file still exists")
+	require.True(t, client.files["/root/file"])
+	client.skip = ""
+	require.NoError(t, h.Delete(t.Context(), "file"))
+	require.Empty(t, client.files)
+}
+
+func TestHDFSCleanupDeadlineKeepsSharedClientForExists(t *testing.T) {
+	shared := &hdfsDeleteTestClient{files: map[string]bool{"/root/spill": true}}
+	var dials int
+	client := &HDFS{
+		rootPath: "/root",
+		client:   shared,
+		clientOptions: &hdfs.ClientOptions{
+			Addresses: []string{"namenode:8020"},
+			User:      "mo",
+			NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				return nil, errors.New("unexpected NameNode connection")
+			},
+		},
+	}
+	ctx := WithHDFSOperationDeadline(t.Context())
+	exists, err := client.Exists(ctx, "spill")
+	require.Equal(t, 0, dials)
+	require.NoError(t, err)
+	require.True(t, exists)
+}
+
+func TestHDFSDeleteCancelsInFlightNameNodeRPC(t *testing.T) {
+	clientConn, nameNode := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = nameNode.Close() })
+	// Leave the RPC unanswered after receiving the handshake and request.
+	requestRead := make(chan error, 1)
+	go func() {
+		_, err := io.CopyN(io.Discard, nameNode, 7) // Hadoop RPC handshake header
+		for range 2 {
+			if err != nil {
+				break
+			}
+			var length uint32
+			if err = binary.Read(nameNode, binary.BigEndian, &length); err == nil {
+				_, err = io.CopyN(io.Discard, nameNode, int64(length))
+			}
+		}
+		requestRead <- err
+	}()
+	var dials atomic.Int32
+	client := &HDFS{
+		rootPath: "/root",
+		clientOptions: &hdfs.ClientOptions{
+			Addresses: []string{"namenode:8020"},
+			User:      "mo",
+			NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return nil, os.ErrDeadlineExceeded
+				}
+				return clientConn, nil
+			},
+		},
+	}
+	guard, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(stop)
+	ctx, cancel := context.WithCancel(WithHDFSOperationDeadline(t.Context()))
+	t.Cleanup(cancel)
+	result := make(chan error, 1)
+	go func() { result <- client.Delete(ctx, "spill") }()
+	select {
+	case err := <-requestRead:
+		require.NoError(t, err)
+	case err := <-result:
+		t.Fatalf("delete failed before retrying the NameNode connection: %v", err)
+	case <-guard.Done():
+		t.Fatal("NameNode did not receive the delete operation")
+	}
+	require.Equal(t, int32(2), dials.Load())
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-guard.Done():
+		t.Fatal("delete still waits for a NameNode response after cancellation")
+	}
 }

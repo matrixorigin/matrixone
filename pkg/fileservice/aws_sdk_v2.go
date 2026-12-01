@@ -827,8 +827,8 @@ func (a *AwsSDKv2) Delete(
 			objs = objs[:0]
 		}
 	}
-	if err := a.deleteMultiObj(ctx, objs); err != nil {
-		return err
+	if len(objs) != 0 {
+		return a.deleteMultiObj(ctx, objs)
 	}
 	return nil
 }

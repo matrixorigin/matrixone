@@ -374,12 +374,19 @@ func (a *AliyunSDK) Delete(
 		if end > len(keys) {
 			end = len(keys)
 		}
-		if _, err := a.deleteObjects(ctx, keys[i:end]...); err != nil {
-			return err
+		partialErr, requestErr := a.deleteObjects(ctx, keys[i:end]...)
+		if err == nil {
+			err = partialErr
+		}
+		if requestErr != nil {
+			if err == nil {
+				return requestErr
+			}
+			return errors.Join(err, requestErr)
 		}
 	}
 
-	return nil
+	return err
 }
 
 func (a *AliyunSDK) deleteSingle(ctx context.Context, key string) error {
@@ -570,28 +577,54 @@ func (a *AliyunSDK) deleteObject(ctx context.Context, key string) (bool, error) 
 	)
 }
 
-func (a *AliyunSDK) deleteObjects(ctx context.Context, keys ...string) (bool, error) {
+func (a *AliyunSDK) deleteObjects(ctx context.Context, keys ...string) (partialErr, requestErr error) {
 	ctx, task := gotrace.NewTask(ctx, "AliyunSDK.deleteObjects")
 	defer task.End()
-	return DoWithRetryContext(
+	result, err := DoWithRetryContext(
 		ctx,
 		"s3 delete objects",
-		func() (bool, error) {
+		func() (oss.DeleteObjectsResult, error) {
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.DeleteMulti.Add(1)
 			}, a.perfCounterSets...)
-			_, err := a.bucket.DeleteObjects(
+			return a.bucket.DeleteObjects(
 				keys,
 				oss.WithContext(ctx),
+				oss.DeleteObjectsQuiet(false),
 			)
-			if err != nil {
-				return false, err
-			}
-			return true, nil
 		},
 		maxRetryAttemps,
 		IsRetryableError,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// A successful bulk response lists only confirmed deletions. Resolve
+	// omitted keys with DeleteObject, which also succeeds for absent keys.
+	handled := make(map[string]struct{}, len(keys))
+	for _, key := range result.DeletedObjects {
+		handled[key] = struct{}{}
+	}
+	var firstErr error
+	for _, key := range keys {
+		if _, ok := handled[key]; ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return firstErr, err
+		}
+		if err := a.deleteSingle(ctx, key); err != nil {
+			if ctx.Err() != nil {
+				return firstErr, ctx.Err()
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("OSS delete unconfirmed object %q: %w", key, err)
+			}
+		}
+		handled[key] = struct{}{} // Attempt each omitted key once.
+	}
+	return firstErr, nil
 }
 
 func (a *AliyunSDK) is404(err error) bool {

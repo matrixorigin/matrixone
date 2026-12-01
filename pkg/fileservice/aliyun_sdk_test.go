@@ -20,6 +20,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,6 +110,63 @@ func TestAliyunSDKListStopsRetryingAtContextDeadline(t *testing.T) {
 		return
 	}
 	t.Fatal("expected list to return a deadline error")
+}
+
+func TestAliyunDeleteChecksPartialBulkResponse(t *testing.T) {
+	var allowPendingDelete atomic.Bool
+	var pendingDeletes, absentDeletes, tailBatches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			body, err := io.ReadAll(r.Body)
+			if !assert.NoError(t, err) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if bytes.Contains(body, []byte("<Key>tail</Key>")) {
+				tailBatches.Add(1)
+				_, _ = io.WriteString(w, "<DeleteResult><Deleted><Key>tail</Key></Deleted></DeleteResult>")
+				return
+			}
+			_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>confirmed%2Bkey</Key></Deleted></DeleteResult>`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/bucket/pending":
+			pendingDeletes.Add(1)
+			if !allowPendingDelete.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>rejected</Message></Error>`)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/bucket/absent":
+			absentDeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := oss.New(server.URL, "id", "secret",
+		oss.ForcePathStyle(true), oss.HTTPClient(server.Client()))
+	require.NoError(t, err)
+	bucket, err := client.Bucket("bucket")
+	require.NoError(t, err)
+	sdk := &AliyunSDK{bucket: bucket}
+	keys := append(slices.Repeat([]string{"confirmed+key"}, 998), "pending", "absent", "tail")
+
+	err = sdk.Delete(t.Context(), keys...)
+	require.ErrorContains(t, err, "pending")
+	require.ErrorContains(t, err, "AccessDenied")
+	require.Equal(t, int32(1), pendingDeletes.Load())
+	require.Equal(t, int32(1), absentDeletes.Load())
+	require.Equal(t, int32(1), tailBatches.Load())
+
+	allowPendingDelete.Store(true)
+	require.NoError(t, sdk.Delete(t.Context(), keys...))
+	require.Equal(t, int32(2), pendingDeletes.Load())
+	require.Equal(t, int32(2), absentDeletes.Load())
+	require.Equal(t, int32(2), tailBatches.Load())
 }
 
 type aliyunRetryTimeoutTransport struct{}
