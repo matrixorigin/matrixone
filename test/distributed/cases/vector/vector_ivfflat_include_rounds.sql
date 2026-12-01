@@ -116,7 +116,14 @@ insert into include_rounds_residual values
     (12, "[100,100,100]", "far", 20),
     (13, "[0,0,12]", "target", 20),
     (14, "[0,0,14]", "page-a", 21),
-    (15, "[0,0,15]", "page-b", 21);
+    (15, "[0,0,15]", "page-b", 21),
+    (16, NULL, "missing", 22),
+    (17, "[1,1,0]", "diagonal", 22);
+
+-- Exact control before the IVF index exists.
+select id from include_rounds_residual
+where category = 20 and l2_distance(embedding, "[0,0,0]") >= 5
+order by l2_distance(embedding, "[0,0,0]") limit 2;
 
 create index idx_ivf_include_residual using ivfflat on include_rounds_residual(embedding)
 lists=1 op_type "vector_l2_ops" include(category);
@@ -130,18 +137,37 @@ where category = 20 and note = "target"
 order by l2_distance(embedding, "[0,0,0]")
 limit 1 by rank with option 'mode=include';
 
+-- The vector is nullable. IS NOT NULL makes ordinary Top-K eligible for IVF.
 -- One list, no distance ties. The nearest entries fail the included predicate.
 -- The committed page must contain the qualifying keys, not just have a successful INSERT.
+select id from include_rounds_residual
+where embedding is not null and category = 20 and l2_distance(embedding, "[0,0,0]") >= 5
+order by l2_distance(embedding, "[0,0,0]") limit 2;
+-- A previous L2 search has warmed this index. This request uses squared units.
+select id from include_rounds_residual
+where embedding is not null and category = 20 and l2_distance_sq(embedding, "[0,0,0]") >= 25
+order by l2_distance_sq(embedding, "[0,0,0]") limit 2;
+-- Compare in the same precision as the SQL L2 result at sqrt(2).
+select id from include_rounds_residual
+where embedding is not null and l2_distance(embedding, "[0,0,0]") > 1.4 and l2_distance(embedding, "[0,0,0]") <= 1.4142135381698608
+order by l2_distance(embedding, "[0,0,0]") limit 1;
+-- A NULL entry must not consume the only slot before the qualifying row.
+select id from include_rounds_residual
+where category = 22 and embedding is not null
+order by l2_distance(embedding, "[0,0,0]") limit 1;
 create table include_rounds_page(id int);
-insert into include_rounds_page select id from include_rounds_residual where category = 21
+insert into include_rounds_page select id from include_rounds_residual where embedding is not null and category = 21
+order by l2_distance(embedding, "[0,0,0]") limit 2;
+insert into include_rounds_page select id from include_rounds_residual
+where embedding is not null and category = 20 and l2_distance(embedding, "[0,0,0]") >= 5
 order by l2_distance(embedding, "[0,0,0]") limit 2;
 -- @session:id=1{
 select id from vector_ivfflat_include_rounds.include_rounds_page order by id;
 -- @session}
 -- Default SQL must qualify the full business domain before limiting it.
 create table include_bound_page(id int);
-insert into include_bound_page select id from include_rounds_residual where category in (21,99) order by l2_distance(embedding, "[0,0,0]") limit 2;
-prepare bound_page from insert into include_bound_page select id from include_rounds_residual where category=? order by l2_distance(embedding, "[0,0,0]") limit 2;
+insert into include_bound_page select id from include_rounds_residual where embedding is not null and category in (21,99) order by l2_distance(embedding, "[0,0,0]") limit 2;
+prepare bound_page from insert into include_bound_page select id from include_rounds_residual where embedding is not null and category=? order by l2_distance(embedding, "[0,0,0]") limit 2;
 set @category=21;
 execute bound_page using @category;
 deallocate prepare bound_page;

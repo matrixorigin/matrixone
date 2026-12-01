@@ -483,6 +483,7 @@ func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
 	t.Run("ordinary residual preserves floating key identity", func(t *testing.T) {
 		builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
 		scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_float64)}
+		scan.TableDef.Cols[1].Typ.NotNullable = true
 		scan.FilterList = []*plan.Expr{makeCompositeUniqueInt32VecInFilterExpr(t, scan.BindingTags[0], 3, 10, 20)}
 		ctx := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0, 2)
 		ctx.rankOption = nil
@@ -504,6 +505,7 @@ func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
 			scan.FilterList = []*plan.Expr{sample, access}
 			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0, 2)
 			if mode == "ordinary" {
+				scan.TableDef.Cols[1].Typ.NotNullable = true
 				ctx.rankOption = nil
 			}
 			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
