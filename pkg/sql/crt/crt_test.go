@@ -28,8 +28,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/pierrec/lz4/v4"
 	"github.com/smartystreets/goconvey/convey"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_getCompressType(t *testing.T) {
@@ -309,4 +311,46 @@ func TestCSVParserRejectsTruncatedCompressedLoad(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A planning/diagnostic path can reach LOCAL without frontend accepting an
+// upload. Do not turn its nil *io.PipeReader into a non-nil io.Reader.
+func TestGetIOReadCloserLocal(t *testing.T) {
+	proc := &process.Process{Ctx: context.Background(), Base: &process.BaseProcess{}}
+	param := &tree.ExternParam{ExParam: tree.ExParam{Local: true}}
+	t.Run("missing upload", func(t *testing.T) {
+		r, err := GetIOReadCloser(proc, param, "", nil, 0)
+		require.ErrorContains(t, err, "active client upload")
+		require.Nil(t, r)
+	})
+	t.Run("accepted upload", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+		proc.Base.LoadLocalReader = pr
+		defer func() { proc.Base.LoadLocalReader = nil }()
+		r, err := GetIOReadCloser(proc, param, "", nil, 0)
+		require.NoError(t, err)
+		defer r.Close()
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.WriteString(pw, "1,hello\n")
+			_ = pw.Close()
+			done <- err
+		}()
+		data, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, "1,hello\n", string(data))
+		require.NoError(t, <-done)
+	})
+	t.Run("inline takes precedence", func(t *testing.T) {
+		inline := *param
+		inline.ScanType = tree.INLINE
+		r, err := GetIOReadCloser(proc, &inline, "2,inline\n", nil, 0)
+		require.NoError(t, err)
+		defer r.Close()
+		data, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, "2,inline\n", string(data))
+	})
 }
