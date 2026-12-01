@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -95,42 +96,16 @@ func TestAddReplica(t *testing.T) {
 	})
 }
 
-func TestHandleShutdown(t *testing.T) {
-	fn := func(s *store) {
-		cmd := logservicepb.ScheduleCommand{
-			UUID: s.cfg.UUID,
-			ShutdownStore: &logservicepb.ShutdownStore{
-				StoreID: s.cfg.UUID,
-			},
-			ServiceType: logservicepb.TNService,
+func TestLegacyShutdownDoesNotPreventOtherCommands(t *testing.T) {
+	runTNStoreTest(t, func(s *store) {
+		addTestReplica(t, s, 1, 2, 3)
+		commands := []logservicepb.ScheduleCommand{
+			{UUID: s.cfg.UUID, ServiceType: logservicepb.TNService, ShutdownStore: &logservicepb.ShutdownStore{StoreID: s.cfg.UUID}},
+			{ServiceType: logservicepb.TNService, ConfigChange: &logservicepb.ConfigChange{ChangeType: logservicepb.RemoveReplica, Replica: logservicepb.Replica{ShardID: 1}}},
 		}
-
-		shutdownC := make(chan struct{})
-		exit := atomic.Bool{}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer func() {
-				cancel()
-				exit.Store(true)
-			}()
-
-			select {
-			case <-ctx.Done():
-				panic("deadline reached")
-			case <-shutdownC:
-				runtime.DefaultRuntime().Logger().Info("received shutdown command")
-			}
-		}()
-
-		s.shutdownC = shutdownC
-
-		for !exit.Load() {
-			s.handleCommands([]logservicepb.ScheduleCommand{cmd})
-			time.Sleep(time.Millisecond)
-		}
-
-	}
-	runTNStoreTest(t, fn)
+		s.handleCommands(commands)
+		require.Nil(t, s.getReplica(1))
+	})
 }
 
 func TestStartWithReplicas(t *testing.T) {
@@ -180,6 +155,14 @@ func TestRemoveReplica(t *testing.T) {
 		assert.NoError(t, s.StartTNReplica(newTestTNShard(1, 2, 3)))
 		r := s.getReplica(1)
 		assert.NoError(t, r.waitStarted(context.Background()))
+		s.handleRemoveReplica(logservicepb.ScheduleCommand{
+			ServiceType: logservicepb.TNService,
+			ConfigChange: &logservicepb.ConfigChange{
+				ChangeType: logservicepb.RemoveReplica,
+				Replica:    logservicepb.Replica{ShardID: 1, ReplicaID: 1, LogShardID: 3},
+			},
+		})
+		assert.Same(t, r, s.getReplica(1))
 
 		thc := s.hakeeperClient.(*testHAKeeperClient)
 		thc.setCommandBatch(logservicepb.CommandBatch{
@@ -429,6 +412,34 @@ func TestReplicaCreateRetryStopsOnStoreStop(t *testing.T) {
 	})
 }
 
+func TestRetiredTNStartupRemovesOnlyItsStaleAssignment(t *testing.T) {
+	runTNStoreTest(t, func(s *store) {
+		s.options.logServiceClientFactory = func(d metadata.TNShard) (logservice.Client, error) {
+			if d.ReplicaID == 2 {
+				return nil, moerr.NewNotLeaseHolder(t.Context(), 4)
+			}
+			return mem.NewMemLog(), nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), storeTestTimeout)
+		defer cancel()
+		require.NoError(t, s.StartTNReplica(newTestTNShard(5, 6, 7)))
+		require.NoError(t, s.getReplica(5).waitStarted(ctx))
+
+		s.mu.Lock()
+		s.addTNShardLocked(newTestTNShard(1, 2, 3))
+		s.mu.Unlock()
+		require.NoError(t, s.startTNShards())
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.getReplica(1) == nil && len(s.mu.metadata.Shards) == 1
+		}, time.Second, time.Millisecond)
+		require.NotNil(t, s.getReplica(5))
+		require.NoError(t, s.StartTNReplica(newTestTNShard(1, 4, 3)))
+		require.NoError(t, s.getReplica(1).waitStarted(ctx))
+	})
+}
+
 func TestConcurrentStartTNReplicaPersistsAllShards(t *testing.T) {
 	const replicaCount = 24
 	runTNStoreTest(t, func(s *store) {
@@ -583,7 +594,6 @@ func newTestStore(
 		c,
 		rt,
 		fs,
-		nil,
 		options...)
 	assert.NoError(t, err)
 	return s.(*store)

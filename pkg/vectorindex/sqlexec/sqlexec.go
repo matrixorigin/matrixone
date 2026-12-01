@@ -19,7 +19,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -83,13 +82,6 @@ type SqlProcess struct {
 	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the fulltext index scan.
 	FulltextMembershipFilter []byte
 
-	// Borrowed complete runtime-filter keys for the IVF probe path. The caller
-	// keeps a reference through Search; IVF converts the keys before exposing a
-	// filter to entries table scans.
-	IvfRuntimeFilterData *keycodec.KeyPayload
-	// Optional exact primary-key filter list (SQL literals, comma-separated).
-	// When set, ivf_search uses it to build "pk IN (...)" and skip centroid filtering.
-	ExactPkFilter string
 	// Optional IndexReaderParam attached by vector index runtime.
 	// Used to drive additional filtering in internal SQL executor (e.g. ivf entries scan).
 	IndexReaderParam *plan.IndexReaderParam
@@ -156,6 +148,20 @@ func (s *SqlProcess) GetAccountID() (uint32, error) {
 
 // run SQL in batch mode. Result batches will stored in memory and return once all result batches received.
 func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
+	return runSQL(sqlproc.GetTopContext(), sqlproc, sql, sqlproc.StatementOption())
+}
+
+// RunIvfExactSearch executes one typed key chunk in the caller's transaction
+// and observes cancellation of the caller's pipeline.
+func RunIvfExactSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
+	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfExactSearch{}, true)
+	stmt := sqlproc.StatementOption().WithParams([]string{string(keys)})
+	scoped := *sqlproc
+	scoped.IvfMembershipFilter = nil
+	return runSQL(ctx, &scoped, sql, stmt)
+}
+
+func runSQL(ctx context.Context, sqlproc *SqlProcess, sql string, stmt executor.StatementOption) (executor.Result, error) {
 	if sqlproc.Proc != nil {
 		proc := sqlproc.Proc
 		v, ok := moruntime.ServiceRuntime(proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
@@ -163,18 +169,16 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			panic("missing lock service")
 		}
 
-		//-------------------------------------------------------
-		topContext := proc.GetTopContext()
 		// Attach optional membership filter payload to context for internal executor.
 		if len(sqlproc.IvfMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
+			ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
 		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
+			ctx = context.WithValue(ctx, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}
 		// Attach optional DistRange to context for internal executor.
 		if sqlproc.IndexReaderParam != nil {
-			topContext = context.WithValue(topContext, defines.IvfReaderParam{}, sqlproc.IndexReaderParam)
+			ctx = context.WithValue(ctx, defines.IvfReaderParam{}, sqlproc.IndexReaderParam)
 		}
 		accountId, err := defines.GetAccountId(proc.Ctx)
 		if err != nil {
@@ -195,8 +199,8 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			WithQuerySchedulingIntent(proc.GetSessionInfo().QuerySchedulingIntent).
 			WithResolveVariableFunc(proc.GetResolveVariableFunc()).
 			WithFrontend(proc.Base.IsFrontend).
-			WithStatementOption(sqlproc.StatementOption())
-		return exec.Exec(topContext, sql, opts)
+			WithStatementOption(stmt)
+		return exec.Exec(ctx, sql, opts)
 	} else {
 
 		sqlctx := sqlproc.SqlCtx
@@ -217,8 +221,8 @@ func RunSql(sqlproc *SqlProcess, sql string) (executor.Result, error) {
 			WithTxn(sqlctx.Txn()).
 			WithAccountID(accountId).
 			WithResolveVariableFunc(sqlctx.GetResolveVariableFunc()).
-			WithStatementOption(sqlproc.StatementOption())
-		return exec.Exec(sqlctx.Ctx, sql, opts)
+			WithStatementOption(stmt)
+		return exec.Exec(ctx, sql, opts)
 
 	}
 }

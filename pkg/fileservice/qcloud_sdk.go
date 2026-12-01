@@ -65,7 +65,7 @@ func NewQCloudSDK(
 	defer catch(&err)
 
 	// args
-	if err := args.validate(); err != nil {
+	if err := args.validate(ctx); err != nil {
 		return nil, err
 	}
 

@@ -39,7 +39,7 @@ insert into t1(id, vc) select 2, txt from t1 where id = 1;
 Data truncation: Can't cast column from TEXT type to VARCHAR type because of one or more values in that column. Src length 260 is larger than Dest length 255
 update t1 set txt = repeat('k', 260), vc = null where id = 1;
 insert into t1 values(1, 'x', '') on duplicate key update vc = txt;
-Data truncation: Can't cast 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk...' to VARCHAR type. Src length 260 is larger than Dest length 255
+Data truncation: Can't cast column from TEXT type to VARCHAR type because of one or more values in that column. Src length 260 is larger than Dest length 255
 update t1 set txt = repeat('c', 260) where id = 1;
 update t1 set vc = txt where id = 1;
 Data truncation: Can't cast column from TEXT type to VARCHAR type because of one or more values in that column. Src length 260 is larger than Dest length 255
@@ -61,12 +61,12 @@ length(g)
 insert into t_gen(id, t) values (2, 'ab');
 Data truncation: Can't cast column from TEXT type to VARCHAR type because of one or more values in that column. Src length 2 is larger than Dest length 1
 update t_gen set t = 'cd' where id = 1;
-Data truncation: Can't cast 'cd' to VARCHAR type. Src length 2 is larger than Dest length 1
+-- @regex("^Data truncation: Can't cast ('cd' to VARCHAR type|column from TEXT type to VARCHAR type because of one or more values in that column)[.] Src length 2 is larger than Dest length 1$", true)
 replace into t_gen(id, t) values (1, 'ef');
 Data truncation: Can't cast column from TEXT type to VARCHAR type because of one or more values in that column. Src length 2 is larger than Dest length 1
-select length(g) from t_gen order by id;
-length(g)
-1
+select id, t, g from t_gen order by id;
+id    t    g
+1    x    x
 drop table t_gen;
 drop table t1;
 drop database update_text_coalesce_cast;

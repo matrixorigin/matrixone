@@ -19,6 +19,57 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+type indexPKPartKind uint8
+
+const (
+	indexPKPartAbsent indexPKPartKind = iota
+	indexPKPartFull
+	indexPKPartPrefix
+)
+
+// classifyIndexPKPart follows the same alias and prefix rules as index writes.
+func classifyIndexPKPart(parts []string, pkName string, prefixLengths map[string]int) indexPKPartKind {
+	for _, part := range parts {
+		if catalog.ResolveAlias(part) == pkName {
+			if prefixLengths[pkName] > 0 {
+				return indexPKPartPrefix
+			}
+			return indexPKPartFull
+		}
+	}
+	return indexPKPartAbsent
+}
+
+func indexNeedsOwnerMatch(tableDef *planpb.TableDef, indexDef *planpb.IndexDef, prefixLengths map[string]int) bool {
+	if tableDef == nil || tableDef.Pkey == nil || indexDef == nil || !indexDef.TableExist || indexDef.Unique ||
+		!catalog.IsRegularIndexAlgo(indexDef.IndexAlgo) || catalog.IsRTreeIndexAlgo(indexDef.IndexAlgo) {
+		return false
+	}
+	kind := classifyIndexPKPart(indexDef.Parts, tableDef.Pkey.PkeyColName, prefixLengths)
+	return kind == indexPKPartPrefix || (len(indexDef.Parts) == 1 && kind == indexPKPartAbsent)
+}
+
+// bindIndexOwnerProbe keeps full owner equality in the join while allowing
+// the hidden index scan to prune using the physical key alone.
+func (builder *QueryBuilder) bindIndexOwnerProbe(baseOwner *Expr, scan *Node, keyPos int32) (*Expr, error) {
+	ownerPos, err := builder.indexTableColumnPosition(scan.TableDef, catalog.IndexTablePrimaryColName)
+	if err != nil {
+		return nil, err
+	}
+	tag := scan.BindingTags[0]
+	indexOwner := GetColExpr(scan.TableDef.Cols[ownerPos].Typ, tag, ownerPos)
+	indexOwner.GetCol().Name = catalog.IndexTablePrimaryColName
+	ownerCond, err := bindStoredKeyEquality(builder, baseOwner, indexOwner, indexOwner.Typ)
+	if err != nil {
+		return nil, err
+	}
+	if builder.indexOwnerProbes == nil {
+		builder.indexOwnerProbes = make(map[int32]indexOwnerProbe)
+	}
+	builder.indexOwnerProbes[tag] = indexOwnerProbe{keyCol: keyPos, ownerCol: ownerPos}
+	return ownerCond, nil
+}
+
 func isSpatialIndexDef(idxDef *planpb.IndexDef) bool {
 	return idxDef != nil && catalog.IsRTreeIndexAlgo(idxDef.IndexAlgo)
 }

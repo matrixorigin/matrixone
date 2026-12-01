@@ -55,6 +55,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -1351,6 +1352,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
+	return s.createTable(c, nil)
+}
+
+func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -1503,6 +1508,24 @@ func (s *Scope) CreateTable(c *Compile) error {
 			}
 			def.TblId = id
 			extra.IndexTables = append(extra.IndexTables, id)
+		}
+	}
+
+	var cloneOffsets []incrservice.AutoColumn
+	if c.keepAutoIncrement == 0 && clone != nil &&
+		(clone.SrcAutoIncrMaxValues != nil || clone.SrcAutoIncrOffsets != nil) {
+		if !engine.TxnSupportsAutoIncrEpochFence(c.proc.GetTxnOperator()) {
+			return moerr.NewNotSupported(c.proc.Ctx, "AUTO_INCREMENT allocator reset requires epoch fencing on every TN service")
+		}
+		cloneOffsets = clone.MainAutoIncrementState().MainColumns(qry.TableDef, clone.RequestedAutoIncrOffset)
+		for _, col := range cloneOffsets {
+			typ := vector.ProtoTypeToType(qry.TableDef.Cols[col.ColIndex].Typ)
+			if err := incrservice.ValidateAutoColumnOffset(c.proc.Ctx, typ.Oid, col.Offset); err != nil {
+				return err
+			}
+			if !qry.TableDef.Cols[col.ColIndex].Hidden {
+				extra.AutoIncrOffset = col.Offset
+			}
 		}
 	}
 
@@ -1936,18 +1959,14 @@ func (s *Scope) CreateTable(c *Compile) error {
 			return err
 		}
 
-		insertSQL, err := makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
-		if err != nil {
-			c.proc.Error(c.proc.Ctx, "createTable",
-				zap.String("databaseName", c.db),
-				zap.String("tableName", qry.GetTableDef().GetName()),
-				zap.Error(err),
-			)
-			return err
+		staged, err := c.stageCloneIndexCatalogInsert(qry, dbSource, newRelation)
+		var insertSQL string
+		if err == nil && !staged {
+			insertSQL, err = makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
+			if err == nil {
+				err = c.runSqlWithOptions(insertSQL, executor.StatementOption{}.WithDisableLog())
+			}
 		}
-		err = c.runSqlWithOptions(
-			insertSQL, executor.StatementOption{}.WithDisableLog(),
-		)
 		if err != nil {
 			c.proc.Error(c.proc.Ctx, "createTable",
 				zap.String("insertSQL", insertSQL),
@@ -1983,7 +2002,10 @@ func (s *Scope) CreateTable(c *Compile) error {
 
 	}
 
-	if c.keepAutoIncrement == 0 {
+	if len(cloneOffsets) != 0 {
+		err = createAutoIncrement(c.proc.Ctx, c.proc.GetService(), dbSource, qry.GetTableDef(), c.proc.GetTxnOperator(), nil, cloneOffsets)
+		clone.MainAutoIncrementSeeded = err == nil
+	} else if c.keepAutoIncrement == 0 {
 		err = maybeCreateAutoIncrement(
 			c.proc.Ctx,
 			c.proc.GetService(),
@@ -4138,8 +4160,13 @@ func (s *Scope) TableClone(c *Compile) error {
 	clonePlan := s.Plan.GetDdl().GetCloneTable()
 
 	if clonePlan.CreateTable != nil {
+		var clone *table_clone.TableCloneCtx
+		if !clonePlan.CreateTable.GetDdl().GetCreateTable().GetTemporary() {
+			clone = s.RootOp.(*table_clone.TableClone).Ctx
+			clone.MainAutoIncrementSeeded = false
+		}
 		s.Plan = clonePlan.CreateTable
-		if err = s.CreateTable(c); err != nil {
+		if err = s.createTable(c, clone); err != nil {
 			return err
 		}
 	}
@@ -4853,40 +4880,6 @@ var lockIndexTable = func(ctx context.Context, dbSource engine.Database, eng eng
 	return doLockTable(eng, proc, rel, defChanged)
 }
 
-func lockRows(
-	eng engine.Engine,
-	proc *process.Process,
-	rel engine.Relation,
-	bat *batch.Batch,
-	idx int32,
-	lockMode lock.LockMode,
-	sharding lock.Sharding,
-	group uint32,
-) error {
-	var vec *vector.Vector
-	if bat != nil {
-		vec = bat.GetVector(idx)
-	}
-	if vec == nil || vec.Length() == 0 {
-		panic("lock rows is empty")
-	}
-
-	id := rel.GetTableID(proc.Ctx)
-
-	return lockop.LockRows(
-		eng,
-		proc,
-		rel,
-		id,
-		bat,
-		idx,
-		*vec.GetType(),
-		lockMode,
-		sharding,
-		group,
-	)
-}
-
 var maybeCreateAutoIncrement = func(
 	ctx context.Context,
 	sid string,
@@ -4894,6 +4887,18 @@ var maybeCreateAutoIncrement = func(
 	def *plan.TableDef,
 	txnOp client.TxnOperator,
 	nameResolver func() string) error {
+	return createAutoIncrement(ctx, sid, db, def, txnOp, nameResolver, nil)
+}
+
+func createAutoIncrement(
+	ctx context.Context,
+	sid string,
+	db engine.Database,
+	def *plan.TableDef,
+	txnOp client.TxnOperator,
+	nameResolver func() string,
+	offsets []incrservice.AutoColumn,
+) error {
 	name := def.Name
 	if nameResolver != nil {
 		name = nameResolver()
@@ -4907,6 +4912,16 @@ var maybeCreateAutoIncrement = func(
 	cols := incrservice.GetAutoColumnFromDef(def)
 	if len(cols) == 0 {
 		return nil
+	}
+	// Initialize the private allocator once. Resetting it after cloning would
+	// issue SQL reads while sibling CREATEs still publish into this statement.
+	for _, initial := range offsets {
+		for i := range cols {
+			if cols[i].ColIndex == initial.ColIndex {
+				cols[i].Offset = initial.Offset
+				break
+			}
+		}
 	}
 
 	return incrservice.GetAutoIncrementService(sid).Create(
@@ -5043,49 +5058,35 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 }
 
 var lockMoDatabase = func(c *Compile, dbName string, lockMode lock.LockMode) error {
-	dbRel, err := getRelFromMoCatalog(c, catalog.MO_DATABASE)
-	if err != nil {
-		return err
-	}
-	accountID, err := defines.GetAccountId(c.proc.Ctx)
-	if err != nil {
-		return err
-	}
-	bat, err := getLockBatch(c.proc, accountID, []string{dbName})
-	if err != nil {
-		return err
-	}
-	defer bat.GetVector(0).Free(c.proc.Mp())
-	if err := lockRows(c.e, c.proc, dbRel, bat, 0, lockMode, lock.Sharding_None, accountID); err != nil {
-		return err
-	}
-	return nil
+	return lockCatalogRow(c, catalog.MO_DATABASE, []string{dbName}, lockMode)
 }
 
-var lockMoTable = func(
-	c *Compile,
-	dbName string,
-	tblName string,
-	lockMode lock.LockMode,
-) error {
-	dbRel, err := getRelFromMoCatalog(c, catalog.MO_TABLES)
-	if err != nil {
-		return err
-	}
-	accountID, err := defines.GetAccountId(c.proc.Ctx)
-	if err != nil {
-		return err
-	}
-	bat, err := getLockBatch(c.proc, accountID, []string{dbName, tblName})
-	if err != nil {
-		return err
-	}
-	defer bat.GetVector(0).Free(c.proc.Mp())
+var lockMoTable = func(c *Compile, dbName, tblName string, lockMode lock.LockMode) error {
+	return lockCatalogRow(c, catalog.MO_TABLES, []string{dbName, tblName}, lockMode)
+}
 
-	if err := lockRows(c.e, c.proc, dbRel, bat, 0, lockMode, lock.Sharding_None, accountID); err != nil {
+func lockCatalogRow(c *Compile, catalogTable string, names []string, lockMode lock.LockMode) error {
+	rel, err := getRelFromMoCatalog(c, catalogTable)
+	if err != nil {
 		return err
 	}
-	return nil
+	proc := c.proc
+	accountID, err := defines.GetAccountId(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	keys, err := getLockBatch(proc, accountID, names)
+	if err != nil {
+		return err
+	}
+	key := keys.GetVector(0)
+	defer key.Free(proc.Mp())
+
+	// DDL and metadata prelocks in a maintenance transaction share one
+	// lock-key ledger. Keep both as exact rows when the ledger grows.
+	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance()
+	return lockop.LockRows(c.e, proc, rel, rel.GetTableID(proc.Ctx), keys, 0,
+		*key.GetType(), lockMode, lock.Sharding_None, accountID, exactRows)
 }
 
 func (s *Scope) CreatePitr(c *Compile) error {

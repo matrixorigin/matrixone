@@ -42,6 +42,26 @@ func (c *fixedProcessCompilerContext) GetProcess() *process.Process {
 	return c.proc
 }
 
+func TestDMLRowFilterKeepsFinalImage(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_UPDATE, NewMockCompilerContext(true), false, false)
+	tag := builder.genNewBindTag()
+	builder.qry.Nodes = []*plan.Node{{
+		NodeType:    plan.Node_TABLE_SCAN,
+		BindingTags: []int32{tag},
+		Stats:       &plan.Stats{Outcnt: 100},
+	}}
+	check := GetColExpr(Type{Id: int32(types.T_bool)}, tag, 0)
+	id := builder.appendDMLRowFilter(nil, 0, []*plan.Expr{check}, nil)
+	parent := makePlan2BoolConstExprWithType(false)
+
+	require.Equal(t, float64(100), builder.qry.Nodes[id].Stats.Outcnt)
+	root, residual := builder.pushdownFilters(id, []*plan.Expr{parent}, false)
+	require.Equal(t, id, root)
+	require.Equal(t, []*plan.Expr{check}, builder.qry.Nodes[id].FilterList)
+	require.Equal(t, []*plan.Expr{parent}, residual)
+	require.Empty(t, builder.qry.Nodes[0].FilterList)
+}
+
 func setupLeftJoinBase(t *testing.T) (*MockCompilerContext, *QueryBuilder, *plan.Expr, *plan.Expr, *plan.Expr) {
 	t.Helper()
 
@@ -771,6 +791,36 @@ func TestFunctionScanDoesNotDropMixedTagFilter(t *testing.T) {
 	require.True(t, exprStructuralEqual(filter, cantPushdown[0]))
 	require.Empty(t, builder.qry.Nodes[0].FilterList)
 	require.Empty(t, builder.qry.Nodes[1].FilterList)
+}
+
+func TestPushdownKeepsVolatileProjectBoundary(t *testing.T) {
+	for _, volatile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("volatile=%t", volatile), func(t *testing.T) {
+			ctx := NewMockCompilerContext(true)
+			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+			scanTag, projectTag := builder.GenNewBindTag(), builder.GenNewBindTag()
+			expr := GetColExpr(Type{Id: int32(types.T_int64)}, scanTag, 0)
+			if volatile {
+				var err error
+				expr, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "uuid", nil)
+				require.NoError(t, err)
+			}
+			filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{GetColExpr(expr.Typ, projectTag, 0)})
+			require.NoError(t, err)
+			builder.qry.Nodes = []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{scanTag}},
+				{NodeType: plan.Node_PROJECT, BindingTags: []int32{projectTag}, Children: []int32{0}, ProjectList: []*plan.Expr{expr}},
+			}
+			_, remaining := builder.pushdownFilters(1, []*plan.Expr{filter}, false)
+			if volatile {
+				require.Equal(t, []*plan.Expr{filter}, remaining)
+				require.Empty(t, builder.qry.Nodes[0].FilterList)
+			} else {
+				require.Empty(t, remaining)
+				require.Len(t, builder.qry.Nodes[0].FilterList, 1)
+			}
+		})
+	}
 }
 
 func makeVectorTopPushdownBuilder(limit uint64) (*QueryBuilder, *plan.Node, *plan.Node) {

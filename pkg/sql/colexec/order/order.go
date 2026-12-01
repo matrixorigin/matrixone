@@ -16,6 +16,7 @@ package order
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -63,14 +64,28 @@ func (ctr *container) sortAndSend(proc *process.Process, result *vm.CallResult) 
 
 		sort.SortByVectors(ctr.resultOrderList, ctr.sortVectors, ctr.desc, ctr.nullsLast)
 
-		if err = ctr.batWaitForSort.Shuffle(ctr.resultOrderList, proc.Mp()); err != nil {
-			return err
+		// The selectors are a permutation of [0, rowCount). If they are still
+		// increasing, the order did not change and there is nothing to copy.
+		if !slices.IsSorted(ctr.resultOrderList) {
+			if err = ctr.batWaitForSort.Shuffle(ctr.resultOrderList, proc.Mp()); err != nil {
+				return err
+			}
 		}
 	}
 	ctr.rbat = ctr.batWaitForSort
 	result.Batch = ctr.rbat
 	ctr.batWaitForSort = nil
 	return nil
+}
+
+// TakeOutput transfers the most recent sorted run to a consumer that retains it
+// across calls. The caller frees the batch when this returns true.
+func (order *Order) TakeOutput(bat *batch.Batch) bool {
+	if bat == nil || bat != order.ctr.rbat {
+		return false
+	}
+	order.ctr.rbat = nil
+	return true
 }
 
 func (order *Order) String(buf *bytes.Buffer) {

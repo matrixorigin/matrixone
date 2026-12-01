@@ -70,6 +70,7 @@ func (proc *Process) BuildProcessInfo(
 		// semantics with the process so those casts take the same adjustment
 		// path as they do on the coordinating CN.
 		procInfo.StatementRuntimeIgnore = proc.GetStmtProfile().GetStatementIgnore()
+		procInfo.MaxExecutionTimeActive = StatementTimeoutFromContext(proc.Ctx) == StatementTimeoutExecution
 		snapshot, err := proc.GetTxnOperator().Snapshot()
 		if err != nil {
 			return procInfo, err
@@ -221,6 +222,9 @@ func (c *codecService) Decode(
 		return nil, err
 	}
 
+	if value.MaxExecutionTimeActive {
+		ctx = WithStatementTimeout(ctx, StatementTimeoutExecution)
+	}
 	proc := NewTopProcess(
 		ctx,
 		c.mp,

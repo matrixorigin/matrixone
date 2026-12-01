@@ -57,6 +57,24 @@ func TestHandleDataSource(t *testing.T) {
 			expected_err:       moerr.NewInternalErrorNoCtx("wrong input len"),
 		},
 		{
+			name:         "empty_source",
+			source:       createStringVector(t, mp, nil),
+			col:          createStringVector(t, mp, []string{"col"}),
+			expected_err: moerr.NewInternalErrorNoCtx("wrong input len"),
+		},
+		{
+			name:         "null_source",
+			source:       vector.NewConstNull(types.T_varchar.ToType(), 2, mp),
+			col:          createConstStringVector(t, mp, "col", 2),
+			expected_err: moerr.NewInvalidInputNoCtx("metadata_scan arguments cannot be NULL"),
+		},
+		{
+			name:         "fixed_width_source",
+			source:       createConstIntVector(t, mp, 1, 2),
+			col:          createConstStringVector(t, mp, "col", 2),
+			expected_err: moerr.NewInvalidInputNoCtx("metadata_scan arguments must be strings"),
+		},
+		{
 			name:               "valid_old_format",
 			source:             createStringVector(t, mp, []string{"db1.table1"}),
 			col:                createStringVector(t, mp, []string{"col1"}),
@@ -64,6 +82,22 @@ func TestHandleDataSource(t *testing.T) {
 			expected_tbl:       "table1",
 			expected_col:       "col1",
 			expected_tombstone: false,
+		},
+		{
+			name:         "multirow_constant_arguments",
+			source:       createConstStringVector(t, mp, "db1.table1", 2),
+			col:          createConstStringVector(t, mp, "col1", 2),
+			expected_db:  "db1",
+			expected_tbl: "table1",
+			expected_col: "col1",
+		},
+		{
+			name:         "mixed_singleton_and_multirow_constant",
+			source:       createStringVector(t, mp, []string{"db1.table1"}),
+			col:          createConstStringVector(t, mp, "col1", 2),
+			expected_db:  "db1",
+			expected_tbl: "table1",
+			expected_col: "col1",
 		},
 		{
 			name:               "valid_new_format",
@@ -220,5 +254,17 @@ func createStringVector(t *testing.T, mp *mpool.MPool, values []string) *vector.
 		err := vector.AppendBytes(vec, []byte(v), false, mp)
 		require.NoError(t, err)
 	}
+	return vec
+}
+
+func createConstStringVector(t *testing.T, mp *mpool.MPool, value string, length int) *vector.Vector {
+	vec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(value), length, mp)
+	require.NoError(t, err)
+	return vec
+}
+
+func createConstIntVector(t *testing.T, mp *mpool.MPool, value int32, length int) *vector.Vector {
+	vec, err := vector.NewConstFixed(types.T_int32.ToType(), value, length, mp)
+	require.NoError(t, err)
 	return vec
 }

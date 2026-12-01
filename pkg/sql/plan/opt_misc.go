@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,40 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
+// Count incoming edges across live steps. A shared parent is visited once,
+// so its uniquely owned children stay distinguishable from shared inputs.
+func (builder *QueryBuilder) nodeUseCounts(roots []int32) map[int32]int {
+	uses := make(map[int32]int)
+	var count func(int32)
+	count = func(id int32) {
+		uses[id]++
+		if uses[id] == 1 {
+			for _, child := range builder.qry.Nodes[id].Children {
+				count(child)
+			}
+		}
+	}
+	for _, root := range roots {
+		count(root)
+	}
+	return uses
+}
+
+// Compute ownership once, only if a rewrite needs to change an input's demand.
+func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool {
+	var uses map[int32]int
+	return func(id int32) bool {
+		if uses == nil {
+			roots := builder.qry.Steps
+			if !slices.Contains(roots, rootID) {
+				roots = append(slices.Clone(roots), rootID)
+			}
+			uses = builder.nodeUseCounts(roots)
+		}
+		return uses[id] == 1
+	}
+}
+
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
 
@@ -34,6 +69,7 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 	increaseRefCntForExprList(node.GroupBy, 1, colRefCnt)
 	increaseRefCntForExprList(node.AggList, 1, colRefCnt)
 	increaseRefCntForExprList(node.WinSpecList, 1, colRefCnt)
+	increaseRefCntForExprList(odkuSourceExpressions(node.PreInsertUkCtx.GetOdkuActions()), 2, colRefCnt)
 
 	for i := range node.OrderBy {
 		increaseRefCnt(node.OrderBy[i].Expr, 1, colRefCnt)
@@ -41,7 +77,6 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 
 	if node.DedupJoinCtx != nil {
 		increaseRefCntForColRefList(node.DedupJoinCtx.OldColList, 2, colRefCnt)
-		increaseRefCntForExprList(node.DedupJoinCtx.UpdateColExprList, 2, colRefCnt)
 		for _, cap := range node.DedupJoinCtx.OldColCaptureList {
 			colRefCnt[[2]int32{cap.BuildPlaceholder.RelPos, cap.BuildPlaceholder.ColPos}] += 2
 			colRefCnt[[2]int32{cap.ProbeSource.RelPos, cap.ProbeSource.ColPos}] += 2
@@ -119,6 +154,25 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 			}
 		}
 
+	case plan.Node_APPLY:
+		leftParent := node.NodeType
+		right := builder.qry.Nodes[node.Children[1]]
+		if right.NodeType == plan.Node_FUNCTION_SCAN && right.GetTableDef().GetTblFunc().GetName() == UpdateRolesTableFunction {
+			// The function arguments refer to the match projection. Keep that
+			// binding until APPLY remaps its correlated input expressions.
+			leftParent = plan.Node_UNKNOWN
+		}
+		newLeft, leftMap := builder.removeSimpleProjections(node.Children[0], leftParent, flag, colRefCnt)
+		node.Children[0] = newLeft
+		for ref, expr := range leftMap {
+			projMap[ref] = expr
+		}
+		newRight, rightMap := builder.removeSimpleProjections(node.Children[1], node.NodeType, flag, colRefCnt)
+		node.Children[1] = newRight
+		for ref, expr := range rightMap {
+			projMap[ref] = expr
+		}
+
 	case plan.Node_LOCK_OP:
 		childParentType := node.NodeType
 		if _, preserve := builder.preserveLockProjection[nodeID]; preserve {
@@ -135,8 +189,15 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 		}
 
 	default:
+		childParentType := node.NodeType
+		if parentType == plan.Node_UNKNOWN {
+			if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+				// Carry the caller's projection boundary through row validation.
+				childParentType = parentType
+			}
+		}
 		for i, childID := range node.Children {
-			newChildID, childProjMap := builder.removeSimpleProjections(childID, node.NodeType, flag, colRefCnt)
+			newChildID, childProjMap := builder.removeSimpleProjections(childID, childParentType, flag, colRefCnt)
 			node.Children[i] = newChildID
 			for ref, expr := range childProjMap {
 				projMap[ref] = expr
@@ -145,6 +206,13 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 	}
 
 	replaceColumnsForNode(node, projMap)
+
+	if builder.irregularMaintDeleteStep >= 0 && len(node.BindingTags) > 0 &&
+		node.BindingTags[0] == builder.irregularMaintDeletePkRef[0] {
+		// Late index deletes resolve this tagged output when the source SINK is
+		// remapped. Keep its projection as the ordinary column-remapping boundary.
+		return nodeID, projMap
+	}
 
 	if builder.canRemoveProject(parentType, node) {
 		allColRef := true
@@ -296,6 +364,7 @@ func exprCanRemoveProject(expr *Expr) bool {
 }
 
 func replaceColumnsForNode(node *plan.Node, projMap map[[2]int32]*plan.Expr) {
+	replaceODKUSourceColumns(node.PreInsertUkCtx.GetOdkuActions(), projMap)
 	replaceColumnsForExprList(node.ProjectList, projMap)
 	replaceColumnsForExprList(node.OnList, projMap)
 	replaceColumnsForExprList(node.FilterList, projMap)
@@ -310,7 +379,6 @@ func replaceColumnsForNode(node *plan.Node, projMap map[[2]int32]*plan.Expr) {
 
 	if node.DedupJoinCtx != nil {
 		replaceColumnsForColRefList(node.DedupJoinCtx.OldColList, projMap)
-		replaceColumnsForExprList(node.DedupJoinCtx.UpdateColExprList, projMap)
 		for i := range node.DedupJoinCtx.OldColCaptureList {
 			cap := &node.DedupJoinCtx.OldColCaptureList[i]
 			if projExpr, ok := projMap[[2]int32{cap.BuildPlaceholder.RelPos, cap.BuildPlaceholder.ColPos}]; ok {
@@ -594,6 +662,7 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 	increaseTagCntForExprList(node.GroupBy, 1, tagCnt)
 	increaseTagCntForExprList(node.AggList, 1, tagCnt)
 	increaseTagCntForExprList(node.WinSpecList, 1, tagCnt)
+	increaseTagCntForExprList(odkuSourceExpressions(node.PreInsertUkCtx.GetOdkuActions()), 2, tagCnt)
 
 	for i := range node.OrderBy {
 		increaseTagCnt(node.OrderBy[i].Expr, 1, tagCnt)
@@ -601,7 +670,6 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 
 	if node.DedupJoinCtx != nil {
 		increaseTagCntForColRefList(node.DedupJoinCtx.OldColList, 2, tagCnt)
-		increaseTagCntForExprList(node.DedupJoinCtx.UpdateColExprList, 2, tagCnt)
 	}
 
 	for _, updateCtx := range node.UpdateCtxList {
@@ -639,6 +707,7 @@ END:
 	increaseTagCntForExprList(node.GroupBy, -1, tagCnt)
 	increaseTagCntForExprList(node.AggList, -1, tagCnt)
 	increaseTagCntForExprList(node.WinSpecList, -1, tagCnt)
+	increaseTagCntForExprList(odkuSourceExpressions(node.PreInsertUkCtx.GetOdkuActions()), -2, tagCnt)
 
 	for i := range node.OrderBy {
 		increaseTagCnt(node.OrderBy[i].Expr, -1, tagCnt)
@@ -646,7 +715,6 @@ END:
 
 	if node.DedupJoinCtx != nil {
 		increaseTagCntForColRefList(node.DedupJoinCtx.OldColList, -2, tagCnt)
-		increaseTagCntForExprList(node.DedupJoinCtx.UpdateColExprList, -2, tagCnt)
 	}
 
 	for _, updateCtx := range node.UpdateCtxList {

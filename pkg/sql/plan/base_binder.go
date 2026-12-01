@@ -152,7 +152,13 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				}
 			}
 		}
-		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
+		if exprImpl.StoredValue {
+			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
+				return b.impl.BindColRef(exprImpl, depth, isRoot)
+			})
+		} else {
+			expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
+		}
 
 	case *tree.SerialExtractExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
@@ -379,6 +385,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 			},
 		},
 	}
+	if b.builder != nil && b.builder.odkuValidationParams != nil {
+		b.builder.odkuValidationParams[param.GetP().Pos] = DeepCopyExpr(param)
+	}
 	if b.numericParamType != nil {
 		return appendCastBeforeExpr(b.GetContext(), param, *b.numericParamType)
 	}
@@ -512,11 +521,16 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
+		groupRel := b.ctx.groupTag
+		groupType := b.ctx.groups[groupPos].Typ
+		if role := b.ctx.repeatedUpdateRole; role != nil {
+			groupRel, groupPos = role.capture(groupRel, groupPos, groupType)
+		}
 		expr = &plan.Expr{
-			Typ: b.ctx.groups[groupPos].Typ,
+			Typ: groupType,
 			Expr: &plan.Expr_Corr{
 				Corr: &plan.CorrColRef{
-					RelPos: b.ctx.groupTag,
+					RelPos: groupRel,
 					ColPos: groupPos,
 					Depth:  depth,
 				},
@@ -529,10 +543,17 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		rawSpecial := b.bindRawMySQLSpecialType
+		if binding := b.ctx.bindingByTag[relPos]; binding != nil && binding.indexBackfillRaw {
+			rawSpecial = true
+		}
 		// Display-wrapped special columns historically do not participate in
 		// this binder's bare-column accounting.
-		if b.bindRawMySQLSpecialType || !isEnumOrSetPlanType(typ) {
+		if rawSpecial || !isEnumOrSetPlanType(typ) {
 			b.boundCols = append(b.boundCols, table+"."+col)
+		}
+		if role := b.ctx.repeatedUpdateRole; role != nil && depth > 0 {
+			relPos, colPos = role.capture(relPos, colPos, *typ)
 		}
 
 		expr = &plan.Expr{
@@ -558,7 +579,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
-		if !b.bindRawMySQLSpecialType && isEnumOrSetPlanType(typ) {
+		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
 		}
 		if err != nil {
@@ -2518,6 +2539,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if strings.EqualFold(funcName, defines.IvfExactPkInName) {
+		return b.bindIvfExactPkIn(astExpr.Exprs, depth)
+	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
 	}
@@ -2568,9 +2592,11 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	if err != nil {
 		return nil, err
 	}
-	return bindFuncExprAndConstFold(
-		b.GetContext(), b.builder.compCtx.GetProcess(), name, []*plan.Expr{arg},
-	)
+	return b.bindFunction(name, []*plan.Expr{arg})
+}
+
+func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder.odkuValidationParams != nil)
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -2864,7 +2890,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	if b.builder != nil {
-		e, err := bindFuncExprAndConstFold(b.GetContext(), b.builder.compCtx.GetProcess(), name, args)
+		e, err := b.bindFunction(name, args)
 		if err == nil {
 			if isIfNull {
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
@@ -2892,7 +2918,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	// not a builtin func, look to resolve udf
-	if b.builder == nil {
+	if b.builder == nil || b.builder.roleRuleRowLocalWrite {
 		return nil, moerr.NewInvalidInputf(
 			b.GetContext(),
 			"function '%s' is not allowed in this expression",
@@ -3423,6 +3449,10 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 }
 
 func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name string, args []*Expr) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, false)
+}
+
+func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, validationOnly bool) (*plan.Expr, error) {
 	retExpr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
 	if err != nil {
 		return nil, err
@@ -3435,7 +3465,7 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 
 	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus", "unary_tilde", "cast", "serial", "serial_full":
-		if proc != nil {
+		if proc != nil && !validationOnly {
 			tmpexpr, _ := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(retExpr), proc, false, true)
 			if tmpexpr != nil {
 				retExpr = tmpexpr
@@ -3451,6 +3481,9 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 
 	case "between":
+		if validationOnly {
+			break
+		}
 		if proc == nil {
 			goto between_fallback
 		}
@@ -3547,7 +3580,7 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 		if !rangeCheckVal.GetBval() {
 			retExpr = DeepCopyExpr(kAlwaysFalseExpr)
-		} else {
+		} else if !validationOnly {
 			retExpr, _ = ConstantFold(batch.EmptyForConstFoldBatch, retExpr, proc, false, true)
 		}
 	}

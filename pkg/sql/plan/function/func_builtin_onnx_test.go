@@ -16,9 +16,12 @@ package function
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -26,12 +29,78 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 const onnxTestdata = "../../../mlai/onnx/testdata/"
 
+func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
+	builders := semaphore.NewWeighted(1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	model := []byte("model")
+	result := make(chan error, 1)
+	observed := make(chan string, 1)
+	go func() {
+		timed := process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
+		_, err := buildOnnxSession(timed, builders, model, true, func(data []byte) (*onnx.Session, error) {
+			close(started)
+			<-finish
+			observed <- string(data)
+			return &onnx.Session{}, nil
+		})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("constructor did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("query waited for the constructor")
+	}
+	model[0] = 'X'
+	require.False(t, builders.TryAcquire(1))
+	release()
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	require.NoError(t, builders.Acquire(wait, 1))
+	defer builders.Release(1)
+	require.Equal(t, "model", <-observed)
+}
+
+func TestOnnxAcceptedSessionsDoNotHoldBuilderCapacity(t *testing.T) {
+	builders := semaphore.NewWeighted(1)
+	request, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	timed := process.WithStatementTimeout(request, process.StatementTimeoutExecution)
+
+	buildErr := errors.New("constructor failed")
+	_, err := buildOnnxSession(timed, builders, nil, false, func([]byte) (*onnx.Session, error) {
+		return nil, buildErr
+	})
+	require.ErrorIs(t, err, buildErr)
+	for range 2 {
+		session, err := buildOnnxSession(timed, builders, nil, false, func([]byte) (*onnx.Session, error) {
+			return &onnx.Session{}, nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, session)
+		t.Cleanup(func() { require.NoError(t, session.Close()) })
+	}
+	require.NoError(t, builders.Acquire(request, 1))
+	builders.Release(1)
+}
+
 func skipNoOnnxRuntime(t *testing.T) {
-	if err := onnx.Available(); err != nil {
+	if err := onnx.Available(t.Context()); err != nil {
 		t.Skipf("onnxruntime not available: %v", err)
 	}
 }

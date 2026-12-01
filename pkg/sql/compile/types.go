@@ -156,6 +156,16 @@ type Source struct {
 	MembershipFilterBytes []byte
 }
 
+// A scalar reader cap on a filtered scan is valid only after qualification.
+func (s *Source) readerIndexParam() *plan.IndexReaderParam {
+	p := s.IndexReaderParam
+	if p != nil && len(p.OrderBy) > 0 && p.OrderBy[0].GetExpr().GetCol() != nil &&
+		(len(s.RuntimeFilterSpecs) != 0 || len(s.node.GetFilterList()) != 0 && s.FilterExpr == nil) {
+		return nil
+	}
+	return p
+}
+
 // Col is the information of attribute
 type Col struct {
 	Typ  types.T
@@ -209,7 +219,8 @@ type Scope struct {
 	TxnOffset int
 	// Instructions contains command list of this scope.
 	// Instructions vm.Instructions
-	RootOp vm.Operator
+	RootOp             vm.Operator
+	localInsertObjects *colexec.LocalInsertObjects
 	// Proc contains the execution context.
 	Proc *process.Process
 
@@ -286,7 +297,9 @@ type Compile struct {
 	resultSink          ResultSink
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
-	affectRows *atomic.Uint64
+	affectRows      *atomic.Uint64
+	odkuResult      *odkuAttemptResult
+	clientFoundRows bool
 	// cn address
 	addr string
 	// db current database name.
@@ -334,6 +347,8 @@ type Compile struct {
 	materializedSinkScanNodes map[int32][]int32
 	materializedSources       map[int32]*materialized.Source
 	materializedReaderIDs     map[[2]int32]int
+	odkuViews                 []engine.StatementKeyView
+	odkuWriterSources         []*materialized.Source
 
 	// cnLabel is the CN labels which is received from proxy when build connection.
 	cnLabel map[string]string

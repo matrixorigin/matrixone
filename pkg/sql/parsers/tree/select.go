@@ -37,6 +37,12 @@ type Select struct {
 	With           *With
 	Ep             *ExportParam
 	SelectLockInfo *SelectLockInfo
+	// HasLockingRead is set on the enclosing statement when a query block
+	// with a locking clause may be reached, including in a prepared SELECT.
+	HasLockingRead bool
+	// HasExecutionEffectCall records an unqualified, explicitly side-effecting
+	// builtin call in this statement. Binding still decides what will run.
+	HasExecutionEffectCall bool
 }
 
 func (node *Select) Format(ctx *FmtCtx) {
@@ -99,6 +105,11 @@ type RewriteOption struct {
 	// next inner layer; once the chain is exhausted it resolves to the base
 	// table.
 	Rewrites map[string][]*Rewrite
+	// RoleRules holds the mandatory first layer for each protected table.
+	RoleRules                   map[string][]*Rewrite
+	RoleRuleLowerCaseTableNames int64
+	// ProvenFoldedRoleTargets records directory proof for indistinguishable old keys.
+	ProvenFoldedRoleTargets map[string]uint64
 	// RemapDb maps a source database name to a target database name. It is
 	// applied before the table Rewrites: a reference to <src>.t (or an
 	// unqualified table when the current database is <src>) is resolved against
@@ -407,6 +418,9 @@ type SelectClause struct {
 	GroupBy  *GroupByClause
 	Having   *Where
 	Option   uint64
+	// InternalIndexBackfillSourceID is set only on a generated index statement.
+	// It is not represented in SQL and applies only to this SELECT clause.
+	InternalIndexBackfillSourceID uint64
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {

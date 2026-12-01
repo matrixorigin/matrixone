@@ -16,6 +16,7 @@ package readutil
 
 import (
 	"context"
+	"math"
 	"sort"
 	"time"
 
@@ -25,8 +26,23 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
+
+// NaN bounds and absent float zone maps cannot exclude finite candidates.
+func floatZoneMapUnknown(zm index.ZM) bool {
+	if !zm.IsInited() {
+		return true
+	}
+	switch zm.GetType() {
+	case types.T_float32:
+		return math.IsNaN(float64(types.DecodeFloat32(zm.GetMinBuf()))) || math.IsNaN(float64(types.DecodeFloat32(zm.GetMaxBuf())))
+	case types.T_float64:
+		return math.IsNaN(types.DecodeFloat64(zm.GetMinBuf())) || math.IsNaN(types.DecodeFloat64(zm.GetMaxBuf()))
+	}
+	return false
+}
 
 type FastFilterOp func(*objectio.ObjectStats) (bool, error)
 type LoadOp = func(
@@ -156,21 +172,27 @@ func temporalFilterRangeFromZoneMap(
 		if !minOK || !maxOK {
 			return temporalFilterRange{}, false
 		}
-		if minValue == maxValue {
-			value := minValue.ToTimestamp(zone).TruncateToScale(timestampScale)
-			return temporalFilterRange{min: value, max: value}, true
-		}
-		minTimestamp, maxTimestamp, ok := types.DatetimeRangeToTimestampRange(minValue, maxValue, zone)
-		if !ok {
-			return temporalFilterRange{}, false
-		}
-		return temporalFilterRange{
-			min: minTimestamp.TruncateToScale(timestampScale),
-			max: maxTimestamp.TruncateToScale(timestampScale),
-		}, true
+		return temporalFilterRangeFromDatetimes(minValue, maxValue, timestampScale, zone)
 	default:
 		return temporalFilterRange{}, false
 	}
+}
+
+func temporalFilterRangeFromDatetimes(
+	minValue, maxValue types.Datetime, timestampScale int32, zone *time.Location,
+) (temporalFilterRange, bool) {
+	if minValue == maxValue {
+		value := minValue.ToTimestamp(zone).TruncateToScale(timestampScale)
+		return temporalFilterRange{min: value, max: value}, true
+	}
+	minTimestamp, maxTimestamp, ok := types.DatetimeRangeToTimestampRange(minValue, maxValue, zone)
+	if !ok {
+		return temporalFilterRange{}, false
+	}
+	return temporalFilterRange{
+		min: minTimestamp.TruncateToScale(timestampScale),
+		max: maxTimestamp.TruncateToScale(timestampScale),
+	}, true
 }
 
 func temporalFilterRangeFromValue(
@@ -501,6 +523,28 @@ func compileScalarDomainFilterExpr(
 				return true, nil
 			}
 			return match(obj.SortKeyZoneMap()).mayMatch(), nil
+		}
+	} else if mixedTemporal && columnType == types.T_datetime && len(values) == 1 &&
+		util.JudgeIsCompositeClusterByColumn(tableDef.GetClusterBy().GetName()) &&
+		util.GetClusterByColumnOrder(tableDef.ClusterBy.Name, colDef.Name) == 0 {
+		// The object summary stores the packed cluster key. Convert its leading
+		// DATETIME range with the same time zone and precision as the row comparison.
+		cutoff, ok := temporalFilterRangeFromValue(values[0], types.T_timestamp, valueExprs[0].Typ.Scale, zone)
+		if ok {
+			timestampScale := valueExprs[0].Typ.Scale
+			fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
+				zm := obj.SortKeyZoneMap()
+				if !zm.Valid() || zm.GetType() != types.T_varchar || zm.MaxTruncated() {
+					return true, nil
+				}
+				minValue, minOK := types.DecodeDatetimeTuplePrefix(zm.GetMinBuf())
+				maxValue, maxOK := types.DecodeDatetimeTuplePrefix(zm.GetMaxBuf())
+				if !minOK || !maxOK {
+					return true, nil
+				}
+				valueRange, ok := temporalFilterRangeFromDatetimes(minValue, maxValue, timestampScale, zone)
+				return !ok || temporalFilterMatch(op, valueRange, cutoff).mayMatch(), nil
+			}
 		}
 	}
 	loadOp = loadMetadataOnlyOpFactory(fs)
@@ -953,12 +997,14 @@ func compileFilterExpr(
 			}
 			colDef := getColDefByName(expr, colExpr.Col, tableDef)
 			_, isSorted := isSortedKey(colDef)
+			isFloat := types.T(colDef.Typ.Id).IsFloat()
 			if isSorted {
 				fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
 					if obj.ZMIsEmpty() || !obj.SortKeyZoneMap().IsInited() {
 						return true, nil
 					}
-					return obj.SortKeyZoneMap().AnyLEByValue(vals[0]), nil
+					zm := obj.SortKeyZoneMap()
+					return (isFloat && floatZoneMapUnknown(zm)) || zm.AnyLEByValue(vals[0]), nil
 				}
 			}
 			loadOp = loadMetadataOnlyOpFactory(fs)
@@ -969,13 +1015,13 @@ func compileFilterExpr(
 				}
 				dataMeta := meta.MustDataMeta()
 				zm := dataMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
-				return !zm.IsInited() || zm.AnyLEByValue(vals[0]), nil
+				return !zm.IsInited() || (isFloat && floatZoneMapUnknown(zm)) || zm.AnyLEByValue(vals[0]), nil
 			}
 			blockFilterOp = func(
 				blkIdx int, blkMeta objectio.BlockObject, bf objectio.BloomFilter,
 			) (bool, bool, error) {
 				zm := blkMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
-				ok := !zm.IsInited() || zm.AnyLEByValue(vals[0])
+				ok := !zm.IsInited() || (isFloat && floatZoneMapUnknown(zm)) || zm.AnyLEByValue(vals[0])
 				if orderedBlockSearch(isSorted, colDef) {
 					return !ok, ok, nil
 				}
@@ -989,12 +1035,14 @@ func compileFilterExpr(
 			}
 			colDef := getColDefByName(expr, colExpr.Col, tableDef)
 			_, isSorted := isSortedKey(colDef)
+			isFloat := types.T(colDef.Typ.Id).IsFloat()
 			if isSorted {
 				fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
 					if obj.ZMIsEmpty() || !obj.SortKeyZoneMap().IsInited() {
 						return true, nil
 					}
-					return obj.SortKeyZoneMap().AnyGEByValue(vals[0]), nil
+					zm := obj.SortKeyZoneMap()
+					return (isFloat && floatZoneMapUnknown(zm)) || zm.AnyGEByValue(vals[0]), nil
 				}
 			}
 			loadOp = loadMetadataOnlyOpFactory(fs)
@@ -1005,13 +1053,13 @@ func compileFilterExpr(
 				}
 				dataMeta := meta.MustDataMeta()
 				zm := dataMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
-				return !zm.IsInited() || zm.AnyGEByValue(vals[0]), nil
+				return !zm.IsInited() || (isFloat && floatZoneMapUnknown(zm)) || zm.AnyGEByValue(vals[0]), nil
 			}
 			blockFilterOp = func(
 				_ int, blkMeta objectio.BlockObject, bf objectio.BloomFilter,
 			) (bool, bool, error) {
 				zm := blkMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
-				return false, !zm.IsInited() || zm.AnyGEByValue(vals[0]), nil
+				return false, !zm.IsInited() || (isFloat && floatZoneMapUnknown(zm)) || zm.AnyGEByValue(vals[0]), nil
 			}
 			if orderedBlockSearch(isSorted, colDef) {
 				seekOp = func(meta objectio.ObjectDataMeta) int {
@@ -1484,12 +1532,14 @@ func compileFilterExpr(
 			_ = vec.UnmarshalBinary(val)
 			colDef := getColDefByName(expr, colExpr.Col, tableDef)
 			isPK, isSorted := isSortedKey(colDef)
+			isFloat := types.T(colDef.Typ.Id).IsFloat()
 			if isSorted {
 				fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
 					if obj.ZMIsEmpty() || !obj.SortKeyZoneMap().IsInited() {
 						return true, nil
 					}
-					return obj.SortKeyZoneMap().AnyIn(vec), nil
+					zm := obj.SortKeyZoneMap()
+					return (isFloat && floatZoneMapUnknown(zm)) || zm.AnyIn(vec), nil
 				}
 			}
 			if isPK && !isFloatColumn(colDef) {
@@ -1507,7 +1557,7 @@ func compileFilterExpr(
 				}
 				dataMeta := meta.MustDataMeta()
 				zm := dataMeta.MustGetColumn(uint16(seqNum)).ZoneMap()
-				return !zm.IsInited() || zm.AnyIn(vec), nil
+				return !zm.IsInited() || (isFloat && floatZoneMapUnknown(zm)) || zm.AnyIn(vec), nil
 			}
 			vecHasNull := vec.IsConstNull() || vec.GetNulls().Any()
 			var maxVal []byte
@@ -1524,7 +1574,8 @@ func compileFilterExpr(
 				if orderedBlockSearch(isSorted, colDef) && maxVal != nil && !zm.AnyLEByValue(maxVal) {
 					return true, false, nil
 				}
-				if !zm.AnyIn(vec) {
+				unknown := isFloat && floatZoneMapUnknown(zm)
+				if !unknown && !zm.AnyIn(vec) {
 					return false, false, nil
 				}
 				if isPK && !isFloatColumn(colDef) {
@@ -1533,7 +1584,10 @@ func compileFilterExpr(
 					if err := index.DecodeBloomFilter(blkBfIdx, blkBf); err != nil {
 						return false, false, err
 					}
-					lowerBound, upperBound := zm.SubVecIn(vec)
+					lowerBound, upperBound := 0, vec.Length()
+					if !unknown {
+						lowerBound, upperBound = zm.SubVecIn(vec)
+					}
 					if exist := blkBfIdx.MayContainsAny(vec, lowerBound, upperBound); !exist {
 						return false, false, nil
 					}

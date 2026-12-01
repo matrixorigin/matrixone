@@ -40,10 +40,17 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		return nil, err
 	}
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
 
 	queryBindCtx := NewBindContext(builder, nil)
-	lastNodeId, err := deleteToSelect(builder, queryBindCtx, stmt, true, tblInfo)
+	lastNodeId, colName2Idx, err := deleteToSelect(builder, queryBindCtx, stmt, true, tblInfo)
 	if err != nil {
+		return nil, err
+	}
+	// The legacy path is used by multi-target and unsupported modern DELETEs.
+	// Normalize before the source is materialized so index maintenance receives
+	// ENUM ordinals and SET bitmaps rather than their display values.
+	if err = builder.normalizeDeleteOldValueProjection(lastNodeId, tblInfo.tableDefs, colName2Idx); err != nil {
 		return nil, err
 	}
 	sourceStep := builder.appendStep(lastNodeId)
@@ -87,7 +94,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		delPlanCtx.isDeleteWithoutFilters = isDeleteWithoutFilters
 
 		lastNodeId = appendSinkScanNode(builder, deleteBindCtx, sourceStep)
-		lastNodeId, err = makePreUpdateDeletePlan(ctx, builder, deleteBindCtx, delPlanCtx, lastNodeId)
+		lastNodeId, err = makePreUpdateDeletePlan(builder, deleteBindCtx, delPlanCtx, lastNodeId, false)
 		if err != nil {
 			return nil, err
 		}

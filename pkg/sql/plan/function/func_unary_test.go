@@ -3585,22 +3585,6 @@ func TestLoadFile(t *testing.T) {
 	}
 }
 
-func TestReadFromParsedPathOwnedService(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "owned.txt")
-	require.NoError(t, os.WriteFile(path, []byte("owned content"), 0o600))
-	proc := newSQLFileAccessTestProc(t)
-	parsed, err := fileservice.ParsePath(path)
-	require.NoError(t, err)
-	r, err := readFromParsedPath(proc.Ctx, path, parsed, proc.GetFileService(), 0, -1)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = r.Close() })
-	data, err := io.ReadAll(r)
-	require.NoError(t, err)
-	require.Equal(t, "owned content", string(data))
-	require.NoError(t, r.Close())
-	require.NoError(t, r.Close())
-}
-
 type borrowedSQLReadService struct {
 	*fileservice.MemoryFS
 	readErr, closeErr error
@@ -3675,6 +3659,21 @@ func TestLoadFileBorrowedServiceLifetime(t *testing.T) {
 			require.Zero(t, service.closes)
 		})
 	}
+}
+
+func TestReadLoadFileKeepsBlobOverflowError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized")
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	require.NoError(t, file.Truncate(int64(types.MaxBlobLen)+1))
+	require.NoError(t, file.Close())
+
+	proc := newSQLFileAccessTestProc(t)
+	data, err := readLoadFileContents(path, proc)
+	require.Nil(t, data)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+	require.ErrorContains(t, err, "Data too long for blob")
 }
 
 func TestReadLoadFileContentsHonorsContext(t *testing.T) {

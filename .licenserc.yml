@@ -26,6 +26,7 @@ header:
     - 'pkg/sql/parsers/dialect/postgresql/postgresql_sql.go'
     - 'pkg/sql/parsers/dialect/mysql/mysql_sql.go'
     - 'pkg/common/fastrand/'
+    - 'pkg/internal/sqlcompat/flate/'
     - 'pkg/common/arenaskl/'
     - 'pkg/common/malloc/mimalloc/'
   comment: on-failure

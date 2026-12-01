@@ -23,12 +23,14 @@
 package onnx
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/samber/lo"
 	ort "github.com/yalue/onnxruntime_go"
 )
 
@@ -38,6 +40,7 @@ const EnvLibPath = "MO_ONNXRUNTIME_LIB"
 
 var (
 	initOnce sync.Once
+	initDone = make(chan struct{})
 	initErr  error
 )
 
@@ -136,54 +139,55 @@ func fileExists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// ensureInit initializes the onnxruntime environment exactly once. The result
-// (nil or error) is cached; repeated calls are cheap.
-func ensureInit() error {
-	initOnce.Do(func() {
-		path, err := resolveLibPath()
-		if err != nil {
-			initErr = err
-			return
-		}
-		ort.SetSharedLibraryPath(path)
-		if err := ort.InitializeEnvironment(); err != nil {
-			initErr = moerr.NewInternalErrorNoCtxf(
-				"onnx: failed to initialize onnxruntime from %s: %v", path, err)
-			return
-		}
-		// Register a shared CPU allocator whose arena is capped at
-		// MaxRuntimeMemoryBytes; every session opts into it via
-		// "session.use_env_allocators" (see NewSession). Extend strategy 1
-		// (kSameAsRequested) avoids power-of-two overshoot near the cap.
-		memInfo, err := ort.GetMemoryInfo()
-		if err != nil {
-			initErr = moerr.NewInternalErrorNoCtxf(
-				"onnx: failed to get onnxruntime memory info: %v", err)
-			return
-		}
-		cfg, err := ort.NewArenaCfg(MaxRuntimeMemoryBytes, 1, -1, -1)
-		if err != nil {
-			initErr = moerr.NewInternalErrorNoCtxf(
-				"onnx: failed to create arena config: %v", err)
-			return
-		}
-		err = ort.CreateAndRegisterAllocator(memInfo, cfg)
-		// ORT copies the arena parameters into the allocator it creates at
-		// registration; the config object is not retained and can be freed.
-		cfg.Destroy()
-		if err != nil {
-			initErr = moerr.NewInternalErrorNoCtxf(
-				"onnx: failed to register capped allocator: %v", err)
-			return
-		}
-	})
-	return initErr
+func initialize() error {
+	path, err := resolveLibPath()
+	if err != nil {
+		return err
+	}
+	ort.SetSharedLibraryPath(path)
+	if err := ort.InitializeEnvironment(); err != nil {
+		return moerr.NewInternalErrorNoCtxf("onnx: failed to initialize onnxruntime from %s: %v", path, err)
+	}
+	// Sessions share one capped CPU arena. kSameAsRequested (1) avoids
+	// power-of-two overshoot near the cap.
+	memInfo, err := ort.GetMemoryInfo()
+	if err != nil {
+		return moerr.NewInternalErrorNoCtxf("onnx: failed to get onnxruntime memory info: %v", err)
+	}
+	cfg, err := ort.NewArenaCfg(MaxRuntimeMemoryBytes, 1, -1, -1)
+	if err != nil {
+		return moerr.NewInternalErrorNoCtxf("onnx: failed to create arena config: %v", err)
+	}
+	defer cfg.Destroy()
+	if err := ort.CreateAndRegisterAllocator(memInfo, cfg); err != nil {
+		return moerr.NewInternalErrorNoCtxf("onnx: failed to register capped allocator: %v", err)
+	}
+	return nil
 }
 
 // Available reports whether the onnxruntime environment is usable. It triggers
 // lazy initialization on first call. onnx_run must call this before doing any
 // work so that a failed runtime surfaces as a clean SQL error rather than a
 // crash, and so the database can start without onnxruntime present.
-func Available() error {
-	return ensureInit()
+func Available(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	initOnce.Do(func() {
+		go func() {
+			defer close(initDone)
+			if p, ok := lo.TryWithErrorValue(func() error {
+				initErr = initialize()
+				return nil
+			}); !ok {
+				initErr = moerr.ConvertPanicError(context.Background(), p)
+			}
+		}()
+	})
+	select {
+	case <-initDone:
+		return initErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

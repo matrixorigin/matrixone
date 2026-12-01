@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -338,6 +340,8 @@ func performLock(
 		if len(group) > 1 {
 			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group, observation)
 		}
+		opts := DefaultLockOptions(lockOp.ctr.parker)
+		opts.requireExactRows = target.requireExactRows
 		locked, defChanged, refreshTS, err := doLock(
 			proc.Ctx,
 			lockOp.engine,
@@ -349,8 +353,7 @@ func performLock(
 			target.primaryColumnIndexInBatch,
 			target.primaryColumnType,
 			target.partitionColumnIndexInBatch,
-			DefaultLockOptions(lockOp.ctr.parker).
-				withLockRead(lockReadRoot, observation).
+			opts.withLockRead(lockReadRoot, observation).
 				WithLockMode(target.mode).
 				WithFetchLockRowsFunc(fetchRows).
 				WithMaxBytesPerLock(int(proc.GetLockService().GetConfig().MaxLockRowCount)).
@@ -520,6 +523,7 @@ func LockTableForSnapshotRefreshWithContext(
 
 // LockRows locks rows for the lifetime of the current transaction. When the
 // query context opts in, pre-pipeline acquisitions contribute to its diagnostic.
+// An exact request must fit within the configured per-request row limit.
 func LockRows(
 	eng engine.Engine,
 	proc *process.Process,
@@ -531,6 +535,7 @@ func LockRows(
 	lockMode lock.LockMode,
 	sharding lock.Sharding,
 	group uint32,
+	exactRows bool,
 ) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
@@ -568,6 +573,7 @@ func LockRows(
 		WithLockMode(lockMode).
 		WithLockGroup(group).
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
+	opts.requireExactRows = exactRows
 	_, defChanged, refreshTS, err := doLock(
 		proc.Ctx,
 		eng,
@@ -678,19 +684,29 @@ func doLock(
 		return false, false, timestamp.Timestamp{}, nil
 	}
 
+	// An internal catalog statement with a bounded key set must never acquire
+	// a covering range, even if an unexpected plan asks for a table lock.
+	if g != lock.Granularity_Row && opts.requireExactRows {
+		return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+	}
+
 	if g == lock.Granularity_Row && len(rows) > 1 {
 		rows = dedupLockRows(rows)
 	}
 
 	txn := txnOp.Txn()
 	options := lock.LockOptions{
-		Granularity:     g,
-		Policy:          proc.GetWaitPolicy(),
-		Mode:            opts.mode,
-		TableDefChanged: opts.changeDef,
-		Sharding:        opts.sharding,
-		Group:           opts.group,
-		SnapShotTs:      txnOp.CreateTS(),
+		Granularity:      g,
+		Policy:           proc.GetWaitPolicy(),
+		Mode:             opts.mode,
+		TableDefChanged:  opts.changeDef,
+		Sharding:         opts.sharding,
+		Group:            opts.group,
+		SnapShotTs:       txnOp.CreateTS(),
+		BypassLocalProxy: txnOp.TxnOptions().CatalogMaintenance(),
+	}
+	if opts.requireExactRows {
+		options = options.WithExactRows()
 	}
 	if txn.Mirror {
 		options.ForwardTo = txn.LockService
@@ -935,6 +951,7 @@ func doLock(
 
 type lockRetryState struct {
 	backendRetryDeadline time.Time
+	forwardBindBackoff   time.Duration
 	useMemoryRetrySlot   bool
 }
 
@@ -1021,17 +1038,17 @@ func lockWithRetry(
 	var result lock.Result
 	var err error
 	retryState := lockRetryState{}
+	var bindChanged error
 
 	options, err = refreshLockWaitOptions(options)
 	if err != nil {
 		return result, err
 	}
 	result, err = LockWithMayUpgrade(ctx, lockService, tableID, rows, txnID, options, fetchFunc, vec, opts, pkType)
-	if !canRetryLock(ctx, tableID, txnOp, err, &retryState) {
-		return result, getLockRetryExitError(ctx, err)
-	}
-
-	for {
+	for canRetryLock(ctx, tableID, txnOp, err, &retryState, options.LockWaitDeadline) {
+		if moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) {
+			bindChanged = err
+		}
 		options, err = refreshLockWaitOptions(options)
 		if err != nil {
 			return result, err
@@ -1041,10 +1058,8 @@ func lockWithRetry(
 			attemptCtx = morpc.WithBackendWaitDeadline(ctx, retryState.backendRetryDeadline)
 		}
 		result, err = lockService.Lock(attemptCtx, tableID, rows, txnID, options)
-		if !canRetryLock(ctx, tableID, txnOp, err, &retryState) {
-			return result, getLockRetryExitError(ctx, err)
-		}
 	}
+	return result, getLockRetryExitError(ctx, err, bindChanged, options)
 }
 
 func LockWithMayUpgrade(
@@ -1065,7 +1080,7 @@ func LockWithMayUpgrade(
 		return lock.Result{}, err
 	}
 	result, err := lockService.Lock(ctx, tableID, rows, txnID, options)
-	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) || opts.requireExactRows {
 		return result, err
 	}
 
@@ -1095,8 +1110,9 @@ func canRetryLock(
 	txn client.TxnOperator,
 	err error,
 	retryState *lockRetryState,
+	lockWaitDeadline int64,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&
@@ -1112,6 +1128,11 @@ func canRetryLock(
 	if !ok {
 		logLockRetryBudgetStop(err, table, txn, *retryState)
 		return false
+	}
+	if moerr.IsMoErrCode(err, moerr.ErrForwardBindBusy) && lockWaitDeadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(0, lockWaitDeadline))
+		defer cancel()
 	}
 	return waitToRetryLock(ctx, wait, retryState)
 }
@@ -1193,37 +1214,54 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 		}
 		return lockRetryMemoryBackoff, true
 	}
-	if remaining < defaultWaitTimeOnRetryLock {
-		return remaining, true
+	wait := defaultWaitTimeOnRetryLock
+	if moerr.IsMoErrCode(err, moerr.ErrForwardBindBusy) && wait > 0 {
+		// A short cold burst can clear long before the normal backend retry
+		// interval. Back off to that interval if the coordinator stays busy.
+		backoff := max(20*time.Millisecond, 2*retryState.forwardBindBackoff)
+		retryState.forwardBindBackoff = min(wait, backoff)
+		if backoff < wait {
+			wait = min(wait, backoff+rand.N(backoff/2))
+		}
 	}
-	return defaultWaitTimeOnRetryLock, true
+	return min(remaining, wait), true
 }
 
-func getLockRetryExitError(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil && isRetryLockError(err) {
-		if isBoundedRetryLockError(err) {
-			// Preserve the backend failure so explicit txns do not survive on a raw
-			// context error after backend retry has already proven the path unhealthy.
-			return err
+func getLockRetryExitError(ctx context.Context, err, bindChanged error, options lock.LockOptions) error {
+	if err == nil {
+		return nil
+	}
+	ctxErr := ctx.Err()
+	busy := moerr.IsMoErrCode(err, moerr.ErrForwardBindBusy)
+	if busy && ctxErr == nil {
+		if _, waitErr := refreshLockWaitOptions(options); waitErr != nil {
+			return waitErr
 		}
-		return ctxErr
+	}
+	if ctxErr != nil && (busy || moerr.IsMoErrCode(err, moerr.ErrLockTableNotFound)) {
+		err = ctxErr
+	}
+	if bindChanged != nil && (busy || (ctxErr != nil && errors.Is(err, ctxErr)) ||
+		moerr.IsMoErrCode(err, moerr.ErrLockTableBindLookupTimeout)) {
+		// The retry ended before the known stale binding could be reconciled.
+		return bindChanged
 	}
 	return err
 }
 
 func isRetryLockError(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) ||
-		moerr.IsMoErrCode(err, moerr.ErrLockTableNotFound) ||
+	return moerr.IsMoErrCode(err, moerr.ErrLockTableNotFound) ||
 		isBoundedRetryLockError(err)
 }
 
 func shouldBypassHeldLockTableCheck(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart)
+	return moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart) ||
+		moerr.IsMoErrCode(err, moerr.ErrForwardBindBusy)
 }
 
 func isBoundedRetryLockError(err error) bool {
 	return moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) ||
-		moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart) ||
+		shouldBypassHeldLockTableCheck(err) ||
 		moerr.IsMoErrCode(err, moerr.ErrBackendClosed) ||
 		moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect) ||
 		moerr.IsMoErrCode(err, moerr.ErrNoAvailableBackend)
@@ -1377,6 +1415,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 			Mode:                 target.mode,
 			LockRows:             plan.DeepCopyExpr(target.lockRows),
 			LockTableAtTheEnd:    target.lockTableAtTheEnd,
+			RequireExactRows:     target.requireExactRows,
 			ObjRef:               plan.DeepCopyObjectRef(target.objRef),
 			PartitionColIdxInBat: target.partitionColumnIndexInBatch,
 		}
@@ -1407,6 +1446,7 @@ func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
 			mode:                         t.mode,
 			lockRows:                     plan.DeepCopyExpr(t.lockRows),
 			lockTableAtTheEnd:            t.lockTableAtTheEnd,
+			requireExactRows:             t.requireExactRows,
 		}
 	}
 }
@@ -1431,6 +1471,15 @@ func (lockOp *LockOp) AddLockTarget(
 		refreshTimestampIndexInBatch,
 		lockRows,
 		lockTableAtTheEnd)
+}
+
+// RequireExactRows confines locks for this target to individual keys.
+func (lockOp *LockOp) RequireExactRows(tableID uint64) {
+	for i := range lockOp.targets {
+		if lockOp.targets[i].tableID == tableID {
+			lockOp.targets[i].requireExactRows = true
+		}
+	}
 }
 
 // AddLockTargetWithMode add lock target with lock mode
@@ -1750,6 +1799,9 @@ func lockTalbeIfLockCountIsZero(
 		} else {
 			if !target.lockTableAtTheEnd {
 				continue
+			}
+			if target.requireExactRows {
+				return moerr.NewLockNeedUpgradeNoCtx()
 			}
 			err := LockTableWithMode(
 				lockOp.engine, proc, target.tableID, target.primaryColumnType, target.mode, false)

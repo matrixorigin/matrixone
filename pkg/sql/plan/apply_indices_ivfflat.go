@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -384,6 +385,12 @@ func serializeFiltersToSQL(filters []*plan.Expr, scanNode *plan.Node, includeCol
 	pushdownFilters := make([]*plan.Expr, 0, len(filters))
 	remainingFilters := make([]*plan.Expr, 0, len(filters))
 	for _, expr := range filters {
+		// Entries can be revisited across search rounds. Evaluate volatile
+		// predicates on the base relation in the user statement.
+		if scalarResultMayChangeWhenRepeated(expr) {
+			remainingFilters = append(remainingFilters, expr)
+			continue
+		}
 		astExpr, ok, err := serializeFilterExprToAST(expr, scanNode, scanTag, partPos, covered, timeZone)
 		if err != nil {
 			return "", nil, nil, err
@@ -1303,14 +1310,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	rangeFilters := scanNode.FilterList
-	if vecCtx.hasMembership {
-		// 距离提取会原地压缩切片；隔离底层数组，避免普通谓词覆盖仍需执行的距离谓词。
+	// Extraction compacts its input in place. Preserve the original predicates
+	// when they can be needed to build the exact domain before ranking.
+	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
+		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
+	if keepRangePredicate {
 		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
 	}
 	newFilterList, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-	// 4.2 的 ivf_search 不消费 IndexReaderParam.DistRange；资格域必须
-	// 保留原谓词，不能只留下尚无执行语义的计划注解。
-	if vecCtx.hasMembership && distRange != nil {
+	if keepRangePredicate && distRange != nil {
 		newFilterList = scanNode.FilterList
 	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
@@ -1327,25 +1335,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	requiredCols := collectRequiredColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
 	projectedCols := collectProjectedColumns(projNode, childNode, scanNode, ivfCtx.partPos)
-	coveragePushdown, _ := splitFiltersByVectorIndexCoverage(newFilterList, scanNode, includeAwareColumns, ivfCtx.partPos)
 	timeZone := time.UTC
 	if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
 		timeZone = proc.GetSessionInfo().TimeZone
 	}
-	pushdownFilterSQL, serializedPushdownFilters, _, err := serializeFiltersToSQL(coveragePushdown, scanNode, includeAwareColumns, ivfCtx.partPos, timeZone)
+	pushdownFilterSQL, serializedPushdownFilters, remainingFilters, err := serializeFiltersToSQL(newFilterList, scanNode, includeAwareColumns, ivfCtx.partPos, timeZone)
 	if err != nil {
 		return nodeID, err
-	}
-	remainingFilters := make([]*plan.Expr, 0, len(newFilterList)-len(serializedPushdownFilters))
-	serializedSet := make(map[*plan.Expr]struct{}, len(serializedPushdownFilters))
-	for _, expr := range serializedPushdownFilters {
-		serializedSet[expr] = struct{}{}
-	}
-	for _, expr := range newFilterList {
-		if _, ok := serializedSet[expr]; ok {
-			continue
-		}
-		remainingFilters = append(remainingFilters, expr)
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
 	// observed every filter. Keep residual predicates on the exact membership
@@ -1534,16 +1530,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	var joinRootID int32
 
 	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
-	scanNode.FilterList = remainingFilters
+	if !pushdownEnabled {
+		scanNode.FilterList = remainingFilters
+	}
 
 	if canIndexOnly {
 		joinRootID = tableFuncNodeID
 	} else if pushdownEnabled {
 		// secondScanNode: copy original scanNode for JOIN(ivf, table)
-		secondScanNodeID := builder.copyNode(ctx, scanNode.NodeId)
+		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, remainingFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
-		oldTag := secondScanNode.BindingTags[0]
-		builder.rebindScanNode(secondScanNode)
+		oldTag := scanNode.BindingTags[0]
 		newTag := secondScanNode.BindingTags[0]
 
 		// The copied scan is an internal producer. Keep its regular-index remaps local so
@@ -1568,18 +1565,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 
 		if builder.canApplyRegularIndex(secondScanNode) {
-			// Remove filters that reference the vector column (e.g. "embedding IS NOT NULL").
-			// The copied second scan only needs to produce PKs for the inner BloomFilter join;
-			// the original outer scan still keeps the full filter list as the safety net.
-			partPos := ivfCtx.partPos
-			var cleanedFilters []*plan.Expr
-			for _, expr := range secondScanNode.FilterList {
-				if !vecCtx.hasMembership && refsColumn(expr, newTag, partPos) {
-					continue
-				}
-				cleanedFilters = append(cleanedFilters, expr)
+			// Only a synchronous index candidate already implies v IS NOT NULL.
+			// Other vector predicates must constrain the PK domain before Top-K.
+			if !vecCtx.hasMembership && !asyncIndex {
+				secondScanNode.FilterList, _ = removeIvfCandidateImpliedNotNullFilter(
+					secondScanNode.FilterList, newTag, ivfCtx.partPos)
 			}
-			secondScanNode.FilterList = cleanedFilters
 
 			// Build a minimal colRefCnt for the copied scan so index-only planning is still
 			// possible after removing vector-column-only filters.
@@ -1667,7 +1658,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
-		// Construct BloomFilter type runtime filter for inner join + table function
+		// The filtered PKs are the PRE search domain, even for a plain scalar
+		// predicate. A missing or approximate domain lets nonmembers displace
+		// candidates before LIMIT; the joins above cannot recover those rows.
 		rfTag := builder.genNewMsgTag()
 
 		// build side: primary key from secondScanNode (consistent with BloomFilter build column)
@@ -1682,7 +1675,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		buildSpec := MakeRuntimeFilter(rfTag, false, 0, buildExpr, false)
 		buildSpec.UseMembershipFilter = true
-		buildSpec.MustApply = vecCtx.hasMembership
+		buildSpec.MustApply = true
 		innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 		innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
@@ -1698,34 +1691,32 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		probeSpec := MakeRuntimeFilter(rfTag, false, 0, probeExpr, false)
 		probeSpec.UseMembershipFilter = true
-		probeSpec.MustApply = vecCtx.hasMembership
+		probeSpec.MustApply = true
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
 		// Runtime-filter messages only travel within one CN message board. Keep
 		// this outer join tree on the current CN; the background entries query can
 		// still distribute the serialized membership payload across CNs.
 		tableFuncNode.Stats.ForceOneCN = true
 
-		// The original scan was guarded during the recursive planner pass so the vector rewrite
-		// could see the raw table scan shape. Once the IVF subtree is constructed, we can
-		// temporarily suspend that protection and apply regular secondary-index optimization
-		// to the row-fetch side of the outer join.
 		outerScanNodeID := scanNode.NodeId
-		if builder.canApplyRegularIndex(scanNode) {
-			builder.withSuspendedScanProtection(scanNode.NodeId, func() {
-				outerScanNodeID = builder.applyIndicesForFilters(scanNode.NodeId, scanNode, colRefCnt, idxColMap)
-			})
-		}
-
-		outerPkExpr := builder.buildPkExprFromNode(outerScanNodeID, ivfCtx.pkType, scanNode.TableDef.Pkey.PkeyColName)
-		if outerPkExpr == nil && outerScanNodeID != scanNode.NodeId {
-			// If a future regular-index rewrite produces an unsupported subtree shape,
-			// fall back to the original scan instead of wiring stale bindings into the IVF join.
-			logutil.Debugf("IVF outer PK fallback: optimized node %d -> original scan %d", outerScanNodeID, scanNode.NodeId)
-			outerScanNodeID = scanNode.NodeId
-			outerPkExpr = builder.buildPkExprFromNode(outerScanNodeID, ivfCtx.pkType, scanNode.TableDef.Pkey.PkeyColName)
-		}
+		pkName := scanNode.TableDef.Pkey.PkeyColName
+		outerPkExpr := builder.buildPkExprFromNode(outerScanNodeID, ivfCtx.pkType, pkName)
 		if outerPkExpr == nil {
 			return nodeID, nil
+		}
+
+		// The producer already qualified these PKs. Only repeatable predicates
+		// may also serve as access conditions on the row fetch after Top-K.
+		scanNode.FilterList = slices.DeleteFunc(remainingFilters, scalarResultMayChangeWhenRepeated)
+		if builder.canApplyRegularIndex(scanNode) {
+			builder.withSuspendedScanProtection(scanNode.NodeId, func() {
+				indexedID := builder.applyIndicesForFilters(scanNode.NodeId, scanNode, colRefCnt, idxColMap)
+				if indexedID != scanNode.NodeId {
+					if pk := builder.buildPkExprFromNode(indexedID, ivfCtx.pkType, pkName); pk != nil {
+						outerScanNodeID, outerPkExpr = indexedID, pk
+					}
+				}
+			})
 		}
 
 		// outer join: optimized outer subtree JOIN (inner ivf join)
@@ -1831,7 +1822,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	if !canIndexOnly {
-		// Keep residual filters on scanNode so they are applied during table scan.
 		scanNode.Limit = nil
 		scanNode.Offset = nil
 	}
@@ -2105,29 +2095,4 @@ func extractColRefs(expr *plan.Expr, tag int32, colRefCnt map[[2]int32]int) {
 			extractColRefs(sub, tag, colRefCnt)
 		}
 	}
-}
-
-func refsColumn(expr *plan.Expr, tag int32, colPos int32) bool {
-	if expr == nil {
-		return false
-	}
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return impl.Col.RelPos == tag && impl.Col.ColPos == colPos
-	case *plan.Expr_F:
-		for _, arg := range impl.F.Args {
-			if refsColumn(arg, tag, colPos) {
-				return true
-			}
-		}
-	case *plan.Expr_Sub:
-		return false
-	case *plan.Expr_List:
-		for _, sub := range impl.List.List {
-			if refsColumn(sub, tag, colPos) {
-				return true
-			}
-		}
-	}
-	return false
 }

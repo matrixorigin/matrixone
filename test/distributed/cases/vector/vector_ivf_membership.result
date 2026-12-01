@@ -129,6 +129,12 @@ order by l2_distance(c.embedding, '[0.0,0.0]')
 limit 1 by rank with option 'mode=pre';
 id_hex
 61
+select hex(id) as id_hex from ivf_semi_varchar_chunks
+where document_id = 'eligible'
+order by l2_distance(embedding, '[0.0,0.0]')
+limit 1 by rank with option 'mode=pre';
+id_hex
+61
 create table ivf_chunk_domain(id int primary key, grp int, v vecf32(2));
 insert into ivf_chunk_domain
 select result, if(result=1,0,1),

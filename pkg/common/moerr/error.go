@@ -45,6 +45,16 @@ const (
 	OkExpectedNotSafeToStartTransfer uint16 = 6
 	//mysql client sends the COM_QUIT to the server before closing the connection.
 	MysqlClientQuit uint16 = 7
+	// A prepared session was valid at prepare time, but the active role
+	// catalog now prevents replay. The proxy can retry after a cooldown.
+	OkExpectedMigrationPolicyChanged uint16 = 8
+	// Prepared state is still being changed or cannot be replayed. Closing
+	// the handle may make the connection eligible without a server response.
+	OkExpectedMigrationPreparedState uint16 = 9
+	// A catalog change can restore the authenticated primary role.
+	OkExpectedMigrationRoleChanged uint16 = 10
+	// Restoring the destination's table-name mode can make replay safe.
+	OkExpectedMigrationTableNameModeChanged uint16 = 11
 
 	OkMax uint16 = 99
 
@@ -66,6 +76,7 @@ const (
 	ErrNotSupported                uint16 = 20105
 	ErrRemoteDispatchNotRegistered uint16 = 20106
 	ErrMPoolCapacity               uint16 = 20107
+	ErrQueryTimeout                uint16 = 20108
 
 	// Group 2: numeric and functions
 	ErrDivByZero                   uint16 = 20200
@@ -297,6 +308,12 @@ const (
 	ErrRemoteLockWaitTimeout uint16 = 20709
 	// ErrLockWaitTimeout a lock waiter exceeded its configured wait budget
 	ErrLockWaitTimeout uint16 = 20710
+	// ErrRemoteLockAdmissionExpired asks the source to renew its admission window.
+	ErrRemoteLockAdmissionExpired uint16 = 20711
+	// ErrForwardBindBusy means the coordinator did not start a cold lookup.
+	ErrForwardBindBusy uint16 = 20712
+	// ErrLockTableBindLookupTimeout means a binding RPC exhausted its own deadline.
+	ErrLockTableBindLookupTimeout uint16 = 20713
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed       uint16 = 20801
@@ -395,6 +412,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrNotSupported:                {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "not supported: %s"},
 	ErrRemoteDispatchNotRegistered: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote dispatch receiver %s is not registered yet"},
 	ErrMPoolCapacity:               {ER_ENGINE_OUT_OF_MEMORY, []string{MySQLDefaultSqlState}, "mpool physical capacity exceeded: %s"},
+	ErrQueryTimeout:                {ER_QUERY_TIMEOUT, []string{MySQLDefaultSqlState}, "Query execution was interrupted, maximum statement execution time exceeded"},
 
 	// Group 2: numeric
 	ErrDivByZero:                   {ER_DIVISION_BY_ZERO, []string{"22012"}, "division by zero"},
@@ -575,16 +593,19 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
 
 	// Group 7: lock service
-	ErrDeadLockDetected:        {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
-	ErrLockTableBindChanged:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table bind changed"},
-	ErrLockTableNotFound:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table not found on remote lock service"},
-	ErrDeadlockCheckBusy:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock check is busy"},
-	ErrCannotCommitOrphan:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction"},
-	ErrLockConflict:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock options conflict, wait policy is fast fail"},
-	ErrLockNeedUpgrade:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "row level lock is too large that need upgrade to table level lock"},
-	ErrCannotCommitOnInvalidCN: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction on invalid cn"},
-	ErrRemoteLockWaitTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock wait timeout"},
-	ErrLockWaitTimeout:         {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
+	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
+	ErrLockTableBindChanged:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table bind changed"},
+	ErrLockTableNotFound:          {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table not found on remote lock service"},
+	ErrDeadlockCheckBusy:          {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock check is busy"},
+	ErrCannotCommitOrphan:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction"},
+	ErrLockConflict:               {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock options conflict, wait policy is fast fail"},
+	ErrLockNeedUpgrade:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "row level lock is too large that need upgrade to table level lock"},
+	ErrCannotCommitOnInvalidCN:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction on invalid cn"},
+	ErrRemoteLockAdmissionExpired: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock admission expired"},
+	ErrRemoteLockWaitTimeout:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock wait timeout"},
+	ErrLockWaitTimeout:            {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
+	ErrForwardBindBusy:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "coordinator is busy resolving forwarded lock bindings"},
+	ErrLockTableBindLookupTimeout: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock table binding lookup timed out"},
 
 	// Group 8: partition
 	ErrPartitionFunctionIsNotAllowed:       {ER_PARTITION_FUNCTION_IS_NOT_ALLOWED, []string{MySQLDefaultSqlState}, "This partition function is not allowed"},
@@ -680,6 +701,7 @@ type Error struct {
 	message   string
 	sqlState  string
 	detail    string
+	txnFence  moerrpb.TxnFence
 }
 
 func (e *Error) Error() string {
@@ -721,6 +743,7 @@ func (e *Error) MarshalBinary() ([]byte, error) {
 		MysqlCode: e.mysqlCode,
 		Message:   e.message,
 		SqlState:  e.sqlState,
+		TxnFence:  e.txnFence,
 	}
 	data := make([]byte, ee.ProtoSize())
 	if _, err := ee.MarshalToSizedBuffer(data); err != nil {
@@ -740,7 +763,36 @@ func (e *Error) UnmarshalBinary(data []byte) error {
 	e.mysqlCode = ee.MysqlCode
 	e.message = ee.Message
 	e.sqlState = ee.SqlState
+	e.txnFence = ee.TxnFence
 	return nil
+}
+
+// NewLockTableBindChangedForFencedTxnNoCtx marks an irreversible transaction
+// fence while preserving the public lock-table-bind-changed error identity.
+func NewLockTableBindChangedForFencedTxnNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_FENCED
+	return err
+}
+
+// IsLockTableBindChangedForFencedTxn distinguishes a fenced transaction from
+// a transient lock table binding change.
+func IsLockTableBindChangedForFencedTxn(err error) bool {
+	e, ok := err.(*Error)
+	return ok && e.code == ErrLockTableBindChanged && e.txnFence != moerrpb.TxnFence_NONE
+}
+
+// NewFencedTxnLockRejectedNoCtx marks a fence reply that proves this Lock
+// request did not reach acquisition.
+func NewFencedTxnLockRejectedNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_REJECTED_BEFORE_LOCK
+	return err
+}
+
+func IsFencedTxnLockRejected(err error) bool {
+	e, ok := err.(*Error)
+	return ok && e.code == ErrLockTableBindChanged && e.txnFence == moerrpb.TxnFence_REJECTED_BEFORE_LOCK
 }
 
 func IsMoErrCode(e error, rc uint16) bool {
@@ -868,13 +920,17 @@ func (e *Error) IsRealError() bool {
 //
 // They are both fast, one with less typing and the other is consistent
 // with other error code checking.
-var errOkStopCurrRecur = Error{OkStopCurrRecur, 0, "StopCurrRecur", "00000", ""}
-var errOkExpectedEOF = Error{OkExpectedEOF, 0, "ExpectedEOF", "00000", ""}
-var errOkExpectedEOB = Error{OkExpectedEOB, 0, "ExpectedEOB", "00000", ""}
-var errOkExpectedDup = Error{OkExpectedDup, 0, "ExpectedDup", "00000", ""}
-var errOkExpectedPossibleDup = Error{OkExpectedPossibleDup, 0, "OkExpectedPossibleDup", "00000", ""}
-var errOkExpectedNotSafeToStartTransfer = Error{OkExpectedNotSafeToStartTransfer, 0, "OkExpectedNotSafeToStartTransfer", "00000", ""}
-var errMysqlClientQuit = Error{MysqlClientQuit, 0, "MysqlClientQuit", "00000", ""}
+var errOkStopCurrRecur = Error{code: OkStopCurrRecur, message: "StopCurrRecur", sqlState: "00000"}
+var errOkExpectedEOF = Error{code: OkExpectedEOF, message: "ExpectedEOF", sqlState: "00000"}
+var errOkExpectedEOB = Error{code: OkExpectedEOB, message: "ExpectedEOB", sqlState: "00000"}
+var errOkExpectedDup = Error{code: OkExpectedDup, message: "ExpectedDup", sqlState: "00000"}
+var errOkExpectedPossibleDup = Error{code: OkExpectedPossibleDup, message: "OkExpectedPossibleDup", sqlState: "00000"}
+var errOkExpectedNotSafeToStartTransfer = Error{code: OkExpectedNotSafeToStartTransfer, message: "OkExpectedNotSafeToStartTransfer", sqlState: "00000"}
+var errOkExpectedMigrationPolicyChanged = Error{code: OkExpectedMigrationPolicyChanged, message: "OkExpectedMigrationPolicyChanged", sqlState: "00000"}
+var errOkExpectedMigrationPreparedState = Error{code: OkExpectedMigrationPreparedState, message: "OkExpectedMigrationPreparedState", sqlState: "00000"}
+var errOkExpectedMigrationRoleChanged = Error{code: OkExpectedMigrationRoleChanged, message: "OkExpectedMigrationRoleChanged", sqlState: "00000"}
+var errOkExpectedMigrationTableNameModeChanged = Error{code: OkExpectedMigrationTableNameModeChanged, message: "OkExpectedMigrationTableNameModeChanged", sqlState: "00000"}
+var errMysqlClientQuit = Error{code: MysqlClientQuit, message: "MysqlClientQuit", sqlState: "00000"}
 
 /*
 GetOk is useless in general, should just use nil.
@@ -907,6 +963,22 @@ func GetOkExpectedPossibleDup() *Error {
 
 func GetOkExpectedNotSafeToStartTransfer() *Error {
 	return &errOkExpectedNotSafeToStartTransfer
+}
+
+func GetOkExpectedMigrationPolicyChanged() *Error {
+	return &errOkExpectedMigrationPolicyChanged
+}
+
+func GetOkExpectedMigrationPreparedState() *Error {
+	return &errOkExpectedMigrationPreparedState
+}
+
+func GetOkExpectedMigrationRoleChanged() *Error {
+	return &errOkExpectedMigrationRoleChanged
+}
+
+func GetOkExpectedMigrationTableNameModeChanged() *Error {
+	return &errOkExpectedMigrationTableNameModeChanged
 }
 
 func GetMysqlClientQuit() *Error {
@@ -987,6 +1059,10 @@ func NewResourceExhaustedf(ctx context.Context, format string, args ...any) *Err
 
 func NewQueryInterrupted(ctx context.Context) *Error {
 	return newError(ctx, ErrQueryInterrupted)
+}
+
+func NewQueryTimeout(ctx context.Context) *Error {
+	return newError(ctx, ErrQueryTimeout)
 }
 
 func NewDivByZero(ctx context.Context) *Error {
@@ -1613,8 +1689,16 @@ func NewLockConflict(ctx context.Context) *Error {
 	return newError(ctx, ErrLockConflict)
 }
 
+func NewRemoteLockAdmissionExpired(ctx context.Context) *Error {
+	return newError(ctx, ErrRemoteLockAdmissionExpired)
+}
+
 func NewRemoteLockWaitTimeout(ctx context.Context) *Error {
 	return newError(ctx, ErrRemoteLockWaitTimeout)
+}
+
+func NewForwardBindBusy(ctx context.Context) *Error {
+	return newError(ctx, ErrForwardBindBusy)
 }
 
 func NewLockWaitTimeout(ctx context.Context) *Error {

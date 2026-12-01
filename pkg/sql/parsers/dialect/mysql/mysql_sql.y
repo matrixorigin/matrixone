@@ -3285,7 +3285,7 @@ update_stmt:
     update_no_with_stmt
 |    with_clause update_no_with_stmt
     {
-        $2.(*tree.Update).With = $1
+        $2.(*tree.Update).With = yylex.(*Lexer).closeWith($1)
         $$ = $2
     }
 
@@ -3978,16 +3978,16 @@ alter_role_stmt:
     {
         var roleName = $3.Compare()
         var ruleSQL = $6
-        var dbName = $9.Compare()
-        var tblName = $11.Compare()
+        var dbName = yylex.(*Lexer).GetDbOrTblName($9.Origin())
+        var tblName = yylex.(*Lexer).GetDbOrTblName($11.Origin())
         var ruleName = dbName + "." + tblName
         $$ = tree.NewAlterRoleAddRule(roleName, ruleName, ruleSQL, dbName, tblName)
     }
 |   ALTER ROLE role_name DROP RULE ON TABLE ident '.' ident
     {
         var roleName = $3.Compare()
-        var dbName = $8.Compare()
-        var tblName = $10.Compare()
+        var dbName = yylex.(*Lexer).GetDbOrTblName($8.Origin())
+        var tblName = yylex.(*Lexer).GetDbOrTblName($10.Origin())
         $$ = tree.NewAlterRoleDropRule(roleName, dbName, tblName)
     }
 
@@ -5617,12 +5617,12 @@ delete_stmt:
 |    delete_with_using_stmt
 |    with_clause delete_with_using_stmt
     {
-        $2.(*tree.Delete).With = $1
+        $2.(*tree.Delete).With = yylex.(*Lexer).closeWith($1)
         $$ = $2
     }
 |    with_clause delete_without_using_stmt
     {
-        $2.(*tree.Delete).With = $1
+        $2.(*tree.Delete).With = yylex.(*Lexer).closeWith($1)
         $$ = $2
     }
 
@@ -5829,7 +5829,7 @@ insert_stmt:
     insert_no_with_stmt
 |   with_clause insert_no_with_stmt
     {
-        $2.(*tree.Insert).With = $1
+        $2.(*tree.Insert).With = yylex.(*Lexer).closeWith($1)
         $$ = $2
     }
 
@@ -5887,7 +5887,7 @@ merge_stmt:
     }
 |   with_clause merge_no_with_stmt
     {
-        $2.With = $1
+        $2.With = yylex.(*Lexer).closeWith($1)
         $$ = $2
     }
 
@@ -6394,15 +6394,15 @@ select_no_parens:
     }
 |   with_clause simple_select time_window_opt order_by_opt limit_opt rank_opt export_data_param_opt select_lock_opt
     {
-        $$ = &tree.Select{Select: $2, TimeWindow: $3, OrderBy: $4, Limit: $5, RankOption: $6, Ep: $7, SelectLockInfo:$8, With: $1}
+        $$ = &tree.Select{Select: $2, TimeWindow: $3, OrderBy: $4, Limit: $5, RankOption: $6, Ep: $7, SelectLockInfo:$8, With: yylex.(*Lexer).closeWith($1)}
     }
 |   with_clause select_with_parens order_by_clause export_data_param_opt
     {
-        $$ = &tree.Select{Select: $2, OrderBy: $3, Ep: $4, With: $1}
+        $$ = &tree.Select{Select: $2, OrderBy: $3, Ep: $4, With: yylex.(*Lexer).closeWith($1)}
     }
 |   with_clause select_with_parens order_by_opt limit_clause rank_opt export_data_param_opt
     {
-        $$ = &tree.Select{Select: $2, OrderBy: $3, Limit: $4, RankOption: $5, Ep: $6, With: $1}
+        $$ = &tree.Select{Select: $2, OrderBy: $3, Limit: $4, RankOption: $5, Ep: $6, With: yylex.(*Lexer).closeWith($1)}
     }
 
 time_window_opt:
@@ -6541,6 +6541,7 @@ common_table_expr:
             Name: &tree.AliasClause{Alias: tree.Identifier($1.Compare()), Cols: $2},
             Stmt: $5,
         }
+        yylex.(*Lexer).finishCTE($$, $<pos>4)
     }
 
 column_list_opt:
@@ -6681,19 +6682,19 @@ select_lock_opt:
 |   FOR UPDATE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForUpdate,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForUpdate),
         }
     }
 |   FOR SHARE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForShare,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
         }
     }
 |   LOCK IN SHARE MODE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForShare,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
         }
     }
 
@@ -7479,7 +7480,7 @@ table_subquery:
 table_function:
     ident '(' expression_list_opt ')'
     {
-        name := tree.NewUnresolvedName($1)
+        name := yylex.(*Lexer).tableFunctionName($1)
         $$ = &tree.TableFunction{
        	        Func: &tree.FuncExpr{
         	        Func: tree.FuncName2ResolvableFunctionReference(name),
@@ -11039,7 +11040,11 @@ table_name_list:
 table_name:
     ident table_snapshot_opt iceberg_ref_opt
     {
-        tblName := yylex.(*Lexer).GetDbOrTblName($1.Origin())
+        lexer := yylex.(*Lexer)
+        tblName := lexer.GetDbOrTblName($1.Origin())
+        if lexer.cteEffects != nil && tblName != "dual" {
+            lexer.recordSelectEffects(lexer.cteEffects[tblName])
+        }
         prefix := tree.ObjectNamePrefix{ExplicitSchema: false}
         $$ = tree.NewTableName(tree.Identifier(tblName), prefix, $2)
         $$.IcebergRef = $3
@@ -11666,7 +11671,7 @@ column_attribute_elem:
     }
 |   default_opt CHARACTER SET equal_opt ident
     {
-        $$ = nil
+        $$ = tree.NewAttributeCharset($5.Compare())
     }
 |   GENERATED ALWAYS AS '(' expression ')' generated_column_type_opt
     {
@@ -13044,7 +13049,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
@@ -13131,7 +13136,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
@@ -13140,7 +13145,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
@@ -14789,7 +14794,7 @@ perform_select:
     }
 |   with_clause simple_select time_window_opt order_by_opt limit_opt rank_opt export_data_param_opt select_lock_opt
     {
-        $$ = &tree.Select{Select: $2, TimeWindow: $3, OrderBy: $4, Limit: $5, RankOption: $6, Ep: $7, SelectLockInfo: $8, With: $1}
+        $$ = &tree.Select{Select: $2, TimeWindow: $3, OrderBy: $4, Limit: $5, RankOption: $6, Ep: $7, SelectLockInfo: $8, With: yylex.(*Lexer).closeWith($1)}
     }
 
 declare_stmt:

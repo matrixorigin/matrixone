@@ -1045,8 +1045,7 @@ type RangesShuffleParam struct {
 	CNCNT     int32 // number of all cns
 	CNIDX     int32 // cn index , starts from 0
 	IsLocalCN bool
-	// ShuffleByObjectID assigns IVF persisted and appendable objects to the
-	// same physical CN owner.
+	// ShuffleByObjectID assigns immutable IVF objects by their complete object ID.
 	ShuffleByObjectID  bool
 	ShuffleRangeUint64 []uint64
 	ShuffleRangeInt64  []int64
@@ -1060,6 +1059,17 @@ type RangesParam struct {
 	Policy             DataCollectPolicy
 	Rsp                *RangesShuffleParam
 	DontSupportRelData bool
+	// BlockAppender is process-local admission for selected blocks. It must
+	// append to the supplied collector only after reserving its storage.
+	BlockAppender func(*objectio.BlockInfoSlice, *objectio.BlockInfo) error
+}
+
+func (p RangesParam) AppendBlockInfo(out *objectio.BlockInfoSlice, block *objectio.BlockInfo) error {
+	if p.BlockAppender != nil {
+		return p.BlockAppender(out, block)
+	}
+	out.AppendBlockInfo(block)
+	return nil
 }
 
 var DefaultRangesParam RangesParam = RangesParam{

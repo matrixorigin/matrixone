@@ -139,6 +139,8 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 		pname = "PreInsert"
 	case plan.Node_PRE_INSERT_UK:
 		pname = "PreInsert UniqueKey"
+	case plan.Node_UPDATE_UNIQUE:
+		pname = "Update Unique Admission"
 	case plan.Node_PRE_INSERT_SK:
 		pname = "PreInsert SecondaryKey"
 	case plan.Node_FUZZY_FILTER:
@@ -729,26 +731,6 @@ func (ndesc *NodeDescribeImpl) GetDedupJoinCtxInfo(ctx context.Context, options 
 			}
 			first = false
 			describeColRef(&dedupJoinCtx.OldColList[i], buf)
-		}
-
-		buf.WriteString(" Update index list: ")
-		first = true
-		for i := range dedupJoinCtx.UpdateColIdxList {
-			if !first {
-				buf.WriteString(", ")
-			}
-			first = false
-			buf.WriteString(strconv.Itoa(int(dedupJoinCtx.UpdateColIdxList[i])))
-		}
-
-		buf.WriteString(" Update expr list: ")
-		first = true
-		for i := range dedupJoinCtx.UpdateColIdxList {
-			if !first {
-				buf.WriteString(", ")
-			}
-			first = false
-			describeExpr(ctx, dedupJoinCtx.UpdateColExprList[i], options, buf)
 		}
 
 		lines = append(lines, buf.String())
