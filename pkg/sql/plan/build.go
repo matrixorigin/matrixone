@@ -1251,6 +1251,9 @@ func findResultColumnSourceAtNode(
 	if node.NodeType == plan.Node_JOIN {
 		return findResultColumnSourceAtJoin(query, node, ref, visited, preferLocal)
 	}
+	if node.NodeType == plan.Node_UNION_ALL && node.ExtraOptions == ivfNullCandidateUnionOption {
+		return resultColumnSourceFromIvfNullCandidateUnion(query, node, ref, visited)
+	}
 
 	if !isResultColumnTransparentNode(node.NodeType) || len(node.Children) == 0 {
 		return nil

@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -117,9 +118,8 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 		return nil, moerr.NewInvalidInputNoCtx("PRE source has no primary key")
 	}
 	pos, ok := spec.SourceTableDef.Name2ColIndex[pk.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(spec.SourceTableDef.Cols) ||
-		!types.MembershipKeyTypeCompatible(keys.Type().Oid, types.T(spec.SourceTableDef.Cols[pos].Typ.Id)) {
-		return nil, moerr.NewInvalidInputNoCtx("PRE membership key type does not match the source primary key")
+	if !ok || pos < 0 || int(pos) >= len(spec.SourceTableDef.Cols) {
+		return nil, moerr.NewInvalidInputNoCtx("PRE source primary key column is not available")
 	}
 	if (parallelism > 1 || distributed) && !docfilter.SupportsBitset(keys.Type()) {
 		return nil, moerr.NewInvalidInputNoCtx("local PRE DOP requires an exact integer domain")
@@ -127,24 +127,12 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 	session := &planSearchGeneration{proc: proc.NewContextChildProc(0), snapshot: proc.GetTxnOperator(), parallelism: int32(parallelism)}
 	session.refs.Store(1) // construction owns one reference until all readers exist
 	defer session.release()
-	if docfilter.SupportsBitset(keys.Type()) && keys.Rows() > 0 {
-		admission := docfilter.AdmissionForService(proc.GetService())
-		payload, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
-		if err != nil {
-			return nil, err
-		}
-		session.membership, err = docfilter.NewWithMemoryAdmission(payload, admission)
-		if err != nil {
-			return nil, err
-		}
-		if !session.membership.Exact() {
-			return nil, moerr.NewInvalidStateNoCtx("integer PRE domain is not exact")
-		}
-	} else if keys.Rows() > 0 {
-		session.membership, err = docfilter.NewExactKeys(proc.Ctx, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ), docfilter.AdmissionForService(proc.GetService()))
-		if err != nil {
-			return nil, err
-		}
+	session.membership, err = newPlanMembership(proc, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ))
+	if err != nil {
+		return nil, err
+	}
+	if !session.membership.Exact() {
+		return nil, moerr.NewInvalidStateNoCtx("PRE membership domain is not exact")
 	}
 	if snapshot := req.Identity.Snapshot; snapshot != nil && snapshot.TS != nil &&
 		(snapshot.TS.LogicalTime != 0 || snapshot.TS.PhysicalTime != 0) && snapshot.TS.Less(session.snapshot.Txn().SnapshotTS) {
@@ -185,4 +173,24 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 		readers = append(readers, r)
 	}
 	return readers, nil
+}
+
+func newPlanMembership(proc *process.Process, keys *keycodec.KeyPayload, pkType types.Type) (docfilter.MembershipFilter, error) {
+	admission := docfilter.AdmissionForService(proc.GetService())
+	// The planner sends SERIAL(pk) for IVF's bitwise float row identity;
+	// entry vectors still expose raw keys for projection and storage filtering.
+	if (pkType.Oid == types.T_float32 || pkType.Oid == types.T_float64) && keys.Type().Oid == types.T_varchar {
+		return docfilter.NewExactSerialFloatKeys(proc.Ctx, keys, pkType.Oid, admission)
+	}
+	if !types.MembershipKeyTypeCompatible(keys.Type().Oid, pkType.Oid) {
+		return nil, moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
+	}
+	if docfilter.SupportsBitset(keys.Type()) {
+		data, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
+		if err != nil {
+			return nil, err
+		}
+		return docfilter.NewWithMemoryAdmission(data, admission)
+	}
+	return docfilter.NewExactKeys(proc.Ctx, keys, pkType, admission)
 }

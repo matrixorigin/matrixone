@@ -1,0 +1,85 @@
+drop database if exists ivf_sql_topk_semantics;
+create database ivf_sql_topk_semantics;
+use ivf_sql_topk_semantics;
+
+set @saved_ivf = @@experimental_ivf_index;
+set @saved_pre = @@enable_vector_prefilter_by_default;
+set @saved_probe = @@probe_limit;
+set session experimental_ivf_index = 1;
+set session enable_vector_prefilter_by_default = 0;
+set session probe_limit = 1;
+
+-- #33586: an unhinted SQL Top-K must include the document awaiting an embedding.
+create table docs (id bigint primary key, visible int, v vecf32(2));
+insert into docs values (1,1,'[1,0]'),(2,1,null),(3,1,'[3,0]'),(4,0,'[0.5,0]');
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
+create index docs_ivf using ivfflat on docs(v) lists=1 op_type 'vector_l2_ops';
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
+select id from docs where visible=1 and v is null order by l2_distance(v,'[0,0]') limit 2;
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 3;
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2 offset 1;
+-- DESC defaults to NULLs last. The last row is still required when only two vectors exist.
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') desc limit 3;
+
+-- Excluding NULL vectors explicitly makes indexed search safe, including explicit PRE.
+-- @regex("Vector Index Scan",true)
+explain select id from docs where visible=1 and v is not null order by l2_distance(v,'[0,0]') limit 2;
+select id from docs where visible=1 and v is not null order by l2_distance(v,'[0,0]') limit 2;
+-- @regex("Vector Index Scan",true)
+explain select id from docs where visible=1 and v is not null order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+select id from docs where visible=1 and v is not null order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+
+create table saved_docs (id bigint);
+begin;
+insert into saved_docs select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
+commit;
+
+-- #33587: non-NULL vectors isolate floating primary-key identity from #33586.
+-- The two stored zero encodings have distinct business payloads and distances.
+set session enable_vector_prefilter_by_default = 1;
+select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
+
+create table events_f64 (id double primary key, seq int, v vecf32(2) not null);
+insert into events_f64 values (cast('0.0' as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]'),(2,2,'[2,0]');
+select seq, hex(serial(id)) as pk_bits from events_f64 where seq<=0 order by seq;
+create index events_f64_ivf using ivfflat on events_f64(v) lists=1 op_type 'vector_l2_ops';
+select seq from events_f64 where seq>=0 order by l2_distance(v,'[0,0]') limit 2;
+select seq from events_f64 where seq>=0 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+select seq, hex(serial(id)) as pk_bits from events_f64 where seq>=-1 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+create table saved_f64 (seq int);
+begin;
+insert into saved_f64 select seq from events_f64 where seq>=0 order by l2_distance(v,'[0,0]') limit 2;
+commit;
+
+create table events_f32 (id float primary key, seq int, v vecf32(2) not null);
+insert into events_f32 values (cast('0.0' as float),0,'[0.125,0]'),(cast('-0.0' as float),-1,'[0.225,0]'),(1,1,'[1,0]'),(2,2,'[2,0]');
+select seq, hex(serial(id)) as pk_bits from events_f32 where seq<=0 order by seq;
+create index events_f32_ivf using ivfflat on events_f32(v) lists=1 op_type 'vector_l2_ops';
+select seq from events_f32 where seq>=0 order by l2_distance(v,'[0,0]') limit 2;
+select seq from events_f32 where seq>=0 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+select seq, hex(serial(id)) as pk_bits from events_f32 where seq>=-1 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+create table saved_f32 (seq int);
+begin;
+insert into saved_f32 select seq from events_f32 where seq>=0 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+commit;
+
+-- Single-sign control tables never contain the other signed-zero representation.
+create table positive_only (id float primary key, seq int, v vecf32(2) not null);
+insert into positive_only values (cast('0.0' as float),0,'[0.125,0]'),(1,1,'[1,0]'),(2,2,'[2,0]');
+create index positive_ivf using ivfflat on positive_only(v) lists=1 op_type 'vector_l2_ops';
+select seq from positive_only where seq>=0 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+create table negative_only (id double primary key, seq int, v vecf32(2) not null);
+insert into negative_only values (cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]'),(2,2,'[2,0]');
+create index negative_ivf using ivfflat on negative_only(v) lists=1 op_type 'vector_l2_ops';
+select seq from negative_only where seq>=-1 order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
+
+-- @session:id=1{
+select id from ivf_sql_topk_semantics.saved_docs order by id;
+select seq from ivf_sql_topk_semantics.saved_f64 order by seq;
+select seq from ivf_sql_topk_semantics.saved_f32 order by seq;
+-- @session}
+
+set session probe_limit = @saved_probe;
+set session enable_vector_prefilter_by_default = @saved_pre;
+set session experimental_ivf_index = @saved_ivf;
+drop database ivf_sql_topk_semantics;

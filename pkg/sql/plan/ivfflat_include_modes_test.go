@@ -22,6 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
@@ -198,6 +200,83 @@ func findIvfTableFunctionNode(builder *QueryBuilder, nodeID int32) *plan.Node {
 		}
 	}
 	return nil
+}
+
+func TestIvfSyntheticJoinsUseStoredFloatPrimaryKeyIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		pk   types.T
+		mode string
+	}{
+		{types.T_float32, "pre"}, {types.T_float64, "pre"},
+		{types.T_float64, "post"}, {types.T_int64, "pre"},
+	} {
+		t.Run(tc.pk.String()+"/"+tc.mode, func(t *testing.T) {
+			ctx := newVectorJoinMockCtx(t)
+			table := newVectorJoinTableDef(false, true)
+			table.Name, table.TblId = "ivf_key_identity", 901
+			table.Cols[0].Typ = plan.Type{Id: int32(tc.pk), NotNullable: true}
+			table.Cols[1].Typ.Width = 2
+			table.Cols = append(table.Cols, &plan.ColDef{Name: "note", Typ: plan.Type{Id: int32(types.T_int32)}})
+			table.Name2ColIndex["note"] = 2
+			for _, def := range newVectorJoinIvfIndex().IndexDefs {
+				def.TableExist = true
+				table.Indexes = append(table.Indexes, def)
+				ctx.tables[def.IndexTableName] = &plan.TableDef{Name: def.IndexTableName, TblId: uint64(910 + len(table.Indexes))}
+				ctx.objects[def.IndexTableName] = &plan.ObjectRef{SchemaName: "tpch", ObjName: def.IndexTableName}
+			}
+			ctx.tables[table.Name] = table
+			ctx.objects[table.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: table.Name, Obj: int64(table.TblId)}
+			stmts, err := mysql.Parse(ctx.GetContext(), "select id, note from ivf_key_identity where note > 0 "+
+				"order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode="+tc.mode+"'", 1)
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			defer stmts[0].Free()
+			p, err := BuildPlan(ctx, stmts[0], false, nil)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			search := findNodeUnder(query, query.Steps[0], plan.Node_INDEX_SEARCH_SCAN)
+			require.NotNil(t, search)
+			require.Equal(t, int32(tc.pk), search.TableDef.Cols[0].Typ.Id, "the reader still outputs the original PK type")
+			require.Equal(t, uint64(3), search.IndexSearchScan.CandidateLimit.GetLit().GetU64Val())
+			outer := findNodeUnder(query, query.Steps[0], plan.Node_JOIN)
+			require.NotNil(t, outer)
+			require.Equal(t, plan.Node_INNER, outer.JoinType)
+			serialized := tc.pk != types.T_int64
+			checkKey := func(expr *plan.Expr) {
+				if !serialized {
+					require.NotNil(t, expr.GetCol())
+					require.Equal(t, int32(tc.pk), expr.Typ.Id)
+					return
+				}
+				require.Equal(t, function.SerialFunctionName, expr.GetF().GetFunc().GetObjName())
+				require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
+				require.Equal(t, types.CharsetBinary, uint8(expr.Typ.Charset))
+				require.Equal(t, int32(tc.pk), expr.GetF().Args[0].Typ.Id)
+			}
+			require.Len(t, outer.OnList, 1)
+			for _, arg := range outer.OnList[0].GetF().Args {
+				checkKey(arg)
+			}
+			if serialized {
+				require.Empty(t, outer.RuntimeFilterBuildList, "a numeric scan filter would operate in the wrong key domain")
+			}
+			if tc.mode == "post" {
+				require.Empty(t, search.RuntimeFilterProbeList)
+				return
+			}
+			semi := findReachableSemiJoin(query, query.Steps[0])
+			require.NotNil(t, semi)
+			require.Len(t, semi.RuntimeFilterBuildList, 1)
+			require.Len(t, search.RuntimeFilterProbeList, 1)
+			build, probe := semi.RuntimeFilterBuildList[0], search.RuntimeFilterProbeList[0]
+			require.True(t, build.MustApply && probe.MustApply && build.UseMembershipFilter && probe.UseMembershipFilter)
+			require.Equal(t, build.Tag, probe.Tag)
+			require.Equal(t, build.Expr.Typ.Id, probe.Expr.Typ.Id)
+			checkKey(probe.Expr)
+			require.Equal(t, probe.Expr.Typ.Id, semi.OnList[0].GetF().Args[0].Typ.Id)
+			require.Equal(t, probe.Expr.Typ.Id, semi.OnList[0].GetF().Args[1].Typ.Id)
+		})
+	}
 }
 
 func TestApplyIndicesForSortUsingIvfflat_PostModeBuildsEmptyFallback(t *testing.T) {

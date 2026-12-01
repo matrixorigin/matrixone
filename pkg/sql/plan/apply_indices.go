@@ -6922,22 +6922,24 @@ func hintedIndexContainsQualifyingRows(index *plan.IndexDef, node *plan.Node) bo
 		if !ok || position < 0 || int(position) >= len(node.TableDef.Cols) {
 			return false
 		}
-		column := node.TableDef.Cols[position]
-		if column.Typ.NotNullable && (column.Default == nil || !column.Default.NullAbility) {
-			continue
-		}
-		proven := false
-		for _, filter := range node.FilterList {
-			if filterRejectsTargetNull(filter, node.BindingTags[0], position) {
-				proven = true
-				break
-			}
-		}
-		if !proven {
+		if !scanColumnProvenNonNull(node, position) {
 			return false
 		}
 	}
 	return true
+}
+
+func scanColumnProvenNonNull(scan *plan.Node, position int32) bool {
+	column := scan.TableDef.Cols[position]
+	if column.Typ.NotNullable && (column.Default == nil || !column.Default.NullAbility) {
+		return true
+	}
+	for _, filter := range scan.FilterList {
+		if filterRejectsTargetNull(filter, scan.BindingTags[0], position) {
+			return true
+		}
+	}
+	return false
 }
 
 func filterRejectsTargetNull(expr *plan.Expr, tag, position int32) bool {

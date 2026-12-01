@@ -127,6 +127,8 @@ func TestScalarVectorQueryIndexPublicPlan(t *testing.T) {
 		root := q.Nodes[q.Steps[0]]
 		require.Equal(t, plan.Node_VECTOR_QUERY_TOP, root.NodeType)
 		require.Len(t, root.Children, 3)
+		require.NotNil(t, findNodeUnder(q, root.Children[1], plan.Node_UNION_ALL), "a bound non-NULL query vector still ranks eligible NULL source vectors")
+		require.Nil(t, findNodeUnder(q, root.Children[2], plan.Node_UNION_ALL), "a NULL or absent query vector retains the original exact ranking path")
 		require.Equal(t, int32(1), root.ProjectList[0].GetCol().RelPos)
 		copy := DeepCopyQuery(q)
 		require.Equal(t, root.VectorQuerySourceId, copy.Nodes[copy.Steps[0]].VectorQuerySourceId)
