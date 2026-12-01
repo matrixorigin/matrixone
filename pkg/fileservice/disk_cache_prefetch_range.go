@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/bits"
 	"net/http"
@@ -1529,6 +1530,13 @@ func (o *prefetchedObjects) store(diskPath string, size int64) {
 		o.m = make(map[string]int64)
 	}
 	o.m[diskPath] = size
+}
+
+// snapshot returns a copy of the known sizes by object key.
+func (o *prefetchedObjects) snapshot() map[string]int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return maps.Clone(o.m)
 }
 
 func (o *prefetchedObjects) size(diskPath string) (int64, bool) {

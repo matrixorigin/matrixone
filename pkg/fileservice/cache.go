@@ -96,6 +96,10 @@ type CacheConfig struct {
 	MetricScope string `toml:"-" json:"-"`
 
 	enableDiskCacheForLocalFS bool // for testing only
+
+	// fixMissing makes the disk cache keep the whole-object files cached by main at
+	// startup for restoreFromDiskCache.
+	fixMissing bool
 }
 
 // fileServiceCaches owns the cache resources constructed for one FileService.
@@ -204,6 +208,7 @@ func newFileServiceCaches(
 				objectSplit:       config.diskObjectSplit(),
 				memoryPrefetchMax: config.diskPrefetchMemoryMax(),
 				openFilesMax:      config.diskOpenFilesMax(),
+				keepLegacy:        config.fixMissing,
 			},
 		)
 		if err != nil {

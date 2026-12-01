@@ -234,7 +234,14 @@ So nothing waits in a cycle, whatever callers do.
 
 - No persisted data format changes. Range files are named so that one name cannot belong
   to two objects. A cache file not named so (one cached by main) is removed at startup,
-  so the table-data cache starts cold after an upgrade and refills on use.
+  so the table-data cache starts cold after an upgrade and refills on use. With
+  fix-missing on, main's whole-object files are kept until the restore has written their
+  objects (or found them present), then removed; a delete of the object removes them.
+- Fix-missing (`fix-missing`, `-fs-fix-missing`, `MO_FS_FIX_MISSING`) works as on main:
+  at startup, in the background after the cache loads, the file service writes the
+  objects missing from object storage of which the disk cache holds the whole, through
+  its object storage server: from main's whole-object files, and from cached ranges that
+  cover `[0, size)` for the size the disk cache knows.
 - New setting: `object-storage-memory`. Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
@@ -307,6 +314,10 @@ So nothing waits in a cycle, whatever callers do.
 - **A merge follower waits for its leader's caller code.** A read that joined a merged
   read before its leader started a decoder waits for that decoder, up to the merge wait,
   as on main.
+- **Fix-missing does not use range files after a restart.** A range `[0, n)` file does not
+  tell whether `n` is the object's size, and sizes are not persisted. The restore runs at
+  startup, when no size is known yet, so in practice it restores from main's whole-object
+  files only; ranges count only for sizes learned in the running process.
 
 ## Open questions
 
