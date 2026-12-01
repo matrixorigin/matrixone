@@ -187,8 +187,10 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   the next part into the other buffer, so a caller that reads a prefix and closes makes
   one request. A buffer is free once the caller's read copies the last byte of its part, and the next
   part is requested into it then, so up to two parts are in flight while the caller
-  parses. While the object's size is unknown (no size in the first response), the next
-  part is requested only once the part before ended with a full part's bytes. A part the caller waits for, and the first part, are
+  parses. While the object's size is unknown (no size in the first response), the second
+  part is requested only once a part ended with a full part's bytes, so an object shorter
+  than a part is one request; from then on the stream reads ahead as with a known size,
+  and its last part may be one request past the object's end. A part the caller waits for, and the first part, are
   foreground requests; a part requested before the caller needs it is a background
   request, promoted to foreground when the caller reaches it while it still waits for
   room. On a server with no background share (a room of 1) a stream owns one buffer and
@@ -377,7 +379,8 @@ So nothing waits in a cycle, whatever callers do.
   Disk object storage and HDFS name no version, so a stream's parts there read whatever
   the object holds when each is read; their objects are written once (see "Paths
   written again"). Without a size in the first response (MinIO), a stream of unknown
-  length owns full 4 MiB part buffers and requests one part at a time.
+  length owns full 4 MiB part buffers, requests one part until a part comes back full, and
+  may make one request past the object's end.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds

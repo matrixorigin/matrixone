@@ -6701,6 +6701,38 @@ func TestStreamReadsBoundedParts(t *testing.T) {
 		require.Equal(t, objects[100], got.Bytes())
 		require.Equal(t, 1, p.reads())
 	})
+	t.Run("an object of several parts with no size reads ahead after a full part", func(t *testing.T) {
+		size := 3*testStreamPart + 7
+		fs, p, objects := newStreamPartFS(t, size)
+		p.noSize = true
+		g := &partGateStorage{ObjectStorage: p}
+		fs.server.raw = g
+		key := strconv.Itoa(size)
+		var r io.ReadCloser
+		require.NoError(t, fs.Read(ctx, &IOVector{FilePath: key, Policy: SkipAllCache,
+			Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}}))
+		defer r.Close()
+		g.release(key, 0)
+		buf := make([]byte, 16)
+		_, err := io.ReadFull(r, buf)
+		require.NoError(t, err)
+		_, err = io.ReadFull(r, buf)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return len(g.opened()) >= 2 }, 5*time.Second, time.Millisecond,
+			"the stream requested no part after a full part")
+		// Draining the first part frees its buffer while the second part is still in
+		// flight: the third part is requested then, as with a known size.
+		_, err = io.ReadFull(r, make([]byte, testStreamPart-32))
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return g.running() == 2 }, 5*time.Second, time.Millisecond,
+			"after a full part, a stream of unknown length did not read ahead")
+		for off := int64(testStreamPart); off < int64(size)+testStreamPart; off += testStreamPart {
+			g.release(key, off)
+		}
+		rest, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, objects[size][testStreamPart:], rest)
+	})
 	t.Run("reads without memory when the budget is taken", func(t *testing.T) {
 		fs, _, objects := newStreamPartFS(t, 3*testStreamPart+7)
 		fs.server.memoryLimit = 64 << 20

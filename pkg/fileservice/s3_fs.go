@@ -2505,8 +2505,11 @@ type objectStream struct {
 	// is written to a writer: parts are read ahead into free buffers only from then.
 	readOnce  bool
 	readAhead bool
-	closed    bool
-	closeErr  error
+	// pastPart is set once a part ended with all its bytes, so the object is longer than
+	// a part: from then a stream of unknown length reads ahead too.
+	pastPart bool
+	closed   bool
+	closeErr error
 }
 
 // openStream returns the stream of the bytes of rr, which sets neither buf nor file,
@@ -2589,7 +2592,7 @@ func (r *objectStream) startLocked(needed bool) *streamPart {
 	if n := len(r.parts); n > 0 {
 		tail := r.parts[n-1]
 		if !tail.ended() {
-			if end < 0 {
+			if end < 0 && !r.pastPart {
 				return nil
 			}
 		} else if tail.last || tail.err != nil {
@@ -2636,6 +2639,9 @@ func (r *objectStream) startLocked(needed bool) *streamPart {
 	go func() {
 		r.runPart(ctx, p, first, identity, start, stop)
 		r.mu.Lock()
+		if p.err == nil && !p.last {
+			r.pastPart = true
+		}
 		if r.readAhead {
 			r.fillLocked()
 		}
