@@ -15,10 +15,13 @@
 package plan
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 type deleteSourceKey struct {
@@ -31,6 +34,7 @@ type deleteSourceKey struct {
 type deleteForeignKeyActions struct {
 	explicitStep   int32
 	explicitRowIDs map[uint64][]int32
+	roots          []deleteSetNullRoot
 	targetIndex    map[uint64]int
 	setNullTargets []deleteSetNullTarget
 }
@@ -42,14 +46,22 @@ type deleteSetNullTarget struct {
 }
 
 type deleteSetNullMatch struct {
-	node int32
-	fk   *ForeignKeyDef
+	node    int32
+	fk      *ForeignKeyDef
+	columns []uint64
 }
 
-func (actions *deleteForeignKeyActions) addSetNull(ref *ObjectRef, table *TableDef, match int32, fk *ForeignKeyDef) {
-	if actions.targetIndex == nil {
-		actions.targetIndex = make(map[uint64]int)
-	}
+type deleteSetNullRoot struct {
+	ref   *ObjectRef
+	table *TableDef
+	match deleteSetNullMatch
+}
+
+func (actions *deleteForeignKeyActions) addSetNull(ref *ObjectRef, table *TableDef, node int32, fk *ForeignKeyDef) {
+	actions.roots = append(actions.roots, deleteSetNullRoot{ref, table, deleteSetNullMatch{node, fk, fk.Cols}})
+}
+
+func (actions *deleteForeignKeyActions) addMatch(ref *ObjectRef, table *TableDef, match deleteSetNullMatch) {
 	i, ok := actions.targetIndex[table.TblId]
 	if !ok {
 		i = len(actions.setNullTargets)
@@ -57,7 +69,7 @@ func (actions *deleteForeignKeyActions) addSetNull(ref *ObjectRef, table *TableD
 		actions.setNullTargets = append(actions.setNullTargets, deleteSetNullTarget{ref: ref, table: table})
 	}
 	target := &actions.setNullTargets[i]
-	target.matches = append(target.matches, deleteSetNullMatch{node: match, fk: fk})
+	target.matches = append(target.matches, match)
 }
 
 // The explicit rows are available during cascade discovery. Recursive updates
@@ -114,6 +126,16 @@ func appendDeleteActionUnion(builder *QueryBuilder, bindCtx *BindContext, left, 
 }
 
 func (actions *deleteForeignKeyActions) buildSetNullUpdates(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindContext) error {
+	if len(actions.roots) == 0 {
+		return nil
+	}
+	actions.targetIndex = make(map[uint64]int, len(actions.roots))
+	path := make(map[updateForeignKeyActionEdgeKey]bool)
+	for _, root := range actions.roots {
+		if err := actions.expandSetNull(builder, bindCtx, root.ref, root.table, root.match, path); err != nil {
+			return err
+		}
+	}
 	for _, target := range actions.setNullTargets {
 		update := getDmlPlanCtx()
 		err := target.buildUpdate(ctx, builder, bindCtx, update)
@@ -123,6 +145,108 @@ func (actions *deleteForeignKeyActions) buildSetNullUpdates(ctx CompilerContext,
 		}
 	}
 	return nil
+}
+
+// A DELETE can only propagate a change from a non-NULL key part to NULL.
+// Equality on the entire old key finds exactly the children affected by a path.
+// Propagate its column assignments before building any table or index writer.
+func (actions *deleteForeignKeyActions) expandSetNull(
+	builder *QueryBuilder, bindCtx *BindContext, ref *ObjectRef, table *TableDef,
+	match deleteSetNullMatch, path map[updateForeignKeyActionEdgeKey]bool,
+) error {
+	var err error
+	match.node, err = actions.excludeDeletedRows(builder, bindCtx, match.node, table.TblId, getRowIdPos(table), true)
+	if err != nil {
+		return err
+	}
+	if len(table.RefChildTbls) == 0 {
+		actions.addMatch(ref, table, match)
+		return nil
+	}
+	match.node, err = appendRecursiveCascadeLockNode(builder, bindCtx, &dmlPlanCtx{objRef: ref, tableDef: table}, match.node)
+	if err != nil {
+		return err
+	}
+	changed := make(map[uint64]struct{}, len(match.columns))
+	for _, id := range match.columns {
+		changed[id] = struct{}{}
+	}
+	edges, err := builder.collectUpdateForeignKeyEdges(bindCtx, table, changed, true)
+	if err != nil {
+		return err
+	}
+	parentStep := int32(-1)
+	for _, edge := range edges {
+		fk := edge.fk
+		key := makeUpdateForeignKeyActionEdgeKey(table.TblId, edge.childTableDef.TblId, fk)
+		// The legacy recursive writer skips a self CASCADE and the self
+		// SET NULL edge that supplied its input. Keep that same boundary.
+		if fk.ForeignTbl == 0 && (fk.OnUpdate == plan.ForeignKeyDef_CASCADE ||
+			match.fk.ForeignTbl == 0 && key == makeUpdateForeignKeyActionEdgeKey(table.TblId, table.TblId, match.fk)) {
+			continue
+		}
+		if path[key] {
+			return moerr.NewUnsupportedDML(builder.GetContext(), "cyclic parent foreign key action graph")
+		}
+		if parentStep < 0 {
+			parentStep = builder.appendStep(appendSinkNode(builder, bindCtx, match.node))
+			match.node = appendSinkScanNode(builder, bindCtx, parentStep)
+		}
+		parent := appendSinkScanNode(builder, bindCtx, parentStep)
+		child := edge.childTableDef
+		scan := appendDeleteActionTableScan(builder, bindCtx, edge.childObjRef, child)
+		if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+			return moerr.NewInternalErrorf(builder.GetContext(), "invalid columns for foreign key %s", fk.Name)
+		}
+		predicates := make([]*Expr, len(fk.Cols))
+		var columns []uint64
+		for i, id := range fk.Cols {
+			childCol, parentCol := foreignKeyColumnExpr(child, id, 0), foreignKeyColumnExpr(table, fk.ForeignCols[i], 1)
+			if childCol == nil || parentCol == nil {
+				return moerr.NewInternalErrorf(builder.GetContext(), "missing column for foreign key %s", fk.Name)
+			}
+			predicates[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{childCol, parentCol})
+			if err != nil {
+				return err
+			}
+			if _, becomesNull := changed[fk.ForeignCols[i]]; becomesNull || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL {
+				columns = append(columns, id)
+			}
+		}
+		node := builder.appendNode(&plan.Node{
+			NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI, Children: []int32{scan, parent},
+			OnList: predicates, ProjectList: getProjectionByLastNode(builder, scan),
+		}, bindCtx)
+		path[key] = true
+		err = actions.expandSetNull(builder, bindCtx, edge.childObjRef, child, deleteSetNullMatch{node, fk, columns}, path)
+		delete(path, key)
+		if err != nil {
+			return err
+		}
+	}
+	actions.addMatch(ref, table, match)
+	return nil
+}
+
+func foreignKeyColumnExpr(table *TableDef, id uint64, rel int32) *Expr {
+	for i, col := range table.Cols {
+		if col.ColId == id {
+			return GetColExpr(col.Typ, rel, int32(i))
+		}
+	}
+	return nil
+}
+
+func appendDeleteActionTableScan(builder *QueryBuilder, bindCtx *BindContext, ref *ObjectRef, table *TableDef) int32 {
+	project := make([]*Expr, len(table.Cols))
+	for i, col := range table.Cols {
+		project[i] = GetColExpr(col.Typ, 0, int32(i))
+		project[i].GetCol().Name = col.Name
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{}, ObjRef: ref,
+		TableDef: CloneTableDefForPlan(table, true), ProjectList: project,
+	}, bindCtx)
 }
 
 func (target *deleteSetNullTarget) buildUpdate(
@@ -137,7 +261,7 @@ func (target *deleteSetNullTarget) buildUpdate(
 	// sources set each column to NULL to identify unconditional assignments.
 	counts := make(map[uint64]int)
 	for _, match := range target.matches {
-		for _, col := range match.fk.Cols {
+		for _, col := range match.columns {
 			counts[col]++
 		}
 		if match.fk.ForeignTbl == 0 {
@@ -177,6 +301,10 @@ func (target *deleteSetNullTarget) buildUpdate(
 				if err != nil {
 					return err
 				}
+				value, err = makePlan2CastExpr(builder.GetContext(), value, col.Typ)
+				if err != nil {
+					return err
+				}
 				conditionalIndex++
 			}
 			pos = len(projection)
@@ -196,7 +324,7 @@ func (target *deleteSetNullTarget) buildUpdate(
 	update.sourceStep = builder.appendStep(appendSinkNode(builder, bindCtx, input))
 	update.updateColLength = len(update.updateColPosMap)
 	update.isFkRecursionCall = true
-	update.updatePkCol = false
+	update.updatePkCol = primaryKeyUpdated(table, update.updateColPosMap)
 	update.preserveUpdateSourceProjection = true
 	update.fkSetNullColumns = alwaysNull
 	update.fkSetNullOnly = true
@@ -216,54 +344,59 @@ func (target *deleteSetNullTarget) mergeMatches(
 	}
 	union := int32(-1)
 	for _, match := range target.matches {
-		project := getProjectionByLastNode(builder, match.node)
-		for _, i := range conditional {
-			matched := false
-			for _, col := range match.fk.Cols {
-				if col == cols[i].ColId {
-					matched = true
-					break
-				}
+		node := match.node
+		if len(conditional) > 0 {
+			project := getProjectionByLastNode(builder, node)
+			for _, i := range conditional {
+				project = append(project, makePlan2BoolConstExprWithType(slices.Contains(match.columns, cols[i].ColId)))
 			}
-			project = append(project, makePlan2BoolConstExprWithType(matched))
+			node = builder.appendNode(&plan.Node{
+				NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: project,
+			}, bindCtx)
 		}
-		branch := builder.appendNode(&plan.Node{
-			NodeType: plan.Node_PROJECT, Children: []int32{match.node}, ProjectList: project,
-		}, bindCtx)
-		union = appendDeleteActionUnion(builder, bindCtx, union, branch)
+		union = appendDeleteActionUnion(builder, bindCtx, union, node)
 	}
-	// The physical group emits the rowid key first, then aggregate values.
-	// Project back to table column order before any positional DML consumer.
+
+	// All paths carry the same stored OLD values for a rowid. Keep columns
+	// without a native any_value overload as additional group keys: widening
+	// them would change the physical row. This also avoids rescanning the
+	// child table to recover the payload for a sparse match.
 	groupBy := []*Expr{GetColExpr(cols[rowIDPos].Typ, 0, int32(rowIDPos))}
-	aggs := make([]*Expr, 0, len(cols)-1+len(conditional))
 	project := make([]*Expr, len(cols))
+	project[rowIDPos] = GetColExpr(cols[rowIDPos].Typ, 0, 0)
 	for i, col := range cols {
-		if i == rowIDPos {
-			project[i] = GetColExpr(col.Typ, 0, 0)
+		if i != rowIDPos && !slices.Contains(function.AnyValueSupportedTypes, types.T(col.Typ.Id)) {
+			project[i] = GetColExpr(col.Typ, 0, int32(len(groupBy)))
+			groupBy = append(groupBy, GetColExpr(col.Typ, 0, int32(i)))
+		}
+	}
+	aggs := make([]*Expr, 0, len(cols)-len(groupBy)+len(conditional))
+	for i, col := range cols {
+		if project[i] != nil {
 			continue
 		}
 		agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "any_value", []*Expr{GetColExpr(col.Typ, 0, int32(i))})
 		if err != nil {
 			return 0, nil, err
 		}
-		project[i] = GetColExpr(col.Typ, 0, int32(len(aggs)+1))
+		project[i] = GetColExpr(agg.Typ, 0, int32(len(groupBy)+len(aggs)))
 		aggs = append(aggs, agg)
 	}
+	boolType := makeSimplePlan2Type(types.T_bool)
 	for i := range conditional {
-		typ := makeSimplePlan2Type(types.T_bool)
-		agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "max", []*Expr{GetColExpr(typ, 0, int32(len(cols)+i))})
+		agg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "max", []*Expr{GetColExpr(boolType, 0, int32(len(cols)+i))})
 		if err != nil {
 			return 0, nil, err
 		}
-		project = append(project, GetColExpr(typ, 0, int32(len(aggs)+1)))
+		project = append(project, GetColExpr(agg.Typ, 0, int32(len(groupBy)+len(aggs))))
 		aggs = append(aggs, agg)
 	}
 	group := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_AGG, Children: []int32{union},
-		GroupBy: groupBy, AggList: aggs, SpillMem: builder.aggSpillMem,
+		NodeType: plan.Node_AGG, Children: []int32{union}, SpillMem: builder.aggSpillMem,
+		GroupBy: groupBy, AggList: aggs,
 	}, bindCtx)
-	group = builder.appendNode(&plan.Node{
+	node := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{group}, ProjectList: project,
 	}, bindCtx)
-	return group, getProjectionByLastNode(builder, group), nil
+	return node, getProjectionByLastNode(builder, node), nil
 }

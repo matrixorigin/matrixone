@@ -104,4 +104,22 @@ select id, k, slot from child_two_keys order by id;
 2  ¦  20  ¦  1  𝄀
 3  ¦  50  ¦  1  𝄀
 4  ¦  60  ¦  1
+create table joined_parent (id int primary key, k int unique);
+create table joined_child (id int primary key, k int,
+foreign key (k) references joined_parent(k) on update set null);
+create table changes (id int primary key, proposed int);
+insert into joined_parent values (1, 10), (2, 20), (3, 30);
+insert into joined_child values (1, 10), (2, 20), (3, 30);
+insert into changes values (1, 20), (3, 40);
+update ignore changes s join joined_parent p on p.id = s.id set p.k = s.proposed;
+select id, k from joined_parent order by id;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20  𝄀
+3  ¦  40
+select id, k from joined_child order by id;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20  𝄀
+3  ¦  null
 drop database fk_issue_33535;

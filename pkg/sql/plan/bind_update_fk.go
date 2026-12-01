@@ -842,58 +842,6 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 		}
 	}
 
-	collectAffected := func(
-		parentTableDef *plan.TableDef,
-		changedCols map[uint64]struct{},
-	) ([]updateParentForeignKey, error) {
-		if parentTableDef == nil || len(parentTableDef.RefChildTbls) == 0 || len(changedCols) == 0 {
-			return nil, nil
-		}
-		affected := make([]updateParentForeignKey, 0)
-		visitedChildren := make(map[uint64]struct{}, len(parentTableDef.RefChildTbls))
-		for _, childTableID := range parentTableDef.RefChildTbls {
-			if childTableID == 0 {
-				childTableID = parentTableDef.TblId
-			}
-			if _, visited := visitedChildren[childTableID]; visited {
-				continue
-			}
-			visitedChildren[childTableID] = struct{}{}
-			childObjRef, childTableDef, resolveErr := builder.compCtx.ResolveById(
-				childTableID, bindCtx.snapshot)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			if childTableDef == nil {
-				return nil, moerr.NewInternalErrorf(
-					builder.GetContext(), "foreign-key child table %d not found", childTableID)
-			}
-			for _, fk := range childTableDef.Fkeys {
-				referencesParent := fk.ForeignTbl == parentTableDef.TblId ||
-					(fk.ForeignTbl == 0 && childTableDef.TblId == parentTableDef.TblId)
-				if !referencesParent ||
-					(fk.OnUpdate != plan.ForeignKeyDef_CASCADE && fk.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
-					continue
-				}
-				for _, parentColID := range fk.ForeignCols {
-					if _, changed := changedCols[parentColID]; changed {
-						affected = append(affected, updateParentForeignKey{
-							childObjRef: childObjRef, childTableDef: childTableDef, fk: fk,
-						})
-						break
-					}
-				}
-			}
-		}
-		sort.SliceStable(affected, func(i, j int) bool {
-			if affected[i].childTableDef.TblId != affected[j].childTableDef.TblId {
-				return affected[i].childTableDef.TblId < affected[j].childTableDef.TblId
-			}
-			return affected[i].fk.Name < affected[j].fk.Name
-		})
-		return affected, nil
-	}
-
 	multipleActionsError := func() error {
 		return newRejectedUpdatePlannerRouteError(
 			updateRouteReasonForeignKey,
@@ -908,7 +856,7 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 	) error {
 		handledSelfEdges := make(map[updateForeignKeyActionEdgeKey]struct{})
 		for {
-			affected, collectErr := collectAffected(parentTableDef, changedCols)
+			affected, collectErr := builder.collectUpdateForeignKeyEdges(bindCtx, parentTableDef, changedCols, true)
 			if collectErr != nil {
 				return collectErr
 			}
@@ -938,7 +886,7 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 			}
 		}
 
-		affected, collectErr := collectAffected(parentTableDef, changedCols)
+		affected, collectErr := builder.collectUpdateForeignKeyEdges(bindCtx, parentTableDef, changedCols, true)
 		if collectErr != nil {
 			return collectErr
 		}
@@ -1256,16 +1204,27 @@ func (builder *QueryBuilder) appendUpdateRetagProject(
 }
 
 func (builder *QueryBuilder) collectUpdateParentForeignKeys(
-	bindCtx *BindContext,
-	tableDef *plan.TableDef,
-	alias string,
-	newColName2Idx map[string]int32,
+	bindCtx *BindContext, tableDef *plan.TableDef, alias string, newColName2Idx map[string]int32,
 ) ([]updateParentForeignKey, error) {
-	parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
+	changed := make(map[uint64]struct{})
 	for _, col := range tableDef.Cols {
-		parentColIDToName[col.ColId] = col.Name
+		if _, ok := newColName2Idx[alias+"."+col.Name]; ok {
+			changed[col.ColId] = struct{}{}
+		}
 	}
+	return builder.collectUpdateForeignKeyEdges(bindCtx, tableDef, changed, false)
+}
 
+func mutatesForeignKeyOnUpdate(fk *plan.ForeignKeyDef) bool {
+	return fk.OnUpdate == plan.ForeignKeyDef_CASCADE || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL
+}
+
+func (builder *QueryBuilder) collectUpdateForeignKeyEdges(
+	bindCtx *BindContext, tableDef *plan.TableDef, changed map[uint64]struct{}, mutationsOnly bool,
+) ([]updateParentForeignKey, error) {
+	if tableDef == nil || len(tableDef.RefChildTbls) == 0 || len(changed) == 0 {
+		return nil, nil
+	}
 	affected := make([]updateParentForeignKey, 0)
 	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
 	for _, childTableID := range tableDef.RefChildTbls {
@@ -1295,11 +1254,11 @@ func (builder *QueryBuilder) collectUpdateParentForeignKeys(
 		for _, fk := range childTableDef.Fkeys {
 			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
 				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-			if !referencesCurrentTable {
+			if !referencesCurrentTable || mutationsOnly && !mutatesForeignKeyOnUpdate(fk) {
 				continue
 			}
 			for _, parentColID := range fk.ForeignCols {
-				if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
+				if _, ok := changed[parentColID]; ok {
 					affected = append(affected, updateParentForeignKey{
 						childObjRef:   childObjRef,
 						childTableDef: childTableDef,

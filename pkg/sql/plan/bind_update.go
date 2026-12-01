@@ -457,21 +457,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		return 0, err
 	}
 	targetAliases := make([]string, len(dmlCtx.tableDefs))
+	updatedTargetCount := 0
 	for i, updateCol2Expr := range dmlCtx.updateCol2Expr {
 		if len(updateCol2Expr) > 0 {
 			targetAliases[i] = dmlCtx.aliases[i]
+			updatedTargetCount++
 		}
 	}
 	if err = validateUpdateTargetSubqueries(
 		builder.compCtx, stmt, dmlCtx.objRefs, dmlCtx.tableDefs, targetAliases,
 	); err != nil {
 		return 0, err
-	}
-	updatedTargetCount := 0
-	for i := range dmlCtx.aliases {
-		if len(dmlCtx.updateCol2Expr[i]) > 0 {
-			updatedTargetCount++
-		}
 	}
 	if err = validateRepeatedPhysicalTargetPrimaryKeyUpdate(builder.GetContext(), dmlCtx); err != nil {
 		return 0, err
@@ -1380,7 +1376,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// IGNORE can discard a candidate at a primary or unique key check.
 	// Its old and new images must reach FK planning only after those checks.
 	fkAfterDedup := false
-	if stmt.Ignore && len(dmlCtx.tableDefs) == 1 && mayDependOnForeignKeys {
+	if stmt.Ignore && updatedTargetCount == 1 && mayDependOnForeignKeys {
 		fkAfterDedup, err = IsForeignKeyChecksEnabled(builder.compCtx)
 		if err != nil {
 			return 0, err
@@ -5531,7 +5527,7 @@ func lockTargetsCoverCompleteKeyspaces(lockTargets []*plan.LockTarget) bool {
 	return foundExclusive
 }
 
-func primaryKeyUpdated(tableDef *plan.TableDef, updateCols map[string]tree.Expr) bool {
+func primaryKeyUpdated[V any](tableDef *plan.TableDef, updateCols map[string]V) bool {
 	if tableDef == nil || tableDef.Pkey == nil || len(updateCols) == 0 {
 		return false
 	}

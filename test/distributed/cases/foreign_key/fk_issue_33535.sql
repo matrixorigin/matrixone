@@ -80,4 +80,17 @@ where id < 4 order by id;
 select id, k, slot from parent_two_keys order by id;
 select id, k, slot from child_two_keys order by id;
 
+-- A read-only join source can appear before the sole writable target.
+-- The skipped parent keeps its child. The accepted sibling still fires its FK.
+create table joined_parent (id int primary key, k int unique);
+create table joined_child (id int primary key, k int,
+    foreign key (k) references joined_parent(k) on update set null);
+create table changes (id int primary key, proposed int);
+insert into joined_parent values (1, 10), (2, 20), (3, 30);
+insert into joined_child values (1, 10), (2, 20), (3, 30);
+insert into changes values (1, 20), (3, 40);
+update ignore changes s join joined_parent p on p.id = s.id set p.k = s.proposed;
+select id, k from joined_parent order by id;
+select id, k from joined_child order by id;
+
 drop database fk_issue_33535;

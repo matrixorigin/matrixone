@@ -296,12 +296,6 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		}
 		builder.positionalSinkScans[lastNodeId] = struct{}{}
 	}
-	if actions := builder.deleteFKActions; actions != nil {
-		lastNodeId, err = actions.excludeDeletedRows(builder, bindCtx, lastNodeId, updatePlanCtx.tableDef.TblId, updatePlanCtx.rowIdPos, true)
-		if err != nil {
-			return err
-		}
-	}
 	lastNodeId, err = makePreUpdateDeletePlan(ctx, builder, bindCtx, updatePlanCtx, lastNodeId)
 	if err != nil {
 		return err
@@ -1004,7 +998,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		}
 		return nodeID
 	}
-	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 {
+	// DELETE-driven updates lock their referenced keys during match discovery.
+	isUpdate := delCtx.updateColLength > 0
+	resolvedUpdate := isUpdate && builder.deleteFKActions != nil
+	if delCtx.isFkRecursionCall && len(delCtx.tableDef.RefChildTbls) > 0 && !resolvedUpdate {
 		lockedSourceID := appendDeleteSourceScan()
 		lockTag := delCtx.sourceTag
 		var err error
@@ -1020,12 +1017,11 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		}
 		delCtx.sourceStep = builder.appendStep(lockedSinkID)
 	}
-	isUpdate := delCtx.updateColLength > 0
 	// Direct writes own affected rows. Cascade deletes have a separate source,
 	// and an FK update's old image belongs to its own delete/insert pair.
 	sourceKey := deleteSourceKey{tableID: delCtx.tableDef.TblId, cascade: builder.deleteFKActions != nil && delCtx.isFkRecursionCall}
 	step, registered := builder.deleteSteps[sourceKey]
-	if !delCtx.skipTargetDelete && !(builder.deleteFKActions != nil && isUpdate) && !(registered && delCtx.disjointFkSetNullAction) {
+	if !delCtx.skipTargetDelete && !resolvedUpdate && !(registered && delCtx.disjointFkSetNullAction) {
 		if registered {
 			sinkNodeId := builder.qry.Steps[step]
 			newSourceDependencies := collectStepDependencyNodes(builder, delCtx.sourceStep)
@@ -1692,6 +1688,10 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			}
 
 			for _, fk := range childTableDef.Fkeys {
+				if resolvedUpdate && mutatesForeignKeyOnUpdate(fk) {
+					// These mutations already contributed to their child's resolved row image.
+					continue
+				}
 				if _, ok := delCtx.skipForeignKeyActions[fk]; ok {
 					// This exact FK action was already materialized by the parent
 					// recursive update. Other FKs on the same self-referencing table
