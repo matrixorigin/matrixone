@@ -130,14 +130,14 @@ type dmlPlanCtx struct {
 	// stream only preserves existing non-NULL keys; it cannot introduce a new
 	// non-NULL key that needs a duplicate-key check.
 	isConditionalFkSetNullAction bool
-	// disjointFkSetNullAction marks a FK SET NULL update whose rows exclude every
-	// row a CASCADE action of the same parent delete removes.
-	disjointFkSetNullAction bool
-	// isPostCreateQueryFkSetNullAction marks the direct-DELETE action stream
+	// disjointFkUpdateAction marks a referential update whose source excludes
+	// rows owned by the registered cascade delete.
+	disjointFkUpdateAction bool
+	// isPostCreateQueryFkUpdateAction marks the direct-DELETE action stream
 	// appended after the root plan's createQuery pass. Its hidden-index joins
 	// must use the local positional ABI; REPLACE keeps the shared tagged ABI.
-	isPostCreateQueryFkSetNullAction bool
-	ignoreCheckConstraint            bool
+	isPostCreateQueryFkUpdateAction bool
+	ignoreCheckConstraint           bool
 }
 
 func cloneSkippedForeignKeyActions(
@@ -328,10 +328,21 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 			builder.preserveScanProjection[lastNodeId] = struct{}{}
 			builder.positionalSinkScans[lastNodeId] = struct{}{}
 		}
+		candidateNodeID := lastNodeId
 		lastNodeId, err = appendExcludeRegisteredDeleteRows(
 			builder, bindCtx, lastNodeId, updatePlanCtx.tableDef.TblId, int32(updatePlanCtx.rowIdPos))
 		if err != nil {
 			return err
+		}
+		if lastNodeId != candidateNodeID {
+			// Update-only rows need their own index maintenance. Merging them
+			// into the cascade source also deletes their unchanged index entries.
+			updatePlanCtx.disjointFkUpdateAction = true
+			// createQuery records sinkColRef after column remapping. FK plans
+			// appended afterwards must use executor-local index join positions.
+			if updatePlanCtx.isFkRecursionCall && builder.sinkColRef != nil {
+				updatePlanCtx.isPostCreateQueryFkUpdateAction = true
+			}
 		}
 		if updatePlanCtx.preserveUpdateSourceProjection {
 			lastNodeId = appendSinkNode(builder, bindCtx, lastNodeId)
@@ -1060,11 +1071,11 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	// same parent), we merge the delete sources with a UNION chain.  `deleteNode[tblId]`
 	// always stores the SINK node id of the current merged plan so every subsequent entry
 	// can follow the same code path regardless of how many times we merge.
-	// A SET NULL stream that excludes the CASCADE-owned rows is disjoint from an
+	// An FK update stream that excludes the CASCADE-owned rows is disjoint from an
 	// already registered delete source. Merging would drop its index rebuild; it
 	// plans its own delete instead.
 	_, registered := builder.deleteNode[delCtx.tableDef.TblId]
-	if !delCtx.skipTargetDelete && !(registered && delCtx.disjointFkSetNullAction) {
+	if !delCtx.skipTargetDelete && !(registered && delCtx.disjointFkUpdateAction) {
 		if sinkNodeId, ok := builder.deleteNode[delCtx.tableDef.TblId]; ok {
 			step := getStepByNodeId(builder, sinkNodeId)
 			if step == -1 || delCtx.sourceStep == -1 {
@@ -1921,8 +1932,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					// therefore needs the local positional index ABI. REPLACE owns a
 					// shared tagged action stream; keep its existing tagged layout.
 					upPlanCtx.isConditionalFkSetNullAction = true
-					upPlanCtx.disjointFkSetNullAction = combinedCascadeExcluded
-					upPlanCtx.isPostCreateQueryFkSetNullAction = localCombined
+					upPlanCtx.disjointFkUpdateAction = combinedCascadeExcluded
+					upPlanCtx.isPostCreateQueryFkUpdateAction = localCombined
 					_, hadRegisteredDeleteSource := builder.deleteNode[childTableDef.TblId]
 					resetReferentialDeleteSource()
 					err = buildUpdatePlans(ctx, builder, bindCtx, upPlanCtx, false)
@@ -2440,7 +2451,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						upPlanCtx.isFkRecursionCall = true
 						upPlanCtx.updatePkCol = updatePk
 						upPlanCtx.preserveUpdateSourceProjection = delCtx.skipTargetDelete
-						upPlanCtx.disjointFkSetNullAction = cascadeExcluded
+						upPlanCtx.disjointFkUpdateAction = cascadeExcluded
 						upPlanCtx.fkSetNullColumns = make(map[string]struct{}, len(fk.Cols))
 						for _, childColID := range fk.Cols {
 							upPlanCtx.fkSetNullColumns[childId2name[childColID]] = struct{}{}
@@ -6568,18 +6579,16 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 			preserveIndexProjection = false
 			preserveActionRows = false
 		}
-		if delCtx.isPostCreateQueryFkSetNullAction {
-			// The combined SET NULL source is a post-createQuery maintenance
-			// stream. It may retain non-NULL keys for rows matched by a sibling
-			// FK, so it still needs the full delete/reinsert index flow, but that
-			// flow must use the local two-input JOIN ABI rather than planner tags.
+		if delCtx.isPostCreateQueryFkUpdateAction {
+			// This update source uses positional columns after createQuery.
+			// Maintain changed keys using the local two-input index join.
 			preserveIndexProjection = false
 			preserveActionRows = false
 		}
 		lastNodeId, err = appendDeleteIndexTablePlan(
 			builder, bindCtx, uniqueObjRef, uniqueTableDef, indexdef, typMap, posMap,
 			lastNodeId, isUk, preserveIndexProjection, preserveActionRows, rebuildCompositeSetNullIndex || localCascadeDelete,
-			delCtx.isPostCreateQueryFkSetNullAction || localCascadeDelete,
+			delCtx.isPostCreateQueryFkUpdateAction || localCascadeDelete,
 		)
 		uniqueDeleteIdx = len(delCtx.tableDef.Cols) + delCtx.updateColLength
 		uniqueTblPkPos = uniqueDeleteIdx + 1
@@ -6592,7 +6601,7 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 		if skipIndexInsert {
 			delNodeInfo := makeDeleteNodeInfo(builder.compCtx, uniqueObjRef, uniqueTableDef, uniqueDeleteIdx, false, uniqueTblPkPos, uniqueTblPkTyp, delCtx.lockTable)
 			delNodeInfo.preserveProjection = !usePositionalIndexDelete &&
-				!delCtx.isPostCreateQueryFkSetNullAction &&
+				!delCtx.isPostCreateQueryFkUpdateAction &&
 				(delCtx.isFkRecursionCall || delCtx.preserveUpdateSourceProjection)
 			lastNodeId, err = makeOneDeletePlan(builder, bindCtx, lastNodeId, delNodeInfo, isUk, isSK, false)
 			putDeleteNodeInfo(delNodeInfo)
@@ -6637,7 +6646,7 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 				delNodeInfo.deleteIndex = 0
 				delNodeInfo.pkPos = 1
 			} else {
-				delNodeInfo.preserveProjection = !delCtx.isPostCreateQueryFkSetNullAction &&
+				delNodeInfo.preserveProjection = !delCtx.isPostCreateQueryFkUpdateAction &&
 					(delCtx.isFkRecursionCall || delCtx.preserveUpdateSourceProjection)
 			}
 			lastNodeId, err = makeOneDeletePlan(builder, bindCtx, lastNodeId, delNodeInfo, isUk, isSK, false)
