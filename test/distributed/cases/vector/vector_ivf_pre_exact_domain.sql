@@ -46,10 +46,14 @@ rollback;
 create table fpkeys(id double primary key, seq int, v vecf32(2));
 insert into fpkeys select cast(concat(seq,'e-80') as double), seq, v from tskeys;
 insert into fpkeys select cast(concat('-',seq,'e90') as double), -seq, v from tskeys;
+-- Both PKs below display as NaN. Only the second is eligible for the later insert-select.
+insert into fpkeys values (serial_extract(x'21fff8000000000001',0 as double),-201,'[0,0]'),
+(serial_extract(x'21fff8000000000002',0 as double),-202,'[0.5,0]');
 create index vf using ivfflat on fpkeys(v) lists=1 op_type 'vector_l2_ops';
 select seq from fpkeys where seq between -171 and -1 order by l2_distance(v,'[0,0]') limit 3;
 start transaction;
 insert into sink select seq from fpkeys where seq between 1 and 171 order by l2_distance(v,'[0,0]') limit 10;
+insert into sink select seq from fpkeys where seq=-202 or seq=1 order by l2_distance(v,'[0,0]') limit 1;
 commit;
 -- @session:id=1{
 select seq from ivf_pre_keys.sink order by seq;
