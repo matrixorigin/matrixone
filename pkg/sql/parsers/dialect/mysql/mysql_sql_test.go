@@ -6620,6 +6620,29 @@ func TestCharsetIntroducerLiteralValue(t *testing.T) {
 	require.True(t, clause.Exprs[0].As.Empty())
 }
 
+func TestExecutableSQLPreservesEmptyByteLiterals(t *testing.T) {
+	ctx := context.Background()
+	const query = "select X'', B'', _binary X'', X'ff'"
+	stmt, err := ParseOne(ctx, query, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax(), tree.WithPreserveBinaryHexLiterals())
+	require.Equal(t, "select X'', B'', _binary X'', 0xff", executable)
+	reparsed, err := ParseOne(ctx, executable, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	expected := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+	actual := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs
+	require.Len(t, actual, len(expected))
+	for i, expr := range expected {
+		original := expr.Expr.(*tree.NumVal)
+		restored := actual[i].Expr.(*tree.NumVal)
+		require.Equal(t, original.ValType, restored.ValType)
+		require.Equal(t, original.String(), restored.String())
+	}
+}
+
 func TestExecutableSQLPreservesNonUTF8StringLiterals(t *testing.T) {
 	ctx := context.Background()
 	const sql = "select _utf8mb4 X'ff5c', _binary _utf8mb4 X'ff5c'"

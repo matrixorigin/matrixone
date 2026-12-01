@@ -282,6 +282,14 @@ $$
 rows, err = mo.sql("select hex(_utf8mb4 X'ff5c'), hex(_binary _utf8mb4 X'ff5c') from db_join_clone_src.literal_probe")
 out_answer = ":".join(rows[0]) if err == None else err
 $$;
+create table db_join_clone_src.empty_literal_probe(v varbinary(8), `0x` varbinary(8), `0b` varbinary(8));
+insert into db_join_clone_src.empty_literal_probe values (X'', X'01', X'01'), (X'01', X'01', X'01'), (X'02', X'02', X'02');
+create procedure db_join_clone_src.p_empty_literals(out answer varchar(128)) language 'starlark'
+$$
+hex_count, err1 = mo.sql("select count(*) from db_join_clone_src.empty_literal_probe where v = X''")
+bit_count, err2 = mo.sql("select count(*) from db_join_clone_src.empty_literal_probe where v = B''")
+out_answer = hex_count[0][0] + ":" + bit_count[0][0] if err1 == None and err2 == None else str(err1) + ":" + str(err2)
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -372,6 +380,11 @@ call db_join_clone_dst.p_encoded_literal(@encoded_target);
 select @encoded_source, @encoded_target;
 @encoded_source    @encoded_target
 FF5C:FF5C    FF5C:FF5C
+call db_join_clone_src.p_empty_literals(@empty_source);
+call db_join_clone_dst.p_empty_literals(@empty_target);
+select @empty_source, @empty_target;
+@empty_source    @empty_target
+1:1    1:1
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
