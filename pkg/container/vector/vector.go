@@ -743,6 +743,19 @@ func (v *Vector) SetNull(i uint64) {
 	v.nsp.Add(i)
 }
 
+// TrySetNull is SetNull that returns an error, for a read-only vector or a
+// failure to allocate the null bitmap, instead of panicking.
+func (v *Vector) TrySetNull(i uint64) error {
+	if v.mp == nil {
+		return errVectorReadOnly()
+	}
+	if err := nulls.TryExpand(&v.nsp, int(i)+1); err != nil {
+		return err
+	}
+	v.nsp.Add(i)
+	return nil
+}
+
 func (v *Vector) UnsetNull(i uint64) {
 	v.mustBeWritable()
 	v.nsp.Del(i)
@@ -769,6 +782,24 @@ func SetFixedAtNoTypeCheck[T types.FixedSizeT](v *Vector, idx int, t T) error {
 		return moerr.NewInternalErrorNoCtxf("vector idx out of range: %d > %d", idx, len(vacol))
 	}
 	vacol[idx] = t
+	return nil
+}
+
+// UpdateFixedAt sets row i of v to val and clears its NULL bit. It returns an
+// error for a const or read-only vector, or a row v does not have.
+func UpdateFixedAt[T types.FixedSizeT](v *Vector, i int, val T) error {
+	if v.IsConst() {
+		return moerr.NewInternalErrorNoCtx("update to const vector")
+	}
+	if i < 0 || i >= v.length {
+		return moerr.NewInternalErrorNoCtxf("update of row %d of %d", i, v.length)
+	}
+	if err := SetFixedAtNoTypeCheck(v, i, val); err != nil {
+		return err
+	}
+	if v.nsp.Contains(uint64(i)) {
+		v.UnsetNull(uint64(i))
+	}
 	return nil
 }
 

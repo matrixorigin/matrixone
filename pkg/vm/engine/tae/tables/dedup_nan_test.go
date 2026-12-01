@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // A NaN in the block, or as the key, equals no number.
@@ -40,18 +39,19 @@ func TestPersistedDedupNaN(t *testing.T) {
 		{[]float64{1, 2, 3}, 2, 1},
 	} {
 		typ := types.T_float64.ToType()
-		block := containers.MakeVector(typ, common.DefaultAllocator)
-		defer containers.ReleaseVector(block)
+		block := vector.NewVec(typ, common.DefaultAllocator)
+		defer vector.ReleaseVector(block)
 		require.NoError(t, vector.AppendFixedList(block, c.block, nil, block.MPool()))
-		keys := containers.MakeVector(typ, common.DefaultAllocator)
-		defer containers.ReleaseVector(keys)
+		keys := vector.NewVec(typ, common.DefaultAllocator)
+		defer vector.ReleaseVector(keys)
 		keys.MustAppendValue(c.key, false)
-		rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
-		defer containers.ReleaseVector(rowIDs)
+		rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+		defer vector.ReleaseVector(rowIDs)
 		rowIDs.MustAppendValue(nil, true)
 
-		op := containers.MakeForeachVectorOp(typ.Oid, getDuplicatedRowIDNABlkFunctions, block, rowIDs, types.Blockid{})
-		require.NoError(t, containers.ForeachVector(keys, op, nil))
+		op, err := makeDedupOp(typ.Oid, getDuplicatedRowIDNABlkFunctions, block, rowIDs, types.Blockid{})
+		require.NoError(t, err)
+		require.NoError(t, op(keys, nil))
 		require.Equal(t, c.row < 0, rowIDs.IsNull(0), "%v in %v", c.key, c.block)
 		if c.row >= 0 {
 			rowID := vector.GetFixedAtNoTypeCheck[types.Rowid](rowIDs, 0)

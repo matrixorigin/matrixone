@@ -458,6 +458,31 @@ func SetAny(vec *Vector, i int, val any, mp *mpool.MPool) error {
 	return ops.setAny(vec, i, val, mp)
 }
 
+// UpdateAny sets row i of vec to val as SetAny does and clears its NULL bit,
+// or, if isNull, makes the row NULL. It returns an error for a const or
+// read-only vector, a row vec does not have, or a type SupportsAny rejects.
+func UpdateAny(vec *Vector, i int, val any, isNull bool, mp *mpool.MPool) error {
+	if vec.IsConst() {
+		return moerr.NewInternalErrorNoCtx("update to const vector")
+	}
+	if !SupportsAny(vec.typ.Oid) {
+		return moerr.NewInternalErrorNoCtxf("UpdateAny: unsupported type %s", vec.typ.String())
+	}
+	if i < 0 || i >= vec.length {
+		return moerr.NewInternalErrorNoCtxf("update of row %d of %d", i, vec.length)
+	}
+	if isNull {
+		return vec.TrySetNull(uint64(i))
+	}
+	if err := SetAny(vec, i, val, mp); err != nil {
+		return err
+	}
+	if vec.nsp.Contains(uint64(i)) {
+		vec.UnsetNull(uint64(i))
+	}
+	return nil
+}
+
 // AppendRaw appends a value given as its raw bytes: the value's memory for a
 // fixed-size type (types.EncodeFixed), the bytes themselves for a varlena
 // type. A NULL needs no payload: raw is ignored when isNull is set, and may be

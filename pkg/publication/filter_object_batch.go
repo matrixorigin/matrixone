@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func decompressObjectColumnExtent(
@@ -229,16 +228,16 @@ func convertObjectToBatch(
 
 	// Step 4: Read column data from ALL blocks and merge
 	// Initialize vectors for each column
-	vecs := make([]containers.Vector, len(cols))
+	vecs := make([]*vector.Vector, len(cols))
 	for i, typ := range typs {
-		vecs[i] = containers.MakeVector(typ, mp)
+		vecs[i] = vector.NewVec(typ, mp)
 	}
 	ownershipTransferred := false
 	defer func() {
 		if !ownershipTransferred {
 			for _, vec := range vecs {
 				if vec != nil {
-					containers.ReleaseVector(vec)
+					vector.ReleaseVector(vec)
 				}
 			}
 		}
@@ -431,7 +430,7 @@ func createObjectFromBatch(
 	}
 
 	// Step 1: Convert to CN batch for sorting
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	defer cnBat.Clean(mp)
 
 	// Step 2: Sort by primary key (first column, seqnum 0)

@@ -20,106 +20,141 @@ import (
 	"slices"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
 
-var getDuplicatedRowIDNABlkFunctions = map[types.T]any{
-	types.T_bool:       getDuplicateRowIDNABlkFuncFactory(types.BoolAscCompare),
-	types.T_bit:        getDuplicatedRowIDNABlkOrderedFunc[uint64],
-	types.T_int8:       getDuplicatedRowIDNABlkOrderedFunc[int8],
-	types.T_int16:      getDuplicatedRowIDNABlkOrderedFunc[int16],
-	types.T_int32:      getDuplicatedRowIDNABlkOrderedFunc[int32],
-	types.T_int64:      getDuplicatedRowIDNABlkOrderedFunc[int64],
-	types.T_uint8:      getDuplicatedRowIDNABlkOrderedFunc[uint8],
-	types.T_uint16:     getDuplicatedRowIDNABlkOrderedFunc[uint16],
-	types.T_uint32:     getDuplicatedRowIDNABlkOrderedFunc[uint32],
-	types.T_uint64:     getDuplicatedRowIDNABlkOrderedFunc[uint64],
-	types.T_float32:    getDuplicatedRowIDNABlkOrderedFunc[float32],
-	types.T_float64:    getDuplicatedRowIDNABlkOrderedFunc[float64],
-	types.T_timestamp:  getDuplicatedRowIDNABlkOrderedFunc[types.Timestamp],
-	types.T_date:       getDuplicatedRowIDNABlkOrderedFunc[types.Date],
-	types.T_time:       getDuplicatedRowIDNABlkOrderedFunc[types.Time],
-	types.T_datetime:   getDuplicatedRowIDNABlkOrderedFunc[types.Datetime],
-	types.T_enum:       getDuplicatedRowIDNABlkOrderedFunc[types.Enum],
-	types.T_year:       getDuplicatedRowIDNABlkOrderedFunc[types.MoYear],
-	types.T_decimal64:  getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal64),
-	types.T_decimal128: getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal128),
-	types.T_decimal256: getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal256),
-	types.T_TS:         getDuplicateRowIDNABlkFuncFactory(types.CompareTSTSAligned),
-	types.T_Rowid:      getDuplicateRowIDNABlkFuncFactory(types.CompareRowidRowidAligned),
-	types.T_Blockid:    getDuplicateRowIDNABlkFuncFactory(types.CompareBlockidBlockidAligned),
-	types.T_uuid:       getDuplicateRowIDNABlkFuncFactory(types.CompareUuid),
+var getDuplicatedRowIDNABlkFunctions = map[types.T]dedupOpFactory{
+	types.T_bool:       onFixed(getDuplicateRowIDNABlkFuncFactory(types.BoolAscCompare)),
+	types.T_bit:        onFixed(getDuplicatedRowIDNABlkOrderedFunc[uint64]),
+	types.T_int8:       onFixed(getDuplicatedRowIDNABlkOrderedFunc[int8]),
+	types.T_int16:      onFixed(getDuplicatedRowIDNABlkOrderedFunc[int16]),
+	types.T_int32:      onFixed(getDuplicatedRowIDNABlkOrderedFunc[int32]),
+	types.T_int64:      onFixed(getDuplicatedRowIDNABlkOrderedFunc[int64]),
+	types.T_uint8:      onFixed(getDuplicatedRowIDNABlkOrderedFunc[uint8]),
+	types.T_uint16:     onFixed(getDuplicatedRowIDNABlkOrderedFunc[uint16]),
+	types.T_uint32:     onFixed(getDuplicatedRowIDNABlkOrderedFunc[uint32]),
+	types.T_uint64:     onFixed(getDuplicatedRowIDNABlkOrderedFunc[uint64]),
+	types.T_float32:    onFixed(getDuplicatedRowIDNABlkOrderedFunc[float32]),
+	types.T_float64:    onFixed(getDuplicatedRowIDNABlkOrderedFunc[float64]),
+	types.T_timestamp:  onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.Timestamp]),
+	types.T_date:       onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.Date]),
+	types.T_time:       onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.Time]),
+	types.T_datetime:   onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.Datetime]),
+	types.T_enum:       onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.Enum]),
+	types.T_year:       onFixed(getDuplicatedRowIDNABlkOrderedFunc[types.MoYear]),
+	types.T_decimal64:  onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal64)),
+	types.T_decimal128: onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal128)),
+	types.T_decimal256: onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareDecimal256)),
+	types.T_TS:         onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareTSTSAligned)),
+	types.T_Rowid:      onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareRowidRowidAligned)),
+	types.T_Blockid:    onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareBlockidBlockidAligned)),
+	types.T_uuid:       onFixed(getDuplicateRowIDNABlkFuncFactory(types.CompareUuid)),
 
-	types.T_char:      getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_varchar:   getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_blob:      getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_binary:    getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_varbinary: getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_json:      getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_text:      getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_datalink:  getDuplicatedRowIDsNABlkBytesFunc,
+	types.T_char:      onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_varchar:   onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_blob:      onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_binary:    onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_varbinary: onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_json:      onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_text:      onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_datalink:  onBytes(getDuplicatedRowIDsNABlkBytesFunc),
 
-	types.T_array_float32: getDuplicatedRowIDsNABlkBytesFunc,
-	types.T_array_float64: getDuplicatedRowIDsNABlkBytesFunc,
+	types.T_array_float32: onBytes(getDuplicatedRowIDsNABlkBytesFunc),
+	types.T_array_float64: onBytes(getDuplicatedRowIDsNABlkBytesFunc),
 }
 
-var getRowIDAlkFunctions = map[types.T]any{
-	types.T_bool:       getDuplicatedRowIDABlkFuncFactory(types.BoolAscCompare),
-	types.T_bit:        getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64]),
-	types.T_int8:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int8]),
-	types.T_int16:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int16]),
-	types.T_int32:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int32]),
-	types.T_int64:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int64]),
-	types.T_uint8:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint8]),
-	types.T_uint16:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint16]),
-	types.T_uint32:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint32]),
-	types.T_uint64:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64]),
-	types.T_float32:    getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float32]),
-	types.T_float64:    getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float64]),
-	types.T_timestamp:  getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Timestamp]),
-	types.T_date:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Date]),
-	types.T_time:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Time]),
-	types.T_datetime:   getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Datetime]),
-	types.T_enum:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Enum]),
-	types.T_year:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.MoYear]),
-	types.T_decimal64:  getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal64),
-	types.T_decimal128: getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal128),
-	types.T_decimal256: getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal256),
-	types.T_TS:         getDuplicatedRowIDABlkFuncFactory(types.CompareTSTSAligned),
-	types.T_Rowid:      getDuplicatedRowIDABlkFuncFactory(types.CompareRowidRowidAligned),
-	types.T_Blockid:    getDuplicatedRowIDABlkFuncFactory(types.CompareBlockidBlockidAligned),
-	types.T_uuid:       getDuplicatedRowIDABlkFuncFactory(types.CompareUuid),
+var getRowIDAlkFunctions = map[types.T]dedupOpFactory{
+	types.T_bool:       onFixed(getDuplicatedRowIDABlkFuncFactory(types.BoolAscCompare)),
+	types.T_bit:        onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64])),
+	types.T_int8:       onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int8])),
+	types.T_int16:      onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int16])),
+	types.T_int32:      onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int32])),
+	types.T_int64:      onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int64])),
+	types.T_uint8:      onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint8])),
+	types.T_uint16:     onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint16])),
+	types.T_uint32:     onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint32])),
+	types.T_uint64:     onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64])),
+	types.T_float32:    onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float32])),
+	types.T_float64:    onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float64])),
+	types.T_timestamp:  onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Timestamp])),
+	types.T_date:       onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Date])),
+	types.T_time:       onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Time])),
+	types.T_datetime:   onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Datetime])),
+	types.T_enum:       onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Enum])),
+	types.T_year:       onFixed(getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.MoYear])),
+	types.T_decimal64:  onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal64)),
+	types.T_decimal128: onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal128)),
+	types.T_decimal256: onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal256)),
+	types.T_TS:         onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareTSTSAligned)),
+	types.T_Rowid:      onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareRowidRowidAligned)),
+	types.T_Blockid:    onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareBlockidBlockidAligned)),
+	types.T_uuid:       onFixed(getDuplicatedRowIDABlkFuncFactory(types.CompareUuid)),
 
-	types.T_char:      getDuplicatedRowIDABlkBytesFunc,
-	types.T_varchar:   getDuplicatedRowIDABlkBytesFunc,
-	types.T_blob:      getDuplicatedRowIDABlkBytesFunc,
-	types.T_binary:    getDuplicatedRowIDABlkBytesFunc,
-	types.T_varbinary: getDuplicatedRowIDABlkBytesFunc,
-	types.T_json:      getDuplicatedRowIDABlkBytesFunc,
-	types.T_text:      getDuplicatedRowIDABlkBytesFunc,
-	types.T_datalink:  getDuplicatedRowIDABlkBytesFunc,
+	types.T_char:      onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_varchar:   onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_blob:      onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_binary:    onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_varbinary: onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_json:      onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_text:      onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_datalink:  onBytes(getDuplicatedRowIDABlkBytesFunc),
 
-	types.T_array_float32: getDuplicatedRowIDABlkBytesFunc,
-	types.T_array_float64: getDuplicatedRowIDABlkBytesFunc,
+	types.T_array_float32: onBytes(getDuplicatedRowIDABlkBytesFunc),
+	types.T_array_float64: onBytes(getDuplicatedRowIDABlkBytesFunc),
 }
-var containsNABlkFunctions = map[types.T]any{
-	types.T_Rowid: containsNABlkFuncFactory(types.CompareRowidRowidAligned),
-}
-
-var containsAlkFunctions = map[types.T]any{
-	types.T_Rowid: containsABlkFuncFactory(types.CompareRowidRowidAligned),
+var containsNABlkFunctions = map[types.T]dedupOpFactory{
+	types.T_Rowid: onFixed(containsNABlkFuncFactory(types.CompareRowidRowidAligned)),
 }
 
-func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector, blkID types.Blockid) {
-	vec = args[0].(containers.Vector)
+var containsAlkFunctions = map[types.T]dedupOpFactory{
+	types.T_Rowid: onFixed(containsABlkFuncFactory(types.CompareRowidRowidAligned)),
+}
+
+// dedupOp probes the keys, or those in a non-empty sels, against a block.
+type dedupOp func(keys *vector.Vector, sels *nulls.Nulls) error
+
+// dedupOpFactory makes the dedupOp of one key type. A factory's args are those
+// its parse function takes.
+type dedupOpFactory func(args ...any) dedupOp
+
+func onFixed[T any](probe func(args ...any) func(T, bool, int) error) dedupOpFactory {
+	return func(args ...any) dedupOp {
+		op := probe(args...)
+		return func(keys *vector.Vector, sels *nulls.Nulls) error {
+			return vector.ForeachFixed(keys, sels, op)
+		}
+	}
+}
+
+func onBytes(probe func(args ...any) func([]byte, bool, int) error) dedupOpFactory {
+	return func(args ...any) dedupOp {
+		op := probe(args...)
+		return func(keys *vector.Vector, sels *nulls.Nulls) error {
+			return vector.ForeachBytes(keys, sels, op)
+		}
+	}
+}
+
+// makeDedupOp makes the dedupOp of key type oid.
+func makeDedupOp(oid types.T, factories map[types.T]dedupOpFactory, args ...any) (dedupOp, error) {
+	factory, ok := factories[oid]
+	if !ok {
+		return nil, moerr.NewInternalErrorNoCtxf("dedup: unsupported key type %s", oid.String())
+	}
+	return factory(args...), nil
+}
+
+func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs *vector.Vector, blkID types.Blockid) {
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
 		blkID = args[2].(types.Blockid)
@@ -127,36 +162,90 @@ func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs container
 	return
 }
 
-func parseNAContainsArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector) {
-	vec = args[0].(containers.Vector)
+func parseNAContainsArgs(args ...any) (vec *vector.Vector, rowIDs *vector.Vector) {
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	return
 }
 
-func parseAGetDuplicateRowIDsArgs(args ...any) (
-	vec containers.Vector, rowIDs containers.Vector, blkID types.Blockid,
-	loader *commitTSLoader, txn txnif.TxnReader, from, to types.TS,
-) {
-	vec = args[0].(containers.Vector)
+// aBlkMatches decides what a row of an appendable block, whose key equals a
+// probed one, means to the transaction.
+type aBlkMatches struct {
+	rowIDs   *vector.Vector
+	blkID    types.Blockid
+	loader   *commitTSLoader
+	txn      txnif.TxnReader
+	from, to types.TS
+}
+
+// visit sets rowIDs[rowOffset] to row of the block if the row is a duplicate.
+func (m *aBlkMatches) visit(row, rowOffset int) error {
+	tsVec, abortVec, err := m.loader.get()
+	if err != nil {
+		return err
+	}
+	if isAborted(abortVec, row) {
+		return nil
+	}
+	// Legacy objects and TN rewrites containing CN-created rows may
+	// not carry row commit timestamps. Incremental dedup is only a
+	// fallback for lock/recheck paths, so it skips that unverifiable
+	// row rather than reintroducing rewrite false positives during
+	// upgrades. Strict policies stay conservative. This avoids
+	// adding lineage or an upgrade protocol to every merge.
+	if missingCommitTS(tsVec, row) {
+		if m.txn.GetDedupType().SkipTargetOldCommitted() {
+			return nil
+		}
+		return vector.UpdateFixedAt(m.rowIDs, rowOffset, objectio.NewRowid(&m.blkID, uint32(row)))
+	}
+	commitTS := vector.GetFixedAtNoTypeCheck[types.TS](tsVec, row)
+	if commitTS.Equal(&txnif.UncommitTS) {
+		return nil
+	}
+	// `from` is the first timestamp in the dedup window. Callers
+	// advance their exclusive watermark with Next(), so equality
+	// must remain visible here.
+	if commitTS.LT(&m.from) {
+		return nil
+	}
+	if commitTS.GT(&m.to) {
+		return nil
+	}
+	startTS := m.txn.GetStartTS()
+	if commitTS.GT(&startTS) {
+		logutil.Info("Dedup-WW",
+			zap.String("txn", m.txn.Repr()),
+			zap.Int("row offset", row),
+			zap.String("commit ts", commitTS.ToString()),
+		)
+		return txnif.ErrTxnWWConflict
+	}
+	return vector.UpdateFixedAt(m.rowIDs, rowOffset, objectio.NewRowid(&m.blkID, uint32(row)))
+}
+
+func parseAGetDuplicateRowIDsArgs(args ...any) (vec *vector.Vector, m *aBlkMatches) {
+	m = &aBlkMatches{}
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		m.rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
-		blkID = args[2].(types.Blockid)
+		m.blkID = args[2].(types.Blockid)
 	}
 	if args[3] != nil {
-		loader = args[3].(*commitTSLoader)
+		m.loader = args[3].(*commitTSLoader)
 	}
 	if args[4] != nil {
-		txn = args[4].(txnif.TxnReader)
+		m.txn = args[4].(txnif.TxnReader)
 	}
 	if args[5] != nil {
-		from = args[5].(types.TS)
+		m.from = args[5].(types.TS)
 	}
 	if args[6] != nil {
-		to = args[6].(types.TS)
+		m.to = args[6].(types.TS)
 	}
 	return
 }
@@ -166,14 +255,14 @@ func parseAGetDuplicateRowIDsArgs(args ...any) (
 // loaded for blocks without an actual candidate. Both success and failure are
 // cached to keep the storage read bounded to once per candidate block.
 type commitTSLoader struct {
-	load     func() (containers.Vector, containers.Vector, error)
-	commitTS containers.Vector
-	abort    containers.Vector
+	load     func() (*vector.Vector, *vector.Vector, error)
+	commitTS *vector.Vector
+	abort    *vector.Vector
 	err      error
 	loaded   bool
 }
 
-func (loader *commitTSLoader) get() (containers.Vector, containers.Vector, error) {
+func (loader *commitTSLoader) get() (*vector.Vector, *vector.Vector, error) {
 	if !loader.loaded {
 		loader.commitTS, loader.abort, loader.err = loader.load()
 		loader.loaded = true
@@ -181,7 +270,7 @@ func (loader *commitTSLoader) get() (containers.Vector, containers.Vector, error
 	return loader.commitTS, loader.abort, loader.err
 }
 
-func isAborted(abort containers.Vector, row int) bool {
+func isAborted(abort *vector.Vector, row int) bool {
 	if abort == nil || abort.IsConstNull() || row >= abort.Length() {
 		return false
 	}
@@ -190,30 +279,30 @@ func isAborted(abort containers.Vector, row int) bool {
 
 func (loader *commitTSLoader) close() {
 	if loader.commitTS != nil {
-		containers.ReleaseVector(loader.commitTS)
+		vector.ReleaseVector(loader.commitTS)
 		loader.commitTS = nil
 	}
 	if loader.abort != nil {
-		containers.ReleaseVector(loader.abort)
+		vector.ReleaseVector(loader.abort)
 		loader.abort = nil
 	}
 }
 
-func missingCommitTS(vec containers.Vector, row int) bool {
+func missingCommitTS(vec *vector.Vector, row int) bool {
 	return vec == nil || row >= vec.Length() || vec.IsNull(uint64(row))
 }
 
 func parseAContainsArgs(args ...any) (
-	vec containers.Vector, rowIDs containers.Vector,
-	scanFn func(uint16) (commitTS, abort containers.Vector, err error),
+	vec *vector.Vector, rowIDs *vector.Vector,
+	scanFn func(uint16) (commitTS, abort *vector.Vector, err error),
 	txn txnif.TxnReader, delsFn func(rowID any, ts types.TS) (types.TS, error),
 ) {
-	vec = args[0].(containers.Vector)
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
-		scanFn = args[2].(func(bid uint16) (commitTS, abort containers.Vector, err error))
+		scanFn = args[2].(func(bid uint16) (commitTS, abort *vector.Vector, err error))
 	}
 	if args[3] != nil {
 		txn = args[3].(txnif.TxnReader)
@@ -235,7 +324,7 @@ func getDuplicateRowIDNABlkFuncFactory[T any](comp func(T, T) int) func(args ...
 			}
 			if offset, existed := vector.SearchSortedFunc(vs, v, comp); existed {
 				rowID := objectio.NewRowid(&blkID, uint32(offset))
-				containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
+				return vector.UpdateFixedAt(rowIDs, row, rowID)
 			}
 			return
 		}
@@ -252,7 +341,7 @@ func containsNABlkFuncFactory[T any](comp func(T, T) int) func(args ...any) func
 				return
 			}
 			if _, existed := vector.SearchSortedFunc(vs, v, comp); existed {
-				return containers.MarkNull(rowIDs, uint32(row))
+				return rowIDs.TrySetNull(uint64(row))
 			}
 			return
 		}
@@ -272,7 +361,7 @@ func getDuplicatedRowIDsNABlkBytesFunc(args ...any) func([]byte, bool, int) erro
 		}
 		if offset, existed := vector.SearchSortedFunc(col, v, compare); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
-			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
+			return vector.UpdateFixedAt(rowIDs, row, rowID)
 		}
 		return
 	}
@@ -288,14 +377,15 @@ func getDuplicatedRowIDNABlkOrderedFunc[T types.OrderedT](args ...any) func(T, b
 		}
 		if offset, existed := slices.BinarySearch(vs, v); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
-			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
+			return vector.UpdateFixedAt(rowIDs, row, rowID)
 		}
 		return
 	}
 }
 
 func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error {
-	vec, rowIDs, blkID, loader, txn, from, to := parseAGetDuplicateRowIDsArgs(args...)
+	vec, matches := parseAGetDuplicateRowIDsArgs(args...)
+	rowIDs := matches.rowIDs
 	blockRows := vec.Length()
 	data := vec
 	// The immutable block is consumed sequentially. Index repeated probes with
@@ -331,54 +421,6 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				}
 			}
 		}
-		visitMatch := func(row int) (err error) {
-			tsVec, abortVec, err := loader.get()
-			if err != nil {
-				return err
-			}
-			if isAborted(abortVec, row) {
-				return nil
-			}
-			// Legacy objects and TN rewrites containing CN-created rows may
-			// not carry row commit timestamps. Incremental dedup is only a
-			// fallback for lock/recheck paths, so it skips that unverifiable
-			// row rather than reintroducing rewrite false positives during
-			// upgrades. Strict policies stay conservative. This avoids
-			// adding lineage or an upgrade protocol to every merge.
-			if missingCommitTS(tsVec, row) {
-				if txn.GetDedupType().SkipTargetOldCommitted() {
-					return nil
-				}
-				rowID := objectio.NewRowid(&blkID, uint32(row))
-				containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
-				return nil
-			}
-			commitTS := vector.GetFixedAtNoTypeCheck[types.TS](tsVec, row)
-			if commitTS.Equal(&txnif.UncommitTS) {
-				return nil
-			}
-			startTS := txn.GetStartTS()
-			// `from` is the first timestamp in the dedup window. Callers
-			// advance their exclusive watermark with Next(), so equality
-			// must remain visible here.
-			if commitTS.LT(&from) {
-				return nil
-			}
-			if commitTS.GT(&to) {
-				return nil
-			}
-			if commitTS.GT(&startTS) {
-				logutil.Info("Dedup-WW",
-					zap.String("txn", txn.Repr()),
-					zap.Int("row offset", row),
-					zap.String("commit ts", commitTS.ToString()),
-				)
-				return txnif.ErrTxnWWConflict
-			}
-			rowID := objectio.NewRowid(&blkID, uint32(row))
-			containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
-			return nil
-		}
 		if lookup.heads != nil {
 			for pos := lookup.heads[bucketKey(v1)]; pos != 0; pos = lookup.next[pos-1] {
 				var value []byte
@@ -388,7 +430,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				if !bytes.Equal(v1, value) {
 					continue
 				}
-				if err := visitMatch(pos - 1); err != nil {
+				if err := matches.visit(pos-1, rowOffset); err != nil {
 					return err
 				}
 				if !rowIDs.IsNull(uint64(rowOffset)) {
@@ -405,7 +447,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 			if !bytes.Equal(v1, value) {
 				continue
 			}
-			if err := visitMatch(row); err != nil {
+			if err := matches.visit(row, rowOffset); err != nil {
 				return err
 			}
 			if !rowIDs.IsNull(uint64(rowOffset)) {
@@ -418,64 +460,36 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 
 func getDuplicatedRowIDABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args ...any) func(T, bool, int) error {
 	return func(args ...any) func(T, bool, int) error {
-		vec, rowIDs, blkID, loader, txn, from, to := parseAGetDuplicateRowIDsArgs(args...)
+		vec, matches := parseAGetDuplicateRowIDsArgs(args...)
+		rowIDs := matches.rowIDs
+		blockRows := vec.Length()
+		var vals []T
+		var constant T
+		if !vec.IsConst() {
+			vals = vector.MustFixedColWithTypeCheck[T](vec)
+		} else if !vec.IsConstNull() {
+			constant = vector.GetFixedAtNoTypeCheck[T](vec, 0)
+		}
 		return func(v1 T, _ bool, rowOffset int) error {
 			if !rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
-			return containers.ForeachWindowFixed(
-				vec,
-				0,
-				vec.Length(),
-				true,
-				func(v2 T, _ bool, row int) (err error) {
-					if !rowIDs.IsNull(uint64(rowOffset)) {
-						return nil
-					}
-					if comp(v1, v2) != 0 {
-						return
-					}
-					tsVec, abortVec, err := loader.get()
-					if err != nil {
-						return err
-					}
-					if isAborted(abortVec, row) {
-						return nil
-					}
-					// See the varlen path above: missing metadata is a
-					// policy-aware compatibility fallback.
-					if missingCommitTS(tsVec, row) {
-						if txn.GetDedupType().SkipTargetOldCommitted() {
-							return nil
-						}
-						rowID := objectio.NewRowid(&blkID, uint32(row))
-						containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
-						return nil
-					}
-					commitTS := tsVec.GetValue(row).(types.TS)
-					if commitTS.Equal(&txnif.UncommitTS) {
-						return nil
-					}
-					// Keep the lower bound inclusive; see the varlen path.
-					if commitTS.LT(&from) {
-						return nil
-					}
-					if commitTS.GT(&to) {
-						return nil
-					}
-					startTS := txn.GetStartTS()
-					if commitTS.GT(&startTS) {
-						logutil.Info("Dedup-WW",
-							zap.String("txn", txn.Repr()),
-							zap.Int("row offset", row),
-							zap.String("commit ts", commitTS.ToString()),
-						)
-						return txnif.ErrTxnWWConflict
-					}
-					rowID := objectio.NewRowid(&blkID, uint32(row))
-					containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
+			for row := blockRows - 1; row >= 0; row-- {
+				v2 := constant
+				if vals != nil {
+					v2 = vals[row]
+				}
+				if comp(v1, v2) != 0 {
+					continue
+				}
+				if err := matches.visit(row, rowOffset); err != nil {
+					return err
+				}
+				if !rowIDs.IsNull(uint64(rowOffset)) {
 					return nil
-				}, nil, nil)
+				}
+			}
+			return nil
 		}
 	}
 }
@@ -488,14 +502,14 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 			if rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
-			var tsVec, abortVec containers.Vector
+			var tsVec, abortVec *vector.Vector
 			defer func() {
 				if tsVec != nil {
-					containers.ReleaseVector(tsVec)
+					vector.ReleaseVector(tsVec)
 					tsVec = nil
 				}
 				if abortVec != nil {
-					containers.ReleaseVector(abortVec)
+					vector.ReleaseVector(abortVec)
 					abortVec = nil
 				}
 			}()
@@ -519,7 +533,7 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 					if commitTS.Equal(&txnif.UncommitTS) {
 						continue
 					}
-					if err := containers.MarkNull(rowIDs, uint32(rowOffset)); err != nil {
+					if err := rowIDs.TrySetNull(uint64(rowOffset)); err != nil {
 						return err
 					}
 					startTS := txn.GetStartTS()

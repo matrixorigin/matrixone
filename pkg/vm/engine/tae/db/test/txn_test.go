@@ -26,11 +26,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -211,8 +211,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				return
 			}
 			defer view.Close()
-			_ = containers.ForeachVectorWindow(view.Vecs[0], 0, view.Vecs[0].Length(), nil, func(v any, _ bool, row int) (err error) {
-				pk := v.(uint64)
+			_ = vector.ForeachFixed(view.Vecs[0], nil, func(pk uint64, _ bool, row int) (err error) {
 				if pk != goodId {
 					return
 				}
@@ -229,7 +228,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				offset = uint32(row)
 				count = cntv.(uint64)
 				return moerr.NewInternalErrorNoCtx("stop iteration")
-			}, nil)
+			})
 
 			if found {
 				return
@@ -392,8 +391,8 @@ func (app1 *APP1) Init(factor int) {
 	if err = userRel.Append(context.Background(), userData); err != nil {
 		panic(err)
 	}
-	price := containers.MakeVector(goods.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(price)
+	price := vector.NewVec(goods.ColDefs[2].Type, common.DefaultAllocator)
+	defer vector.ReleaseVector(price)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodPrice := float64(rand.Intn(1000)+20) / float64(rand.Intn(10)+1) / float64(20)
 		price.MustAppendValue(goodPrice, false)
@@ -411,8 +410,8 @@ func (app1 *APP1) Init(factor int) {
 	}
 
 	goodIds := goodsData.Vecs[0]
-	count := containers.MakeVector(repertory.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(count)
+	count := vector.NewVec(repertory.ColDefs[2].Type, common.DefaultAllocator)
+	defer vector.ReleaseVector(count)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodCount := rand.Intn(1000) + 100
 		count.MustAppendValue(uint64(goodCount), false)

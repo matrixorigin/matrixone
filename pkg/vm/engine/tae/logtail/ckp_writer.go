@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
 )
@@ -475,7 +474,7 @@ func mockCheckpointV12_writeTo(
 		}
 		if srcBatch.Length() == 0 {
 			if block, size, err = writer.WriteSubBatch(
-				containers.ToCNBatch(srcBatch),
+				srcBatch.AsBatch(),
 				objectio.DataMetaType(dataType),
 			); err != nil {
 				return
@@ -491,7 +490,7 @@ func mockCheckpointV12_writeTo(
 			for offset < srcBatch.Length() {
 				bat = srcBatch.CloneWindow(offset, min(blockRows, srcBatch.Length()-offset), mp)
 				defer bat.Close()
-				if block, size, err = writer.WriteSubBatch(containers.ToCNBatch(bat), objectio.DataMetaType(dataType)); err != nil {
+				if block, size, err = writer.WriteSubBatch(bat.AsBatch(), objectio.DataMetaType(dataType)); err != nil {
 					return
 				}
 				Endoffset := offset + bat.Length()
@@ -593,13 +592,13 @@ func mockCheckpointV12_writeTo(
 		return
 	}
 	if _, _, err = writer2.WriteSubBatch(
-		containers.ToCNBatch(cnMetaBatch),
+		cnMetaBatch.AsBatch(),
 		objectio.ConvertToSchemaType(uint16(MetaIDX)),
 	); err != nil {
 		return
 	}
 	if _, _, err = writer2.WriteSubBatch(
-		containers.ToCNBatch(tnMetaBatch),
+		tnMetaBatch.AsBatch(),
 		objectio.ConvertToSchemaType(uint16(TNMetaIDX)),
 	); err != nil {
 		return
