@@ -312,6 +312,13 @@ $$
 rows, err = mo.sql("select db_join_clone_src.t1.* from db_join_clone_src.t1")
 out_answer = -1 if err != None else int(rows[0][0])
 $$;
+create table db_join_clone_src.collate_saved as select (select 'ordinary') collate utf8mb4_bin from db_join_clone_src.t1;
+insert into db_join_clone_src.collate_saved values ('other');
+create procedure db_join_clone_src.p_collate_heading(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select count(*) from (select (select 'ordinary') collate utf8mb4_bin from db_join_clone_src.t1) x natural join db_join_clone_src.collate_saved")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -445,6 +452,11 @@ call db_join_clone_dst.p_qualified_star_starlark(@star_target);
 select @star_source, @star_target;
 @star_source    @star_target
 3    9
+call db_join_clone_src.p_collate_heading(@collate_source);
+call db_join_clone_dst.p_collate_heading(@collate_target);
+select @collate_source, @collate_target;
+@collate_source    @collate_target
+1    1
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
