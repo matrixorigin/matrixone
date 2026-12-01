@@ -16,15 +16,18 @@ package table_function
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -111,6 +114,78 @@ func TestTableChangesCallReleasesBatchesWhenMaterializationFails(t *testing.T) {
 			require.ErrorContains(t, err, "source column \"missing\" not found")
 			require.Nil(t, source.Vecs,
 				"a failed materialization must release the source batch")
+		})
+	}
+}
+
+func TestTableChangesStartPropagatesSourceAndSchemaFailures(t *testing.T) {
+	sentinel := errors.New("source metadata unavailable")
+	for _, stage := range []string{"database", "relation", "runtime validation", "schema snapshot", "account key"} {
+		t.Run(stage, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProc(t)
+			defer proc.Free()
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			relation := mock_frontend.NewMockRelation(ctrl)
+			txn.EXPECT().SnapshotTS().Return(types.BuildTS(100, 0).ToTimestamp()).AnyTimes()
+			proc.Base.TxnOperator = txn
+			proc.Ctx = context.WithValue(defines.AttachAccountId(proc.Ctx, 7), defines.EngineKey{}, engine.Engine(eng))
+			args := make([]*vector.Vector, 4)
+			for i, value := range []string{"db", "t", "", "90-0"} {
+				args[i] = vector.NewVec(types.T_varchar.ToType())
+				require.NoError(t, vector.AppendBytes(args[i], []byte(value), false, proc.Mp()))
+				defer args[i].Free(proc.Mp())
+			}
+			tf := &TableFunction{
+				Attrs: []string{"id"},
+				ctr:   container{argVecs: args, retSchema: []types.Type{types.T_int64.ToType()}},
+			}
+			if stage == "account key" {
+				tf.Params = []byte{1}
+			}
+			state := &tableChangesState{accountColumnIdx: -1}
+			defer state.free(tf, proc, false, nil)
+			if stage == "database" {
+				eng.EXPECT().Database(gomock.Any(), "db", txn).Return(nil, sentinel)
+			} else {
+				eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil)
+				if stage == "relation" {
+					db.EXPECT().Relation(gomock.Any(), "t", nil).Return(nil, sentinel)
+				} else {
+					db.EXPECT().Relation(gomock.Any(), "t", nil).Return(relation, nil)
+					tableDef := &plan.TableDef{
+						TblId: 42, TableType: catalog.SystemOrdinaryRel,
+						Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+					}
+					if stage == "runtime validation" {
+						tableDef.TableType = catalog.SystemViewRel
+					}
+					if stage == "account key" {
+						tableDef.TableType = catalog.SystemClusterRel
+						tableDef.Pkey.Names = []string{"account_id"}
+					}
+					relation.EXPECT().CopyTableDef(gomock.Any()).Return(tableDef)
+					if stage == "schema snapshot" {
+						txn.EXPECT().CloneSnapshotOp(types.BuildTS(90, 0).ToTimestamp()).Return(txn)
+						eng.EXPECT().Database(gomock.Any(), "db", txn).Return(nil, sentinel)
+					} else if stage == "account key" {
+						txn.EXPECT().CloneSnapshotOp(types.BuildTS(90, 0).ToTimestamp()).Return(txn)
+						eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil)
+						db.EXPECT().Relation(gomock.Any(), "t", nil).Return(relation, nil)
+						relation.EXPECT().CopyTableDef(gomock.Any()).Return(tableDef)
+					}
+				}
+			}
+			err := state.start(tf, proc, 0, nil)
+			if stage == "runtime validation" {
+				require.ErrorContains(t, err, "does not support table type")
+			} else if stage == "account key" {
+				require.ErrorContains(t, err, "no account_id column")
+			} else {
+				require.ErrorIs(t, err, sentinel)
+			}
 		})
 	}
 }

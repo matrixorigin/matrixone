@@ -340,6 +340,27 @@ from table_changes(
 ) c;
 drop table bounded_many_rows;
 
+-- A persisted wide legacy column must return its full value through bounded
+-- change replay.
+create table legacy_wide_row (id bigint primary key, payload text);
+set @legacy_wide_after = (select watermark from change_watermark() w);
+-- repeat() caps a single result below this size, so grow one session value.
+set @legacy_wide_payload = repeat('x', 32768);
+set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
+set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
+set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
+set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
+set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload);
+insert into legacy_wide_row values (1, @legacy_wide_payload);
+select mo_ctl('dn', 'flush', 'table_changes_db.legacy_wide_row');
+set @legacy_wide_until = (select watermark from change_watermark() w);
+select count(*) as row_count, min(id) as first_id, max(length(payload)) as payload_bytes
+from table_changes(
+    'table_changes_db', 'legacy_wide_row', @legacy_wide_after, @legacy_wide_until
+) c;
+drop table legacy_wide_row;
+set @legacy_wide_payload = null;
+
 drop database table_changes_catalog_marker;
 drop database table_changes_db;
 drop account table_changes_acc;
