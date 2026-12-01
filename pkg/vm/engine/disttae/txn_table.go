@@ -2116,6 +2116,42 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	return writer, meta, fileName, nil
 }
 
+// writeClonedTombstoneRows imports deletes of objects already registered by the
+// clone. Ordinary Delete would compact these objects as uncommitted CN writes,
+// although clone borrows the committed source objects without rewriting them.
+func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Batch) error {
+	txn := tbl.getTxn()
+	if !txn.isCloneTxn.Load() {
+		return moerr.NewInternalErrorNoCtx("clone row deletion requires a clone transaction")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	copy, err := util.CopyBatch(bat, txn.proc)
+	if err != nil {
+		return err
+	}
+	release := func() {
+		copy.Clean(txn.proc.Mp())
+	}
+	rows := vector.MustFixedColWithTypeCheck[types.Rowid](copy.Vecs[0])
+	selected := make([]int64, 0, len(rows))
+	txn.Lock()
+	objects := txn.cnObjsSummary[tbl.tableId]
+	for i := range rows {
+		if _, exists := objects[*rows[i].BorrowObjectID()]; exists {
+			selected = append(selected, int64(i))
+		}
+	}
+	txn.Unlock()
+	copy.Shrink(selected, false)
+	if copy.IsEmpty() {
+		release()
+		return nil
+	}
+	return tbl.writeTnPartitionCopy(ctx, copy)
+}
+
 func (tbl *txnTable) Delete(
 	ctx context.Context, bat *batch.Batch, name string,
 ) error {
@@ -2283,6 +2319,16 @@ func (tbl *txnTable) writeTnPartition(ctx context.Context, bat *batch.Batch) err
 		return err
 	}
 	txn.publishDeletePartitionLocked(tbl.tableId, partition)
+	return nil
+}
+
+// writeTnPartitionCopy takes ownership of a batch already copied to this transaction.
+func (tbl *txnTable) writeTnPartitionCopy(ctx context.Context, ibat *batch.Batch) error {
+	if _, err := tbl.getTxn().writeBatchWithAutoIncrEpoch(ctx, DELETE, "", tbl.accountId, tbl.db.databaseId, tbl.tableId,
+		tbl.db.databaseName, tbl.tableName, ibat, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
+		ibat.Clean(tbl.getTxn().proc.Mp())
+		return err
+	}
 	return nil
 }
 

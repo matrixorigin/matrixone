@@ -568,6 +568,9 @@ func dataBranchCreateDatabase(
 
 	defer func() {
 		if deferred != nil {
+			if failure := recover(); failure != nil {
+				err = moerr.ConvertPanicError(execCtx.reqCtx, failure)
+			}
 			err = deferred(err)
 		}
 	}()
@@ -607,17 +610,19 @@ func dataBranchCreateDatabase(
 		return
 	}
 
-	if receipts, err = handleCloneDatabaseWithSource(execCtx, ses, bh, &stmt.CloneDatabase, &source); err != nil {
+	if receipts, err = handleCloneDatabaseWithSource(execCtx, ses, bh, &stmt.CloneDatabase, &source, privateWorkspace); err != nil {
 		return
 	}
 
+	metadata := make([]*cloneReceipt, len(receipts))
 	for i := range receipts {
-		if err = updateBranchMetaTable(execCtx.reqCtx, ses, bh, &receipts[i]); err != nil {
-			return
-		}
-		if err = createBranchProtectSnapshot(execCtx.reqCtx, ses, bh, &receipts[i]); err != nil {
-			return
-		}
+		metadata[i] = &receipts[i]
+	}
+	if err = updateBranchMetaTable(execCtx.reqCtx, ses, bh, metadata...); err != nil {
+		return
+	}
+	if err = createBranchProtectSnapshot(execCtx.reqCtx, ses, bh, metadata...); err != nil {
+		return
 	}
 
 	return
