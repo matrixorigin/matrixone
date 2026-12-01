@@ -17,6 +17,7 @@ package iscp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -341,9 +342,6 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 		if row[pos] == nil {
 			continue
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
 		if isJSON {
 			// json_value keeps each value as a separable '\n'-joined whole token (matched
 			// exactly); json space-joins for ngram. CdcTokenizer then tokenizes to match.
@@ -355,10 +353,26 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 				ft, err = fulltext2.FlattenJSONColumn(row[pos])
 			}
 			if err != nil {
+				// Old writers accepted partial-NULL rows before parsing
+				// JSON text. Skip the bad text and still emit the event so
+				// an upsert can replace its previous postings.
+				if types.T(w.textTypes[i]).IsMySQLString() &&
+					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
+					slices.ContainsFunc(w.textPos, func(pos int32) bool { return row[pos] == nil }) {
+					continue
+				}
 				return "", err
 			}
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
 			b.Write(ft)
-		} else if types.T(w.textTypes[i]) == types.T_datalink {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		if types.T(w.textTypes[i]) == types.T_datalink {
 			// Resolve the datalink to its file CONTENT (parity with the sync build). Any
 			// resolution error is propagated so the CDC iteration retries (see datalinkText);
 			// with no resolver attached (unit tests) it indexes the URL string.

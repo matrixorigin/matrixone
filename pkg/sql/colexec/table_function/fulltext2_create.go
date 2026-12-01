@@ -24,6 +24,7 @@ package table_function
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -281,6 +282,16 @@ func (u *fulltext2CreateState) rowTerms(tf *TableFunction, proc *process.Process
 				ft, err = fulltext2.FlattenJSON(raw, binary)
 			}
 			if err != nil {
+				// Released writers skipped the entire row if an indexed
+				// column was NULL. Keep such rows buildable even if one
+				// sibling contains invalid JSON text.
+				if argVecs[i].GetType().Oid.IsMySQLString() &&
+					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
+					slices.ContainsFunc(argVecs[2:textEnd], func(vec *vector.Vector) bool {
+						return vec.IsNull(uint64(nthRow))
+					}) {
+					continue
+				}
 				return nil, err
 			}
 			if content.Len() > 0 {

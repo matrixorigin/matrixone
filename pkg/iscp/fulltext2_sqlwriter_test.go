@@ -347,35 +347,27 @@ func TestFulltext2WriterPartialNullRoundTrip(t *testing.T) {
 }
 
 func TestFulltext2WriterMalformedJSONWithNullSibling(t *testing.T) {
-	for _, row := range [][]any{
-		{int64(1), nil, []byte("{bad")},
-		{int64(1), []byte("{bad"), nil},
-	} {
-		w := newFT2Writer(fulltext2.ParserJSONValue)
-		w.textPos = []int32{1, 2}
-		w.textTypes = []int32{int32(types.T_varchar), int32(types.T_varchar)}
-		_, err := w.rowText(context.Background(), row)
-		require.Error(t, err)
-	}
-	for _, row := range [][]any{
-		{int64(1), nil, []byte("{bad")},
-		{int64(1), []byte("{bad"), nil},
-	} {
-		w := newFT2Writer(fulltext2.ParserJSON)
-		w.textPos = []int32{1, 2}
-		w.textTypes = []int32{int32(types.T_varchar), int32(types.T_varchar)}
-		_, err := w.rowText(context.Background(), row)
-		require.Error(t, err)
-	}
-	for _, row := range [][]any{
-		{int64(1), nil, []byte("{bad")},
-		{int64(1), []byte("{bad"), nil},
-	} {
-		w := newFT2Writer(fulltext2.ParserJSON)
-		w.textPos = []int32{1, 2}
-		w.textTypes = []int32{int32(types.T_varchar), int32(types.T_varchar)}
-		_, err := w.rowText(context.Background(), row)
-		require.Error(t, err)
+	ctx := t.Context()
+	for _, parser := range []string{fulltext2.ParserJSON, fulltext2.ParserJSONValue} {
+		t.Run(parser, func(t *testing.T) {
+			w := newFT2Writer(parser)
+			w.textPos = []int32{1, 2}
+			w.textTypes = []int32{int32(types.T_varchar), int32(types.T_text)}
+			for _, row := range [][]any{{int64(1), nil, []byte("{bad")}, {int64(2), "{bad", nil}} {
+				require.NoError(t, w.Upsert(ctx, row))
+			}
+			require.Len(t, w.cdc.Events, 2)
+			require.Empty(t, w.cdc.Events[0].Text)
+			require.Empty(t, w.cdc.Events[1].Text)
+
+			require.ErrorContains(t, w.Insert(ctx, []any{int64(3), `"one"`, "{bad"}), "json text {bad")
+			require.Len(t, w.cdc.Events, 2)
+
+			w.textPos = []int32{1, 2, 3, 4}
+			w.textTypes = []int32{int32(types.T_varchar), int32(types.T_text), int32(types.T_varchar), int32(types.T_char)}
+			require.NoError(t, w.Insert(ctx, []any{int64(3), `"one"`, []byte("{bad"), nil, `"two"`}))
+			require.Equal(t, "one\ntwo", w.cdc.Events[2].Text)
+		})
 	}
 }
 

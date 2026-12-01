@@ -442,35 +442,25 @@ func TestFulltext2CreateRowTermsNullBitmapAndConstNull(t *testing.T) {
 func TestFulltext2CreateRowTermsMalformedJSONWithNullSibling(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
-	st := &fulltext2CreateState{tblcfg: fulltext2.TableConfig{Parser: fulltext2.ParserJSONValue}}
-	for _, values := range [][]any{
-		{nil, "{bad"},
-		{"{bad", nil},
-	} {
-		tf, _ := ft2CreateNullableArgVecs(t, mp, "{}", 1, values...)
-		got, err := st.rowTerms(tf, proc, 0)
-		require.Error(t, err)
-		require.Nil(t, got)
-	}
-	st = &fulltext2CreateState{tblcfg: fulltext2.TableConfig{Parser: fulltext2.ParserJSON}}
-	for _, values := range [][]any{
-		{nil, "{bad"},
-		{"{bad", nil},
-	} {
-		tf, _ := ft2CreateNullableArgVecs(t, mp, "{}", 1, values...)
-		got, err := st.rowTerms(tf, proc, 0)
-		require.Error(t, err)
-		require.Nil(t, got)
-	}
-	st = &fulltext2CreateState{tblcfg: fulltext2.TableConfig{Parser: fulltext2.ParserJSON}}
-	for _, values := range [][]any{
-		{nil, "{bad"},
-		{"{bad", nil},
-	} {
-		tf, _ := ft2CreateNullableArgVecs(t, mp, "{}", 1, values...)
-		got, err := st.rowTerms(tf, proc, 0)
-		require.Error(t, err)
-		require.Nil(t, got)
+	for _, parser := range []string{fulltext2.ParserJSON, fulltext2.ParserJSONValue} {
+		t.Run(parser, func(t *testing.T) {
+			st := &fulltext2CreateState{tblcfg: fulltext2.TableConfig{Parser: parser}}
+			for _, values := range [][]any{{nil, "{bad"}, {"{bad", nil}} {
+				tf, _ := ft2CreateNullableArgVecs(t, mp, "{}", 1, values...)
+				terms, err := st.rowTerms(tf, proc, 0)
+				require.NoError(t, err)
+				require.Empty(t, terms)
+			}
+
+			tf, _ := ft2CreateNullableArgVecs(t, mp, "{}", 1, `"one"`, "{bad", nil, `"two"`)
+			terms, err := st.rowTerms(tf, proc, 0)
+			require.NoError(t, err)
+			require.Equal(t, []fulltext2.WordPos{{Word: "one", Pos: 0}, {Word: "two", Pos: 4}}, terms)
+
+			tf, _ = ft2CreateNullableArgVecs(t, mp, "{}", 1, `"one"`, "{bad")
+			_, err = st.rowTerms(tf, proc, 0)
+			require.ErrorContains(t, err, "json text {bad")
+		})
 	}
 }
 
