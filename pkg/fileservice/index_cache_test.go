@@ -147,7 +147,7 @@ func TestIndexFileCacheRejectsInvalidNames(t *testing.T) {
 	ctx := context.Background()
 	c := newTestIndexFileCache(t, t.TempDir(), 1<<30)
 	for _, name := range []string{"", ".", "..", "../x", "/abs", "a/b" + cacheDirSuffix + "/c",
-		"a" + cacheDirTempSuffix, "a" + cacheDirTrashSuffix, "a" + cacheFileSuffix} {
+		"a" + cacheDirTempSuffix, "a" + cacheDirTrashSuffix, "a" + cacheFileSuffix, "a" + legacyCacheFileSuffix} {
 		_, err := c.Put(ctx, name, indexCacheEntry([]byte("x")))
 		require.Error(t, err, name)
 		_, err = c.Open(ctx, name, "data")

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	mrand "math/rand"
 	"os"
 	pathpkg "path"
@@ -965,7 +966,7 @@ func (d *DiskCache) wholePath(filePath string, size int64) string {
 // objectFiles returns the range files on disk of the object at filePath.
 func (d *DiskCache) objectFiles(filePath string) []string {
 	filePath = pathpkg.Clean(filePath)
-	files, _ := filepath.Glob(filepath.Join(d.path, diskCacheShard(filePath), rangeFilePrefix+"[0-9]*-[0-9]*"+rangeFileSeparator+toOSPath(filePath)+cacheFileSuffix))
+	files, _ := filepath.Glob(filepath.Join(d.path, diskCacheShard(filePath), rangeFilePrefix+"[0-9a-f]*-[0-9a-f]*"+rangeFileSeparator+toOSPath(filePath)+cacheFileSuffix))
 	return files
 }
 
@@ -989,17 +990,37 @@ func TestParseRangeFile(t *testing.T) {
 	}
 	require.NotEqual(t, diskCacheShard("123obj"), diskCacheShard("23obj"))
 
-	key, offset, size, ok := parseRangeFile(root, in("123obj", "r10-100_123obj"), 100)
+	key, offset, size, ok := parseRangeFile(root, in("123obj", "r10-64_123obj"), 100)
 	require.True(t, ok)
 	require.Equal(t, filepath.Join(root, diskCacheShard("123obj"), "123obj"+cacheFileSuffix), key)
-	require.Equal(t, int64(10), offset)
+	require.Equal(t, int64(16), offset)
 	require.Equal(t, int64(100), size)
 
 	key, offset, size, ok = parseRangeFile(root, filepath.Join(root, diskCacheShard("dir/obj"), "r10-7_dir", "obj"+cacheFileSuffix), 7)
 	require.True(t, ok)
 	require.Equal(t, filepath.Join(root, diskCacheShard("dir/obj"), "dir", "obj"+cacheFileSuffix), key)
-	require.Equal(t, int64(10), offset)
+	require.Equal(t, int64(16), offset)
 	require.Equal(t, int64(7), size)
+
+	d := &DiskCache{path: root}
+	for _, n := range []int64{0, 1, 15, 16, 1 << 40, math.MaxInt64} {
+		for _, object := range []string{"obj", "dir/obj"} {
+			path := d.pathForIOEntry(object, IOEntry{Offset: n, Size: 7})
+			key, offset, size, ok := parseRangeFile(root, path, 7)
+			require.True(t, ok, path)
+			require.Equal(t, d.objectKey(object), key)
+			require.Equal(t, n, offset)
+			require.Equal(t, int64(7), size)
+		}
+		path := d.pathForIOEntry("obj", IOEntry{Offset: 1, Size: n})
+		require.Equal(t, filepath.Join(root, diskCacheShard("obj"), fmt.Sprintf("r1-%x_obj", n)+cacheFileSuffix), path)
+		_, offset, size, ok := parseRangeFile(root, path, n)
+		require.True(t, ok, path)
+		require.Equal(t, int64(1), offset)
+		require.Equal(t, n, size)
+	}
+	require.Equal(t, filepath.Join(root, diskCacheShard("obj"), "r7fffffffffffffff-ff_obj"+cacheFileSuffix),
+		d.pathForIOEntry("obj", IOEntry{Offset: math.MaxInt64, Size: 255}))
 
 	for name, path := range map[string]string{
 		"named size is not the length":    in("23obj", "r10-1001_23obj"),
@@ -1009,6 +1030,17 @@ func TestParseRangeFile(t *testing.T) {
 		"whole file":                      in("full123obj", "full123obj"),
 		"no object name":                  in("", "r10-7_"),
 		"no offset":                       in("obj", "rx-7_obj"),
+		"empty offset":                    in("obj", "r-7_obj"),
+		"empty size":                      in("obj", "r10-_obj"),
+		"uppercase offset":                in("obj", "rA-7_obj"),
+		"uppercase size":                  in("obj", "r10-A_obj"),
+		"leading zero offset":             in("obj", "r010-7_obj"),
+		"leading zero size":               in("obj", "r10-07_obj"),
+		"zero offset with a leading zero": in("obj", "r00-7_obj"),
+		"signed offset":                   in("obj", "r+10-7_obj"),
+		"hex prefix":                      in("obj", "r0x10-7_obj"),
+		"offset beyond int64":             in("obj", "r8000000000000000-7_obj"),
+		"legacy suffix":                   filepath.Join(root, diskCacheShard("obj"), "r10-7_obj"+legacyCacheFileSuffix),
 		"temporary file":                  filepath.Join(root, diskCacheShard("obj"), "r10-7_obj.tmp"),
 		"nested whole file":               filepath.Join(root, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix),
 		"outside a shard":                 filepath.Join(root, "r10-7_obj"+cacheFileSuffix),
