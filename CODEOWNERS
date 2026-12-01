@@ -74,9 +74,6 @@
 /pkg/common/log @XuPeng-SH @aptend
 /pkg/common/reuse @XuPeng-SH @aptend
 
-# pkg/compare
-/pkg/compare @XuPeng-SH @aptend
-
 # pkg/compress
 /pkg/compress @XuPeng-SH @aptend
 

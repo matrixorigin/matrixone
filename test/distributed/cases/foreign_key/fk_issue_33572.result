@@ -1,0 +1,74 @@
+drop database if exists fk_issue_33572;
+create database fk_issue_33572;
+use fk_issue_33572;
+set foreign_key_checks = 1;
+create table parent_restrict (id int primary key, v int);
+create table child_restrict (
+id int primary key,
+parent_id int,
+v int,
+key k_v (v),
+constraint fk_restrict foreign key (parent_id) references parent_restrict(id) on delete restrict
+);
+insert into parent_restrict values (1, 10), (2, 20);
+insert into child_restrict values (1, 1, 100), (2, 1, 200), (3, 2, 300);
+delete child_restrict, parent_restrict
+from parent_restrict join child_restrict on child_restrict.parent_id = parent_restrict.id
+where parent_restrict.id = 1 and child_restrict.id = 1;
+Cannot delete or update a parent row: a foreign key constraint fails
+use fk_issue_33572;
+select id from parent_restrict order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id, parent_id, v from child_restrict order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  100  𝄀
+2  ¦  1  ¦  200  𝄀
+3  ¦  2  ¦  300
+select count(*) as orphan_count
+from child_restrict c left join parent_restrict p on c.parent_id = p.id
+where p.id is null;
+➤ orphan_count[-5,64,0]  𝄀
+0
+insert into parent_restrict values (4, 40);
+delete p, c
+from parent_restrict p left join child_restrict c on c.parent_id = p.id
+where p.id in (1, 4);
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+4
+select id from parent_restrict order by id;
+➤ id[4,32,0]  𝄀
+2
+select id, parent_id from child_restrict order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  𝄀
+3  ¦  2
+create table parent_cascade (id int primary key, v int);
+create table child_cascade (
+id int primary key,
+parent_id int,
+v int,
+key k_v (v),
+constraint fk_cascade foreign key (parent_id) references parent_cascade(id) on delete cascade
+);
+insert into parent_cascade values (1, 10), (2, 20);
+insert into child_cascade values (1, 1, 100), (2, 1, 200), (3, 2, 300);
+delete child_cascade, parent_cascade
+from parent_cascade join child_cascade on child_cascade.parent_id = parent_cascade.id
+where parent_cascade.id = 1 and child_cascade.id = 1;
+select row_count();
+➤ row_count()[-5,64,0]  𝄀
+2
+select id from parent_cascade order by id;
+➤ id[4,32,0]  𝄀
+2
+select id, parent_id, v from child_cascade order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  v[4,32,0]  𝄀
+3  ¦  2  ¦  300
+select count(*) as orphan_count
+from child_cascade c left join parent_cascade p on c.parent_id = p.id
+where p.id is null;
+➤ orphan_count[-5,64,0]  𝄀
+0
+drop database fk_issue_33572;
