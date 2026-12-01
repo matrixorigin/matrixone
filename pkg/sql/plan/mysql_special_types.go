@@ -19,12 +19,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -455,22 +455,6 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 	return left != nil && right != nil && left.Id == right.Id && sameTypeMemberDomain(left, right)
 }
 
-// enumFoldKey produces the same equivalence classes used by strings.EqualFold
-// without an O(n^2) comparison across the maximum 65,535 ENUM members.
-func enumFoldKey(value string) string {
-	var folded strings.Builder
-	for _, r := range value {
-		min := r
-		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-			if next < min {
-				min = next
-			}
-		}
-		folded.WriteRune(min)
-	}
-	return folded.String()
-}
-
 func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 	switch {
 	case isSetPlanType(typ):
@@ -494,7 +478,7 @@ func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 			if value == "" {
 				return false
 			} // Ordinal zero has the same display.
-			key := enumFoldKey(value)
+			key := sqlcompat.FoldKey(value)
 			if _, exists := seen[key]; exists {
 				return false
 			}

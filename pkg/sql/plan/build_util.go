@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -1219,7 +1220,7 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 		colNameToPos := make(map[string]int)
 		if len(stmt.Columns) > 0 {
 			for i, col := range stmt.Columns {
-				colNameToPos[strings.ToLower(string(col))] = i
+				colNameToPos[sqlcompat.ToLower(string(col))] = i
 			}
 		} else {
 			// Implicit column list: same visible-column rule as

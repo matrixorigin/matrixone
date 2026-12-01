@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 	icebergwritecore "github.com/matrixorigin/matrixone/pkg/iceberg/write"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/icebergwrite"
 	internalexecutor "github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -873,7 +874,7 @@ func appendRuntimeVisibleBatch(attrs []string, bat *batch.Batch) (*batch.Batch, 
 			return nil, api.NewError(api.ErrMetadataInvalid, "Iceberg append batch contains duplicate column names", map[string]string{"column": attr})
 		}
 		exactPositions[name] = idx
-		folded := strings.ToLower(name)
+		folded := sqlcompat.ToLower(name)
 		if _, exists := foldedPositions[folded]; exists {
 			delete(foldedPositions, folded)
 			ambiguousFolded[folded] = struct{}{}
@@ -887,7 +888,7 @@ func appendRuntimeVisibleBatch(attrs []string, bat *batch.Batch) (*batch.Batch, 
 		name := strings.TrimSpace(attr)
 		pos, ok := exactPositions[name]
 		if !ok {
-			folded := strings.ToLower(name)
+			folded := sqlcompat.ToLower(name)
 			if _, ambiguous := ambiguousFolded[folded]; ambiguous {
 				return nil, api.NewError(api.ErrMetadataInvalid, "Iceberg append batch column name is ambiguous", map[string]string{"column": attr})
 			}

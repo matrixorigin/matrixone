@@ -17,11 +17,11 @@ package plan
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -99,7 +99,7 @@ func updateRenameColumnInTableDef(
 
 	// check new name duplicate
 	if FindColumn(tableDef.Cols, newColName) != nil &&
-		!strings.EqualFold(newColName, oldColName) {
+		!sqlcompat.EqualFold(newColName, oldColName) {
 		return nil, moerr.NewErrDupFieldName(ctx.GetContext(), newColNameOrigin)
 	}
 
@@ -167,7 +167,7 @@ func updateRenameColumnInTableDef(
 
 	// update column name itself
 	for i, col := range tableDef.Cols {
-		if strings.EqualFold(col.Name, oldColName) {
+		if sqlcompat.EqualFold(col.Name, oldColName) {
 			colDef := DeepCopyColDef(col)
 			colDef.Name = newColName
 			colDef.OriginName = newColNameOrigin
@@ -235,7 +235,7 @@ func alterColumn(
 	}
 
 	for i, col := range tableDef.Cols {
-		if strings.EqualFold(col.Name, originalCol.Name) {
+		if sqlcompat.EqualFold(col.Name, originalCol.Name) {
 			colDef := DeepCopyColDef(col)
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
 				tmpColumnDef := tree.NewColumnTableDef(spec.ColumnName, nil, []tree.ColumnAttribute{spec.DefaultExpr})

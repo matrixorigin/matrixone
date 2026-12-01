@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -234,7 +235,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// In JOIN scenarios, ColPos points to the projection list position,
 	// not the table column position. We need to find the column by name.
 	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
+	orderByColName := sqlcompat.ToLower(orderByCol.Col.Name)
 
 	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
 	// Use LastIndex to handle cases where column name itself might contain dots
@@ -244,7 +245,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// A literal dotted name can share its suffix with a different column.
 	for _, col := range def.Cols {
 		if col != nil {
-			name := strings.ToLower(col.Name)
+			name := sqlcompat.ToLower(col.Name)
 			if strings.Contains(name, ".") && strings.HasSuffix(name, "."+orderByColName) {
 				return
 			}
@@ -272,7 +273,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
 				// Verify the found column's type matches the ORDER BY expression type
 				foundCol := def.Cols[colIdx]
-				if foundCol == nil || strings.ToLower(foundCol.Name) != orderByColName {
+				if foundCol == nil || sqlcompat.ToLower(foundCol.Name) != orderByColName {
 					return
 				}
 				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
@@ -290,7 +291,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// If Name2ColIndex is not available or lookup failed, search by name
 	if orderByColIDX == -1 {
 		for _, col := range def.Cols {
-			if col != nil && strings.ToLower(col.Name) == orderByColName {
+			if col != nil && sqlcompat.ToLower(col.Name) == orderByColName {
 				// Verify type match before using this column
 				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
 					orderByColIDX = int(col.Seqnum)

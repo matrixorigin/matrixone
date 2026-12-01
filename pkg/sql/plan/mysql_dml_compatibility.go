@@ -15,9 +15,8 @@
 package plan
 
 import (
-	"strings"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -208,7 +207,7 @@ func mysqlCTENames(with *tree.With, inherited map[string]struct{}) map[string]st
 	}
 	for _, cte := range with.CTEs {
 		if cte != nil && cte.Name != nil {
-			result[strings.ToLower(string(cte.Name.Alias))] = struct{}{}
+			result[sqlcompat.ToLower(string(cte.Name.Alias))] = struct{}{}
 		}
 	}
 	return result
@@ -449,7 +448,7 @@ func mysqlAddTargetQualifier(
 		qualifiers = make(map[string]struct{})
 		targets[target] = qualifiers
 	}
-	qualifiers[strings.ToLower(qualifier)] = struct{}{}
+	qualifiers[sqlcompat.ToLower(qualifier)] = struct{}{}
 }
 
 func mysqlCorrelatedUpdateTargets(
@@ -628,7 +627,7 @@ func mysqlExprReferencesOuterQualifier(
 		}
 		switch typedExpr := node.(type) {
 		case *tree.UnresolvedName:
-			qualifier := strings.ToLower(typedExpr.TblName())
+			qualifier := sqlcompat.ToLower(typedExpr.TblName())
 			_, isOuterTarget := qualifiers[qualifier]
 			_, isShadowed := shadowed[qualifier]
 			found = qualifier != "" && isOuterTarget && !isShadowed
@@ -691,10 +690,10 @@ func mysqlTableExprReferencesOuterQualifier(
 func mysqlCollectLocalTableQualifiers(expr tree.TableExpr, names map[string]struct{}) {
 	switch tableExpr := expr.(type) {
 	case *tree.TableName:
-		names[strings.ToLower(string(tableExpr.ObjectName))] = struct{}{}
+		names[sqlcompat.ToLower(string(tableExpr.ObjectName))] = struct{}{}
 	case *tree.AliasedTableExpr:
 		if tableExpr.As.Alias != "" {
-			names[strings.ToLower(string(tableExpr.As.Alias))] = struct{}{}
+			names[sqlcompat.ToLower(string(tableExpr.As.Alias))] = struct{}{}
 			return
 		}
 		mysqlCollectLocalTableQualifiers(tableExpr.Expr, names)
@@ -752,7 +751,7 @@ func findMySQLDMLTargetInDirectTableExprExcept(
 	switch tableExpr := expr.(type) {
 	case *tree.TableName:
 		if tableExpr.SchemaName == "" {
-			if _, ok := visibleCTEs[strings.ToLower(string(tableExpr.ObjectName))]; ok {
+			if _, ok := visibleCTEs[sqlcompat.ToLower(string(tableExpr.ObjectName))]; ok {
 				return "", false
 			}
 		}
@@ -855,5 +854,5 @@ func (target mysqlDMLTarget) matches(objRef *ObjectRef, tableDef *TableDef, dbNa
 	if target.tableID != 0 && tableDef != nil && tableDef.TblId != 0 {
 		return target.tableID == tableDef.TblId
 	}
-	return strings.EqualFold(target.schema, dbName) && strings.EqualFold(target.name, tableName)
+	return sqlcompat.EqualFold(target.schema, dbName) && sqlcompat.EqualFold(target.name, tableName)
 }

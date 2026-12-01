@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -303,7 +304,7 @@ func (u *fulltext2SearchState) start(tf *TableFunction, proc *process.Process, n
 			default:
 				segPos := -1
 				for p, full := range u.tblcfg.IncludeColumns {
-					if strings.EqualFold(full, name) {
+					if sqlcompat.EqualFold(full, name) {
 						segPos = p
 						break
 					}

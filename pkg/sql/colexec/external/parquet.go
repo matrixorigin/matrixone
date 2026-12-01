@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -265,7 +266,7 @@ func newParquetColumnLookup(root *parquet.Column) parquetColumnLookup {
 	}
 	for _, col := range root.Columns() {
 		lookup.exact[col.Name()] = col
-		nameLower := strings.ToLower(col.Name())
+		nameLower := sqlcompat.ToLower(col.Name())
 		lookup.folded[nameLower] = append(lookup.folded[nameLower], col)
 		if id := col.ID(); id > 0 {
 			lookup.hasFieldIDs = true
@@ -279,7 +280,7 @@ func newParquetColumnLookup(root *parquet.Column) parquetColumnLookup {
 // It returns an ambiguity error if multiple columns match case-insensitively,
 // even when one of them is an exact match.
 func (lookup parquetColumnLookup) find(ctx context.Context, name string) (*parquet.Column, error) {
-	caseInsensitiveMatches := lookup.folded[strings.ToLower(name)]
+	caseInsensitiveMatches := lookup.folded[sqlcompat.ToLower(name)]
 	// Check for ambiguity: multiple columns match case-insensitively
 	if len(caseInsensitiveMatches) > 1 {
 		return nil, moerr.NewInvalidInputf(ctx,

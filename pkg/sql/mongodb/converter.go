@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -55,10 +56,11 @@ func NewConverter(ctx context.Context, columns []ColumnMapping, maxValueBytes in
 		if columns[i].Name == "" {
 			return nil, moerr.NewInvalidInput(ctx, "MongoDB mapped column name cannot be empty")
 		}
-		if _, ok := seen[strings.ToLower(columns[i].Name)]; ok {
+		key := sqlcompat.ToLower(columns[i].Name)
+		if _, ok := seen[key]; ok {
 			return nil, moerr.NewInvalidInput(ctx, "MongoDB mapped column names must be unique")
 		}
-		seen[strings.ToLower(columns[i].Name)] = struct{}{}
+		seen[key] = struct{}{}
 		if columns[i].Path == "" {
 			columns[i].Path = columns[i].Name
 		}
