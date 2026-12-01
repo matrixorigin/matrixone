@@ -1,0 +1,173 @@
+name: Coverage assembly replay
+'on':
+  push:
+    branches:
+    - codex/coverage-resilience-canary-20261201
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+jobs:
+  profiles:
+    name: Replay ${{ matrix.branch }} Coverage profiles
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - branch: main
+          parent: '46511049965'
+          workers: '["46511453336","46511468461"]'
+          head: 1e74629b0ebb81619dbb156dcd468db2d065465c
+        - branch: 4.2-dev
+          parent: '46562913247'
+          workers: '["46563099702","46563050883"]'
+          head: 415e77f443bbfa3705f45a174c38b675cb2f7d5a
+    steps:
+    - name: Checkout trusted coverage helpers
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: 09aacc9cc1168b70b6a20b8c4120d159f12767b9
+        persist-credentials: false
+        fetch-depth: '1'
+        path: ./CI
+        sparse-checkout: scripts
+    - name: Restore BVT profiles from the observed production run
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ matrix.parent }}
+        pattern: bvt-coverage-*-generation-${{ matrix.parent }}-1-*
+        merge-multiple: false
+        path: ${{ runner.temp }}/coverage-artifacts
+    - name: Verify selected native UT workers
+      id: ut_workers
+      env:
+        UT_GROUP_RUNS: ${{ matrix.workers }}
+        GENERATION: ${{ matrix.parent }}-1
+      run: "set -euo pipefail\n[[ \"$GENERATION\" =~ ^[0-9]+-[1-9][0-9]*$ ]] || { echo '::error::Missing Coverage generation'; exit\
+        \ 1; }\nverified=$(jq -ce '\n  select(type == \"array\" and length == 2 and .[0] != .[1]\n    and all(.[]; type == \"string\"\
+        \ and test(\"^[1-9][0-9]*$\")))\n  ' <<< \"$UT_GROUP_RUNS\")\necho \"group0=$(jq -r '.[0]' <<< \"$verified\")\" >> \"$GITHUB_OUTPUT\"\
+        \necho \"group1=$(jq -r '.[1]' <<< \"$verified\")\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Download native UT group 0 evidence
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.ut_workers.outputs.group0 }}
+        name: ut-coverage-skips-group-0-${{ steps.ut_workers.outputs.group0 }}-1
+        path: ${{ runner.temp }}/coverage-workers/groups/0
+    - name: Download native UT group 0 profile
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.ut_workers.outputs.group0 }}
+        name: ut-coverage-group-0-generation-${{ steps.ut_workers.outputs.group0 }}-1
+        path: ${{ runner.temp }}/coverage-workers/profiles/0
+    - name: Download native UT group 1 evidence
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.ut_workers.outputs.group1 }}
+        name: ut-coverage-skips-group-1-${{ steps.ut_workers.outputs.group1 }}-1
+        path: ${{ runner.temp }}/coverage-workers/groups/1
+    - name: Download native UT group 1 profile
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.ut_workers.outputs.group1 }}
+        name: ut-coverage-group-1-generation-${{ steps.ut_workers.outputs.group1 }}-1
+        path: ${{ runner.temp }}/coverage-workers/profiles/1
+    - id: native_ut
+      name: Validate and merge both native UT groups
+      env:
+        EXPECTED_HEAD_SHA: ${{ matrix.head }}
+        GENERATION: ${{ matrix.parent }}-1
+      run: "set -euo pipefail\n# Use the same producer layout as a published UT artifact, within this job.\n# The artifact selector\
+        \ below then applies the same generation checks to UT and BVT.\ndirectory=\"$RUNNER_TEMP/coverage-artifacts/ut-coverage-generation-$GENERATION-attempt-$GITHUB_RUN_ATTEMPT\"\
+        \nmkdir -p \"$RUNNER_TEMP/coverage-artifacts\"\nmkdir \"$directory\"\npython3 \"$GITHUB_WORKSPACE/CI/scripts/coverage_two_groups_merge.py\"\
+        \ \\\n  \"$RUNNER_TEMP/coverage-workers\" \"$directory/ut-coverage.out\" \\\n  \"$RUNNER_TEMP/combined-skip-manifest.json\"\
+        \ --expected-sha \"$EXPECTED_HEAD_SHA\"\n"
+    - name: Select latest coverage producer attempts
+      env:
+        EXPECTED_BVT_GENERATION: ${{ matrix.parent }}-1
+      run: "set -euo pipefail\nfind \"${RUNNER_TEMP}/coverage-artifacts\" -type f -printf '%P %s bytes\\n' | sort \\\n  | tee \"${RUNNER_TEMP}/coverage-inputs.txt\"\
+        \npython3 \"$GITHUB_WORKSPACE/CI/scripts/select_coverage_artifacts.py\" \\\n  --input \"${RUNNER_TEMP}/coverage-artifacts\"\
+        \ \\\n  --output \"${RUNNER_TEMP}/coverage-selected\" \\\n  --expected-generation \"${EXPECTED_BVT_GENERATION}\" \\\n  --manifest\
+        \ \"${RUNNER_TEMP}/coverage-selected-artifacts.json\"\n"
+    - name: Download the original combined UT profile for comparison
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ matrix.parent }}
+        name: ut-coverage-generation-${{ matrix.parent }}-1-attempt-1
+        path: ${{ runner.temp }}/original
+    - name: Require byte-identical UT profile and three selected producers
+      env:
+        GENERATION: ${{ matrix.parent }}-1
+      run: 'set -euo pipefail
+
+        new="$RUNNER_TEMP/coverage-artifacts/ut-coverage-generation-$GENERATION-attempt-$GITHUB_RUN_ATTEMPT/ut-coverage.out"
+
+        cmp "$RUNNER_TEMP/original/ut-coverage.out" "$new"
+
+        sha256sum "$new"
+
+        cat "$RUNNER_TEMP/coverage-selected-artifacts.json"
+
+        '
+  exact-diff:
+    name: Replay diff for PR ${{ matrix.pr }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - pr: '33073'
+          source: jiangxinmeng1/matrixone
+          base: 38c68d02ca62521e61da7783863ae7bd21ee055a
+          head: 3a783ad909f839ad9018c2e5ca315346947edbaf
+        - pr: '33553'
+          source: fengttt/matrixone
+          base: 38c68d02ca62521e61da7783863ae7bd21ee055a
+          head: b805ffd256b4caaf49900360d4c834fd1b657e49
+        - pr: '33538'
+          source: XuPeng-SH/matrixone
+          base: 34b63d72614b81bf8fd4d08dd5930a0773342345
+          head: 30e84debc6a50dad0d846577dcc997fb895c242f
+    steps:
+    - name: Checkout trusted coverage helpers
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: 09aacc9cc1168b70b6a20b8c4120d159f12767b9
+        persist-credentials: false
+        fetch-depth: '1'
+        path: ./CI
+        sparse-checkout: scripts
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: ${{ matrix.source }}
+        ref: ${{ matrix.head }}
+        path: matrixone
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Generate diff from the tested Git commits
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_REPOSITORY: matrixorigin/matrixone
+        PR_NUMBER: ${{ matrix.pr }}
+        PR_BASE_SHA: ${{ matrix.base }}
+        PR_HEAD_SHA: ${{ matrix.head }}
+      run: "bash \"$GITHUB_WORKSPACE/CI/scripts/prepare_coverage_diff.sh\" \\\n  \"$GITHUB_WORKSPACE/matrixone\" \"$RUNNER_TEMP/coverage-diff.patch\"\
+        \n"
+    - name: Parse the regenerated Go patch
+      env:
+        PYTHONPATH: CI/scripts
+      run: "set -euo pipefail\npython3 - <<'PYBLOCK'\nfrom pathlib import Path\nimport os\nfrom parse_coverage import parse_diff\npatch\
+        \ = Path(os.environ[\"RUNNER_TEMP\"]) / \"coverage-diff.patch\"\nassert all(line.removeprefix(\"+++ b/\").strip().endswith(\"\
+        .go\")\n           for line in patch.read_text().splitlines() if line.startswith(\"+++ b/\"))\nfiles = parse_diff(str(patch),\
+        \ \"CI/scripts/.ignore\")\nassert files\nprint(f\"Measured {len(files)} files and {sum(map(len, files.values()))} Go lines in\
+        \ a patch of {patch.stat().st_size} bytes\")\nPYBLOCK\n"
