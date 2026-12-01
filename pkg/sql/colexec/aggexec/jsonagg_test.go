@@ -800,7 +800,7 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 
 				var spill bytes.Buffer
 				require.NoError(t, left.(SpillStateCodec).SaveSpillIntermediateRows(
-					0, []int32{0}, &spill))
+					0, []int64{0}, &spill))
 				restored := newExec(false)
 				require.NoError(t, restored.(SpillStateCodec).UnmarshalSpillFromReader(
 					bytes.NewReader(spill.Bytes()), mp))
@@ -898,7 +898,7 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 
 				var spill bytes.Buffer
 				require.NoError(t, left.(SpillStateCodec).SaveSpillIntermediateRows(
-					0, []int32{0}, &spill))
+					0, []int64{0}, &spill))
 				restored := newExec(false)
 				require.NoError(t, restored.(SpillStateCodec).UnmarshalSpillFromReader(
 					bytes.NewReader(spill.Bytes()), mp))
