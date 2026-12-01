@@ -247,13 +247,16 @@ test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs',
   }
 });
 
-test('both Coverage worker routes use the dispatcher revision', () => {
-  const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
+test('Coverage workers and the final collector use the dispatcher revision', () => {
+  const entry = entrypointJobs();
+  const dispatcher = entry['matrixone-ut-coverage'];
+  const collector = entry['matrixone-coverage-merge'];
   const worker = workflowJobs('coverage-standby-worker.yaml');
   assert.ok(worker.cs.includes("runner_label: ${{ fromJSON(inputs.ticket).scale_set || 'cs-node-cache-7c14g' }}"));
   assert.ok(worker.idc.includes('runner_label: amd64-mo-shanghai-ut-safe'));
   const calls = [
     [dispatcher, 'coverage-ut'],
+    [collector, 'coverage-merge'],
     [worker.cs, 'coverage-worker'],
     [worker.idc, 'coverage-worker'],
   ];
@@ -263,7 +266,9 @@ test('both Coverage worker routes use the dispatcher revision', () => {
     assert.equal(call[1], expected);
     return call[2];
   });
-  assert.equal(new Set(pins).size, 1, 'update the dispatcher and both worker pins together');
+  assert.equal(new Set(pins).size, 1, 'update the Coverage workflow pins together');
+  assert.match(collector, /^      ut_group_runs: \$\{\{ needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
+  assert.match(collector, /^      actions: read$/m);
 });
 
 test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
