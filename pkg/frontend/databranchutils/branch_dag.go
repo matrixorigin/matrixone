@@ -29,6 +29,7 @@ type dagNode struct {
 	TableID  uint64
 	CloneTS  int64
 	ParentID uint64
+	Creator  uint64
 	// LineageOnly marks physical rebuilds (COPY ALTER and TRUNCATE)
 	// that preserve one logical branch rather than creating a new fork.
 	LineageOnly bool
@@ -67,6 +68,7 @@ func NewDAG(rows []DataBranchMetadata) *DataBranchDAG {
 
 		node1.CloneTS = row.CloneTS
 		node1.ParentID = row.PTableID
+		node1.Creator = row.Creator
 		node1.LineageOnly = row.LineageOnly
 		node1.ClearsRows = row.ClearsRows
 
@@ -97,6 +99,11 @@ func NewDAG(rows []DataBranchMetadata) *DataBranchDAG {
 	}
 
 	return dag
+}
+
+// Creator returns the account that owns the physical child of a fork.
+func (d *DataBranchDAG) Creator(tableID uint64) uint32 {
+	return uint32(d.nodes[tableID].Creator)
 }
 
 // calculateDepth computes node depth iteratively. If the parent walk reaches a
