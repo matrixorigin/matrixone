@@ -48,7 +48,7 @@ type ObjectAppender interface {
 		txn txnif.AsyncTxn,
 	) (int, error)
 	ApplyAppendAt(bat *batch.BatchWithDeletes, offset uint32,
-		txn txnif.AsyncTxn,
+		writeSchema any, /* *catalog.Schema */
 	) error
 	IsAppendable() bool
 	ReplayAppend(bat *batch.BatchWithDeletes,
@@ -60,7 +60,7 @@ type ObjectAppender interface {
 type ObjectReplayer interface {
 	OnReplayAppend(node txnif.AppendNode) (err error)
 	// OnReplayAppendPayload installs bat, whose columns attrs names.
-	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32) (err error)
+	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32, writeSchema any /* *catalog.Schema */) (err error)
 }
 
 type Object interface {

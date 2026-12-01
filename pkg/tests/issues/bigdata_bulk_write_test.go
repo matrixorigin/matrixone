@@ -74,11 +74,11 @@ func TestBigDataBulkWriteAndPrimaryKeyCopyPreserveRows(t *testing.T) {
 			inline_value varchar(23), area_value varchar(24),
 			inline_vector vecf32(4), area_vector vecf64(3))`)
 
-		// 32768 rows cross the default 10000-ID cache boundary with real
-		// consumed rows. CN1 has no table cache from CREATE and must resolve
+		// Cross the default 10000-ID cache boundary and two 8192-row blocks
+		// with real consumed rows. CN1 has no table cache from CREATE and must resolve
 		// hidden fake-PK ownership through the committed catalog before inserting.
 		// The fixture reuses the existing cluster and has no time-based oracle.
-		const rows = 32768
+		const rows = 2*8192 + 1
 		const idSum = uint64(rows * (rows + 1) / 2)
 		verify := func(t *testing.T, reader *sql.DB, extraRows int) {
 			t.Helper()

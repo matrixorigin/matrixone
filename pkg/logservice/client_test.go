@@ -1152,27 +1152,32 @@ func TestManagedLSNOperationsLeaveIsolatedEstablishedConnection(t *testing.T) {
 				return c.SetRequiredLsn(ctx, 100)
 			}},
 		}
-		for _, operation := range operations {
-			t.Run(operation.name, func(t *testing.T) {
-				address, drop, cleanup := startDroppingResponseProxy(t, cfg.ServiceAddresses[0])
-				defer cleanup()
-				proxyCfg := cfg
-				proxyCfg.ServiceAddresses = []string{address}
-				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-				defer cancel()
-				client, err := NewClient(ctx, "", proxyCfg)
-				require.NoError(t, err)
-				defer client.Close()
-				_, err = client.GetRequiredLsn(ctx)
-				require.NoError(t, err)
-				drop.Store(true)
-				client.(*managedClient).cfg.ServiceAddresses = cfg.ServiceAddresses
-				start := time.Now()
-				require.NoError(t, operation.call(ctx, client))
-				require.Less(t, time.Since(start), 15*time.Second)
-				require.NoError(t, ctx.Err())
-			})
-		}
+		// The group joins all proxy/client lifetimes before the shared
+		// logservice is closed by RunClientTest.
+		t.Run("operations", func(t *testing.T) {
+			for _, operation := range operations {
+				t.Run(operation.name, func(t *testing.T) {
+					t.Parallel()
+					address, drop, cleanup := startDroppingResponseProxy(t, cfg.ServiceAddresses[0])
+					defer cleanup()
+					proxyCfg := cfg
+					proxyCfg.ServiceAddresses = []string{address}
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+					defer cancel()
+					client, err := NewClient(ctx, "", proxyCfg)
+					require.NoError(t, err)
+					defer client.Close()
+					_, err = client.GetRequiredLsn(ctx)
+					require.NoError(t, err)
+					drop.Store(true)
+					client.(*managedClient).cfg.ServiceAddresses = cfg.ServiceAddresses
+					start := time.Now()
+					require.NoError(t, operation.call(ctx, client))
+					require.Less(t, time.Since(start), 15*time.Second)
+					require.NoError(t, ctx.Err())
+				})
+			}
+		})
 	})
 }
 

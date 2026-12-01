@@ -40,8 +40,7 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 		require.NoError(t, err)
 		defer db.Close()
 		const schema = "c03_recovery"
-		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists c03_recovery_snapshot", "drop pitr if exists c03_recovery_pitr", "drop database if exists "+schema,
-			"drop account if exists c03_restore_source", "drop account if exists c03_restore_target")
+		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists c03_recovery_snapshot", "drop pitr if exists c03_recovery_pitr", "drop database if exists "+schema)
 		exec := func(t *testing.T, ctx context.Context, connection *sql.DB, statement string) {
 			t.Helper()
 			_, err := connection.ExecContext(ctx, statement)
@@ -173,6 +172,9 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 		if !t.Run("cross account identity and revision remapping", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 			defer cancel()
+			// After the tenant connections close, drop both catalogs before the
+			// unrelated system-database cluster restore snapshots them.
+			defer cleanupSQLIntegration(t, cn, "drop account if exists c03_restore_source", "drop account if exists c03_restore_target")
 			exec(t, ctx, db, "create account c03_restore_source admin_name 'root' identified by '111'")
 			exec(t, ctx, db, "create account c03_restore_target admin_name 'root' identified by '111'")
 			open := func(name string) *sql.DB {
@@ -204,8 +206,7 @@ func TestDatabaseDefaultsFailureAndRecovery(t *testing.T) {
 			return // Later scenarios depend on this state; quarantine the failed fixture.
 		}
 
-		// Destructive cluster restore runs last; the existing fixture owns every
-		// account and database and closes earlier tenant connections beforehand.
+		// Destructive cluster restore runs last, after cross-account cleanup.
 		if !t.Run("cluster snapshot TS restores source defaults", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 			defer cancel()
