@@ -155,4 +155,12 @@ select id from docs where match(body) against('tailbody') order by id;
 select id from docs where match(notes) against('asymmetricnote') order by id;
 select id from docs where match(notes) against('newtailtoken') order by id;
 
+-- The packed key exceeds VARBINARY's width, despite its declared width.
+create table docs_packed (k1 varchar(11000), k2 varchar(11000), k3 varchar(11000), k4 varchar(11000), k5 varchar(11000), k6 varchar(11000), body text, primary key (k1,k2,k3,k4,k5,k6));
+create fulltext index ft_packed on docs_packed(body);
+insert into docs_packed values (repeat('a',11000), repeat('b',11000), repeat('c',11000), repeat('d',11000), repeat('e',11000), repeat('f',11000), 'packedoldtoken');
+insert into docs_packed values (repeat('a',11000), repeat('b',11000), repeat('c',11000), repeat('d',11000), repeat('e',11000), repeat('f',11000), 'packednewtoken') on duplicate key update body = values(body);
+select count(*) as document_count from docs_packed where length(k1) + length(k2) + length(k3) + length(k4) + length(k5) + length(k6) = 66000 and body = 'packednewtoken';
+select count(*) as document_count from docs_packed where match(body) against('packedoldtoken');
+select count(*) as document_count from docs_packed where match(body) against('packednewtoken');
 drop database issue28494_fulltext;

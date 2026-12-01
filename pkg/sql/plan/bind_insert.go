@@ -366,13 +366,13 @@ func bindStoredValueEqualityWithCaster(
 	newType := types.T(newCol.Typ.Id)
 	if oldType == types.T_varchar || oldType == types.T_text ||
 		newType == types.T_varchar || newType == types.T_text {
-		// Use VARBINARY for values within its declared width. CTAS can infer a
-		// VARCHAR wider than VARBINARY's limit, so compare those values in the
-		// larger BLOB family instead of rejecting a valid stored payload.
+		// CTAS may infer a VARCHAR wider than VARBINARY's limit. A packed
+		// primary key is declared at that limit but can store more bytes.
+		// Compare both cases as BLOB so valid stored values are accepted.
 		binaryType := types.T_varbinary.ToType()
 		if oldType == types.T_text || newType == types.T_text ||
-			(oldType == types.T_varchar && oldCol.Typ.Width > types.MaxVarBinaryLen) ||
-			(newType == types.T_varchar && newCol.Typ.Width > types.MaxVarBinaryLen) {
+			(oldType == types.T_varchar && oldCol.Typ.Width >= types.MaxVarBinaryLen) ||
+			(newType == types.T_varchar && newCol.Typ.Width >= types.MaxVarBinaryLen) {
 			binaryType = types.T_blob.ToType()
 		}
 		var err error

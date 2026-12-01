@@ -310,6 +310,8 @@ func TestBindStoredValueEqualityUsesStoredBytes(t *testing.T) {
 		{name: "varchar", textType: types.T_varchar, oldWidth: 32, newWidth: 32, binaryType: types.T_varbinary},
 		{name: "wide varchar with short replacement", textType: types.T_varchar,
 			oldWidth: int32(types.MaxVarBinaryLen + 19), newWidth: 9, binaryType: types.T_blob},
+		{name: "packed key width", textType: types.T_varchar,
+			oldWidth: types.MaxVarBinaryLen, newWidth: types.MaxVarBinaryLen, binaryType: types.T_blob},
 		{name: "text", textType: types.T_text, oldWidth: 32, newWidth: 32, binaryType: types.T_blob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
