@@ -788,16 +788,25 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
-	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
+	rankMode := vectorRankMode(vecCtx)
+	iterative := ivfIterativeMode(rankMode)
 	bucketExpandStep := uint64(0)
 	if iterative && !vecCtx.hasMembership && len(remainingFilters) == 0 {
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
+	providerChildren := vectorSearchProviderChildren(vecCtx)
+	// Explicit PRE covers a short page when the reader can count qualifying rows
+	// itself. An optional membership filter on a correlated probe cannot prove that.
+	// A single-list index has no later list to probe.
+	expandShortPage := rankMode == "pre" && ivfCtx.totalLists != 1 &&
+		(len(newFilterList) > 0 || distRange != nil || vecCtx.hasMembership) &&
+		(len(remainingFilters) == 0 || len(providerChildren) == 0 || vecCtx.hasMembership)
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
 	algoOptions, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
 		InitialProbeCount: uint32(ivfCtx.nProbe),
 		BucketExpandStep:  uint32(bucketExpandStep),
 		Iterative:         iterative,
+		ExpandShortPage:   expandShortPage,
 		ThreadsSearch:     ivfCtx.nThread,
 	})
 	if err != nil {
@@ -824,7 +833,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			Cols:      buildIvfSearchColDefs(tableFuncIncludeColumns, scanNode.TableDef),
 		},
 		BindingTags: []int32{tableFuncTag},
-		Children:    vectorSearchProviderChildren(vecCtx),
+		Children:    providerChildren,
 		IndexSearchScan: &plan.IndexSearchScan{
 			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
 			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
@@ -923,7 +932,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			candidateNodeID: candidateNodeID,
 			annotateRequiredDomain: func(tableFuncNode *plan.Node, requiredDomain bool) error {
 				if asyncIndex || candidateNodeID != tableFuncNodeID || !requiredDomain ||
-					bucketExpandStep != 0 ||
+					bucketExpandStep != 0 || expandShortPage ||
 					!types.T(ivfCtx.pkType.Id).IsInteger() {
 					return nil
 				}
