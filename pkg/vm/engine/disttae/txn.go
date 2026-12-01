@@ -45,7 +45,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1020,7 +1019,7 @@ func clearVacatedWriteSlots(writes []Entry, keep, oldLen int) {
 
 // inMemEntryDataSize returns the workspace-memory bytes a live in-memory
 // entry occupies: its batch plus any hydrated key-index charge. Spill sizing
-// (scanInMemInsertSize), spill quota calculation, and per-table spill
+// (scanInMemWriteSize), spill quota calculation, and per-table spill
 // selection must all see the same total the workspace budget charges, or a
 // workspace whose retained key indexes push it over a spill threshold can
 // stay below that threshold in every batching decision and never spill.
@@ -1028,8 +1027,8 @@ func inMemEntryDataSize(entry *Entry) uint64 {
 	return uint64(entry.bat.Size()) + entry.keyIndexAccountedSize
 }
 
-// scanInMemInsertSize sums the in-memory INSERT batch sizes in writes[from:].
-func (txn *Transaction) scanInMemInsertSize(from int) uint64 {
+// scanInMemWriteSize sums non-catalog row batches of typ in writes[from:].
+func (txn *Transaction) scanInMemWriteSize(from int, typ int) uint64 {
 	var size uint64
 	for i := from; i < len(txn.writes); i++ {
 		if txn.writes[i].isCatalog() {
@@ -1038,7 +1037,7 @@ func (txn *Transaction) scanInMemInsertSize(from int) uint64 {
 		if txn.writes[i].bat == nil || txn.writes[i].bat.RowCount() == 0 {
 			continue
 		}
-		if txn.writes[i].typ == INSERT && txn.writes[i].fileName == "" {
+		if txn.writes[i].typ == typ && txn.writes[i].fileName == "" {
 			size += inMemEntryDataSize(&txn.writes[i])
 		}
 	}
@@ -2421,7 +2420,8 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	if offset < 0 {
 		if !forceFlush && txn.approximateInMemInsertSize < txn.commitWorkspaceThreshold &&
 			txn.approximateInMemInsertCnt < txn.engine.config.insertEntryMaxCount &&
-			txn.approximateInMemDeleteCnt < txn.engine.config.insertEntryMaxCount {
+			txn.approximateInMemDeleteCnt < txn.engine.config.insertEntryMaxCount &&
+			(txn.approximateInMemDeleteCnt == 0 || txn.scanInMemWriteSize(0, DELETE) < txn.commitWorkspaceThreshold) {
 			return nil
 		}
 	} else {
@@ -2438,7 +2438,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 
 	if !dumpAll && !forceFlush {
 		forceDump := false
-		size = txn.scanInMemInsertSize(offset)
+		size = txn.scanInMemWriteSize(offset, INSERT)
 		if size < txn.writeWorkspaceThreshold {
 			// Safety valve: even though the current statement's writes are small,
 			// the global workspace may have accumulated too much data (e.g., when
@@ -2460,7 +2460,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 					zap.String("txn", txn.op.Txn().DebugString()),
 				)
 				offset = stmtStart
-				size = txn.scanInMemInsertSize(stmtStart)
+				size = txn.scanInMemWriteSize(stmtStart, INSERT)
 				forceDump = true
 			} else {
 				return nil
@@ -2538,7 +2538,8 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	}
 
 	if dumpAll {
-		if txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount {
+		if forceFlush || txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount ||
+			(txn.approximateInMemDeleteCnt > 0 && txn.scanInMemWriteSize(0, DELETE) >= txn.commitWorkspaceThreshold) {
 			if err := txn.dumpDeleteBatchLocked(ctx, fs, offset); err != nil {
 				return err
 			}
@@ -2627,569 +2628,12 @@ func (txn *Transaction) dumpInsertTableSelectionLocked(
 	return tbSize, tbCount, skipTable
 }
 
-func (txn *Transaction) dumpInsertBatchLocked(
-	ctx context.Context,
-	fs fileservice.FileService,
-	offset int,
-	pkCount *int,
-) (err error) {
-
-	// Only the terminal dump can use several writers. Statement admission
-	// retains its existing order and its individual rollback boundaries.
-	parallel := offset < 0
-	offset = max(0, offset)
-
-	// Check if force flush is enabled
-	forceFlush := objectio.CNWorkspaceForceFlushInjected()
-
-	_, _, skipTable := txn.dumpInsertTableSelectionLocked(offset, forceFlush)
-
-	// Resolve every table that will be flushed BEFORE mutating txn.writes:
-	// getTable must never run while this goroutine holds the lock. See
-	// resolveDumpTablesLocked for the window contract.
-	resolveRegion := gotrace.StartRegion(ctx, "txn spill resolve tables")
-	tables, ok, err := txn.resolveDumpTablesLocked(ctx, offset, skipTable, INSERT)
-	resolveRegion.End()
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	// Stage the dump candidates WITHOUT retiring them: the sources stay
-	// live — they back the staged views the publication below writes out —
-	// and each one is retired only after its replacement file entries are
-	// recorded (issue #25590). A storage failure mid-publication must
-	// leave the earlier successful statements' rows available to the
-	// statement rollback the frontend issues on the admission error,
-	// instead of having staged them away before the failure.
-	mp := make(map[workspaceTableKey][]*batch.Batch)
-	mpIdxs := make(map[workspaceTableKey][]int)
-	mpRows := make(map[workspaceTableKey]int)
-	for i := offset; i < len(txn.writes); i++ {
-		if skipTable[txn.writes[i].tableId] {
-			continue
-		}
-		if txn.writes[i].isCatalog() {
-			continue
-		}
-		if txn.writes[i].bat == nil || txn.writes[i].bat.RowCount() == 0 {
-			continue
-		}
-		if txn.writes[i].typ != INSERT || txn.writes[i].fileName != "" {
-			continue
-		}
-
-		tbKey := workspaceTableKey{
-			tableKey: tableKey{
-				accountId:  txn.writes[i].accountId,
-				databaseId: txn.writes[i].databaseId,
-				dbName:     txn.writes[i].databaseName,
-				name:       txn.writes[i].tableName,
-			},
-			autoIncrEpoch:      txn.writes[i].autoIncrEpoch,
-			autoIncrEpochKnown: txn.writes[i].autoIncrEpochKnown,
-		}
-		// Tables not resolved in the pre-resolution pass were appended
-		// to the workspace while the lock was released; keep them in
-		// memory for the next dump instead of calling getTable with
-		// the lock held.
-		if _, ok := tables[tbKey.tableKey]; !ok {
-			continue
-		}
-		bat := txn.writes[i].bat
-		// skip rowid
-		newBatch := batch.NewWithSize(len(bat.Vecs) - 1)
-		newBatch.Vecs = bat.Vecs[1:]
-		newBatch.SetRowCount(bat.Vecs[0].Length())
-		mp[tbKey] = append(mp[tbKey], newBatch)
-		mpIdxs[tbKey] = append(mpIdxs[tbKey], i)
-		mpRows[tbKey] += bat.RowCount()
-	}
-	// Entries appended at or after stagedEnd — the block-info entries a
-	// publication records — are not eligible for this dump round and must
-	// survive the retirement compaction below.
-	stagedEnd := len(txn.writes)
-
-	type spill struct {
-		key      workspaceTableKey
-		writer   *colexec.CNS3Writer
-		table    *txnTable
-		batch    *batch.Batch
-		location string
-		err      error
-	}
-
-	// The workers only read their sources and persist objects. Their capacity
-	// reservations use the existing per-object ledger. Workspace recording and
-	// source retirement are serial and remain under the transaction lock.
-	prepare := func(ctx context.Context, candidate *spill) {
-		defer func() {
-			if failure := recover(); failure != nil {
-				candidate.err = moerr.ConvertPanicError(ctx, failure)
-			}
-		}()
-		if err := ctx.Err(); err != nil {
-			candidate.err = err
-			return
-		}
-		if objectio.CNDumpInsertWriteFailedInjected() {
-			candidate.err = moerr.NewInternalErrorNoCtx("fault injection: insert dump write failed")
-			return
-		}
-		relation := tables[candidate.key.tableKey]
-		candidate.table = cloneSourceTable(relation)
-		candidate.writer = colexec.NewCNS3DataWriterForService(
-			txn.proc.GetService(), txn.proc.GetMPool(), fs, relation.GetTableDef(ctx),
-			workspaceDumpWriteS3Threshold, false, txn.dumpSinkerCapacityOption(),
-		)
-		for _, rows := range mp[candidate.key] {
-			if err := candidate.writer.Write(ctx, rows); err != nil {
-				candidate.err = err
-				return
-			}
-		}
-		if objectio.CNDumpInsertSyncFailedInjected() {
-			candidate.err = moerr.NewInternalErrorNoCtx("fault injection: insert dump sync failed")
-			return
-		}
-		stats, err := candidate.writer.Sync(ctx)
-		if err != nil {
-			candidate.err = err
-			return
-		}
-		candidate.location = stats[0].ObjectLocation().String()
-		candidate.batch, candidate.err = candidate.writer.FillBlockInfoBat(txn.proc.Mp())
-	}
-
-	abandon := func(candidate *spill) {
-		if candidate.writer == nil {
-			return
-		}
-		// A writer whose file entry never landed remains the only owner of
-		// its files. Move the names and their reservations into the same
-		// deferred cleanup used at the statement boundary (issue #25590).
-		files := candidate.writer.AbandonAndRetainableNames()
-		candidate.writer.Close()
-		candidate.writer = nil
-		if len(files) == 0 {
-			return
-		}
-		for _, name := range files {
-			txn.pendingObjectCleanup = append(txn.pendingObjectCleanup, pendingObjectCleanupItem{name: name})
-		}
-		if txn.engine != nil {
-			txn.convertDumpedReservationsLocked(files)
-		}
-		logutil.Warn("WORKSPACE-PENDING-CLEANUP-RETAKE",
-			zap.Strings("files", files),
-			zap.String("reason", "publication failed: the statement path performs no deletion (issue #25590 round-15 review)"),
-			zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
-		)
-	}
-
-	published := make(map[int]bool)
-	var publishErr error
-	writeGroup := func(group []spill) {
-		prepareRegion := gotrace.StartRegion(ctx, "txn spill prepare files")
-		var prepareErr error
-		if len(group) == 1 {
-			prepare(ctx, &group[0])
-			prepareErr = group[0].err
-		} else {
-			prepareCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			var firstFailure sync.Once
-			var workers sync.WaitGroup
-			for i := range group {
-				workers.Go(func() {
-					prepare(prepareCtx, &group[i])
-					if err := group[i].err; err != nil {
-						firstFailure.Do(func() {
-							// Record before cancellation can wake an earlier peer.
-							prepareErr = err
-							cancel()
-						})
-					}
-				})
-			}
-			workers.Wait()
-			// Successful writers retain a live context through publication;
-			// failed writers have all joined before their resources are reclaimed.
-		}
-		prepareRegion.End()
-		defer gotrace.StartRegion(ctx, "txn spill record files").End()
-
-		// A panic during recording must still release the writers for
-		// every file that did not reach the workspace.
-		defer func() {
-			for i := range group {
-				abandon(&group[i])
-			}
-		}()
-		if prepareErr != nil {
-			publishErr = prepareErr
-			return
-		}
-		for i := range group {
-			candidate := &group[i]
-			table, key := candidate.table, candidate.key
-			publishErr = txn.writeFileLockedWithAutoIncrEpochKnown(
-				INSERT, table.accountId, table.db.databaseId, table.tableId,
-				table.db.databaseName, table.tableName, candidate.location,
-				candidate.batch, catalog.ObjectInsertAttrs, table.getTxn().tnStores[0],
-				key.autoIncrEpoch, key.autoIncrEpochKnown,
-			)
-			if publishErr != nil {
-				return
-			}
-			for _, idx := range mpIdxs[key] {
-				published[idx] = true
-			}
-			*pkCount += mpRows[key]
-			publishErr = candidate.writer.CloseWithCleanup(ctx, nil)
-			candidate.writer = nil
-			if publishErr != nil {
-				return
-			}
-		}
-	}
-
-	const spillWriters = 16
-	group := make([]spill, 0, spillWriters)
-	var groupBytes uint64
-	for key := range mp {
-		// Keep large table spills serial. Across small tables, bound the
-		// input bytes simultaneously handed to writers by the existing
-		// write workspace threshold.
-		var tableBytes uint64
-		if parallel {
-			for _, idx := range mpIdxs[key] {
-				tableBytes += txn.writes[idx].accountedSize
-			}
-		}
-		if len(group) != 0 && (len(group) == spillWriters || groupBytes+tableBytes > txn.engine.config.writeWorkspaceThreshold) {
-			writeGroup(group)
-			if publishErr != nil {
-				break
-			}
-			group = group[:0]
-			groupBytes = 0
-		}
-		group = append(group, spill{key: key})
-		groupBytes += tableBytes
-		if !parallel {
-			writeGroup(group)
-			if publishErr != nil {
-				break
-			}
-			group = group[:0]
-		}
-	}
-	if publishErr == nil && len(group) != 0 {
-		writeGroup(group)
-	}
-
-	// Retire exactly the published sources, compacting in place: every
-	// other entry — an unpublished staging's source, or one a publication
-	// appended — stays raw and accounted, so the workspace a failed dump
-	// leaves behind is the one the statements actually produced.
-	if len(published) > 0 {
-		writes := txn.writes
-		w := offset
-		for i := offset; i < stagedEnd; i++ {
-			if published[i] {
-				// The published source leaves the workspace entirely:
-				// refund its hydrated key index through the same
-				// batching-mutation choke point the shrink and entry
-				// release paths use before its batch is cleaned
-				// (issue #26796 ownership).
-				txn.unaccountInsertKeyOffsetsLocked(&writes[i])
-				txn.unaccountWorkspaceEntryLocked(&writes[i])
-				writes[i].bat.Clean(txn.workspaceMP())
-				continue
-			}
-			writes[w] = writes[i]
-			w++
-		}
-		if drop := stagedEnd - w; drop > 0 {
-			copy(writes[w:], writes[stagedEnd:])
-			txn.writes = writes[:len(writes)-drop]
-			// Drop the vacated tail's stale Entry references through the
-			// original full-length slice so the truncated workspace cannot
-			// pin retired batches (same contract as clearVacatedWriteSlots
-			// callers on main, issue #26796).
-			clearVacatedWriteSlots(txn.writes, len(txn.writes), len(writes))
-		}
-	}
-
-	return publishErr
+func (txn *Transaction) dumpInsertBatchLocked(ctx context.Context, fs fileservice.FileService, offset int, pkCount *int) error {
+	return txn.spillWorkspaceBatchesLocked(ctx, fs, offset, pkCount, INSERT, offset < 0)
 }
 
-func (txn *Transaction) dumpDeleteBatchLocked(
-	ctx context.Context,
-	fs fileservice.FileService,
-	offset int,
-) (err error) {
-
-	// See the comment in dumpInsertBatchLocked: tables must be resolved
-	// while txn.writes is still consistent, with the lock released.
-	tables, ok, err := txn.resolveDumpTablesLocked(ctx, offset, nil, DELETE)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	// Stage the dump candidates WITHOUT retiring them, mirroring
-	// dumpInsertBatchLocked (issue #25590): delete sources stay live until
-	// their replacement tombstone entries are published, so a storage
-	// failure mid-publication never drops deletes that succeeded earlier.
-	mp := make(map[workspaceTableKey][]*batch.Batch)
-	mpIdxs := make(map[workspaceTableKey][]int)
-	for i := offset; i < len(txn.writes); i++ {
-		if txn.writes[i].isCatalog() {
-			continue
-		}
-		if txn.writes[i].bat == nil || txn.writes[i].bat.RowCount() == 0 {
-			continue
-		}
-		if txn.writes[i].typ != DELETE || txn.writes[i].fileName != "" {
-			continue
-		}
-
-		tbKey := workspaceTableKey{
-			tableKey: tableKey{
-				accountId:  txn.writes[i].accountId,
-				databaseId: txn.writes[i].databaseId,
-				dbName:     txn.writes[i].databaseName,
-				name:       txn.writes[i].tableName,
-			},
-			autoIncrEpoch:      txn.writes[i].autoIncrEpoch,
-			autoIncrEpochKnown: txn.writes[i].autoIncrEpochKnown,
-		}
-		// Tables not resolved in the pre-resolution pass were appended
-		// to the workspace while the lock was released; keep them in
-		// memory for the next dump instead of calling getTable with
-		// the lock held.
-		if _, ok := tables[tbKey.tableKey]; !ok {
-			continue
-		}
-		bat := txn.writes[i].bat
-
-		newBat := batch.NewWithSize(len(bat.Vecs))
-		newBat.Vecs = bat.Vecs
-		newBat.SetRowCount(bat.Vecs[0].Length())
-
-		mp[tbKey] = append(mp[tbKey], newBat)
-		mpIdxs[tbKey] = append(mpIdxs[tbKey], i)
-	}
-	// Entries appended at or after stagedEnd — the tombstone entries a
-	// publication records — are not eligible for this dump round and must
-	// survive the retirement compaction below.
-	stagedEnd := len(txn.writes)
-
-	var (
-		pkCol    *plan.ColDef
-		s3Writer *colexec.CNS3Writer
-
-		stats    []objectio.ObjectStats
-		fileName string
-		bat      *batch.Batch
-	)
-
-	defer func() {
-		if s3Writer != nil {
-			err = s3Writer.CloseWithCleanup(ctx, err)
-		}
-	}()
-
-	// publishTable flushes one staged table's tombstones out and records
-	// the replacement entries. It is fallible without side effects on
-	// staging, mirroring dumpInsertBatchLocked (issue #25590): a
-	// pre-recording error abandons exactly this table's publication. Once
-	// the replacement entry is recorded the table counts as published —
-	// a Close error after that point cannot retire to its sources without
-	// double-applying the tombstones at commit, so the sources retire and
-	// the dump still reports the error.
-	publishTable := func(tbKey workspaceTableKey) (published bool, err error) {
-		defer func() {
-			if published || err == nil || s3Writer == nil {
-				return
-			}
-			// Mirrors the insert path: a publication stopped before its
-			// replacement file entry was recorded leaves storage objects
-			// that no workspace slot can ever collect — Close drops the
-			// sinker's persisted references without deleting the files —
-			// so the failed writer hands its objects' names over here and
-			// deletes NOTHING on this path, which runs inside the
-			// statement's admission under the transaction lock: a stalled
-			// context-blind deletion must park neither this statement nor
-			// rollback (issue #25590 round-15 review). The names transfer
-			// to the asynchronous cleanup owner — the transaction lists
-			// them and counts them into the engine's live-orphan
-			// accounting now, and the next statement boundary's handoff —
-			// or the terminal one — moves them to the engine queue whose
-			// own drain deletes them. A recorded publication returns
-			// published=true even with a Close error, so legitimately
-			// recorded objects are never touched by this cleanup.
-			files := s3Writer.AbandonAndRetainableNames()
-			s3Writer.Close()
-			s3Writer = nil
-			if len(files) > 0 {
-				// r5 (round-21 review): a failed dump epilogue's names are
-				// DEFINITE orphans — the publication failed and the retry
-				// replaces them with fresh objects, so no recording consumer
-				// can ever land for these names — they keep the round-14
-				// immediate-transfer semantics (retainedIfRecordingLater
-				// false).
-				for _, n := range files {
-					txn.pendingObjectCleanup = append(txn.pendingObjectCleanup,
-						pendingObjectCleanupItem{name: n})
-				}
-				// The names enter the engine's live-orphan accounting the
-				// admission bound consults: orphans still owned by an
-				// ACTIVE transaction are part of the retained backlog
-				// long before any handoff, or an explicit transaction's
-				// repeated failures could grow its own backlog without
-				// limit while the engine queue stays empty (issue #25590
-				// round-12 review). The count joins, like every other
-				// accounting transition, under the queue's mutex (issue
-				// #25590 round-13 review). Round 18 pairs the retention
-				// with its reservations: every persisted name below
-				// consumed one per-object capacity reservation when its
-				// file sinker spilled, so the same one-section move
-				// retires those reservations and retains the names —
-				// the ledger never keeps a reservation whose dump has
-				// ended, and never counts a name whose spilling writer
-				// was never admitted (issue #25590 round-18 review).
-				if txn.engine != nil {
-					txn.convertDumpedReservationsLocked(files)
-				}
-				logutil.Warn(
-					"WORKSPACE-PENDING-CLEANUP-RETAKE",
-					zap.Strings("files", files),
-					zap.String("reason", "publication failed: the statement path performs no deletion (issue #25590 round-15 review)"),
-					zap.String("txn", hex.EncodeToString(txn.op.Txn().ID)),
-				)
-			}
-		}()
-		if objectio.CNDumpDeleteWriteFailedInjected() {
-			return false, moerr.NewInternalErrorNoCtx(
-				"fault injection: delete dump write failed")
-		}
-
-		// scenario 2 for cn write s3, more info in the comment of S3Writer
-		tbl := tables[tbKey.tableKey]
-
-		pkCol = plan2.PkColByTableDef(tbl.GetTableDef(ctx))
-		s3Writer = colexec.NewCNS3TombstoneWriterForService(
-			txn.proc.GetService(), txn.proc.GetMPool(), fs,
-			plan2.ExprType2Type(&pkCol.Typ), workspaceDumpWriteS3Threshold,
-			txn.dumpSinkerCapacityOption(),
-		)
-
-		for i := 0; i < len(mp[tbKey]); i++ {
-			if err = s3Writer.Write(ctx, mp[tbKey][i]); err != nil {
-				return false, err
-			}
-		}
-
-		if objectio.CNDumpDeleteSyncFailedInjected() {
-			return false, moerr.NewInternalErrorNoCtx(
-				"fault injection: delete dump sync failed")
-		}
-		if stats, err = s3Writer.Sync(ctx); err != nil {
-			return false, err
-		}
-
-		fileName = stats[0].ObjectLocation().String()
-
-		if bat, err = s3Writer.FillBlockInfoBat(txn.proc.Mp()); err != nil {
-			return false, err
-		}
-
-		var table *txnTable
-		if v, ok := tbl.(*txnTableDelegate); ok {
-			table = v.origin
-		} else {
-			table = tbl.(*txnTable)
-		}
-
-		if err = table.getTxn().writeFileLockedWithAutoIncrEpochKnown(
-			DELETE,
-			table.accountId,
-			table.db.databaseId,
-			table.tableId,
-			table.db.databaseName,
-			table.tableName,
-			fileName,
-			bat,
-			catalog.ObjectDeleteAttrs,
-			table.getTxn().tnStores[0],
-			tbKey.autoIncrEpoch,
-			tbKey.autoIncrEpochKnown,
-		); err != nil {
-			return false, err
-		}
-
-		closeErr := s3Writer.CloseWithCleanup(ctx, nil)
-		s3Writer = nil
-		if objectio.CNDumpDeleteCloseFailedInjected() {
-			closeErr = moerr.NewInternalErrorNoCtx(
-				"fault injection: delete dump close failed")
-		}
-		return true, closeErr
-	}
-
-	published := make(map[int]bool)
-	var publishErr error
-	for tbKey := range mp {
-		publishedNow, perr := publishTable(tbKey)
-		if publishedNow {
-			for _, idx := range mpIdxs[tbKey] {
-				published[idx] = true
-			}
-		}
-		if perr != nil {
-			publishErr = perr
-			break
-		}
-	}
-
-	// Retire exactly the published sources, compacting in place, mirroring
-	// dumpInsertBatchLocked: unpublished staging's sources stay raw and
-	// accounted, as do the entries a publication appended.
-	if len(published) > 0 {
-		writes := txn.writes
-		w := offset
-		for i := offset; i < stagedEnd; i++ {
-			if published[i] {
-				// Same choke point as the insert path: DELETE entries
-				// carry no exact-key index, and the refund below is the
-				// documented no-op for them while clearing an INSERT
-				// entry could never reach this delete-dump retirement.
-				txn.unaccountInsertKeyOffsetsLocked(&writes[i])
-				txn.unaccountWorkspaceEntryLocked(&writes[i])
-				writes[i].bat.Clean(txn.workspaceMP())
-				continue
-			}
-			writes[w] = writes[i]
-			w++
-		}
-		if drop := stagedEnd - w; drop > 0 {
-			copy(writes[w:], writes[stagedEnd:])
-			txn.writes = writes[:len(writes)-drop]
-			// Same vacated-tail contract as the insert dump's retirement
-			// compaction (issue #26796): the truncated slice must not pin
-			// the retired sources' cleaned batches.
-			clearVacatedWriteSlots(txn.writes, len(txn.writes), len(writes))
-		}
-	}
-
-	return publishErr
+func (txn *Transaction) dumpDeleteBatchLocked(ctx context.Context, fs fileservice.FileService, offset int) error {
+	return txn.spillWorkspaceBatchesLocked(ctx, fs, offset, nil, DELETE, true)
 }
 
 // resolveDumpTablesLocked resolves the engine.Relation of every table whose
