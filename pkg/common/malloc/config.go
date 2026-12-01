@@ -74,13 +74,15 @@ var configMu sync.Mutex
 var defaultConfig = func() *atomic.Pointer[configSnapshot] {
 	ret := new(atomic.Pointer[configSnapshot])
 
-	// default config
+	// Default to sampled stack attribution when MPool profiling is enabled;
+	// the profiler still records exact allocation and in-use totals.
 	ret.Store(snapshot(Config{
-		CheckFraction:     ptrTo(uint32(4096)),
-		EnableMetrics:     ptrTo(true),
-		FullStackFraction: ptrTo(uint32(10)),
-		HashmapSoftLimit:  ptrTo(uint64(48 * (1 << 30))),
-		HashmapHardLimit:  ptrTo(uint64(64 * (1 << 30))),
+		CheckFraction:          ptrTo(uint32(4096)),
+		EnableMetrics:          ptrTo(true),
+		FullStackFraction:      ptrTo(uint32(10)),
+		MpoolFullStackFraction: ptrTo(uint32(10)),
+		HashmapSoftLimit:       ptrTo(uint64(48 * (1 << 30))),
+		HashmapHardLimit:       ptrTo(uint64(64 * (1 << 30))),
 	}))
 
 	return ret
