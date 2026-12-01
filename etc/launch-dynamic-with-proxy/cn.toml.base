@@ -14,7 +14,7 @@ service-addresses = [
 [[fileservice]]
 name = "LOCAL"
 backend = "DISK-V2"
-data-dir = "mo-data/local-cn%[3]d"
+data-dir = "mo-data/local2-cn%[3]d"
 
 [[fileservice]]
 name = "SHARED"

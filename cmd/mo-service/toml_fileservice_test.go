@@ -28,6 +28,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/file"
+	"github.com/matrixorigin/matrixone/pkg/util/protoc"
 )
 
 // keep in sync with the switch in pkg/fileservice/config.go:NewFileService
@@ -215,6 +218,7 @@ func TestLaunchTopologiesIsolateCNLocalFileServices(t *testing.T) {
 		{name: "v1-dynamic-cn-with-proxy", dynamicDir: "v1/launch-dynamic-with-proxy"},
 	}
 
+	backendsByLocalRoot := make(map[string]string)
 	for _, topology := range topologies {
 		t.Run(topology.name, func(t *testing.T) {
 			configs := loadLaunchCNConfigs(t, topology)
@@ -222,10 +226,14 @@ func TestLaunchTopologiesIsolateCNLocalFileServices(t *testing.T) {
 			var localRoots []string
 			var sharedRoots []string
 			for _, cfg := range configs {
-				localRoots = append(localRoots, normalizedDataDir(
-					t,
-					fileServiceByPath(t, cfg, defines.LocalFileServiceName).DataDir,
-				))
+				local := fileServiceByPath(t, cfg, defines.LocalFileServiceName)
+				root := normalizedDataDir(t, local.DataDir)
+				backend := strings.ToUpper(local.Backend)
+				if previous, ok := backendsByLocalRoot[root]; ok {
+					require.Equalf(t, previous, backend, "incompatible backends must not share LOCAL root %s", root)
+				}
+				backendsByLocalRoot[root] = backend
+				localRoots = append(localRoots, root)
 				sharedRoots = append(sharedRoots, normalizedDataDir(
 					t,
 					fileServiceByPath(t, cfg, defines.SharedFileServiceName).DataDir,
@@ -245,6 +253,59 @@ func TestLaunchTopologiesIsolateCNLocalFileServices(t *testing.T) {
 				require.NotContains(t, localRoots, peerRoot,
 					"a CN LOCAL root must not overlap a concurrently startable peer")
 			}
+		})
+	}
+}
+
+func TestBundledCNLocalFormatsKeepMetadataSeparate(t *testing.T) {
+	modern := loadLaunchCNConfigs(t, launchCNTopology{staticDirs: []string{"launch-multi-cn"}})[0]
+	legacy := loadLaunchCNConfigs(t, launchCNTopology{staticDirs: []string{"v1/launch-multi-cn"}})[0]
+	require.Equal(t, modern.CN.UUID, legacy.CN.UUID)
+	modernLocal := fileServiceByPath(t, modern, defines.LocalFileServiceName)
+	legacyLocal := fileServiceByPath(t, legacy, defines.LocalFileServiceName)
+	require.Equal(t, "DISK-V2", modernLocal.Backend)
+	require.Equal(t, "DISK", legacyLocal.Backend)
+	metadataPath := filepath.Join("cnservice", modern.CN.UUID)
+
+	for _, direction := range []struct {
+		first, second fileservice.Config
+	}{
+		{first: modernLocal, second: legacyLocal},
+		{first: legacyLocal, second: modernLocal},
+	} {
+		t.Run(direction.first.Backend+"-to-"+direction.second.Backend, func(t *testing.T) {
+			root := t.TempDir()
+			ctx := context.Background()
+			withLocal := func(cfg fileservice.Config, use func(fileservice.ReplaceableFileService)) {
+				cfg.DataDir = filepath.Join(root, cfg.DataDir)
+				cfg.Cache = fileservice.DisabledCacheConfig
+				fs, err := fileservice.NewFileService(ctx, cfg, nil)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				use(fs.(fileservice.ReplaceableFileService))
+			}
+
+			firstMetadata := protoc.MustMarshal(&metadata.CNStore{UUID: modern.CN.UUID, Role: metadata.CNRole_TP})
+			secondMetadata := protoc.MustMarshal(&metadata.CNStore{UUID: modern.CN.UUID, Role: metadata.CNRole_AP})
+			withLocal(direction.first, func(fs fileservice.ReplaceableFileService) {
+				require.NoError(t, file.WriteFile(fs, metadataPath, firstMetadata))
+			})
+			withLocal(direction.second, func(fs fileservice.ReplaceableFileService) {
+				data, err := file.ReadFile(fs, metadataPath)
+				require.NoError(t, err)
+				require.Empty(t, data, "changing backend must select its own metadata directory")
+				require.NoError(t, file.WriteFile(fs, metadataPath, secondMetadata))
+			})
+			withLocal(direction.first, func(fs fileservice.ReplaceableFileService) {
+				data, err := file.ReadFile(fs, metadataPath)
+				require.NoError(t, err)
+				require.Equal(t, firstMetadata, data)
+			})
+			withLocal(direction.second, func(fs fileservice.ReplaceableFileService) {
+				data, err := file.ReadFile(fs, metadataPath)
+				require.NoError(t, err)
+				require.Equal(t, secondMetadata, data)
+			})
 		})
 	}
 }
