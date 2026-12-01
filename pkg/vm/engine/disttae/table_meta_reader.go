@@ -649,15 +649,16 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 	// txn visibility rules as regular table reads.
 	source.snapshotTS = r.snapshot
 
+	readCtx := objectio.WithColumnReadSpec(objectio.WithoutColumnReadSpec(ctx), source.readSpec)
 	dataReader := readutil.SimpleReaderWithDataSource(
-		ctx, r.fs,
+		readCtx, r.fs,
 		source, r.snapshot.ToTimestamp(),
 		readutil.WithColumns(seqnums, colTypes),
 	)
 
 	defer dataReader.Close()
 	if r.writeCloneRows != nil {
-		err = readCloneBatches(ctx, dataReader, mp, attrs, colTypes, func(rows *batch.Batch) error {
+		err = readCloneBatches(readCtx, dataReader, mp, attrs, colTypes, func(rows *batch.Batch) error {
 			return r.writeCloneRows(rows)
 		})
 		return zap.Skip(), err
@@ -678,7 +679,7 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 
 	var objCnt, blkCnt, rowCnt int
 	if objCnt, blkCnt, rowCnt, err = readWriteHelper(
-		ctx, dataReader, outBatch, mp, attrs, colTypes, s3Writer, r.retainCloneTail(false),
+		readCtx, dataReader, outBatch, mp, attrs, colTypes, s3Writer, r.retainCloneTail(false),
 	); err != nil {
 		return zap.Skip(), err
 	}
