@@ -562,7 +562,7 @@ func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 
 type dirHolds struct {
 	mu sync.Mutex
-	m  map[string]int
+	m  refs.KeyedCount[string]
 }
 
 // loadedDir is an entry directory found when the cache loads.
@@ -601,16 +601,15 @@ func (d *DiskCache) holdDir(path string) {
 	d.held.mu.Lock()
 	defer d.held.mu.Unlock()
 	if d.held.m == nil {
-		d.held.m = make(map[string]int)
+		d.held.m = make(refs.KeyedCount[string])
 	}
-	d.held.m[path]++
+	d.held.m.Retain(path)
 }
 
 // releaseDir drops a hold; with used, the release of the last one is the entry's last use.
 func (d *DiskCache) releaseDir(path string, used bool) {
 	d.held.mu.Lock()
-	d.held.m[path]--
-	if d.held.m[path] > 0 {
+	if !d.held.m.Release(path) {
 		d.held.mu.Unlock()
 		return
 	}
@@ -618,7 +617,6 @@ func (d *DiskCache) releaseDir(path string, used bool) {
 		now := time.Now()
 		_ = os.Chtimes(path, now, now)
 	}
-	delete(d.held.m, path)
 	d.held.mu.Unlock()
 	if used {
 		_, _ = d.cache.Get(context.Background(), path)

@@ -92,3 +92,16 @@ func TestLockedCount(t *testing.T) {
 	c.Retain()
 	require.True(t, c.Release())
 }
+
+func TestKeyedCount(t *testing.T) {
+	m := make(KeyedCount[string])
+	require.True(t, m.Release("a"))
+	m.Retain("a")
+	m.Retain("a")
+	m.Retain("b")
+	require.False(t, m.Release("a"))
+	require.Equal(t, KeyedCount[string]{"a": 1, "b": 1}, m)
+	require.True(t, m.Release("a"))
+	require.True(t, m.Release("a"))
+	require.Equal(t, KeyedCount[string]{"b": 1}, m)
+}

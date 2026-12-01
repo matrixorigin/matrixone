@@ -97,3 +97,20 @@ func (c *LockedCount) Release() (last bool) {
 func (c *LockedCount) TryRelease() (last bool) {
 	return *c > 0 && c.Release()
 }
+
+// KeyedCount is a LockedCount for each key. A key without a reference is not
+// in the map.
+type KeyedCount[K comparable] map[K]int
+
+func (m KeyedCount[K]) Retain(key K) { m[key]++ }
+
+// Release drops a reference of key and reports whether none is left, also when
+// there was none.
+func (m KeyedCount[K]) Release(key K) (none bool) {
+	if m[key] > 1 {
+		m[key]--
+		return false
+	}
+	delete(m, key)
+	return true
+}
