@@ -73,6 +73,9 @@ type typeOps struct {
 	// anyInRange reports whether a row of v, which has no NULL, is in
 	// [lo, hi], given as raw bytes.
 	anyInRange func(v *Vector, lo, hi []byte) bool
+	// sqlCompare resolves the row order o, whose type is this one (see
+	// SQLCompare).
+	sqlCompare func(o sqlOrder) SQLCompare
 
 	// constructors of per-type functions
 	unionAll    func(mp *mpool.MPool) func(v, w *Vector) error              // getUnionAllFunction
@@ -92,11 +95,23 @@ func orderedOps[T types.OrderedT]() typeOps {
 	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
 		return anyInRangeOrdered(MustFixedColNoTypeCheck[T](v), types.DecodeFixed[T](lo), types.DecodeFixed[T](hi))
 	}
+	ops.sqlCompare = orderedSQLCompare[T]
 	return ops
 }
 
-// comparedOps are fixedOps for elements ordered by compare.
-func comparedOps[T types.FixedSizeT](compare func(x, y T) int) typeOps {
+// floatOps are orderedOps for a native float, whose NaNs the language does not
+// order: asc and desc are its SQL orders.
+func floatOps[T float32 | float64](asc, desc func(x, y T) int) typeOps {
+	ops := orderedOps[T]()
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return fixedSQLCompare(o, asc, desc)
+	}
+	return ops
+}
+
+// comparedOps are fixedOps for elements ordered by compare; desc is its
+// reverse.
+func comparedOps[T types.FixedSizeT](compare, desc func(x, y T) int) typeOps {
 	ops := fixedOps[T]()
 	ops.sort = func(v *Vector, compact bool) int {
 		return sortColumnFunc(v, compact, compare)
@@ -104,12 +119,17 @@ func comparedOps[T types.FixedSizeT](compare func(x, y T) int) typeOps {
 	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
 		return anyInRangeFunc(MustFixedColNoTypeCheck[T](v), types.DecodeFixed[T](lo), types.DecodeFixed[T](hi), compare)
 	}
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return fixedSQLCompare(o, compare, desc)
+	}
 	return ops
 }
 
 // lowPrecOps are comparedOps for a low-precision float, ordered by value.
 func lowPrecOps[T types.LowPrecFloat]() typeOps {
-	ops := comparedOps(types.LowPrecFloatCompare[T])
+	compare := types.LowPrecFloatCompare[T]
+	ops := comparedOps(compare, func(x, y T) int { return compare(y, x) })
+	ops.sqlCompare = lowPrecSQLCompare[T]
 	ops.sort = func(v *Vector, compact bool) int {
 		sort := func(col []T) { slices.SortFunc(col, types.LowPrecFloatCompare[T]) }
 		if !compact {
@@ -261,6 +281,7 @@ func varlenOps() typeOps {
 		}
 		return false
 	}
+	ops.sqlCompare = stringSQLCompare
 	ops.unionAll = unionAllVarlen
 	ops.appendBytes = func(vec *Vector) func([]byte, bool, *mpool.MPool) error {
 		return func(v []byte, isNull bool, mp *mpool.MPool) error {
@@ -277,6 +298,7 @@ func jsonOps() typeOps {
 	ops.exportFromRaw = func(raw []byte) any {
 		return types.DecodeJson(slices.Clone(raw))
 	}
+	ops.sqlCompare = jsonSQLCompare
 	return ops
 }
 
@@ -304,6 +326,16 @@ func arrayOps[T types.ArrayElement](compare func(x, y []T) int) typeOps {
 	ops.exportFromRaw = func(raw []byte) any {
 		return types.BytesToArray[T](slices.Clone(raw))
 	}
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return arraySQLCompare(o, compare)
+	}
+	return ops
+}
+
+// blockScaledOps are varlenOps for a block-scaled vector, not sorted in place.
+func blockScaledOps() typeOps {
+	ops := unsortedOps(varlenOps())
+	ops.sqlCompare = blockScaledSQLCompare
 	return ops
 }
 
@@ -316,7 +348,7 @@ type typeOpsRow struct {
 // typeOpsRows has one row per supported type id. Adding a type means adding
 // its row here (or to typeOpsUnsupported).
 var typeOpsRows = []typeOpsRow{
-	{types.T_bool, comparedOps(types.BoolAscCompare)},
+	{types.T_bool, comparedOps(types.BoolAscCompare, types.BoolDescCompare)},
 	{types.T_bit, orderedOps[uint64]()},
 
 	{types.T_int8, orderedOps[int8]()},
@@ -328,16 +360,16 @@ var typeOpsRows = []typeOpsRow{
 	{types.T_uint32, orderedOps[uint32]()},
 	{types.T_uint64, orderedOps[uint64]()},
 
-	{types.T_float32, orderedOps[float32]()},
-	{types.T_float64, orderedOps[float64]()},
+	{types.T_float32, floatOps(types.Float32OrderAscCompare, types.Float32OrderDescCompare)},
+	{types.T_float64, floatOps(types.Float64OrderAscCompare, types.Float64OrderDescCompare)},
 	{types.T_bf16, lowPrecOps[types.BF16]()},
 	{types.T_float16, lowPrecOps[types.Float16]()},
 	{types.T_float8, lowPrecOps[types.Float8]()},
 	{types.T_float4, lowPrecOps[types.Float4]()},
 
-	{types.T_decimal64, comparedOps(types.Decimal64AscCompare)},
-	{types.T_decimal128, comparedOps(types.Decimal128AscCompare)},
-	{types.T_decimal256, comparedOps(types.Decimal256AscCompare)},
+	{types.T_decimal64, comparedOps(types.Decimal64AscCompare, types.Decimal64DescCompare)},
+	{types.T_decimal128, comparedOps(types.Decimal128AscCompare, types.Decimal128DescCompare)},
+	{types.T_decimal256, comparedOps(types.Decimal256AscCompare, types.Decimal256DescCompare)},
 
 	{types.T_date, orderedOps[types.Date]()},
 	{types.T_time, orderedOps[types.Time]()},
@@ -346,10 +378,10 @@ var typeOpsRows = []typeOpsRow{
 	{types.T_year, orderedOps[types.MoYear]()},
 
 	{types.T_enum, orderedOps[types.Enum]()},
-	{types.T_uuid, comparedOps(types.UuidAscCompare)},
-	{types.T_TS, comparedOps(types.TxntsAscCompare)},
-	{types.T_Rowid, comparedOps(types.RowidAscCompare)},
-	{types.T_Blockid, unsortedOps(comparedOps(types.BlockidAscCompare))},
+	{types.T_uuid, comparedOps(types.UuidAscCompare, types.UuidDescCompare)},
+	{types.T_TS, comparedOps(types.TxntsAscCompare, types.TxntsDescCompare)},
+	{types.T_Rowid, comparedOps(types.RowidAscCompare, types.RowidDescCompare)},
+	{types.T_Blockid, unsortedOps(comparedOps(types.BlockidAscCompare, types.BlockidDescCompare))},
 
 	{types.T_char, varlenOps()},
 	{types.T_varchar, varlenOps()},
@@ -367,8 +399,8 @@ var typeOpsRows = []typeOpsRow{
 	{types.T_array_float16, arrayOps(types.LowPrecArrayCompare[types.Float16])},
 	{types.T_array_int8, arrayOps(types.OrderedArrayCompare[int8])},
 	{types.T_array_uint8, arrayOps(types.OrderedArrayCompare[uint8])},
-	{types.T_array_float8, unsortedOps(varlenOps())},
-	{types.T_array_float4, unsortedOps(varlenOps())},
+	{types.T_array_float8, blockScaledOps()},
+	{types.T_array_float4, blockScaledOps()},
 }
 
 // typeOpsUnsupported are the type ids no vector operation here supports:

@@ -110,7 +110,9 @@ func sortBatch(
 		}
 	}
 	ctr.initSpillKeyMetadata(fs)
-	ctr.generateCompares(fs)
+	if err = ctr.generateCompares(fs); err != nil {
+		return nil, err
+	}
 
 	desc, nullsLast := orderFlags(fs)
 	chunkRows := sortChunkRows(input)
@@ -288,15 +290,7 @@ func orderFlags(fs []*plan.OrderBySpec) (desc, nullsLast []bool) {
 	desc = make([]bool, len(fs))
 	nullsLast = make([]bool, len(fs))
 	for i, f := range fs {
-		desc[i] = f.Flag&plan2.OrderBySpec_DESC != 0
-		switch {
-		case f.Flag&plan2.OrderBySpec_NULLS_FIRST != 0:
-			nullsLast[i] = false
-		case f.Flag&plan2.OrderBySpec_NULLS_LAST != 0:
-			nullsLast[i] = true
-		default:
-			nullsLast[i] = desc[i]
-		}
+		desc[i], nullsLast[i] = colexec.OrderFlags(f.Flag)
 	}
 	return desc, nullsLast
 }

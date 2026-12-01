@@ -3558,3 +3558,40 @@ func TestWindowIntoRejectsTargetOwningNulls(t *testing.T) {
 	src.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+// Copying a NULL into an accounted vector charges its account for the null
+// bitmap, and Free returns it.
+func TestCopyNullChargesAccount(t *testing.T) {
+	for _, typ := range []types.Type{types.T_int64.ToType(), types.T_varchar.ToType(), types.T_array_float32.ToType()} {
+		for _, constant := range []bool{false, true} {
+			mp := mpool.MustNewZero()
+			registry, err := mpool.NewAllocationAccountRegistry(1, 16)
+			require.NoError(t, err)
+			account, err := registry.Open(1 << 20)
+			require.NoError(t, err)
+			view, err := mp.WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+
+			dst := NewVec(typ, view)
+			require.NoError(t, AppendRaw(dst, make([]byte, 8), false, view))
+			used := account.Snapshot().Used
+			src := NewConstNull(typ, 1, mp)
+			if !constant {
+				src.Free(mp)
+				src = NewVec(typ, mp)
+				require.NoError(t, AppendRaw(src, nil, true, mp))
+			}
+			require.NoError(t, dst.Copy(src, 0, 0, view))
+			require.True(t, dst.IsNull(0))
+			require.Equal(t, 1, dst.Length())
+			require.Greater(t, account.Snapshot().Used, used)
+
+			src.Free(mp)
+			dst.Free(view)
+			snapshot, _, err := registry.CompleteTerminal(account)
+			require.NoError(t, err)
+			require.Zero(t, snapshot.Used)
+			require.Zero(t, mp.CurrNB())
+		}
+	}
+}
