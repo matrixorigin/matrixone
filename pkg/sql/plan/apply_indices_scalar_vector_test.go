@@ -41,6 +41,8 @@ func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool) *plan.
 	table.Cols[0].Typ.Width = 255
 	table.Cols[0].Typ.NotNullable = true
 	table.Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 3}
+	table.Name2ColIndex["business"] = int32(len(table.Cols))
+	table.Cols = append(table.Cols, &plan.ColDef{Name: "business", Typ: plan.Type{Id: int32(types.T_int32)}})
 	index := newVectorJoinIvfIndex()
 	if hnsw {
 		table.Cols[0].Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -102,6 +104,11 @@ func scalarVectorPlanHasIndex(q *plan.Query) bool {
 }
 
 func TestScalarVectorQueryIndexPublicPlan(t *testing.T) {
+	t.Run("residual_qualifies_before_limit", func(t *testing.T) {
+		q := scalarVectorPlanFixture(t, `select id from scalar_vector_items where business = 1 order by l2_distance(v,
+			(select v from scalar_vector_provider where id='ref')) limit 20`)
+		require.False(t, scalarVectorPlanHasIndex(q), "a bounded candidate prefix cannot qualify a residual after ranking")
+	})
 	t.Run("prepared_limit", func(t *testing.T) {
 		q := scalarVectorPlanFixture(t, `prepare p from 'select id from scalar_vector_items order by l2_distance(v,
 			(select v from scalar_vector_items ref where ref.id=?)) limit ?'`)

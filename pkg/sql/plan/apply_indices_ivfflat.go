@@ -772,6 +772,20 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			}
 			return nodeID, nil
 		}
+		// The scalar selector invokes ANN once, with its one bound vector.
+		// An APPLY cannot demand the business PK domain from the reader.
+		// If a residual would reject rows after Top-K, keep the original
+		// scalar relation (including its cardinality and NULL semantics).
+		if ordinaryFilter && vecCtx.vecArgExpr != nil && vecCtx.providerNodeID >= 0 &&
+			builder.qry.Nodes[vecCtx.providerNodeID].NodeType == plan.Node_VECTOR_QUERY_SOURCE {
+			_, residual := splitFiltersByVectorIndexCoverage(remaining, scanNode, includeColumns, ivfCtx.partPos)
+			if !asyncIndex {
+				residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, scanNode.BindingTags[0], ivfCtx.partPos)
+			}
+			if len(residual) > 0 {
+				return nodeID, nil
+			}
+		}
 		// An extracted comparison range already rejects NULL distances.
 		needsNullCandidates = ivfCtx.preserveSQLNulls && distRange == nil &&
 			(runtimeQuery != nil || !scanColumnProvenNonNull(scanNode, ivfCtx.partPos))

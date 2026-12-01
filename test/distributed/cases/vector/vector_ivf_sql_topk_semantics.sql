@@ -4,9 +4,11 @@ use ivf_sql_topk_semantics;
 
 set @saved_ivf = @@experimental_ivf_index;
 set @saved_pre = @@enable_vector_prefilter_by_default;
+set @saved_auto = @@enable_vector_auto_mode_by_default;
 set @saved_probe = @@probe_limit;
 set session experimental_ivf_index = 1;
 set session enable_vector_prefilter_by_default = 0;
+set session enable_vector_auto_mode_by_default = 0;
 set session probe_limit = 1;
 
 -- #33586: an unhinted SQL Top-K must include the document awaiting an embedding.
@@ -49,9 +51,30 @@ execute save_bound using @q;
 set @q='[0,0]';
 execute save_bound using @q;
 deallocate prepare save_bound;
+
+-- An ordinary scalar query must qualify the residual business predicate before Top-K.
+create table scalar_targets(id int primary key, q vecf32(2));
+insert into scalar_targets values (1,'[0,0]'),(2,null);
+create table scalar_docs(id bigint primary key, visible int, covered int, v vecf32(2) not null);
+insert into scalar_docs select result, if(result=2 or result>=245,1,0), 0, cast(concat('[',result,',0]') as vecf32(2)) from generate_series(1,256) g;
+select id from scalar_docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=1)) limit 20;
+create index scalar_docs_ivf using ivfflat on scalar_docs(v) lists=1 op_type 'vector_l2_ops' include(covered);
+select id from scalar_docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=1)) limit 20;
+-- Reuse the nullable fixture: both eligible embeddings and the NULL vector qualify.
+select id from docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=1)) limit 4;
+-- A NULL scalar and an empty scalar source both yield NULL scores, not an empty result.
+select id, l2_distance(v,(select q from scalar_targets where id=2)) is null as null_score from docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=2)) limit 4;
+select id, l2_distance(v,(select q from scalar_targets where id=99)) is null as null_score from docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=99)) limit 4;
+select id from docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id<=2)) limit 4;
+
+create table scalar_page(id bigint);
+begin;
+insert into scalar_page select id from scalar_docs where visible=1 order by l2_distance(v,(select q from scalar_targets where id=1)) limit 20;
+commit;
 -- @session:id=1{
 select id from ivf_sql_topk_semantics.filtered_page order by id;
 select id, count(*) as n, count(score) as scored from ivf_sql_topk_semantics.bound_page group by id order by id;
+select id from ivf_sql_topk_semantics.scalar_page order by id;
 -- @session}
 set session enable_vector_prefilter_by_default = 1;
 select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
@@ -98,5 +121,6 @@ select seq from ivf_sql_topk_semantics.saved_f32 order by seq;
 
 set session probe_limit = @saved_probe;
 set session enable_vector_prefilter_by_default = @saved_pre;
+set session enable_vector_auto_mode_by_default = @saved_auto;
 set session experimental_ivf_index = @saved_ivf;
 drop database ivf_sql_topk_semantics;
