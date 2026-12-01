@@ -175,7 +175,7 @@ func TestJSONTableLeftJoinPredicateOnlyColumn(t *testing.T) {
 		}
 		var spec jsonvalue.TableSpec
 		require.NoError(t, json.Unmarshal(nodes[n.Children[1]].TableDef.TblFunc.Param, &spec))
-		require.Equal(t, jsonvalue.TableSpecVersion, spec.Version)
+		require.Equal(t, 1, spec.Version)
 		require.Len(t, n.OnList, 1)
 		args := n.OnList[0].GetF().GetArgs()
 		require.Len(t, args, 2)
