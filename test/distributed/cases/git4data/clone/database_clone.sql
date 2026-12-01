@@ -201,6 +201,13 @@ explicit, err1 = mo.sql("show tables from db_join_clone_src where Tables_in_db_j
 implicit, err2 = mo.sql("show full tables where tbl.`Tables_in_db_join_clone_src` like 'show_filter_%'")
 out_answer = explicit[0][0] + ":" + implicit[0][0] if err1 == None and err2 == None else str(err1) + ":" + str(err2)
 $$;
+create table db_join_clone_src.interval_probe(abc varchar(32));
+insert into db_join_clone_src.interval_probe values ('long-bound');
+create procedure db_join_clone_src.p_interval(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select interval(5, length('abc'), 20) from db_join_clone_src.interval_probe")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -245,6 +252,9 @@ create table db_join_clone_dst.show_filter_dst(id int);
 call db_join_clone_src.p_show_filter(@show_filter_source);
 call db_join_clone_dst.p_show_filter(@show_filter_target);
 select @show_filter_source, @show_filter_target;
+call db_join_clone_src.p_interval(@interval_source);
+call db_join_clone_dst.p_interval(@interval_target);
+select @interval_source, @interval_target;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

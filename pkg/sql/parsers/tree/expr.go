@@ -1013,16 +1013,21 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		ctx.sawDateTimeFormat = true
 	}
 
-	if strings.ToLower(funcName) == "interval" && len(node.Exprs) == 2 {
-		ctx.WriteString("INTERVAL ")
-		node.Exprs[0].Format(ctx)
-		ctx.WriteByte(' ')
-		if nv, ok := node.Exprs[1].(*NumVal); ok {
-			ctx.WriteString(nv.String())
-		} else {
-			node.Exprs[1].Format(ctx)
+	if strings.EqualFold(funcName, "interval") && len(node.Exprs) == 2 {
+		_, timeUnit := node.Exprs[1].(*TimeUnitExpr)
+		// Executable SQL needs to distinguish the interval expression from
+		// the two-argument function. Keep legacy display headings stable.
+		if timeUnit || !ctx.preserveExecutableSyntax {
+			ctx.WriteString("INTERVAL ")
+			node.Exprs[0].Format(ctx)
+			ctx.WriteByte(' ')
+			if nv, ok := node.Exprs[1].(*NumVal); ok {
+				ctx.WriteString(nv.String())
+			} else {
+				node.Exprs[1].Format(ctx)
+			}
+			return
 		}
-		return
 	}
 
 	if funcName != "" {
@@ -1117,7 +1122,9 @@ func formatFuncExprs(ctx *FmtCtx, node *FuncExpr) {
 		node.Exprs[1].Format(ctx)
 		return
 	}
-	if !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
+	// Executable SQL writes time units through TimeUnitExpr. Function
+	// arguments still need normal quoting, including nested string literals.
+	if ctx.preserveExecutableSyntax || !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
 		node.Exprs.Format(ctx)
 		return
 	}

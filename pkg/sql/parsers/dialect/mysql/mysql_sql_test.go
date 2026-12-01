@@ -6189,6 +6189,22 @@ var (
 		}}
 )
 
+func TestExecutableIntervalSyntax(t *testing.T) {
+	ctx := context.Background()
+	const input = "select interval(5, length('abc')), interval(5, length('abc'), 20), interval 1 day"
+	stmt, err := ParseOne(ctx, input, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
+	require.Equal(t, "select interval(5, length('abc')), interval(5, length('abc'), 20), INTERVAL 1 day", executable)
+	reparsed, err := ParseOne(ctx, executable, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	require.Equal(t, executable, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithPreserveExecutableSyntax()))
+	require.Equal(t, "select INTERVAL 5 length(abc), interval(5, length(abc), 20), INTERVAL 1 day", tree.String(stmt, dialect.MYSQL))
+}
+
 func TestValid(t *testing.T) {
 	ctx := context.TODO()
 	for _, tcase := range validSQL {
