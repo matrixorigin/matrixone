@@ -28,8 +28,8 @@ const predictionSafety = 2
 
 // IterativeSearch is the ivfflat widening policy. Rounds continue one centroid ranking:
 // each probes the next lists after those of earlier rounds. The first round probes the
-// scan's nprobe lists, raised under a membership filter to lists·k/|S| times
-// predictionSafety; each further round probes twice the lists of the previous one, at
+// scan's nprobe lists. Iterative membership searches can raise this to lists·k/|S|
+// times predictionSafety. Each further round probes twice the lists of the previous one, at
 // most maxRoundLists. A round requests ITopK rows: the INCLUDE first-round limit when the
 // scan has one, else the candidate budget. The search stops when it holds the candidate
 // budget (at most |S|) rows, or the lists probed reach max_nprobe (all lists when unset).
@@ -41,7 +41,7 @@ var _ searchplugin.IterativeSearchHooks = IterativeSearch{}
 func (IterativeSearch) StartRound(spec *plan.IndexSearchScan, req searchplugin.Request, stats searchplugin.SearchStats) searchplugin.Round {
 	opts, _ := ivfflatplan.DecodeScanOptions(spec.GetAlgoOptions())
 	nprobe := max(uint64(opts.InitialProbeCount), 1)
-	if stats.Members != 0 && stats.Lists != 0 {
+	if !opts.ExpandShortPage && stats.Members != 0 && stats.Lists != 0 {
 		k := max(req.CandidateBudget, 1)
 		predicted := (stats.Lists*k + stats.Members - 1) / stats.Members * predictionSafety
 		nprobe = max(nprobe, min(predicted, stats.Lists))

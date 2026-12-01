@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -35,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -786,7 +786,7 @@ func TestReadMetaWithTableIDFailureCleanup(t *testing.T) {
 }
 
 func BenchmarkReadMetaWithTableID(b *testing.B) {
-	for _, rows := range []int{4096, 32768, 131072} {
+	for _, rows := range []int{64, 4096, 32768, 131072} {
 		b.Run(fmt.Sprint(rows), func(b *testing.B) {
 			ranges := make([]ckputil.TableRange, rows)
 			for i := range ranges {
@@ -835,19 +835,15 @@ func TestCompatibilityForV12PropagatesAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
-		[]types.Type{
-			types.T_int8.ToType(),
-			types.T_int8.ToType(),
-			types.T_char.ToType(),
-			types.T_uint64.ToType(),
-			types.T_uint64.ToType(),
-			types.T_TS.ToType(),
-			types.T_TS.ToType(),
-		},
-		containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(),
+		types.T_int8.ToType(),
+		types.T_char.ToType(),
+		types.T_uint64.ToType(),
+		types.T_uint64.ToType(),
+		types.T_TS.ToType(),
+		types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
@@ -935,13 +931,10 @@ func TestCompatibilityForV12PropagatesEveryAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
-		[]types.Type{
-			types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
-			types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
-		}, containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
+		types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
@@ -1053,7 +1046,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 			dataType = TombstoneObjectInfoIDX
 		}
 		_, _, err = writer.WriteSubBatch(
-			containers.ToCNBatch(bat),
+			bat.AsBatch(),
 			objectio.ConvertToSchemaType(uint16(dataType)),
 		)
 		require.NoError(t, err)
@@ -1065,7 +1058,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 	return objectio.BuildLocation(name, extent, 0, blocks[0].GetID())
 }
 
-func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *containers.Batch {
+func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *batch.BatchWithDeletes {
 	t.Helper()
 	bat := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	stats := objectio.NewObjectStats()

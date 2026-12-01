@@ -21,14 +21,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const DefaultCheckpointBlockRows = 10000
@@ -266,7 +266,7 @@ func (l BlockLocation) SetStartOffset(start uint64) {
 func (l BlockLocation) SetEndOffset(end uint64) {
 	copy(l[EndOffsetOffset:EndOffsetOffset+EndOffsetLength], types.EncodeUint64(&end))
 }
-func (l BlockLocation) Contains(i common.ClosedInterval) bool {
+func (l BlockLocation) Contains(i intervals.ClosedInterval) bool {
 	return l.GetStartOffset() <= i.Start && l.GetEndOffset() >= i.End
 }
 
@@ -281,7 +281,7 @@ func (l BlockLocation) String() string {
 }
 
 type TableMeta struct {
-	common.ClosedInterval
+	intervals.ClosedInterval
 	locations BlockLocations
 }
 
@@ -335,7 +335,7 @@ func (m *CheckpointMeta) String() string {
 }
 
 type CheckpointData struct {
-	bats [MaxIDX]*containers.Batch
+	bats [MaxIDX]*batch.BatchWithDeletes
 }
 
 func LoadBlkColumnsByMeta(
@@ -346,7 +346,7 @@ func LoadBlkColumnsByMeta(
 	id uint16,
 	reader *ioutil.BlockReader,
 	mp *mpool.MPool,
-) ([]*containers.Batch, error) {
+) ([]*batch.BatchWithDeletes, error) {
 	idxs := make([]uint16, len(colNames))
 	for i := range colNames {
 		idxs[i] = uint16(i)
@@ -363,17 +363,17 @@ func LoadBlkColumnsByMeta(
 	if err != nil {
 		return nil, err
 	}
-	bats := make([]*containers.Batch, 0)
+	bats := make([]*batch.BatchWithDeletes, 0)
 	for _, ioResult := range ioResults {
-		bat := containers.NewBatch()
-		for i, idx := range idxs {
+		bat := batch.NewBatchWithDeletes(0)
+		for i := range idxs {
 			pkgVec := ioResult.Vecs[i]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(colTypes[i], mp)
+				vec = vector.NewVec(colTypes[i], mp)
 			} else {
 				srcVec := pkgVec
-				defer containers.ReleaseVector(srcVec)
+				defer vector.ReleaseVector(srcVec)
 				if vec, err = srcVec.CloneWindow(0, srcVec.Length(), mp); err != nil {
 					for _, b := range bats {
 						b.Close()
@@ -382,9 +382,7 @@ func LoadBlkColumnsByMeta(
 					return nil, err
 				}
 			}
-			bat.AddVector(colNames[idx], vec)
-			bat.Vecs[i] = vec
-
+			bat.AddVector(vec)
 		}
 		bats = append(bats, bat)
 	}
@@ -420,7 +418,7 @@ type ObjectInfoJson struct {
 	Tables []TableInfoJson `json:"tables,omitempty"`
 }
 
-func formatBatch(bat *containers.Batch) {
+func formatBatch(bat *batch.BatchWithDeletes) {
 	length := bat.Length()
 	if length == 0 {
 		for _, vec := range bat.Vecs {
@@ -435,7 +433,7 @@ func formatBatch(bat *containers.Batch) {
 	}
 	for i := range bat.Vecs {
 		if bat.Vecs[i].Length() == 0 {
-			bat.Vecs[i] = vector.NewConstNull(*bat.Vecs[i].GetType(), length, common.DefaultAllocator)
+			bat.Vecs[i] = vector.NewConstNull(*bat.Vecs[i].GetType(), length, engine.DefaultAllocator)
 		}
 	}
 }

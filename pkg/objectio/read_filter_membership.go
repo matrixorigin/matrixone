@@ -46,15 +46,15 @@ func NewReadFilterMembership(pk *ReadFilterSearch, member docfilter.MembershipFi
 
 // search sets in out, which covers the block's rows, the rows that pass the
 // PK search (when there is one) and the membership filter.
-func (s *ReadFilterMembership) search(vectors []vector.Vector, sorted bool, out *bitmap.Bitmap) {
+func (s *ReadFilterMembership) search(vectors []*vector.Vector, sorted bool, out *bitmap.Bitmap) {
 	rowCount := vectors[0].Length()
 	if s.pk != nil {
-		s.pk.search(&vectors[0], sorted, out)
+		s.pk.search(vectors[0], sorted, out)
 		if out.IsEmpty() {
 			return
 		}
 	}
-	memberVector := &vectors[0]
+	memberVector := vectors[0]
 	if len(vectors) > 1 && vectors[1].Length() != 0 {
 		if vectors[1].Length() != rowCount {
 			// Fail open: keep the PK search's rows, or every row without one.
@@ -63,7 +63,7 @@ func (s *ReadFilterMembership) search(vectors []vector.Vector, sorted bool, out 
 			}
 			return
 		}
-		memberVector = &vectors[1]
+		memberVector = vectors[1]
 	}
 	hits := s.member.TestVector(memberVector, nil)
 	if len(hits) != rowCount {

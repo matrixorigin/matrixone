@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -61,7 +62,7 @@ func ReadBlockBySearchAndTopN(
 	outputDestinations []*vector.Vector,
 	topColumn uint16,
 	topType types.Type,
-	selectRows func([]vector.Vector, *bitmap.Bitmap) error,
+	selectRows func([]*vector.Vector, *bitmap.Bitmap) error,
 	topReader *IndexReaderTopOp,
 	fs fileservice.FileService,
 	location Location,
@@ -101,7 +102,7 @@ func ReadBlockByMembershipAndTopN(
 	}
 	return readBlockBySearchAndTopN(ctx, filterColumns, filterTypes, outputColumns,
 		outputTypes, outputDestinations, topColumn, topType,
-		func(vectors []vector.Vector, out *bitmap.Bitmap) error {
+		func(vectors []*vector.Vector, out *bitmap.Bitmap) error {
 			search.search(vectors, sorted, out)
 			return finalize(out)
 		}, true, topReader, fs, location, mp, policy)
@@ -116,7 +117,7 @@ func readBlockBySearchAndTopN(
 	outputDestinations []*vector.Vector,
 	topColumn uint16,
 	topType types.Type,
-	selectRows func([]vector.Vector, *bitmap.Bitmap) error,
+	selectRows func([]*vector.Vector, *bitmap.Bitmap) error,
 	scopedMembership bool,
 	topReader *IndexReaderTopOp,
 	fs fileservice.FileService,
@@ -171,19 +172,17 @@ func readBlockBySearchAndTopN(
 	}
 	defer filterRead.Release()
 	fromCache = len(filterRead.Entries) > 0
-	filterVectors := make([]vector.Vector, len(filterColumns))
-	defer func() {
-		for i := range filterVectors {
-			filterVectors[i].Free(nil)
-		}
-	}()
+	var filterBat batch.Batch
+	filterBat.InitVectors(len(filterColumns))
+	defer filterBat.FreeColumns(nil)
+	filterVectors := filterBat.Vecs
 	for i := range filterColumns {
 		fromCache = fromCache && filterRead.Entries[i].WasFromCache()
 		if scopedMembership {
-			err = bindCachedVectorForScope(&filterVectors[i], filterRead.Entries[i].CachedData)
+			err = bindCachedVectorForScope(filterVectors[i], filterRead.Entries[i].CachedData)
 		} else {
 			// Arbitrary callbacks retain the independent-snapshot boundary.
-			err = MustVectorToCached(&filterVectors[i], filterRead.Entries[i].CachedData)
+			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData)
 		}
 		if err != nil {
 			return nil, nil, false, err
@@ -289,7 +288,7 @@ func ReadBlockForTopN(
 		}
 	}()
 	column := columns[position]
-	if column < SEQNUM_UPPER && column <= blk.GetMaxSeqnum() && blk.ColumnMeta(column).DataType() != 0 {
+	if column < SEQNUM_UPPER && column <= blk.GetMaxSeqnum() && column < blk.GetMetaColumnCount() && blk.ColumnMeta(column).DataType() != 0 {
 		r.reader.ext = blk.ColumnMeta(column).Location()
 	}
 	eligible := r.reader.ext != nil && r.reader.ext.Alg() == compress.Lz4Chunked &&

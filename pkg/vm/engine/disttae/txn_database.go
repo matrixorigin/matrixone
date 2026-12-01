@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -251,7 +250,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			"FIND_TABLE deleteTableError",
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
 				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
+				return batch.MoBatchToString(bat, 10)
 			})),
 			zap.String("sql", sql),
 			zap.String("txn", db.op.Txn().DebugString()),
@@ -496,7 +495,7 @@ func (db *txnDatabase) createWithID(
 				tbl.version = defVal.Version
 			}
 		}
-		tbl.extraInfo.NextColSeqnum = uint32(len(cols) - 1 /*rowid doesn't occupy seqnum*/)
+		tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(len(cols)-1))
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}
@@ -507,9 +506,12 @@ func (db *txnDatabase) createWithID(
 		tbl.primaryIdx = -1
 		tbl.primarySeqnum = -1
 		for i, col := range cols {
+			if col.Name != catalog.Row_ID {
+				tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(col.Seqnum)+1)
+			}
 			if col.ConstraintType == catalog.SystemColPKConstraint {
 				tbl.primaryIdx = i
-				tbl.primarySeqnum = i
+				tbl.primarySeqnum = int(col.Seqnum)
 			}
 		}
 

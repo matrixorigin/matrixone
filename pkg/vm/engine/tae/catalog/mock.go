@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -275,13 +274,4 @@ func (txn *mockTxn) DropDatabaseByID(id uint64) (handle.Database, error) {
 	}
 	txn.Store.AddTxnEntry(entry)
 	return newMockDBHandle(txn.catalog, txn, entry), nil
-}
-
-func MockBatch(schema *Schema, rows int) *containers.Batch {
-	if schema.HasSortKey() {
-		sortKey := schema.GetSingleSortKey()
-		return containers.MockBatchWithAttrs(schema.Types(), schema.Attrs(), rows, sortKey.Idx, nil)
-	} else {
-		return containers.MockBatchWithAttrs(schema.Types(), schema.Attrs(), rows, schema.GetPrimaryKey().Idx /*get fake pk*/, nil)
-	}
 }

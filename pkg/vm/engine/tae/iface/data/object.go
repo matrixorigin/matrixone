@@ -18,21 +18,22 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type ObjectAppender interface {
-	GetID() *common.ID
+	GetID() *model.ID
 	GetMeta() any
 	// see more notes in flushtabletail.go
 	LockFreeze()
@@ -43,14 +44,14 @@ type ObjectAppender interface {
 		txn txnif.AsyncTxn) (
 		node txnif.AppendNode, created bool, n uint32, err error)
 	ReserveAppend(offset, rows uint32)
-	ApplyAppend(bat *containers.Batch,
+	ApplyAppend(bat *batch.BatchWithDeletes,
 		txn txnif.AsyncTxn,
 	) (int, error)
-	ApplyAppendAt(bat *containers.Batch, offset uint32,
-		txn txnif.AsyncTxn,
+	ApplyAppendAt(bat *batch.BatchWithDeletes, offset uint32,
+		writeSchema any, /* *catalog.Schema */
 	) error
 	IsAppendable() bool
-	ReplayAppend(bat *containers.Batch,
+	ReplayAppend(bat *batch.BatchWithDeletes,
 		txn txnif.AsyncTxn) (int, error)
 	Close()
 	PPString() string
@@ -58,14 +59,15 @@ type ObjectAppender interface {
 
 type ObjectReplayer interface {
 	OnReplayAppend(node txnif.AppendNode) (err error)
-	OnReplayAppendPayload(bat *containers.Batch, offset uint32) (err error)
+	// OnReplayAppendPayload installs bat, whose columns attrs names.
+	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32, writeSchema any /* *catalog.Schema */) (err error)
 }
 
 type Object interface {
 	ObjectReplayer
 
 	GetRowsOnReplay() uint64
-	GetID() *common.ID
+	GetID() *model.ID
 	IsAppendable() bool
 	PrepareCompact() bool
 	PrepareCompactInfo() (bool, string)
@@ -77,7 +79,7 @@ type Object interface {
 	GetMeta() any
 
 	MakeAppender() (ObjectAppender, error)
-	ApplyDebugBatch(bat *containers.Batch, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error)
+	ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error)
 
 	TryUpgrade() error
 
@@ -98,20 +100,20 @@ type Object interface {
 	WaitAppendCommittingBefore(
 		ts types.TS,
 		reader txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 	) bool
 	GetDuplicatedRows(
 		ctx context.Context,
 		txn txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 		from, to types.TS,
-		rowIDs containers.Vector,
+		rowIDs *vector.Vector,
 		mp *mpool.MPool,
 	) (err error)
 	GetValue(ctx context.Context, txn txnif.AsyncTxn, readSchema any, blkID uint16, row, col int, skipCheckDelete bool, mp *mpool.MPool) (any, bool, error)
-	PPString(level common.PPLevel, depth int, prefix string, blkid int) string
+	PPString(level model.PPLevel, depth int, prefix string, blkid int) string
 	EstimateMemSize() int
 	GetRuntime() *dbutils.Runtime
 
@@ -122,13 +124,13 @@ type Object interface {
 	Contains(
 		ctx context.Context,
 		txn txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 		mp *mpool.MPool) (err error)
 	Close()
 	Scan(
 		ctx context.Context,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		txn txnif.TxnReader,
 		readSchema any,
 		blkID uint16,
@@ -146,13 +148,13 @@ type Object interface {
 		ctx context.Context,
 		start, end types.TS,
 		objID *types.Objectid,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
-		vpool *containers.VectorPool,
+		vpool *vector.VectorPool,
 	) (err error)
 	ScanInMemory(
 		ctx context.Context,
-		batches map[uint32]*containers.BatchWithVersion,
+		batches map[uint32]*batch.BatchWithDeletes,
 		start, end types.TS,
 		mp *mpool.MPool,
 	) (err error)

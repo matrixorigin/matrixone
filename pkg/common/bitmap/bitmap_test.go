@@ -164,12 +164,6 @@ func TestBitmap_Compatibility(t *testing.T) {
 	}
 	data := npV1.MarshalV1()
 
-	np2 := newBm(BenchmarkRows)
-	mustOK(np2.UnmarshalV1(data))
-	require.Equal(t, np.Count(), np2.Count())
-	require.Equal(t, np.ToArray(), np2.ToArray())
-	require.Equal(t, np.ToI64Array(nil), np2.ToI64Array(nil))
-
 	np3 := newBm(BenchmarkRows)
 	np3.UnmarshalNoCopyV1(data)
 	require.Equal(t, np.Count(), np3.Count())

@@ -30,12 +30,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 type panicFetchBuffer struct {
-	*containers.BatchFreeList
+	*batch.FreeList
 	calls, panicAt int
 	panicPutAfter  int
 	panicValue     any
@@ -44,7 +44,15 @@ type panicFetchBuffer struct {
 	freshAt        int
 }
 
-func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *batch.Batch {
+// hook makes sinker get batches from, and put them back to, b.
+func (b *panicFetchBuffer) hook(sinker *Sinker) {
+	sinker.buf.onGet = func() *batch.Batch {
+		return b.get(sinker.schema.attrTypes, sinker.mp)
+	}
+	sinker.buf.onPut = b.afterPut
+}
+
+func (b *panicFetchBuffer) get(typs []types.Type, mp *mpool.MPool) *batch.Batch {
 	b.calls++
 	if b.beforeFetch != nil {
 		b.beforeFetch(b.calls)
@@ -58,7 +66,7 @@ func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *b
 	if b.calls == b.freshAt {
 		return batch.NewWithTypes(typs, mp)
 	}
-	return b.BatchFreeList.FetchWithTypes(typs, mp)
+	return b.FreeList.Get(typs, mp)
 }
 
 func TestMergeSpillReplacementFetchError(t *testing.T) {
@@ -72,19 +80,20 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
-			opts := []SinkerOption{WithBuffer(buf, true), WithOffHeap(), WithMemorySizeThreshold(1 << 30)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), mp, fs, opts...)
+			buf.hook(sinker)
 			defer sinker.Close()
-			data := containers.MockBatch(typs, 100, 2, nil)
+			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
 			baseline := mp.CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			target := buf.calls + 2
 			buf.freshAt = target
 			var filler []byte
@@ -137,15 +146,16 @@ func TestMergeSpillResetKeepsNewData(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"key"}
 			typs := []types.Type{types.T_int64.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 			file := &keyRecordingSinker{}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(0, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			defer sinker.Close()
 			input := batch.NewWithTypes(typs, proc.Mp())
 			defer input.Clean(proc.Mp())
@@ -185,14 +195,15 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 				require.NoError(t, err)
 				attrs := []string{"key"}
 				typs := []types.Type{types.T_int64.ToType()}
-				buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
-				opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+				buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
+				opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 				if mode == "accumulate" {
 					opts = append(opts, WithDedupAll())
 				} else {
 					opts = append(opts, WithPipelineFlush())
 				}
 				sinker := NewSinker(0, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+				buf.hook(sinker)
 				defer sinker.Close()
 				input := batch.NewWithTypes(typs, proc.Mp())
 				defer input.Clean(proc.Mp())
@@ -319,18 +330,19 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	attrs, typs, _ := mockSchema(3, 2)
-	buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+	buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 	worker := &blockingOwnershipSinker{started: make(chan struct{}), release: make(chan struct{}), rows: make(chan int, 1)}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(worker.release) }) }
 	factory := func(*mpool.MPool, fileservice.FileService) FileSinker { return worker }
-	sinker := NewSinker(2, attrs, typs, factory, proc.Mp(), fs, WithBuffer(buf, true), WithMemorySizeThreshold(1<<30), WithPipelineFlush())
+	sinker := NewSinker(2, attrs, typs, factory, proc.Mp(), fs, WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1<<30), WithPipelineFlush())
+	buf.hook(sinker)
 	t.Cleanup(func() { release(); _ = sinker.Close() })
-	data := containers.MockBatch(typs, 100, 2, nil)
+	data := testutils.MockBatch(typs, 100, 2, nil)
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
-	require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+	require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 	sinker.staged.memorySizeThreshold = 1
 	want := errors.New("producer panic after submit")
 	buf.panicValue = want
@@ -388,11 +400,11 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 	file := &panicAfterRealSink{FSinkerImpl: base, want: want}
 	sinker := NewSinker(2, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, WithMemorySizeThreshold(1))
 	t.Cleanup(func() { _ = sinker.Close() })
-	data := containers.MockBatch(typs, 100, 2, nil)
+	data := testutils.MockBatch(typs, 100, 2, nil)
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
-	require.PanicsWithValue(t, want, func() { _ = sinker.Write(context.Background(), containers.ToCNBatch(data)) })
+	require.PanicsWithValue(t, want, func() { _ = sinker.Write(context.Background(), data.AsBatch()) })
 	require.NotNil(t, file.arena)
 	require.NotNil(t, file.writer)
 	require.NoError(t, sinker.Close())
@@ -405,8 +417,7 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 	require.Equal(t, offHeap, proc.Mp().CurrNB())
 }
 
-func (b *panicFetchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
-	b.BatchFreeList.Putback(bat, mp)
+func (b *panicFetchBuffer) afterPut() {
 	if b.panicPutAfter > 0 && b.calls >= b.panicPutAfter {
 		b.panicPutAfter = 0
 		panic(b.panicValue)
@@ -420,20 +431,21 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			t.Cleanup(func() { _ = sinker.Close() })
-			data := containers.MockBatch(typs, 100, 2, nil)
+			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			want := errors.New("replacement fetch panic")
 			buf.panicValue = want
 			buf.panicAt = buf.calls + 2 // initial merge buffer succeeds, replacement panics.
@@ -444,7 +456,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			batches := make([]*batch.Batch, 0, count)
 			seen := make(map[*batch.Batch]bool)
 			for i := 0; i < count; i++ {
-				b := buf.FetchWithTypes(typs, proc.Mp())
+				b := buf.get(typs, proc.Mp())
 				batches = append(batches, b)
 				require.False(t, seen[b], "batch returned more than once")
 				seen[b] = true
@@ -454,7 +466,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			}
 			sinker.Reset()
 			buf.panicAt = 0
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			require.NoError(t, sinker.trySpill(context.Background()))
 			require.NoError(t, sinker.drainPipeline())
 			require.NoError(t, sinker.Close())
@@ -475,21 +487,22 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			t.Cleanup(func() { _ = sinker.Close() })
-			data := containers.MockBatch(typs, int(objectio.BlockMaxRows), 2, nil)
+			data := testutils.MockBatch(typs, int(objectio.BlockMaxRows), 2, nil)
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			want := errors.New("source returned after replacement")
 			buf.panicValue = want
 			buf.panicPutAfter = buf.calls + 2

@@ -51,10 +51,8 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 			viewScope, incompleteViewScope              bool
 			caseSensitive, caseCollision                bool
 		}{
-			{name: "quoted_comment", comment: "owner's copy"},
-			{name: "backslash_comment", comment: `owner's C:\new\table\`},
+			{name: "quoted_database_publication_and_comment", comment: `owner's C:\new\table\`, database: "review-db", publication: "review-pub"},
 			{name: "external_fk", comment: "live publication", externalFK: true},
-			{name: "quoted_database_and_publication", database: "review-db", publication: "review-pub"},
 			{name: "quoted_identifiers", database: "review-db", publication: "review-pub", table: "review-items", explicitTables: true},
 			{name: "empty_accounts", comment: "owner's empty authorization", emptyAccounts: true},
 			{name: "empty_quoted_tables", database: "review-empty-db", publication: "review-empty-pub", table: "review-items", explicitTables: true, emptyAccounts: true},
@@ -293,98 +291,99 @@ func TestSnapshotEmptyPublicationTablesRestore(t *testing.T) {
 		defer admin.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		exec := func(query string) {
+		exec := func(t *testing.T, query string) {
 			t.Helper()
 			_, err := admin.ExecContext(ctx, query)
 			require.NoError(t, err, query)
 		}
-		exec("create account empty_tables_sub admin_name 'admin' identified by '111'")
-		cancel()
-		defer func() { _, err := admin.Exec("drop account empty_tables_sub"); require.NoError(t, err) }()
+		cleanup := func(conn *sql.DB, query string, timeout time.Duration) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if _, err := conn.ExecContext(ctx, query); err != nil {
+				t.Errorf("cleanup %q: %v", query, err)
+			}
+		}
+		exec(t, "create account empty_tables_sub admin_name 'admin' identified by '111'")
+		// Tenant teardown must drain the whole tenant catalog.
+		defer cleanup(admin, "drop account empty_tables_sub", 2*time.Minute)
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		sub, err := sql.Open("mysql", fmt.Sprintf("empty_tables_sub#admin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		defer sub.Close()
-		for _, accounts := range []string{"all", "named", "empty"} {
-			if !t.Run(accounts, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-				defer cancel()
-				exec := func(query string) {
-					t.Helper()
-					_, err := admin.ExecContext(ctx, query)
-					require.NoError(t, err, query)
-				}
-				db := sqlquote.Ident("empty-tables-" + accounts)
-				const pub, snap = "`empty-tables-pub`", "empty_tables_snapshot"
-				exec("create database " + db)
-				defer func() {
-					_, err := sub.Exec("drop database if exists empty_tables_subscription")
-					require.NoError(t, err)
-					for _, query := range []string{"drop snapshot if exists " + snap, "drop publication if exists " + pub, "drop database " + db} {
-						_, err := admin.Exec(query)
-						require.NoError(t, err, query)
-					}
-				}()
-				exec("create table " + db + ".`private-t`(id int primary key)")
-				exec("insert into " + db + ".`private-t` values(1)")
-				exec("create table " + db + ".`published-t`(id int primary key)")
-				grant := "empty_tables_sub"
-				if accounts == "all" {
-					grant = "all"
-				}
-				exec("create publication " + pub + " database " + db + " table `published-t` account " + grant + " comment 'owner''s zero tables'")
-				_, err := sub.ExecContext(ctx, "create database empty_tables_subscription from sys publication "+pub)
-				require.NoError(t, err)
-				exec("drop table " + db + ".`published-t`")
-				if accounts == "empty" {
-					exec("alter publication " + pub + " account drop empty_tables_sub")
-				}
-				assertSelection := func() {
-					t.Helper()
-					var all bool
-					var tables, grants, comment string
-					require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where pub_name='empty-tables-pub'").Scan(&all, &tables, &grants, &comment))
-					require.False(t, all)
-					require.Empty(t, tables)
-					wantGrant := grant
-					if accounts == "empty" {
-						wantGrant = ""
-					}
-					require.Equal(t, wantGrant, grants)
-					require.Equal(t, "owner's zero tables", comment)
-				}
-				assertSelection()
-				exec("create snapshot " + snap + " for database " + db)
-				exec("insert into " + db + ".`private-t` values(2)")
-				for range 2 {
-					exec("restore database " + db + "{snapshot='" + snap + "'}")
-					var rows int
-					require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+db+".`private-t`").Scan(&rows))
-					require.Equal(t, 1, rows)
-					assertSelection()
-					var pubTables string
-					require.NoError(t, admin.QueryRowContext(ctx, "select pub_tables from mo_catalog.mo_subs where pub_name='empty-tables-pub' and sub_account_name='empty_tables_sub'").Scan(&pubTables))
-					require.Empty(t, pubTables, "existing subscription must also retain zero tables")
-					_, err := sub.ExecContext(ctx, "select * from empty_tables_subscription.`private-t`")
-					if accounts == "empty" {
-						require.ErrorContains(t, err, "not allowed")
-					} else {
-						require.ErrorContains(t, err, "private-t", "restoring a zero-table selection must not publish a private table")
-					}
-					// Even reusing a formerly published name must not turn the
-					// explicit empty selection into ALL or revive a dropped name.
-					exec("create table " + db + ".`published-t`(id int primary key)")
-					_, err = sub.ExecContext(ctx, "select * from empty_tables_subscription.`published-t`")
-					if accounts == "empty" {
-						require.ErrorContains(t, err, "not allowed")
-					} else {
-						require.ErrorContains(t, err, "published-t")
-					}
-				}
-			}) {
-				// A failed scenario may leave shared catalog state behind.
-				return
+
+		const db, snap = "`empty-tables`", "empty_tables_snapshot"
+		exec(t, "create database "+db)
+		defer cleanup(admin, "drop database "+db, 30*time.Second)
+		exec(t, "create table "+db+".`private-t`(id int primary key)")
+		exec(t, "insert into "+db+".`private-t` values(1)")
+		exec(t, "create table "+db+".`published-t`(id int primary key)")
+
+		cases := []struct{ name, grant, wantGrant string }{
+			{"all", "all", "all"},
+			{"named", "empty_tables_sub", "empty_tables_sub"},
+			{"empty", "empty_tables_sub", ""},
+		}
+		// Restore operates on the database. Keep a distinct publication and
+		// live subscription for each grant policy around the same snapshot.
+		for _, tc := range cases {
+			pub := sqlquote.Ident("empty-tables-" + tc.name)
+			alias := "empty_tables_" + tc.name
+			exec(t, "create publication "+pub+" database "+db+" table `published-t` account "+tc.grant+" comment 'owner''s zero tables'")
+			defer cleanup(admin, "drop publication if exists "+pub, 30*time.Second)
+			_, err := sub.ExecContext(ctx, "create database "+alias+" from sys publication "+pub)
+			require.NoError(t, err)
+			defer cleanup(sub, "drop database if exists "+alias, 30*time.Second)
+		}
+		exec(t, "drop table "+db+".`published-t`")
+		exec(t, "alter publication `empty-tables-empty` account drop empty_tables_sub")
+		assertSelection := func(t *testing.T, name, wantGrant string) {
+			t.Helper()
+			var all bool
+			var tables, grants, comment string
+			require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where pub_name=?", name).Scan(&all, &tables, &grants, &comment))
+			require.False(t, all)
+			require.Empty(t, tables)
+			require.Equal(t, wantGrant, grants)
+			require.Equal(t, "owner's zero tables", comment)
+		}
+		for _, tc := range cases {
+			assertSelection(t, "empty-tables-"+tc.name, tc.wantGrant)
+		}
+		exec(t, "create snapshot "+snap+" for database "+db)
+		defer cleanup(admin, "drop snapshot "+snap, 30*time.Second)
+		exec(t, "insert into "+db+".`private-t` values(2)")
+
+		assertDenied := func(name, grant, table string) {
+			t.Helper()
+			_, err := sub.ExecContext(ctx, "select * from empty_tables_"+name+"."+sqlquote.Ident(table))
+			want := table
+			if grant == "" {
+				want = "not allowed"
+			}
+			require.ErrorContains(t, err, want, "subscription %s, table %s", name, table)
+		}
+		for round := range 2 {
+			t.Logf("database restore %d", round+1)
+			exec(t, "restore database "+db+"{snapshot='"+snap+"'}")
+			var rows int
+			require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+db+".`private-t`").Scan(&rows))
+			require.Equal(t, 1, rows)
+			for _, tc := range cases {
+				name := "empty-tables-" + tc.name
+				assertSelection(t, name, tc.wantGrant)
+				var alias, pubTables string
+				require.NoError(t, admin.QueryRowContext(ctx, "select sub_name,pub_tables from mo_catalog.mo_subs where pub_name=? and sub_account_name='empty_tables_sub'", name).Scan(&alias, &pubTables))
+				require.Equal(t, "empty_tables_"+tc.name, alias, "subscription alias must retain its original publication")
+				require.Empty(t, pubTables, "subscription %s must retain zero tables", name)
+				assertDenied(tc.name, tc.wantGrant, "private-t")
+			}
+			// Reusing the former name must neither widen the selection to
+			// ALL nor revive access through any of the subscription aliases.
+			exec(t, "create table "+db+".`published-t`(id int primary key)")
+			for _, tc := range cases {
+				assertDenied(tc.name, tc.wantGrant, "published-t")
 			}
 		}
 	})
@@ -422,20 +421,28 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 		owner.SetMaxOpenConns(1)
 		defer owner.Close()
 		defer sub.Close()
-		for _, tc := range []struct {
+		type publicationCase struct {
 			name, selection, want string
-			unservableView        bool
+		}
+		for _, fixture := range []struct {
+			name           string
+			unservableView bool
+			publications   []publicationCase
 		}{
 			{name: "no_publication"},
-			{name: "all_tables", selection: "*", want: "*"},
-			{name: "ordinary", selection: "base_t", want: "base_t"},
-			{name: "external_only", selection: "`ext-t`"},
-			{name: "mixed", selection: "base_t,`ext-t`", want: "base_t"},
+			{name: "external_tables", publications: []publicationCase{
+				{name: "all_tables", selection: "*", want: "*"},
+				{name: "ordinary", selection: "base_t", want: "base_t"},
+				{name: "external_only", selection: "`ext-t`"},
+				{name: "mixed", selection: "base_t,`ext-t`", want: "base_t"},
+			}},
 			{name: "unservable_no_publication", unservableView: true},
-			{name: "unservable_all_tables", selection: "*", want: "*", unservableView: true},
-			{name: "unservable_explicit", selection: "base_t,v_ft", want: "base_t", unservableView: true},
+			{name: "unservable_view", unservableView: true, publications: []publicationCase{
+				{name: "unservable_all_tables", selection: "*", want: "*"},
+				{name: "unservable_explicit", selection: "base_t,v_ft", want: "base_t"},
+			}},
 		} {
-			if !t.Run(tc.name, func(t *testing.T) {
+			if !t.Run(fixture.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				defer cancel()
 				exec := func(query string) {
@@ -443,35 +450,46 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 					_, err := owner.ExecContext(ctx, query)
 					require.NoError(t, err, query)
 				}
-				const db, pub, snap = "external_pub_db", "external_pub", "external_pub_snapshot"
+				const db, snap = "external_pub_db", "external_pub_snapshot"
+				publicationName := func(tc publicationCase) string { return "external_pub_" + tc.name }
+				aliasName := func(tc publicationCase) string { return "external_pub_subscription_" + tc.name }
 				exec("create database " + db)
 				defer func() {
-					_, err := sub.Exec("drop database if exists external_pub_subscription")
-					require.NoError(t, err)
-					for _, query := range []string{"drop snapshot if exists " + snap, "drop publication if exists " + pub, "drop database if exists " + db} {
-						_, err := owner.Exec(query)
-						require.NoError(t, err, query)
+					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancelCleanup()
+					cleanup := func(client *sql.DB, query string) {
+						t.Helper()
+						if _, err := client.ExecContext(cleanupCtx, query); err != nil {
+							t.Errorf("cleanup %s: %v", query, err)
+						}
 					}
+					for _, tc := range fixture.publications {
+						cleanup(sub, "drop database if exists "+aliasName(tc))
+						cleanup(owner, "drop publication if exists "+publicationName(tc))
+					}
+					cleanup(owner, "drop snapshot if exists "+snap)
+					cleanup(owner, "drop database if exists "+db)
 				}()
 				exec("create table " + db + ".base_t(id int primary key, body text)")
 				exec("insert into " + db + ".base_t(id) values(1)")
 				exec("create external table " + db + ".`ext-t`(id int) infile{'filepath'='/unused-publication-test.csv','format'='csv'}")
-				if tc.unservableView {
+				if fixture.unservableView {
 					exec("use " + db)
 					exec("create fulltext index ft_body on " + db + ".base_t(body)")
 					exec("create view " + db + ".v_ft as select id from base_t where match(body) against('hello')")
 				}
-				if tc.selection != "" {
+				for _, tc := range fixture.publications {
 					selection := ""
 					if tc.selection != "*" {
 						selection = " table " + tc.selection
 					}
+					pub := publicationName(tc)
 					exec("create publication " + pub + " database " + db + selection + " account external_pub_sub comment 'external selection'")
-					_, err := sub.ExecContext(ctx, "create database external_pub_subscription from external_pub_owner publication "+pub)
+					_, err := sub.ExecContext(ctx, "create database "+aliasName(tc)+" from external_pub_owner publication "+pub)
 					require.NoError(t, err)
 				}
 				level := "database " + db
-				if tc.unservableView {
+				if fixture.unservableView {
 					exec("drop index ft_body on " + db + ".base_t")
 				}
 				exec("create snapshot " + snap + " for " + level)
@@ -481,43 +499,51 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 					var rows int
 					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from "+db+".base_t").Scan(&rows))
 					require.Equal(t, 1, rows, "skipping an external table must not roll back the ordinary table restore")
-					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='"+db+"' and relname='ext-t'").Scan(&rows))
+					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname='ext-t'", db).Scan(&rows))
 					require.Zero(t, rows)
-					if tc.unservableView {
-						require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='"+db+"' and relname='v_ft'").Scan(&rows))
+					if fixture.unservableView {
+						require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname='v_ft'", db).Scan(&rows))
 						require.Zero(t, rows, "restore deliberately omits the unservable FULLTEXT view")
 					}
-					if tc.selection == "" {
+					for _, tc := range fixture.publications {
+						pub, alias := publicationName(tc), aliasName(tc)
+						var all bool
+						var tables, grants, comment string
+						require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where account_name='external_pub_owner' and pub_name=?", pub).Scan(&all, &tables, &grants, &comment))
+						require.Equal(t, tc.want == "*", all, tc.name)
+						require.Equal(t, tc.want, tables, tc.name)
+						require.Equal(t, "external_pub_sub", grants, tc.name)
+						require.Equal(t, "external selection", comment, tc.name)
+						var actualAlias, pubTables string
+						require.NoError(t, admin.QueryRowContext(ctx, "select sub_name,pub_tables from mo_catalog.mo_subs where pub_account_name='external_pub_owner' and pub_name=? and sub_account_name='external_pub_sub'", pub).Scan(&actualAlias, &pubTables))
+						require.Equal(t, alias, actualAlias, tc.name)
+						require.Equal(t, tc.want, pubTables, tc.name)
+						if tc.want != "" {
+							require.NoError(t, sub.QueryRowContext(ctx, "select count(*) from "+alias+".base_t").Scan(&rows))
+							require.Equal(t, 1, rows, tc.name)
+						} else {
+							_, err := sub.ExecContext(ctx, "select * from "+alias+".base_t")
+							require.ErrorContains(t, err, "base_t", "external-only selection must not widen to ALL")
+						}
+					}
+					if len(fixture.publications) == 0 {
 						continue
 					}
-					var all bool
-					var tables, grants, comment string
-					require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where account_name='external_pub_owner' and pub_name='"+pub+"'").Scan(&all, &tables, &grants, &comment))
-					require.Equal(t, tc.want == "*", all)
-					require.Equal(t, tc.want, tables)
-					require.Equal(t, "external_pub_sub", grants)
-					require.Equal(t, "external selection", comment)
-					var pubTables string
-					require.NoError(t, admin.QueryRowContext(ctx, "select pub_tables from mo_catalog.mo_subs where pub_account_name='external_pub_owner' and pub_name='"+pub+"' and sub_account_name='external_pub_sub'").Scan(&pubTables))
-					require.Equal(t, tc.want, pubTables)
-					if tc.want != "" {
-						require.NoError(t, sub.QueryRowContext(ctx, "select count(*) from external_pub_subscription.base_t").Scan(&rows))
-						require.Equal(t, 1, rows)
-					} else {
-						_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.base_t")
-						require.ErrorContains(t, err, "base_t", "external-only selection must not widen to ALL")
-					}
 					exec("create table " + db + ".`ext-t`(id int primary key)")
-					if tc.want != "*" {
-						_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.`ext-t`")
-						require.ErrorContains(t, err, "ext-t", "reusing an excluded name must not revive publication access")
-					}
-					if tc.unservableView {
+					if fixture.unservableView {
 						exec("use " + db)
 						exec("create view " + db + ".v_ft as select id from base_t")
-						if tc.want != "*" {
-							_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.v_ft")
-							require.ErrorContains(t, err, "v_ft", "reusing an omitted view name must not revive publication access")
+					}
+					for _, tc := range fixture.publications {
+						if tc.want == "*" {
+							continue
+						}
+						alias := aliasName(tc)
+						_, err := sub.ExecContext(ctx, "select * from "+alias+".`ext-t`")
+						require.ErrorContains(t, err, "ext-t", "%s must not revive access to an excluded name", tc.name)
+						if fixture.unservableView {
+							_, err := sub.ExecContext(ctx, "select * from "+alias+".v_ft")
+							require.ErrorContains(t, err, "v_ft", "%s must not revive access to an omitted view name", tc.name)
 						}
 					}
 				}

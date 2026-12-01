@@ -38,8 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/stretchr/testify/require"
 )
@@ -183,10 +181,10 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 	for i := range colTypes {
 		output.Vecs[i] = vector.NewVec(colTypes[i], queryMP)
 	}
-	cacheVectors := containers.NewVectors(len(columns) + 1)
+	cacheBat := batch.NewWithVectors(len(columns) + 1)
 	stale := vector.NewVec(types.T_int32.ToType(), queryMP)
 	require.NoError(t, vector.AppendFixed(stale, int32(999), false, queryMP))
-	cacheVectors[0] = *stale
+	cacheBat.Vecs[0] = stale
 
 	sels := []int64{1, 7, 15}
 	require.NoError(t, BlockDataReadInner(
@@ -201,11 +199,11 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		output,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
-	require.Zero(t, cacheVectors.Allocated())
+	require.Zero(t, cacheBat.Allocated())
 	require.Equal(t, []int32{10, 70, 150}, vector.MustFixedColWithTypeCheck[int32](output.Vecs[0]))
 	require.Equal(t, "row-value-longer-than-inline-b", output.Vecs[2].GetStringAt(0))
 	require.Equal(t, "row-value-longer-than-inline-h", output.Vecs[2].GetStringAt(1))
@@ -233,7 +231,7 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		empty,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
@@ -276,7 +274,7 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 		full,
 		// Read scratch is filled through, and freed with, the read's pool:
 		// a read with another pool uses its own scratch.
-		containers.NewVectors(len(columns)+1),
+		batch.NewWithVectors(len(columns)+1),
 		selection,
 		fs,
 	))
@@ -312,7 +310,7 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		errorOutput,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	)
@@ -341,7 +339,7 @@ func TestBlockDataReadInnerScopedMaterialization(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		rowidOnly,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
@@ -448,7 +446,7 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 			output := newOutput()
 			require.NoError(t, BlockDataReadInner(
 				ctx, &info, ds, columns, columnTypes, 1, types.TS{}, rowsMask(t, selectRows, int(info.MetaLocation().Rows())),
-				top, fileservice.Policy(0), output, containers.NewVectors(len(columns)+1),
+				top, fileservice.Policy(0), output, batch.NewWithVectors(len(columns)+1),
 				queryMP, fs,
 			))
 			assertOutput(t, output, rows, dists)
@@ -498,9 +496,9 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 		filter := objectio.BlockReadFilter{
 			Valid:           true,
 			ExactMembership: true,
-			UnSortedSearchFunc: func(vectors containers.Vectors, out *bitmap.Bitmap) {
+			UnSortedSearchFunc: func(vectors []*vector.Vector, out *bitmap.Bitmap) {
 				require.Equal(t, []int32{100, 101, 102, 103, 104},
-					vector.MustFixedColWithTypeCheck[int32](&vectors[0]))
+					vector.MustFixedColWithTypeCheck[int32](vectors[0]))
 				setRows(out, 0, 2, 4)
 			},
 		}
@@ -519,7 +517,7 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 			fileservice.Policy(0),
 			"entries",
 			output,
-			containers.NewVectors(len(columns)+1),
+			batch.NewWithVectors(len(columns)+1),
 			queryMP,
 			fs,
 		))
@@ -563,18 +561,18 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 			filter := objectio.BlockReadFilter{
 				Valid: true, ExactMembership: true,
 				CachedMembership: objectio.NewReadFilterMembership(nil, member),
-				UnSortedSearchFunc: func(vectors containers.Vectors, out *bitmap.Bitmap) {
+				UnSortedSearchFunc: func(vectors []*vector.Vector, out *bitmap.Bitmap) {
 					require.False(t, tc.scoped, "varlen membership must not use the snapshot callback")
 					callbackCalls++
 					require.Equal(t, []int32{100, 101, 102, 103, 104},
-						vector.MustFixedColWithTypeCheck[int32](&vectors[0]))
+						vector.MustFixedColWithTypeCheck[int32](vectors[0]))
 					setRows(out, 0, 2, 4)
 				},
 			}
 			require.NotNil(t, filter.CachedMembership)
 			require.NoError(t, BlockDataRead(ctx, &info, &blockReadTestDataSource{deleted: []uint64{2}},
 				columns, columnTypes, 1, timestamp.Timestamp{}, tc.columns, tc.types,
-				filter, top, 0, "entries", output, containers.NewVectors(len(columns)+1), queryMP, fs))
+				filter, top, 0, "entries", output, batch.NewWithVectors(len(columns)+1), queryMP, fs))
 			assertOutput(t, output, []int64{0, 4}, []float64{100, 9})
 			require.Equal(t, uint64(5), top.Stats.StorageFilterInputRows)
 			require.Equal(t, uint64(2), top.Stats.StorageFilterOutputRows)
@@ -590,7 +588,7 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 		filter := objectio.BlockReadFilter{
 			Valid:              true,
 			ExactMembership:    true,
-			UnSortedSearchFunc: func(_ containers.Vectors, out *bitmap.Bitmap) { setRows(out, 0, 2, 4) },
+			UnSortedSearchFunc: func(_ []*vector.Vector, out *bitmap.Bitmap) { setRows(out, 0, 2, 4) },
 		}
 		require.NoError(t, BlockDataRead(
 			ctx,
@@ -607,7 +605,7 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 			fileservice.Policy(0),
 			"entries",
 			output,
-			containers.NewVectors(len(columns)+1),
+			batch.NewWithVectors(len(columns)+1),
 			queryMP,
 			fs,
 		))
@@ -620,7 +618,7 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 func TestCanFuseExactMembershipTopK(t *testing.T) {
 	info := &objectio.BlockInfo{}
 	top := &objectio.IndexReaderTopOp{Typ: types.T_array_float32, ColPos: 1}
-	search := func(_ containers.Vectors, out *bitmap.Bitmap) { setRows(out, 0) }
+	search := func(_ []*vector.Vector, out *bitmap.Bitmap) { setRows(out, 0) }
 	filter := objectio.BlockReadFilter{ExactMembership: true}
 	require.True(t, canFuseExactMembershipTopK(info, filter, search, []uint16{0}, top, -1, 2, nil))
 
@@ -684,7 +682,7 @@ func TestBlockDataReadInnerAppendableVectorTopNUsesLegacyPath(t *testing.T) {
 	require.NoError(t, BlockDataReadInner(
 		ctx, &info, &blockReadTestDataSource{}, columns, columnTypes, 1,
 		types.BuildTS(10, 0), nil, top, fileservice.Policy(0), output,
-		containers.NewVectors(len(columns)+1), queryMP, fs,
+		batch.NewWithVectors(len(columns)+1), queryMP, fs,
 	))
 	require.Equal(t, []int32{101, 103},
 		vector.MustFixedColWithTypeCheck[int32](output.Vecs[0]))
@@ -731,7 +729,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 	for i := range colTypes {
 		output.Vecs[i] = vector.NewVec(colTypes[i], queryMP)
 	}
-	cacheVectors := containers.NewVectors(len(colTypes) + 2)
+	cacheBat := batch.NewWithVectors(len(colTypes) + 2)
 	ds := &blockReadTestDataSource{deleted: []uint64{3}}
 
 	read := func(filter engine.ReaderFilter) error {
@@ -750,7 +748,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			fileservice.Policy(0),
 			"late-read-test",
 			output,
-			cacheVectors,
+			cacheBat,
 			queryMP,
 			fs,
 			[]int{0},
@@ -805,7 +803,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 				t.Cleanup(func() {
 					request.FreeMembership(queryMP)
 					freeTestBatchWithOwnPools(output)
-					cacheVectors.Free(queryMP)
+					cacheBat.FreeColumns(queryMP)
 					require.Zero(t, account.Snapshot().Used)
 					_, _, err := registry.CompleteTerminal(account)
 					require.NoError(t, err)
@@ -867,7 +865,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 						vector.MustFixedColNoTypeCheck[int64](scratch.Physical)[row] = -100 - int64(row)
 					}
 				}
-				_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "total-membership-read", output, cacheVectors, queryMP, fs, []int{0, 1}, request)
+				_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "total-membership-read", output, cacheBat, queryMP, fs, []int{0, 1}, request)
 				for col, v := range output.Vecs {
 					require.Same(t, original[col], v)
 					require.False(t, v.IsReadOnly())
@@ -910,7 +908,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			output = batch.NewWithSize(len(colTypes))
 			t.Cleanup(func() {
 				freeTestBatchWithOwnPools(output)
-				cacheVectors.Free(queryMP)
+				cacheBat.FreeColumns(queryMP)
 				require.Zero(t, account.Snapshot().Used)
 				_, _, err := registry.CompleteTerminal(account)
 				require.NoError(t, err)
@@ -948,13 +946,13 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 				},
 			}
 			_, err = BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil,
-				objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "selected-late-read", output, cacheVectors, queryMP, fs, early, request)
+				objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "selected-late-read", output, cacheBat, queryMP, fs, early, request)
 			require.NoError(t, err)
 			require.Equal(t, 1, calls)
 			require.Equal(t, 3, output.RowCount())
 			first := output.Vecs[0]
 			output.CleanOnlyData()
-			_, err = BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "selected-late-read-reuse", output, cacheVectors, queryMP, fs, early, request)
+			_, err = BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "selected-late-read-reuse", output, cacheBat, queryMP, fs, early, request)
 			require.NoError(t, err)
 			require.Equal(t, 2, calls)
 			require.Same(t, first, output.Vecs[0], "selection compacts the read vector in place")
@@ -979,7 +977,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		allocation, err := queryMP.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
 		out := batch.NewWithSize(2)
-		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheVectors.Free(queryMP) })
+		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheBat.FreeColumns(queryMP) })
 		for i := range colTypes {
 			out.Vecs[i] = vector.NewVec(colTypes[i], allocation)
 		}
@@ -993,7 +991,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			return maskResult(t, []int64{1, 3, 5}, b.RowCount()), nil
 		}}
 		t.Cleanup(request.ReleasePins)
-		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "retained-cache-read", out, cacheVectors, queryMP, fs, []int{0, 1}, request)
+		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "retained-cache-read", out, cacheBat, queryMP, fs, []int{0, 1}, request)
 		require.NoError(t, err)
 		require.Equal(t, 3, out.RowCount())
 		for i, want := range []int32{1, 3, 5} {
@@ -1015,7 +1013,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		allocation, err := queryMP.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
 		out := batch.NewWithSize(2)
-		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheVectors.Free(queryMP) })
+		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheBat.FreeColumns(queryMP) })
 		for i := range colTypes {
 			out.Vecs[i] = vector.NewVec(colTypes[i], allocation)
 		}
@@ -1031,7 +1029,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			return engine.ReaderFilterResult{Sels: []int64{1, 3, 5}}, nil
 		}}
 		scratch := request.SelectionScratch(2)
-		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "projected-column-use", out, cacheVectors, queryMP, fs, []int{0, 1}, request)
+		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "projected-column-use", out, cacheBat, queryMP, fs, []int{0, 1}, request)
 		require.NoError(t, err)
 		require.Equal(t, 3, out.RowCount())
 		require.Equal(t, []int32{1, 3, 5}, vector.MustFixedColNoTypeCheck[int32](out.Vecs[0]))
@@ -1044,7 +1042,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		typeStorage := &scratch.Types[:cap(scratch.Types)][0]
 		out.CleanOnlyData()
 		request.ColumnUses[1] = engine.ReaderColumnOwned
-		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-owned-payload", out, cacheVectors, queryMP, fs, []int{0, 1}, request)
+		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-owned-payload", out, cacheBat, queryMP, fs, []int{0, 1}, request)
 		require.NoError(t, err)
 		require.Equal(t, 3, out.RowCount())
 		require.False(t, out.Vecs[1].IsReadOnly())
@@ -1060,7 +1058,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			require.Equal(t, 8, b.Vecs[0].Length())
 			return engine.ReaderFilterResult{Sels: []int64{1, 3, 5}}, nil
 		}
-		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-reused-late-payload", out, cacheVectors, queryMP, fs, []int{0}, request)
+		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-reused-late-payload", out, cacheBat, queryMP, fs, []int{0}, request)
 		require.NoError(t, err)
 		require.Equal(t, []int32{1, 3, 5}, vector.MustFixedColNoTypeCheck[int32](out.Vecs[0]))
 		for i, want := range []int32{1, 3, 5} {
@@ -1086,7 +1084,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		allocation, err := queryMP.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
 		out := batch.NewWithSize(2)
-		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheVectors.Free(queryMP) })
+		t.Cleanup(func() { freeTestBatchWithOwnPools(out); cacheBat.FreeColumns(queryMP) })
 		for i := range colTypes {
 			out.Vecs[i] = vector.NewVec(colTypes[i], allocation)
 		}
@@ -1100,7 +1098,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			return engine.ReaderFilterResult{Sels: []int64{1, 3, 5}}, nil
 		}}
 		scratch := request.SelectionScratch(2)
-		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-gather-failure", out, cacheVectors, queryMP, fs, []int{1}, request)
+		_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "scoped-gather-failure", out, cacheBat, queryMP, fs, []int{1}, request)
 		require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 		for _, source := range scratch.Sources[:cap(scratch.Sources)] {
 			require.Nil(t, source, "failed reads release all borrowed scratch references")
@@ -1127,7 +1125,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			require.Equal(t, 7, stats.InputRows)
 			require.Equal(t, 5, stats.OutputRows)
 		}}
-		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0}, []types.Type{intType}, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-test", target, cacheVectors, queryMP, fs, []int{0}, request)
+		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0}, []types.Type{intType}, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-test", target, cacheBat, queryMP, fs, []int{0}, request)
 		require.NoError(t, err)
 		require.Zero(t, genericCalls)
 		require.Equal(t, 1, observed)
@@ -1157,7 +1155,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 				require.Zero(t, stats.OutputRows)
 			},
 		}
-		_, err := BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: deleted}, []uint16{0}, []types.Type{intType}, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-all-tombstones-test", target, cacheVectors, queryMP, fs, []int{0}, request)
+		_, err := BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: deleted}, []uint16{0}, []types.Type{intType}, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-all-tombstones-test", target, cacheBat, queryMP, fs, []int{0}, request)
 		require.NoError(t, err)
 		require.Equal(t, 1, observed)
 		require.Zero(t, target.RowCount())
@@ -1189,7 +1187,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			bat.SetRowCount(len(rows))
 			return engine.ReaderFilterResult{}, nil
 		}}
-		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-fallback-test", output, cacheVectors, queryMP, fs, []int{0, 1}, request)
+		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-fallback-test", output, cacheBat, queryMP, fs, []int{0, 1}, request)
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
 		require.Equal(t, []int32{2, 4, 5, 6, 7}, vector.MustFixedColNoTypeCheck[int32](output.Vecs[0]))
@@ -1268,7 +1266,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			fileservice.Policy(0),
 			"late-read-test",
 			output,
-			cacheVectors,
+			cacheBat,
 			queryMP,
 			fs,
 			[]int{0},
@@ -1292,7 +1290,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			rowsMask(t, []int64{1, 4, 7}, int(info.MetaLocation().Rows())),
 			fileservice.Policy(0),
 			output,
-			cacheVectors,
+			cacheBat,
 			queryMP,
 			fs,
 			[]int{0},
@@ -1325,7 +1323,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			storageRows,
 			fileservice.Policy(0),
 			output,
-			cacheVectors,
+			cacheBat,
 			queryMP,
 			fs,
 			[]int{0},
@@ -1387,8 +1385,8 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 		output.Vecs[pos] = vector.NewVec(colTypes[pos], queryMP)
 	}
 	defer freeTestBatchWithOwnPools(output)
-	cacheVectors := containers.NewVectors(len(colTypes) + 2)
-	defer cacheVectors.Free(queryMP)
+	cacheBat := batch.NewWithVectors(len(colTypes) + 2)
+	defer cacheBat.FreeColumns(queryMP)
 	top := &objectio.IndexReaderTopOp{
 		ColPos: 1, Limit: 2, Typ: types.T_array_float32,
 		NumVec: types.ArrayToBytes([]float32{0, 0}), MetricType: metric.Metric_L2sqDistance,
@@ -1408,7 +1406,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 		fileservice.Policy(0),
 		"filtered-topk-test",
 		output,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 		[]int{0},
@@ -1450,7 +1448,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 		ctx, &info, nil,
 		[]uint16{0, 1, 2}, colTypes, -1, types.TS{},
 		rowsMask(t, []int64{1, 2, 4, 5, 7}, int(info.MetaLocation().Rows())), fileservice.Policy(0), output,
-		cacheVectors, queryMP, fs, []int{0},
+		cacheBat, queryMP, fs, []int{0},
 		&engine.ReaderFilterRequest{Apply: func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
 			ids := vector.MustFixedColWithTypeCheck[int32](bat.Vecs[0])
 			sels := make([]int64, 0, len(ids))
@@ -1487,7 +1485,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 		ctx, &info, nil,
 		[]uint16{0, 1, 2}, colTypes, -1, types.TS{},
 		rowsMask(t, []int64{1, 2, 4, 5, 7}, int(info.MetaLocation().Rows())), fileservice.Policy(0), output,
-		cacheVectors, queryMP, fs, []int{0},
+		cacheBat, queryMP, fs, []int{0},
 		&engine.ReaderFilterRequest{Apply: func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
 			bat.Vecs[0].CleanOnlyData()
 			bat.SetRowCount(0)
@@ -1511,7 +1509,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 		ctx, &info, &blockReadTestDataSource{deleted: []uint64{3}},
 		[]uint16{0, 1, 2}, colTypes, -1, timestamp.Timestamp{}, nil, nil,
 		objectio.BlockReadFilter{}, top, fileservice.Policy(0), "filtered-topk-empty-test",
-		output, cacheVectors, queryMP, fs, []int{0},
+		output, cacheBat, queryMP, fs, []int{0},
 		&engine.ReaderFilterRequest{Apply: func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
 			bat.Vecs[0].CleanOnlyData()
 			bat.SetRowCount(0)
@@ -1588,7 +1586,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 				if tc.storageRows != nil {
 					readErr = blockDataReadWithFilter(
 						ctx, &info, nil, []uint16{0, 1, 2}, colTypes, -1, types.TS{},
-						rowsMask(t, tc.storageRows, int(info.MetaLocation().Rows())), fileservice.Policy(0), output, cacheVectors, queryMP, fs,
+						rowsMask(t, tc.storageRows, int(info.MetaLocation().Rows())), fileservice.Policy(0), output, cacheBat, queryMP, fs,
 						[]int{0}, &engine.ReaderFilterRequest{Apply: filter}, top, &preRows,
 					)
 				} else {
@@ -1596,7 +1594,7 @@ func TestBlockDataReadWithFilterAppliesVectorTopKAfterResidual(t *testing.T) {
 						ctx, &info, &blockReadTestDataSource{deleted: tc.deleted},
 						[]uint16{0, 1, 2}, colTypes, -1, timestamp.Timestamp{}, nil, nil,
 						objectio.BlockReadFilter{}, top, fileservice.Policy(0), "filtered-topk-test",
-						output, cacheVectors, queryMP, fs, []int{0}, &engine.ReaderFilterRequest{Apply: filter},
+						output, cacheBat, queryMP, fs, []int{0}, &engine.ReaderFilterRequest{Apply: filter},
 					)
 				}
 				require.NoError(t, readErr)
@@ -1691,7 +1689,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 
 	queryMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(queryMP)
-	cacheVectors := containers.NewVectors(3)
+	cacheBat := batch.NewWithVectors(3)
 	search := objectio.NewReadFilterSearch(types.T_varchar, [][]byte{[]byte("k2")})
 	matched, usable, _, err := ioutil.LoadColumnDataBySearchAndCheckTS(
 		ctx,
@@ -1728,7 +1726,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		pointSearch,
 		false,
-		cacheVectors,
+		cacheBat,
 		&sels,
 		queryMP,
 		observed,
@@ -1756,7 +1754,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		objectio.NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("k")}),
 		false,
-		cacheVectors,
+		cacheBat,
 		&prefixSels,
 		queryMP,
 		observed,
@@ -1785,7 +1783,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		objectio.NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("missing")}),
 		false,
-		cacheVectors,
+		cacheBat,
 		&noMatchSels,
 		queryMP,
 		observed,
@@ -1811,13 +1809,13 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		[]uint16{0},
 		[]types.Type{types.T_varchar.ToType()},
 		types.BuildTS(7, 0),
-		func(vectors containers.Vectors, out *bitmap.Bitmap) {
+		func(vectors []*vector.Vector, out *bitmap.Bitmap) {
 			require.Equal(t, 5, vectors[0].Length())
 			setRows(out, 0, 2)
 		},
 		nil,
 		false,
-		cacheVectors,
+		cacheBat,
 		&statsSels,
 		queryMP,
 		observed,
@@ -1847,7 +1845,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		selected,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
@@ -1876,7 +1874,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		output,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
@@ -1904,7 +1902,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		fileservice.Policy(0),
 		"appendable-late-read-test",
 		lateOutput,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 		[]int{1},
@@ -1941,7 +1939,7 @@ func TestBlockDataReadInnerAppendableVisibility(t *testing.T) {
 		nil,
 		fileservice.Policy(0),
 		rowidOnly,
-		cacheVectors,
+		cacheBat,
 		queryMP,
 		fs,
 	))
@@ -2012,14 +2010,14 @@ func TestBlockDataReadBackupCombinesAbortAndTombstoneMasks(t *testing.T) {
 						idxes,
 						cutoff,
 						fs,
-						common.DebugAllocator,
+						engine.DebugAllocator,
 					)
 					require.NoError(t, err)
 					if len(idxes) > 0 {
 						require.Len(t, loaded.Vecs, len(idxes))
 					}
 					require.Equal(t, []int32{0, 3}, vector.MustFixedColWithTypeCheck[int32](loaded.Vecs[0]))
-					loaded.Clean(common.DebugAllocator)
+					loaded.Clean(engine.DebugAllocator)
 				}
 			}
 		})
@@ -2040,9 +2038,9 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 			vector.AppendBytes(vec1, []byte("test"), false, mp)
 		}
 
-		cacheVectors := make(containers.Vectors, 2)
-		cacheVectors[0] = *vec0
-		cacheVectors[1] = *vec1
+		cacheBat := batch.NewWithSize(2)
+		cacheBat.Vecs[0] = vec0
+		cacheBat.Vecs[1] = vec1
 
 		outputBat := batch.NewWithSize(2)
 		outputBat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
@@ -2053,7 +2051,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
-			info, columns, -1, outputBat, cacheVectors, rowsMask(t, selectRows, 10), nil, nil, mp,
+			info, columns, -1, outputBat, cacheBat, rowsMask(t, selectRows, 10), nil, nil, mp,
 		)
 
 		require.NoError(t, err)
@@ -2071,9 +2069,9 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 			vector.AppendBytes(vec1, types.ArrayToBytes[float32]([]float32{0.1, 0.2}), false, mp)
 		}
 
-		cacheVectors := make(containers.Vectors, 2)
-		cacheVectors[0] = *vec0
-		cacheVectors[1] = *vec1
+		cacheBat := batch.NewWithSize(2)
+		cacheBat.Vecs[0] = vec0
+		cacheBat.Vecs[1] = vec1
 
 		outputBat := batch.NewWithSize(2)
 		outputBat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
@@ -2087,7 +2085,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
-			info, columns, -1, outputBat, cacheVectors, rowsMask(t, selectRows, 10), orderByLimit, dists, mp,
+			info, columns, -1, outputBat, cacheBat, rowsMask(t, selectRows, 10), orderByLimit, dists, mp,
 		)
 
 		require.NoError(t, err)
@@ -2103,8 +2101,8 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 			vector.AppendFixed(vec0, int32(i), false, mp)
 		}
 
-		cacheVectors := make(containers.Vectors, 1)
-		cacheVectors[0] = *vec0
+		cacheBat := batch.NewWithSize(1)
+		cacheBat.Vecs[0] = vec0
 
 		outputBat := batch.NewWithSize(2)
 		outputBat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
@@ -2115,7 +2113,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
-			info, columns, 0, outputBat, cacheVectors, rowsMask(t, selectRows, 10), nil, nil, mp,
+			info, columns, 0, outputBat, cacheBat, rowsMask(t, selectRows, 10), nil, nil, mp,
 		)
 
 		require.NoError(t, err)
@@ -2132,9 +2130,9 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 			vector.AppendBytes(vec1, types.ArrayToBytes[float32]([]float32{0.1, 0.2}), false, mp)
 		}
 
-		cacheVectors := make(containers.Vectors, 2)
-		cacheVectors[0] = *vec0
-		cacheVectors[1] = *vec1
+		cacheBat := batch.NewWithSize(2)
+		cacheBat.Vecs[0] = vec0
+		cacheBat.Vecs[1] = vec1
 
 		outputBat := batch.NewWithSize(3)
 		outputBat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
@@ -2149,7 +2147,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
-			info, columns, -1, outputBat, cacheVectors, rowsMask(t, selectRows, 10), orderByLimit, dists, mp,
+			info, columns, -1, outputBat, cacheBat, rowsMask(t, selectRows, 10), orderByLimit, dists, mp,
 		)
 
 		require.NoError(t, err)
@@ -2165,8 +2163,8 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 			vector.AppendFixed(vec0, int32(i*10), false, mp)
 		}
 
-		cacheVectors := make(containers.Vectors, 1)
-		cacheVectors[0] = *vec0
+		cacheBat := batch.NewWithSize(1)
+		cacheBat.Vecs[0] = vec0
 
 		outputBat := batch.NewWithSize(2)
 		outputBat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
@@ -2178,7 +2176,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
-			info, columns, 0, outputBat, cacheVectors, rowsMask(t, selectRows, 10), nil, nil, mp,
+			info, columns, 0, outputBat, cacheBat, rowsMask(t, selectRows, 10), nil, nil, mp,
 		)
 
 		require.NoError(t, err)
@@ -2203,9 +2201,9 @@ func TestHandleOrderByLimitOnSelectRows(t *testing.T) {
 	vector.AppendBytes(vec1, types.ArrayToBytes[float32]([]float32{0.1, 0.2}), false, mp) // dist: 0.05
 	vector.AppendBytes(vec1, types.ArrayToBytes[float32]([]float32{0.5, 0.5}), false, mp) // dist: 0.5
 
-	cacheVectors := make(containers.Vectors, 2)
-	cacheVectors[0] = *vec0
-	cacheVectors[1] = *vec1
+	cacheBat := batch.NewWithSize(2)
+	cacheBat.Vecs[0] = vec0
+	cacheBat.Vecs[1] = vec1
 
 	selectRows := rowsMask(t, []int64{0, 1, 2}, 3)
 
@@ -2220,7 +2218,7 @@ func TestHandleOrderByLimitOnSelectRows(t *testing.T) {
 
 	var out bitmap.Bitmap
 	defer out.Free()
-	resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, nil, -1, cacheVectors, &out, mp)
+	resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, nil, -1, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Equal(t, 2, resSels.Count())
 	require.Equal(t, 2, len(resDists))
@@ -2446,8 +2444,8 @@ func TestHandleOrderByLimitOnSelectRowsRejectsOverflowLimit(t *testing.T) {
 	vec := vector.NewVec(types.T_array_float32.ToType(), mp)
 	vector.AppendBytes(vec, types.ArrayToBytes[float32]([]float32{0.1, 0.2}), false, mp)
 
-	cacheVectors := make(containers.Vectors, 1)
-	cacheVectors[0] = *vec
+	cacheBat := batch.NewWithSize(1)
+	cacheBat.Vecs[0] = vec
 
 	orderByLimit := &objectio.IndexReaderTopOp{
 		ColPos:     0,
@@ -2459,7 +2457,7 @@ func TestHandleOrderByLimitOnSelectRowsRejectsOverflowLimit(t *testing.T) {
 
 	var out bitmap.Bitmap
 	defer out.Free()
-	_, _, err := handleOrderByLimitOnSelectRows(context.Background(), rowsMask(t, []int64{0}, 1), orderByLimit, nil, -1, cacheVectors, &out, mp)
+	_, _, err := handleOrderByLimitOnSelectRows(context.Background(), rowsMask(t, []int64{0}, 1), orderByLimit, nil, -1, cacheBat, &out, mp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "overflows int")
 }
@@ -2497,8 +2495,8 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		vector.AppendFixed(vec0, int32(i), false, mp)
 	}
-	cacheVectors := make(containers.Vectors, 1)
-	cacheVectors[0] = *vec0
+	cacheBat := batch.NewWithSize(1)
+	cacheBat.Vecs[0] = vec0
 	var out bitmap.Bitmap
 	defer out.Free()
 
@@ -2511,7 +2509,7 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 	}
 	info := &objectio.BlockInfo{ObjectFlags: objectio.ObjectFlag_Sorted}
 
-	rows, dists, err := handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, objectio.Bitmap{}, cacheVectors, &out, mp)
+	rows, dists, err := handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, objectio.Bitmap{}, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{4, 5}, maskRows(rows))
@@ -2522,7 +2520,7 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 		Limit:        2,
 		OrderedLimit: true,
 	}
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, objectio.Bitmap{}, cacheVectors, &out, mp)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, objectio.Bitmap{}, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{0, 1}, maskRows(rows))
@@ -2530,19 +2528,19 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 	deleteMask := objectio.GetReusableBitmap()
 	defer deleteMask.Release()
 	deleteMask.Add(4)
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, deleteMask, cacheVectors, &out, mp)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, deleteMask, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{3, 5}, maskRows(rows))
 
 	deleteMask.Add(0)
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, deleteMask, cacheVectors, &out, mp)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, deleteMask, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{1, 2}, maskRows(rows))
 
 	unsortedInfo := &objectio.BlockInfo{}
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, unsortedInfo, -1, deleteMask, cacheVectors, &out, mp)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, unsortedInfo, -1, deleteMask, cacheBat, &out, mp)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{1, 2, 3, 5}, maskRows(rows))
@@ -2589,9 +2587,9 @@ func TestHandleOrderByLimitOnSelectRows_Narrow(t *testing.T) {
 		for _, b := range c.rows {
 			vector.AppendBytes(vec1, b, false, mp)
 		}
-		cacheVectors := make(containers.Vectors, 2)
-		cacheVectors[0] = *vec0
-		cacheVectors[1] = *vec1
+		cacheBat := batch.NewWithSize(2)
+		cacheBat.Vecs[0] = vec0
+		cacheBat.Vecs[1] = vec1
 
 		orderByLimit := &objectio.IndexReaderTopOp{
 			ColPos:     1,
@@ -2602,7 +2600,7 @@ func TestHandleOrderByLimitOnSelectRows_Narrow(t *testing.T) {
 			DistHeap:   make(objectio.Float64Heap, 0, 2),
 		}
 		var out bitmap.Bitmap
-		resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, rowsMask(t, []int64{0, 1, 2}, 3), orderByLimit, nil, -1, cacheVectors, &out, mp)
+		resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, rowsMask(t, []int64{0, 1, 2}, 3), orderByLimit, nil, -1, cacheBat, &out, mp)
 		require.NoErrorf(t, err, c.name)
 		require.Lenf(t, resDists, 2, c.name)
 		// The two closest rows, 1 then 2, read back from the mask in row order.
@@ -2656,7 +2654,7 @@ func TestTemporalFullBlockConstantMaterialization(t *testing.T) {
 		output := batch.NewWithSize(2)
 		output.Vecs[0] = vector.NewVec(typ, mp)
 		output.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
-		cache := containers.NewVectors(3)
+		cache := batch.NewWithVectors(3)
 		if early {
 			rows, err := BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{}, []uint16{1, 2}, []types.Type{typ, types.T_int64.ToType()}, -1,
 				timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "events", output, cache, mp, fs, []int{0},
@@ -2678,7 +2676,7 @@ func TestTemporalFullBlockConstantMaterialization(t *testing.T) {
 		require.False(t, output.Vecs[0].IsConst())
 		require.Equal(t, value, vector.GetFixedAtWithTypeCheck[types.Datetime](output.Vecs[0], objectio.BlockMaxRows-1))
 		output.Clean(mp)
-		cache.Free(mp)
+		cache.FreeColumns(mp)
 	}
 	require.Zero(t, mp.CurrNB())
 }
@@ -2737,7 +2735,7 @@ func TestBlockDataReadWithFilterPublishesSelection(t *testing.T) {
 			allocation, err := queryMP.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
 			require.NoError(t, err)
 			output := batch.NewWithTypes(colTypes, allocation)
-			cacheVectors := containers.NewVectors(len(colTypes) + 2)
+			cacheBat := batch.NewWithVectors(len(colTypes) + 2)
 			// The mask is the caller's; the published selection is output's own.
 			var mask bitmap.Bitmap
 			mask.Init(allocation)
@@ -2767,7 +2765,7 @@ func TestBlockDataReadWithFilterPublishesSelection(t *testing.T) {
 			}
 			_, err = BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: deleted}, []uint16{0, 1}, colTypes, -1,
 				timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "publish-selection",
-				output, cacheVectors, queryMP, fs, []int{0}, request)
+				output, cacheBat, queryMP, fs, []int{0}, request)
 			require.NoError(t, err)
 			require.Equal(t, 4, output.RowCount())
 			if deleted == nil {
@@ -2788,7 +2786,7 @@ func TestBlockDataReadWithFilterPublishesSelection(t *testing.T) {
 			output.CleanOnlyData()
 			request.ReleasePins()
 			freeTestBatchWithOwnPools(output)
-			cacheVectors.Free(queryMP)
+			cacheBat.FreeColumns(queryMP)
 			mask.Free()
 			require.Zero(t, account.Snapshot().Used)
 			_, _, err = registry.CompleteTerminal(account)
@@ -2824,7 +2822,7 @@ func TestBlockDataReadBackupNoCommitTSAppliesTombstones(t *testing.T) {
 
 	loaded, _, err := BlockDataReadBackup(
 		ctx, &info, &blockReadTestDataSource{deleted: []uint64{1, 4}},
-		nil, types.TS{}, fs, common.DebugAllocator,
+		nil, types.TS{}, fs, engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	require.Equal(t, 4, loaded.RowCount())
@@ -2837,7 +2835,7 @@ func TestBlockDataReadBackupNoCommitTSAppliesTombstones(t *testing.T) {
 	for i, row := range []int{0, 2, 3, 5} {
 		require.Equal(t, fmt.Sprintf("value-longer-than-inline-%d", row), loaded.Vecs[1].GetStringAt(i))
 	}
-	loaded.Clean(common.DebugAllocator)
+	loaded.Clean(engine.DebugAllocator)
 }
 
 // An ordered limit on an unsorted block falls back to the full read, which
@@ -2871,14 +2869,14 @@ func TestBlockDataReadInnerOrderedLimitFallbackAppliesDeletes(t *testing.T) {
 	for i := range colTypes {
 		output.Vecs[i] = vector.NewVec(colTypes[i], mp)
 	}
-	cacheVectors := containers.NewVectors(len(columns))
+	cacheBat := batch.NewWithVectors(len(columns))
 	require.NoError(t, BlockDataReadInner(
 		ctx, &info, &blockReadTestDataSource{deleted: []uint64{0, 3, 7}},
 		columns, colTypes, 1, types.TS{}, nil,
 		&objectio.IndexReaderTopOp{Limit: 2, OrderedLimit: true},
-		fileservice.Policy(0), output, cacheVectors, mp, fs,
+		fileservice.Policy(0), output, cacheBat, mp, fs,
 	))
-	cacheVectors.Free(mp)
+	cacheBat.FreeColumns(mp)
 	live := []int{1, 2, 4, 5, 6}
 	require.Equal(t, len(live), output.Vecs[0].Length())
 	require.Equal(t, len(live), output.Vecs[1].Length())
@@ -2910,4 +2908,21 @@ func copyDeletes(t *testing.T, rows []int64) *bitmap.Bitmap {
 	}
 	require.NoError(t, deletes.InitWithRows(length, rows, mp))
 	return deletes
+}
+
+func TestEnsureCacheVectors(t *testing.T) {
+	var bat batch.Batch
+	ensureCacheVectors(&bat, 3, false)
+	require.Len(t, bat.Vecs, 3)
+	first := bat.Vecs[0]
+	ensureCacheVectors(&bat, 2, false)
+	require.Len(t, bat.Vecs, 3)
+	ensureCacheVectors(&bat, 3, true)
+	require.Len(t, bat.Vecs, 5)
+	require.Same(t, first, bat.Vecs[0], "growth keeps the vectors")
+	for _, vec := range bat.Vecs {
+		require.NotNil(t, vec)
+	}
+	ensureCacheVectors(&bat, 3, true)
+	require.Len(t, bat.Vecs, 5)
 }

@@ -22,16 +22,16 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -150,7 +150,7 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 		tbl.InsertLocked(un)
 		err = db.AddEntryLocked(tbl, un.GetTxn(), true)
 		if err != nil {
-			logutil.Warn(catalog.SimplePPString(common.PPL3))
+			logutil.Warn(catalog.SimplePPString(model.PPL3))
 			panic(err)
 		}
 		cmd.applyCommitFn = func() {
@@ -313,15 +313,23 @@ type replayTable struct {
 	missingSeq    bool
 }
 
-func replayVector(bat *containers.Batch, name string) *vector.Vector {
-	idx, ok := bat.Nameidx[name]
-	if !ok {
+// replayBatch is a batch of system table rows: the columns of schema in order,
+// without the physical address. A nil or missing vector is a column the rows
+// do not have.
+type replayBatch struct {
+	*batch.BatchWithDeletes
+	schema *Schema
+}
+
+func replayVector(bat replayBatch, name string) *vector.Vector {
+	idx := bat.schema.GetColIdx(name)
+	if idx < 0 || idx >= len(bat.Vecs) {
 		return nil
 	}
 	return bat.Vecs[idx]
 }
 
-func replayFixed[T any](bat *containers.Batch, name string, row int) T {
+func replayFixed[T any](bat replayBatch, name string, row int) T {
 	v := replayVector(bat, name)
 	if v == nil || v.IsNull(uint64(row)) {
 		var zero T
@@ -330,7 +338,7 @@ func replayFixed[T any](bat *containers.Batch, name string, row int) T {
 	return vector.GetFixedAtNoTypeCheck[T](v, row)
 }
 
-func replayString(bat *containers.Batch, name string, row int) string {
+func replayString(bat replayBatch, name string, row int) string {
 	v := replayVector(bat, name)
 	if v == nil || v.IsNull(uint64(row)) {
 		return ""
@@ -339,7 +347,7 @@ func replayString(bat *containers.Batch, name string, row int) string {
 }
 
 // replayBytes returns a view that must be copied before the scanner advances.
-func replayBytes(bat *containers.Batch, name string, row int) []byte {
+func replayBytes(bat replayBatch, name string, row int) []byte {
 	v := replayVector(bat, name)
 	if v == nil || v.IsNull(uint64(row)) {
 		return nil
@@ -347,7 +355,7 @@ func replayBytes(bat *containers.Batch, name string, row int) []byte {
 	return v.GetBytesAt(row)
 }
 
-func requireReplayFields(bat *containers.Batch, row int, names ...string) error {
+func requireReplayFields(bat replayBatch, row int, names ...string) error {
 	for _, name := range names {
 		v := replayVector(bat, name)
 		if v == nil || v.IsNull(uint64(row)) {
@@ -357,13 +365,16 @@ func requireReplayFields(bat *containers.Batch, row int, names ...string) error 
 	return nil
 }
 
+// The synthetic timestamp identifies catalog nodes reconstructed from a checkpoint.
+var checkpointCatalogTS = types.BuildTS(42424242, 0)
+
 // ReplayFromSysTableObjects rebuilds the catalog without retaining raw system
 // table batches. Only owned schemas and their lookup by table identity remain
 // live while columns are read. Replay tasks do not borrow scanner buffers.
 func (catalog *Catalog) ReplayFromSysTableObjects(
 	ctx context.Context,
 	readTxn txnif.AsyncTxn,
-	scan func(context.Context, *TableEntry, txnif.AsyncTxn, func(*containers.Batch, int) error) error,
+	scan func(context.Context, *TableEntry, txnif.AsyncTxn, func(*batch.BatchWithDeletes, int) error) error,
 	replayer ObjectListReplayer,
 ) error {
 	db, err := catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
@@ -384,9 +395,9 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 	}
 
 	// Keep checkpoint-created entries before WAL operations that may drop them.
-	panguEpoch := types.BuildTS(42424242, 0)
-	txnNode := &txnbase.TxnMVCCNode{Start: panguEpoch, Prepare: panguEpoch, End: panguEpoch}
-	if err = scan(ctx, dbTbl, readTxn, func(bat *containers.Batch, row int) error {
+	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
+	if err = scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
+		bat := replayBatch{rows, dbTbl.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
 			return err
 		}
@@ -407,7 +418,8 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 
 	var tables []*replayTable
 	byKey := make(map[replayTableKey][]*replayTable)
-	if err = scan(ctx, tableTbl, readTxn, func(bat *containers.Batch, row int) error {
+	if err = scan(ctx, tableTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
+		bat := replayBatch{rows, tableTbl.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemRelAttr_ID, pkgcatalog.SystemRelAttr_DBID, pkgcatalog.SystemRelAttr_Name); err != nil {
 			return err
 		}
@@ -454,7 +466,8 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 	if len(tables) == 0 {
 		return nil
 	}
-	if err = scan(ctx, columnTbl, readTxn, func(bat *containers.Batch, row int) error {
+	if err = scan(ctx, columnTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
+		bat := replayBatch{rows, columnTbl.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemColAttr_RelID, pkgcatalog.SystemColAttr_RelName); err != nil {
 			return err
 		}
@@ -649,7 +662,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tid)
@@ -657,7 +670,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	objID := stats.ObjectName().ObjectId()
@@ -789,7 +802,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tbid)
@@ -797,7 +810,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	newObject := func() *ObjectEntry {

@@ -89,6 +89,7 @@ Project
                     Send Message: [tag 2 , type MsgTopValue]
                     ->  Table Scan on d1.t1 [ForceOneCN]
                           Sort Key: t1.c1 INTERNAL
+                          Index Reader Param:  Sort Key: t1.c1 INTERNAL  Limit: 10
                           Recv Message: [tag 2 , type MsgTopValue]
 select * from t1 left join t2 on t1.c1=t2.c1 order by t1.c1 limit 10;
 c1    c1    c2    c3
@@ -120,6 +121,7 @@ Project
                     Send Message: [tag 2 , type MsgTopValue]
                     ->  Table Scan on d1.t1 [ForceOneCN]
                           Sort Key: t1.c1 INTERNAL
+                          Index Reader Param:  Sort Key: t1.c1 INTERNAL  Limit: 30
                           Recv Message: [tag 2 , type MsgTopValue]
 select * from t1 left join t2 on t1.c1=t2.c1 order by t1.c1 limit 10 offset 20;
 c1    c1    c2    c3

@@ -111,7 +111,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -6825,7 +6824,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
@@ -7092,6 +7091,7 @@ func constructShuffleJoinOPWithBuildLeft(
 			}
 			for i := range shuffleJoins {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
 					op.ShuffleIdx = -1
@@ -7372,6 +7372,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
 			}
@@ -9092,7 +9093,8 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if (node.PreInsertUkCtx.GetInsertIgnoreMultiDedup() ||
 		node.PreInsertUkCtx.GetOdkuTargetArbitration()) &&
-		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1) {
+		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1 ||
+			(len(node.PreInsertUkCtx.InsertForeignKeys) > 0 && !c.scopesRunOnCoordinator(ss))) {
 		// Ordered multi-key arbitration is row-global: partitioning by one key
 		// cannot observe conflicts on the other keys. Merge candidate streams before
 		// the stateful arbiter; ordinary index PRE_INSERT_UK stays parallel.
@@ -9100,6 +9102,7 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	for i := range ss {
 		preInsertUkArg := constructPreInsertUk(node)
+		preInsertUkArg.Parents = c.compileODKUParents(node.PreInsertUkCtx.InsertForeignKeys)
 		preInsertUkArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(preInsertUkArg)
 	}
@@ -10449,7 +10452,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	return partialResults, partialResultTypes, columnMap
 }
 
-func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int) error {
+func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
 	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
@@ -10467,18 +10470,33 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		var colMeta objectio.ColumnMeta
+		var zm objectio.ZoneMap
+		if name != "starcount" {
+			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
+			if err != nil {
+				return err
+			}
+			if name != "count" {
+				zm = colMeta.ZoneMap()
+				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
+					continue
+				}
+				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
+				}
+			}
+		}
 		switch name {
 		case "starcount":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 		case "count":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
+			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min", "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			colMeta := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)]))
-			if err := mergeZoneMapPartial(name == "min", colMeta.ZoneMap(), blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}
@@ -10522,7 +10540,7 @@ func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, 
 	if isMin {
 		want = -1
 	}
-	if compute.CompareGeneric(bound, *partial, t) == want {
+	if types.CompareValue(bound, *partial) == want {
 		*partial = bound
 	}
 	return nil

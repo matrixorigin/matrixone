@@ -40,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -179,7 +178,7 @@ func (r *ckpObjectReaderForV12) Read(
 	for i, vec := range destBatch.Vecs {
 		typs[i] = *vec.GetType()
 	}
-	var bats []*containers.Batch
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, ckputil.DataScan_TableIDAtrrs, batchIndex, reader, mp,
 	); err != nil {
@@ -346,7 +345,7 @@ func readMetaForV12(
 	}
 	attrs := append(BaseAttr, MetaSchemaAttr...)
 	typs := append(BaseTypes, MetaShcemaTypes...)
-	var bats []*containers.Batch
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, attrs, MetaIDX, reader, mp,
 	); err != nil {
@@ -394,7 +393,7 @@ func readMetaForV12WithTableID(
 	}
 	attrs := append(BaseAttr, MetaSchemaAttr...)
 	typs := append(BaseTypes, MetaShcemaTypes...)
-	var bats []*containers.Batch
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, attrs, MetaIDX, reader, mp,
 	); err != nil {
@@ -444,24 +443,20 @@ func readMetaBatch(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (metaBatch *batch.Batch, release func(), err error) {
-	metaVecs := containers.NewVectors(len(ckputil.MetaAttrs))
+	bat := batch.NewWithVectors(len(ckputil.MetaAttrs))
 	if _, release, _, err = ioutil.LoadColumnsData(
 		ctx,
 		ckputil.MetaSeqnums,
 		ckputil.MetaTypes,
 		fs,
 		location,
-		metaVecs,
+		bat,
 		mp,
 		0,
 	); err != nil {
 		return
 	}
-	metaBatch = batch.NewWithSize(len(ckputil.MetaAttrs))
-	for i, vec := range metaVecs {
-		metaBatch.Vecs[i] = &vec
-	}
-	metaBatch.SetRowCount(metaVecs.Rows())
+	metaBatch = bat
 	return
 }
 
@@ -509,10 +504,11 @@ func readMetaWithTableID(
 		}
 	}
 
-	tableIDs := containers.NewVectors(1)
+	var tableIDs batch.Batch
+	tableIDs.InitVectors(1)
 	release, _, err := ioutil.LoadColumnsDataFromMeta(
 		ctx, dataMeta, ckputil.MetaSeqnums[:1], ckputil.MetaTypes[:1],
-		fs, location, tableIDs, mp, 0,
+		fs, location, &tableIDs, mp, 0,
 	)
 	if err != nil {
 		return
@@ -521,7 +517,7 @@ func readMetaWithTableID(
 
 	// Select while the fixed-width ID column is pinned; do not duplicate the
 	// global checkpoint's varlen metadata for each subscribing table.
-	ids := vector.MustFixedColNoTypeCheck[uint64](&tableIDs[0])
+	ids := vector.MustFixedColNoTypeCheck[uint64](tableIDs.Vecs[0])
 	start := vector.OrderedFindFirstIndexInSortedSlice(tableID, ids)
 	if start == -1 {
 		return nil, nil, nil
@@ -656,7 +652,7 @@ func (reader *CKPReader) LoadBatchData(
 
 func compatibilityForV12(
 	blockID *objectio.Blockid,
-	dataBatch, tombstoneBatch *containers.Batch,
+	dataBatch, tombstoneBatch *batch.BatchWithDeletes,
 	ckpData *batch.Batch,
 	mp *mpool.MPool,
 ) (err error) {
@@ -665,7 +661,7 @@ func compatibilityForV12(
 	}
 	encoder := types.NewPacker()
 	defer encoder.Close()
-	compatibilityFn := func(src *containers.Batch, dataType int8) error {
+	compatibilityFn := func(src *batch.BatchWithDeletes, dataType int8) error {
 		sels := make([]int64, src.Length())
 		for i := 0; i < src.Length(); i++ {
 			sels[i] = int64(i)
@@ -1217,24 +1213,20 @@ func (reader *SyncTableIDReader) Read(ctx context.Context) (release func(), bat 
 		reader.objectOffset++
 	}
 
-	preTableIDVecs := containers.NewVectors(len(TableIDAttrs))
+	tableIDBat := batch.NewWithVectors(len(TableIDAttrs))
 	if _, release, _, err = ioutil.LoadColumnsData(
 		ctx,
 		TableIDSeqnums,
 		TableIDTypes,
 		reader.fs,
 		blkLocation,
-		preTableIDVecs,
+		tableIDBat,
 		reader.cp,
 		0,
 	); err != nil {
 		return
 	}
-	bat = batch.NewWithSize(len(TableIDAttrs))
-	for i, vec := range preTableIDVecs {
-		bat.Vecs[i] = &vec
-	}
-	bat.SetRowCount(preTableIDVecs.Rows())
+	bat = tableIDBat
 	return
 }
 

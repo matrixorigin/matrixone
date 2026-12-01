@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 func newAttributeDef(name string, typ types.Type, isPrimary, isHidden bool) engine.TableDef {
@@ -69,7 +68,7 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 				return nil, nil, err
 			}
 			if bat.RowCount() != 1 {
-				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", common.MoBatchToString(bat, 10))
+				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", batch.MoBatchToString(bat, 10))
 			}
 			colBat, err := getColumnBatch(es[1])
 
@@ -108,7 +107,7 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 		bat, _ := batch.ViewBinary(e.Bat.Bytes())
 		batstr := ""
 		if bat != nil {
-			batstr = common.MoBatchToString(bat, 5)
+			batstr = batch.MoBatchToString(bat, 5)
 		}
 		return nil, nil, moerr.NewInternalErrorNoCtxf("bad write format %q, %v, batch %s", e.EntryType, len(es), batstr)
 	}
@@ -228,7 +227,7 @@ func getColumnBatch(e *api.Entry) (*batch.Batch, error) {
 		return nil, err
 	}
 	if e.DatabaseId != MO_CATALOG_ID || e.TableId != MO_COLUMNS_ID {
-		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, common.MoBatchToString(bat, 10))
+		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, batch.MoBatchToString(bat, 10))
 	}
 	return bat, nil
 }

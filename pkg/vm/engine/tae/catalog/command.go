@@ -21,8 +21,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -105,7 +105,7 @@ type EntryCommand[T BaseNode[T], N Node] struct {
 	*txnbase.BaseCustomizedCmd
 	cmdType  uint16
 	version  uint16
-	ID       *common.ID
+	ID       *model.ID
 	mvccNode *MVCCNode[T]
 	node     N
 
@@ -115,7 +115,7 @@ type EntryCommand[T BaseNode[T], N Node] struct {
 func newEmptyEntryCmd[T BaseNode[T], N Node](cmdType uint16, mvccNodeFactory func() *MVCCNode[T], nodeFactory func() N, ver uint16) *EntryCommand[T, N] {
 	impl := &EntryCommand[T, N]{
 		cmdType:  cmdType,
-		ID:       &common.ID{},
+		ID:       &model.ID{},
 		mvccNode: mvccNodeFactory(),
 		node:     nodeFactory(),
 		version:  ver,
@@ -201,7 +201,7 @@ func (cmd *EntryCommand[T, N]) IDString() string {
 	}
 	return s
 }
-func (cmd *EntryCommand[T, N]) GetID() *common.ID {
+func (cmd *EntryCommand[T, N]) GetID() *model.ID {
 	return cmd.ID
 }
 
@@ -235,7 +235,7 @@ func (cmd *EntryCommand[T, N]) ApproxSize() int64 {
 
 	size += 2 // types
 	size += 2 // version
-	size += int64(common.IDSize)
+	size += int64(model.IDSize)
 	size += cmd.mvccNode.ApproxSize()
 	size += cmd.node.ApproxSize()
 
@@ -254,7 +254,7 @@ func (cmd *EntryCommand[T, N]) WriteTo(w io.Writer) (n int64, err error) {
 	}
 	n += 2
 	var sn2 int
-	if sn2, err = w.Write(common.EncodeID(cmd.ID)); err != nil {
+	if sn2, err = w.Write(model.EncodeID(cmd.ID)); err != nil {
 		return
 	}
 	n += int64(sn2)
@@ -300,7 +300,7 @@ func (cmd *EntryCommand[T, N]) MarshalBinary() (buf []byte, err error) {
 }
 func (cmd *EntryCommand[T, N]) ReadFrom(r io.Reader) (n int64, err error) {
 	var sn2 int
-	if sn2, err = r.Read(common.EncodeID(cmd.ID)); err != nil {
+	if sn2, err = r.Read(model.EncodeID(cmd.ID)); err != nil {
 		return
 	}
 	n += int64(sn2)

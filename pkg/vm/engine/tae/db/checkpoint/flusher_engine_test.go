@@ -21,20 +21,22 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	vmengine "github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
 
 type stagedFlush struct {
-	scopes  []common.ID
+	scopes  []model.ID
 	factory tasks.TxnTaskFactory
 }
 
@@ -44,7 +46,7 @@ type stagedFlushScheduler struct {
 }
 
 func (s *stagedFlushScheduler) ScheduleMultiScopedTxnTask(
-	_ *tasks.Context, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory,
+	_ *tasks.Context, taskType tasks.TaskType, scopes []model.ID, factory tasks.TxnTaskFactory,
 ) (tasks.Task, error) {
 	if taskType != tasks.FlushTableTailTask {
 		panic("unexpected task type")
@@ -101,9 +103,9 @@ func TestPartialFlushPreservesDeletesAndWriter(t *testing.T) {
 			schema := catalog.MockSchema(2, 0)
 			schema.Extra.BlockMaxRows = 2
 			engine.BindSchema(schema)
-			rows := catalog.MockBatch(schema, 6)
+			rows := testutils.MockSchemaBatch(schema, 6)
 			t.Cleanup(rows.Close)
-			initial := rows.CloneWindow(0, 5)
+			initial := rows.CloneWindow(0, 5, vmengine.DefaultAllocator)
 			t.Cleanup(initial.Close)
 			setupTxn, finishSetup := flushProgressTxn(t, ctx, engine)
 			db, err := setupTxn.CreateDatabase(testutil.DefaultTestDB, "", "")
@@ -159,7 +161,7 @@ func TestPartialFlushPreservesDeletesAndWriter(t *testing.T) {
 
 			writer, finishWriter := flushProgressTxn(t, ctx, engine)
 			writerRel := flushProgressRelation(t, writer, schema.Name)
-			pending := rows.CloneWindow(5, 1)
+			pending := rows.CloneWindow(5, 1, vmengine.DefaultAllocator)
 			t.Cleanup(pending.Close)
 			require.NoError(t, writerRel.Append(ctx, pending))
 

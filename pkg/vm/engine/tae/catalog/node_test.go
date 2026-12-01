@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -39,9 +39,9 @@ func compareTestNode(n, on *testNode) int {
 }
 
 func TestDLNode(t *testing.T) {
-	link := common.NewGenericSortedDList(compareTestNode)
+	link := linkedlist.NewGenericSortedDList(compareTestNode)
 	now := time.Now()
-	var node *common.GenericDLNode[*testNode]
+	var node *linkedlist.GenericDLNode[*testNode]
 	nodeCnt := 10
 	for i := 0; i < nodeCnt; i++ {
 		n := link.Insert(newTestNode(i))
@@ -51,7 +51,7 @@ func TestDLNode(t *testing.T) {
 	}
 	t.Log(time.Since(now))
 	cnt := 0
-	link.Loop(func(n *common.GenericDLNode[*testNode]) bool {
+	link.Loop(func(n *linkedlist.GenericDLNode[*testNode]) bool {
 		cnt++
 		return true
 	}, true)
@@ -60,7 +60,7 @@ func TestDLNode(t *testing.T) {
 
 	link.Delete(node)
 	cnt = 0
-	link.Loop(func(n *common.GenericDLNode[*testNode]) bool {
+	link.Loop(func(n *linkedlist.GenericDLNode[*testNode]) bool {
 		t.Logf("%d", node.GetPayload().val)
 		cnt++
 		return true

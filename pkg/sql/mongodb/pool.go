@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 const clientCleanupTimeout = 10 * time.Second
@@ -35,7 +36,7 @@ type poolKey struct {
 
 type poolEntry struct {
 	client   Client
-	refs     int
+	refs     refs.LockedCount
 	draining bool
 	lastUsed uint64
 }
@@ -72,7 +73,7 @@ type ClientPool struct {
 	// Connect after the DDL retirement pass. These tombstones ensure that such
 	// a late client starts draining instead of republishing an old idle pool.
 	retirements map[connectionKey]retirementState
-	connecting  map[connectionKey]int
+	connecting  refs.KeyedCount[connectionKey]
 	flights     map[poolKey]*connectFlight
 	closed      bool
 	clock       uint64
@@ -97,7 +98,7 @@ func newClientPool(factory ClientFactory, validator ConnectionResolver, maxCache
 		validator:   validator,
 		entries:     make(map[poolKey]*poolEntry),
 		retirements: make(map[connectionKey]retirementState),
-		connecting:  make(map[connectionKey]int),
+		connecting:  make(refs.KeyedCount[connectionKey]),
 		flights:     make(map[poolKey]*connectFlight),
 		maxIdle:     maxIdle,
 	}
@@ -137,7 +138,7 @@ func (p *ClientPool) Acquire(ctx context.Context, connection Connection, credent
 			// statements whose catalog plan already carries this old version can
 			// ask for it. New statements resolve the newer version and cannot land
 			// here.
-			entry.refs++
+			entry.refs.Retain()
 			client := entry.client
 			p.mu.Unlock()
 			return &ClientLease{pool: p, key: key, client: client}, nil
@@ -164,7 +165,7 @@ func (p *ClientPool) Acquire(ctx context.Context, connection Connection, credent
 		break
 	}
 	sourceKey := connectionKey{accountID: key.accountID, connectionID: key.connectionID}
-	p.connecting[sourceKey]++
+	p.connecting.Retain(sourceKey)
 	retired := p.evictIdleLocked(1)
 	p.mu.Unlock()
 	_ = disconnectClients(retired)
@@ -214,7 +215,7 @@ func (p *ClientPool) Acquire(ctx context.Context, connection Connection, credent
 		return nil, moerr.NewInternalError(ctx, "MongoDB client pool is closed")
 	}
 	if entry := p.entries[key]; entry != nil {
-		entry.refs++
+		entry.refs.Retain()
 		existing := entry.client
 		p.pruneRetirementLocked(sourceKey)
 		p.mu.Unlock()
@@ -271,9 +272,7 @@ func (p *ClientPool) release(_ context.Context, key poolKey) error {
 		p.mu.Unlock()
 		return nil
 	}
-	if entry.refs > 0 {
-		entry.refs--
-	}
+	entry.refs.TryRelease()
 	if entry.refs != 0 {
 		p.mu.Unlock()
 		return nil
@@ -388,11 +387,7 @@ func (p *ClientPool) isRetiredLocked(key poolKey) bool {
 }
 
 func (p *ClientPool) finishConnectLocked(connection connectionKey, key poolKey, flight *connectFlight, err error) {
-	if p.connecting[connection] <= 1 {
-		delete(p.connecting, connection)
-	} else {
-		p.connecting[connection]--
-	}
+	p.connecting.Release(connection)
 	if p.flights[key] == flight {
 		flight.err = err
 		delete(p.flights, key)
@@ -456,7 +451,7 @@ func (p *ClientPool) Close(_ context.Context) error {
 	}
 	p.entries = make(map[poolKey]*poolEntry)
 	p.retirements = make(map[connectionKey]retirementState)
-	p.connecting = make(map[connectionKey]int)
+	p.connecting = make(refs.KeyedCount[connectionKey])
 	for key, flight := range p.flights {
 		delete(p.flights, key)
 		close(flight.done)

@@ -21,9 +21,9 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 	"go.uber.org/zap"
 )
@@ -342,8 +342,8 @@ func (e LogEntry) GetSafeDSN() uint64 {
 	return types.DecodeUint64(e[EntrySafeDSNOffset:])
 }
 
-func (e LogEntry) DSNRange() common.ClosedInterval {
-	return common.ClosedInterval{
+func (e LogEntry) DSNRange() intervals.ClosedInterval {
+	return intervals.ClosedInterval{
 		Start: e.GetStartDSN(),
 		End:   e.GetStartDSN() + uint64(e.GetEntryCount()) - 1,
 	}

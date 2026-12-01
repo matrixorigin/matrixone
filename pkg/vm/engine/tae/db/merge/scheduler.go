@@ -25,7 +25,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,8 +35,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"go.uber.org/zap"
 )
 
@@ -70,7 +72,7 @@ func newMergeSchedulerGeneration() *mergeSchedulerGeneration {
 func (r *mergeTask) String() string {
 	return fmt.Sprintf(
 		"mergeTask{isTombstone: %v, level: %d, note: %s, objs: %v, oSize: %s}",
-		r.isTombstone, r.level, r.note, len(r.objs), common.HumanReadableBytes(r.oSize),
+		r.isTombstone, r.level, r.note, len(r.objs), units.BytesSize(float64(r.oSize)),
 	)
 }
 
@@ -876,7 +878,7 @@ func (a *MergeScheduler) fallbackSchedVacuumCheck(
 		for stat := range supp.todo.table.IterTombstoneItem() {
 			size += int(stat.GetObjectStats().OriginSize())
 		}
-		if size > 2*common.DefaultMaxOsizeObjBytes {
+		if size > 2*options.DefaultMaxOsizeObjBytes {
 			a.clock.AfterFunc(time.Duration(rand.Intn(10))*time.Minute, func() {
 				a.sendIOForGeneration(generation, &MMsg{
 					Kind: MMsgKindVacuumCheck,
@@ -921,7 +923,7 @@ func (a *MergeScheduler) handleMainLoop(
 				}
 				available := a.rc.Available()
 				v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
-				if available < 500*common.Const1MBytes {
+				if available < 500*mpool.MB {
 					v2.TaskMergeOOMPauseCounter.Inc()
 					logutil.Info(
 						"MergeExecutorEvent-PauseDueToOOMAlert",
@@ -1283,7 +1285,7 @@ func (a *MergeScheduler) doSched(
 			} else {
 				supp.totalDataMergeCnt++
 			}
-			if !task.isTombstone && task.oSize > common.DefaultMaxOsizeObjBytes {
+			if !task.isTombstone && task.oSize > options.DefaultMaxOsizeObjBytes {
 				supp.vaccumTrigCount++
 			}
 			supp.lastMergeTime = afterGather
@@ -1391,7 +1393,7 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 			lv := stat.GetLevel()
 			if checkCreateTime &&
 				item.GetCreatedAt().Physical() < ReleaseDate &&
-				stat.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+				stat.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 				continue
 			}
 			p.leveledObjects[lv] = append(p.leveledObjects[lv], stat)

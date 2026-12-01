@@ -17,6 +17,8 @@ package plan
 import (
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -71,10 +73,19 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	// append sink node
 	lastNodeId = appendSinkNode(builder, queryBindCtx, lastNodeId)
 	sourceStep = builder.appendStep(lastNodeId)
-
-	allDelTableIDs := make(map[uint64]struct{})
 	for _, tableDef := range tblInfo.tableDefs {
-		allDelTableIDs[tableDef.TblId] = struct{}{}
+		if len(tableDef.RefChildTbls) == 0 {
+			continue
+		}
+		builder.deleteFKActions = &deleteForeignKeyActions{explicitStep: sourceStep, explicitRowIDs: make(map[uint64][]int32)}
+		for i, target := range tblInfo.tableDefs {
+			rowID, ok := colName2Idx[i][catalog.Row_ID]
+			if !ok {
+				return nil, moerr.NewInternalErrorf(builder.GetContext(), "DELETE target %s has no row id", target.Name)
+			}
+			builder.deleteFKActions.explicitRowIDs[target.TblId] = append(builder.deleteFKActions.explicitRowIDs[target.TblId], rowID)
+		}
+		break
 	}
 
 	// append delete plans
@@ -94,7 +105,6 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		delPlanCtx.needAggFilter = tblInfo.needAggFilter
 		delPlanCtx.updateColLength = 0
 		delPlanCtx.rowIdPos = getRowIdPos(tableDef)
-		delPlanCtx.allDelTableIDs = allDelTableIDs
 		delPlanCtx.lockTable = needLockTable
 		delPlanCtx.isUnrestrictedDelete = unrestrictedDelete
 
@@ -115,9 +125,20 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		putDmlPlanCtx(delPlanCtx)
 	}
 
+	if actions := builder.deleteFKActions; actions != nil {
+		if err = actions.buildSetNullUpdates(ctx, builder, queryBindCtx); err != nil {
+			return nil, err
+		}
+	}
 	builder.replaceLegacyDMLSourceStep(sourceOutputStep)
 	reduceSinkSinkScanNodes(query)
 	builder.tempOptimizeForDML()
+	if len(builder.irregularDeleteRuntimeFilters) > 0 {
+		// Legacy multi-target DELETE appends irregular-index maintenance after
+		// createQuery as well. Finalize its late scan filters only after the
+		// maintenance joins have their final statistics and placement.
+		builder.determineShuffleForDMLSteps()
+	}
 	applyLockTableFallback(builder)
 	if err = builder.refreshCorrelationBindings(); err != nil {
 		return nil, err

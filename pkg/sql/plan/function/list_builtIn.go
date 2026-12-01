@@ -14175,6 +14175,25 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 }
 
+func fkIgnoreCheckBuiltin(id int) FuncNew {
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_bool},
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload { return fkIgnoreCheck },
+		}},
+	}
+}
+
 var supportedOthersBuiltIns = []FuncNew{
 	{functionId: TO_CALENDAR_INTERVAL, class: plan.Function_STRICT,
 		layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch, Overloads: calendarIntervalOverloads()},
@@ -17162,6 +17181,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "unsupported_dml" {
+									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+								}
 								if errType == "odku_pk_mutation" {
 									return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
 								}
@@ -17185,22 +17207,8 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
-	{
-		functionId: LOAD_FK_IGNORE_CHECK,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
-			overloadId:      0,
-			args:            []types.T{types.T_bool},
-			volatile:        true,
-			executionStable: true,
-			retType: func([]types.Type) types.Type {
-				return types.T_bool.ToType()
-			},
-			newOp: func() executeLogicOfOverload { return loadFKIgnoreCheck },
-		}},
-	},
+	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
+	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
 
 	{
 		functionId: MO_ASSERT_SNAPSHOT_AFTER,

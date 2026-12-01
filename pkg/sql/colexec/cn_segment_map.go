@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -47,7 +48,7 @@ type CnSegmentMap struct {
 	// recording workspace — so a map entry retires only when EVERY
 	// claiming ledger has reached its terminal. It is read and written
 	// only under the mutex.
-	refs map[string]int
+	refs refs.KeyedCount[string]
 }
 
 // TxnWorkspaceSegments records exactly the CN segment-map entries ONE

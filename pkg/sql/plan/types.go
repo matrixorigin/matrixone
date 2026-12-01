@@ -585,9 +585,10 @@ type QueryBuilder struct {
 	isRestore             bool
 	isRestoreByTs         bool
 	skipStats             bool
-	isInsertIgnore        bool             // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool             // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteNode            map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps           map[deleteSourceKey]int32
+	deleteFKActions       *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -686,6 +687,9 @@ type QueryBuilder struct {
 	irregularMaintObjRef                  *plan.ObjectRef
 	irregularMaintSkipInsert              bool
 	irregularUpdateMaints                 []irregularUpdateMaintenance
+	// These exact filters are attached before late DML shuffle/placement passes.
+	// Finalize their delivery after those passes have made the physical decision.
+	irregularDeleteRuntimeFilters []irregularDeleteRuntimeFilter
 	// queryCreated is set once createQuery has run. Irregular-index
 	// maintenance planned before it is queued for finishIrregularIndexMaintenance.
 	queryCreated bool

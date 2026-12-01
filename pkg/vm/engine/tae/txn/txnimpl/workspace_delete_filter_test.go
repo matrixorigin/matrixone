@@ -21,27 +21,27 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
 
-func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, containers.Vector, containers.Vector) {
+func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, *vector.Vector, *vector.Vector) {
 	t.Helper()
-	keys := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	t.Cleanup(func() { containers.ReleaseVector(keys) })
-	workspace := containers.NewBatch()
+	keys := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
+	t.Cleanup(func() { vector.ReleaseVector(keys) })
+	workspace := batch.NewBatchWithDeletes(0)
 	t.Cleanup(workspace.Close)
-	deleted := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	workspace.AddVector(objectio.TombstoneAttr_Rowid_Attr, deleted)
+	deleted := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
+	workspace.AddVector(deleted)
 	for i := range probes {
 		keys.MustAppendValue(types.NewRowIDWithObjectIDBlkNumAndRowID(types.Objectid{}, 0, uint32(i)), false)
 	}
@@ -59,7 +59,7 @@ func TestWorkspaceDeleteFilter(t *testing.T) {
 	t.Run("all-null", func(t *testing.T) {
 		table, keys, _ := workspaceDeleteFilterFixture(t, 65, 65)
 		for i := range keys.Length() {
-			containers.UpdateValue(keys, uint32(i), nil, true, keys.MPool())
+			require.NoError(t, vector.UpdateAny(keys, i, nil, true, keys.MPool()))
 		}
 		require.NoError(t, table.contains(t.Context(), keys, index.ZM{}))
 		require.Equal(t, keys.Length(), keys.NullCount())
@@ -71,7 +71,7 @@ func TestWorkspaceDeleteFilter(t *testing.T) {
 				original := append([]types.Rowid(nil), vector.MustFixedColWithTypeCheck[types.Rowid](keys)...)
 				deleted := append([]types.Rowid(nil), vector.MustFixedColWithTypeCheck[types.Rowid](workspace)...)
 				if probes > 3 {
-					containers.UpdateValue(keys, uint32(3), nil, true, keys.MPool())
+					require.NoError(t, vector.UpdateAny(keys, 3, nil, true, keys.MPool()))
 				}
 				for range 2 { // A repeated filtering pass must be idempotent.
 					require.NoError(t, table.contains(t.Context(), keys, index.ZM{}))
@@ -107,21 +107,21 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	pool, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
 	require.NoError(t, err)
 	defer mpool.DeleteMPool(pool)
-	keys := containers.MakeVector(objectio.RowidType, pool)
-	defer containers.ReleaseVector(keys)
+	keys := vector.NewVec(objectio.RowidType, pool)
+	defer vector.ReleaseVector(keys)
 	objectID := objectio.NewObjectid()
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0)
 	keys.MustAppendValue(rowID, false)
 
 	pkType := types.T_int32.ToType()
-	tombstones := catalog.NewCNTombstoneBatchByPKType(pkType, common.WorkspaceAllocator)
+	tombstones := catalog.NewCNTombstoneBatchByPKType(pkType, engine.WorkspaceAllocator)
 	defer tombstones.Close()
-	tombstones.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).MustAppendValue(rowID, false)
-	tombstones.GetVectorByName(objectio.TombstoneAttr_PK_Attr).MustAppendValue(int32(1), false)
+	tombstones.Vecs[objectio.TombstoneAttr_Rowid_Idx].MustAppendValue(rowID, false)
+	tombstones.Vecs[objectio.TombstoneAttr_PK_Idx].MustAppendValue(int32(1), false)
 	sink := ioutil.NewTombstoneSinker(objectio.HiddenColumnSelection_None, pkType,
-		common.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
+		engine.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
 	defer func() { require.NoError(t, sink.Close()) }()
-	require.NoError(t, sink.Write(ctx, containers.ToCNBatch(tombstones)))
+	require.NoError(t, sink.Write(ctx, tombstones.AsBatch()))
 	require.NoError(t, sink.Sync(ctx))
 	stats, tail := sink.GetResult()
 	require.Len(t, stats, 1)

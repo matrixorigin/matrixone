@@ -18,11 +18,11 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
-func ScopeConflictCheck(oldScope, newScope *common.ID) (err error) {
+func ScopeConflictCheck(oldScope, newScope *model.ID) (err error) {
 	if oldScope.TableID != newScope.TableID {
 		return
 	}
@@ -42,17 +42,17 @@ func ScopeConflictCheck(oldScope, newScope *common.ID) (err error) {
 type asyncJobDispatcher struct {
 	sync.RWMutex
 	*tasks.BaseDispatcher
-	actives map[common.ID]struct{}
+	actives map[model.ID]struct{}
 }
 
 func newAsyncJobDispatcher() *asyncJobDispatcher {
 	return &asyncJobDispatcher{
-		actives:        make(map[common.ID]struct{}),
+		actives:        make(map[model.ID]struct{}),
 		BaseDispatcher: tasks.NewBaseDispatcher(),
 	}
 }
 
-func (dispatcher *asyncJobDispatcher) checkConflictLocked(scopes []common.ID) (err error) {
+func (dispatcher *asyncJobDispatcher) checkConflictLocked(scopes []model.ID) (err error) {
 	for active := range dispatcher.actives {
 		for _, scope := range scopes {
 			if err = ScopeConflictCheck(&active, &scope); err != nil {

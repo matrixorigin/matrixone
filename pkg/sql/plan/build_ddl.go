@@ -44,6 +44,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/externalwrite"
@@ -2691,6 +2692,34 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
+// CREATE groups indexes by kind, while ALTER appends them in statement order.
+// Partition routing pairs hidden relations by position in SchemaExtra.IndexTables.
+func alignPartitionIndexTables(ctx context.Context, child *plan.CreateTable, parentIndexes []*plan.IndexDef) error {
+	indexes := child.TableDef.Indexes
+	if len(indexes) != len(parentIndexes) || len(indexes) != len(child.IndexTables) {
+		return moerr.NewInternalError(ctx, "partition and parent have different numbers of index tables")
+	}
+	type indexPart struct{ name, role string }
+	type physicalIndex struct {
+		index *plan.IndexDef
+		table *TableDef
+	}
+	parts := make(map[indexPart]physicalIndex, len(indexes))
+	for i, index := range indexes {
+		parts[indexPart{index.IndexName, index.IndexAlgoTableType}] = physicalIndex{index, child.IndexTables[i]}
+	}
+	for i, index := range parentIndexes {
+		key := indexPart{index.IndexName, index.IndexAlgoTableType}
+		part, ok := parts[key]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "partition is missing parent index %q component %q", key.name, key.role)
+		}
+		indexes[i], child.IndexTables[i] = part.index, part.table
+		delete(parts, key)
+	}
+	return nil
+}
+
 // preserveChecksForCreateLike installs deep copies of the source table's
 // structured CHECK metadata after the LIKE table skeleton has been rebuilt.
 // OriginSql is formatted for the source table's creation SQL mode, so it must
@@ -3009,11 +3038,15 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// MySQL regenerates CHECK constraint names for CREATE TABLE LIKE; copied
-		// names would collide in (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) and let
-		// metadata joins attribute the source table's expression to the target.
-		//
-		if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+		parentID, partitionLike := ctx.GetContext().Value(partitionservice.LikeParentIDKey{}).(uint64)
+		if partitionLike {
+			if tableDef.TblId != parentID || !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "partition LIKE source %s.%s does not match parent %d", dbName, tblName, parentID)
+			}
+			// A physical child shares its parent's CHECK names and has no partitions of its own.
+			tableDef.Partition = nil
+		} else if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+			// Public LIKE regenerates CHECK names to avoid schema-wide name collisions.
 			renameCheckConstraintsForClone(tableDef)
 		}
 
@@ -3070,6 +3103,11 @@ func buildCreateTable(
 			// Reattaching the pre-rewrite tableDef here would undo that choice
 			// for data-branch clones and recreate schema-wide name collisions.
 			preserveChecksForCreateLike(p, likeSkeletonDef)
+			if partitionLike {
+				if err := alignPartitionIndexTables(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes); err != nil {
+					return nil, err
+				}
+			}
 			return p, nil
 		}
 
@@ -5004,9 +5042,31 @@ func appendCheckDef(
 
 	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
+	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
 	if err != nil {
 		return err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		if walkErr != nil {
+			return walkErr
+		}
+	}
+	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
+	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored
+	// ordinal/bitmap the raw reference always carried, and the persisted
+	// expression for that root stays identical to the markerless form,
+	// including a SET member list.
+	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
+		checkExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
 		return err
@@ -5044,6 +5104,92 @@ func appendCheckDef(
 		OriginSql: originSQL,
 	})
 	return nil
+}
+
+// bareColumnDisplayRootToStorageRef reverses the display wrapper binding adds
+// to a CHECK root that is exactly one bare ENUM/SET column reference. It
+// fires only when the canonical expression is that column (optionally
+// parenthesized), when the bound root is that column's own display wrapper,
+// and when the wrapper carries the column's exact declaration; the returned
+// reference keeps the full stored type, so the persisted markerless shape
+// (including a SET member list) is unchanged. Every other root, including an
+// explicitly authored conversion, is returned untouched.
+func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return bound, false
+	}
+	index := -1
+	for i, c := range colNames {
+		if c == col.ColName() {
+			index = i
+			break
+		}
+	}
+	if index < 0 || index >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[index]) {
+		return bound, false
+	}
+	fn := bound.GetF()
+	if fn == nil || fn.Func == nil {
+		return bound, false
+	}
+	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
+		return bound, false
+	}
+	if len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+		return bound, false
+	}
+	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != colTypes[index].Enumvalues {
+		return bound, false
+	}
+	colRef := fn.Args[1].GetCol()
+	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+		return bound, false
+	}
+	return DeepCopyExpr(fn.Args[1]), true
+}
+
+// bareEnumSetSourceSharesDeclaration reports whether the bare generated
+// expression root references the owning column with exactly the generated
+// target's ENUM/SET declaration. The raw stored reference then carries the
+// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
+// differing declaration keeps the displayed label so member mapping stays
+// explicit.
+func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
+	if !isEnumOrSetPlanType(&target) {
+		return false
+	}
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return false
+	}
+	colMatch := col.ColName()
+	for i, c := range colNames {
+		if c != colMatch {
+			continue
+		}
+		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
+			return false
+		}
+		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
+	}
+	return false
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {
@@ -5109,7 +5255,10 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		// CHECK binding wraps each ENUM/SET column reference with the
+		// deterministic display conversions; exactly those wrapper nodes pass
+		// the gate while every other volatile function keeps its rejection.
+		if err := checkExprForVolatileFuncWithDisplayConversions(ctx, expr, true); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",

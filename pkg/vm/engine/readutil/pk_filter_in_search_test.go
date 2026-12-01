@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,7 +64,7 @@ func checkFixedUnsortedIN[T any](t *testing.T, oid types.T, values, rows []T, eq
 	// The fake-PK decision must use unsorted rows even for a sorted block.
 	search := filter.DecideSearchFunc(true)
 	require.NotNil(t, search)
-	require.Equal(t, want, readSearchRows(search, containers.Vectors{*input}))
+	require.Equal(t, want, readSearchRows(search, []*vector.Vector{input}))
 }
 
 func TestUnsortedPKInSearch(t *testing.T) {
@@ -168,7 +167,7 @@ func TestUnsortedPKInOrder(t *testing.T) {
 					want = append(want, int64(i))
 				}
 			}
-			require.Equal(t, want, readSearchRows(search, containers.Vectors{*rows}))
+			require.Equal(t, want, readSearchRows(search, []*vector.Vector{rows}))
 		})
 	}
 }
@@ -465,7 +464,7 @@ func TestUnsortedPKInBytes(t *testing.T) {
 	filter, err := ConstructBlockPKFilter(true, BasePKFilter{Valid: true, Op: function.IN, Oid: types.T_varbinary, Vec: needles}, nil)
 	require.NoError(t, err)
 	require.True(t, filter.Valid)
-	require.Equal(t, []int64{0, 2, 3, 4}, readSearchRows(filter.DecideSearchFunc(true), containers.Vectors{*rows}))
+	require.Equal(t, []int64{0, 2, 3, 4}, readSearchRows(filter.DecideSearchFunc(true), []*vector.Vector{rows}))
 }
 
 func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
@@ -496,7 +495,7 @@ func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
 			filter, err := ConstructBlockPKFilter(true, BasePKFilter{Valid: true, Op: function.IN, Oid: oid, Vec: needles}, nil)
 			require.NoError(t, err)
 			require.True(t, filter.Valid)
-			require.Equal(t, []int64{0}, readSearchRows(filter.DecideSearchFunc(true), containers.Vectors{*rows}))
+			require.Equal(t, []int64{0}, readSearchRows(filter.DecideSearchFunc(true), []*vector.Vector{rows}))
 		})
 	}
 }
@@ -596,7 +595,7 @@ func BenchmarkUnsortedPKInSearch(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if readSearchCount(b, search, containers.Vectors{*rows}, &out, mp) != 0 {
+				if readSearchCount(b, search, []*vector.Vector{rows}, &out, mp) != 0 {
 					b.Fatal("unexpected match")
 				}
 			}
@@ -720,7 +719,7 @@ func BenchmarkUnsortedPKInFloat(b *testing.B) {
 		require.NoError(b, vector.AppendFixed(rows, float64(2*(i%1000)+1), false, mp))
 	}
 	base := BasePKFilter{Valid: true, Op: function.IN, Oid: types.T_float64, Vec: needles}
-	batch := containers.Vectors{*rows}
+	batch := []*vector.Vector{rows}
 	var out bitmap.Bitmap
 	b.Cleanup(out.Free)
 	b.ReportAllocs()

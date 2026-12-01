@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,18 +48,18 @@ func TestFailedWriteReturnsStagedBufferOnce(t *testing.T) {
 			sinker := NewSinker(-1, attrs, typs, mockFactory(wantErr, nil), proc.Mp(), fs, WithMemorySizeThreshold(threshold))
 			t.Cleanup(func() { _ = sinker.Close() })
 			if tc.firstRows > 0 {
-				first := containers.MockBatch(typs, tc.firstRows, 2, nil)
+				first := testutils.MockBatch(typs, tc.firstRows, 2, nil)
 				defer first.Close()
-				require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(first)))
+				require.NoError(t, sinker.Write(context.Background(), first.AsBatch()))
 				sinker.staged.memorySizeThreshold = 1
 			}
-			data := containers.MockBatch(typs, tc.rows, 2, nil)
+			data := testutils.MockBatch(typs, tc.rows, 2, nil)
 			defer data.Close()
-			require.ErrorIs(t, sinker.Write(context.Background(), containers.ToCNBatch(data)), wantErr)
+			require.ErrorIs(t, sinker.Write(context.Background(), data.AsBatch()), wantErr)
 			require.Empty(t, sinker.staged.inMemory)
 			require.Equal(t, 1, sinker.buf.buffers.Len())
-			first := sinker.buf.buffers.FetchWithTypes(typs, proc.Mp())
-			second := sinker.buf.buffers.FetchWithTypes(typs, proc.Mp())
+			first := sinker.buf.buffers.Get(typs, proc.Mp())
+			second := sinker.buf.buffers.Get(typs, proc.Mp())
 			require.NotSame(t, first, second)
 			sinker.putBackBuffer(first)
 			sinker.putBackBuffer(second)
