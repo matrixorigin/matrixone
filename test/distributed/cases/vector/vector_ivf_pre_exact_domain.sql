@@ -50,6 +50,9 @@ insert into fpkeys select cast(concat('-',seq,'e90') as double), -seq, v from ts
 insert into fpkeys values (serial_extract(x'21fff8000000000001',0 as double),-201,'[0,0]'),
 (serial_extract(x'21fff8000000000002',0 as double),-202,'[0.5,0]');
 create index vf using ivfflat on fpkeys(v) lists=1 op_type 'vector_l2_ops';
+-- Persist the base table: a page made entirely of NaN keys must survive join-back pruning.
+select mo_ctl('dn','flush','ivf_pre_keys.fpkeys') like '%"OK"%' as flushed;
+select seq from fpkeys where seq < -200 order by l2_distance(v,'[0,0]') limit 2;
 select seq from fpkeys where seq between -171 and -1 order by l2_distance(v,'[0,0]') limit 3;
 start transaction;
 insert into sink select seq from fpkeys where seq between 1 and 171 order by l2_distance(v,'[0,0]') limit 10;
