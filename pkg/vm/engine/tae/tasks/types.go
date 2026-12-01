@@ -19,9 +19,10 @@ import (
 	"hash/fnv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 )
 
@@ -34,7 +35,7 @@ type FuncT = func() error
 
 type TaskType uint16
 
-var taskIdAllocator *common.IdAllocator
+var taskIdAllocator *util.IdAllocator
 
 const (
 	NoopTask TaskType = iota
@@ -71,7 +72,7 @@ func TaskName(t TaskType) string {
 }
 
 func init() {
-	taskIdAllocator = common.NewIdAllocator(1)
+	taskIdAllocator = util.NewIdAllocator(1)
 }
 
 type TxnTaskFactory = func(ctx *Context, txn txnif.AsyncTxn) (Task, error)
@@ -90,15 +91,15 @@ type Task interface {
 
 type ScopedTask interface {
 	Task
-	Scope() *common.ID
+	Scope() *model.ID
 }
 
 type MScopedTask interface {
 	Task
-	Scopes() []common.ID
+	Scopes() []model.ID
 }
 
-var DefaultScopeSharder = func(scope *common.ID) int {
+var DefaultScopeSharder = func(scope *model.ID) int {
 	if scope == nil {
 		return 0
 	}
@@ -108,7 +109,7 @@ var DefaultScopeSharder = func(scope *common.ID) int {
 	return int(hasher.Sum64())
 }
 
-func IsSameScope(left, right *common.ID) bool {
+func IsSameScope(left, right *model.ID) bool {
 	return left.TableID == right.TableID && left.SegmentID().Eq(*right.SegmentID())
 }
 
@@ -131,10 +132,10 @@ func (task *FnTask) Execute(ctx context.Context) error {
 
 type ScopedFnTask struct {
 	*FnTask
-	scope *common.ID
+	scope *model.ID
 }
 
-func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT) *ScopedFnTask {
+func NewScopedFnTask(ctx *Context, taskType TaskType, scope *model.ID, fn FuncT) *ScopedFnTask {
 	task := &ScopedFnTask{
 		FnTask: new(FnTask),
 		scope:  scope,
@@ -144,14 +145,14 @@ func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT
 	return task
 }
 
-func (task *ScopedFnTask) Scope() *common.ID { return task.scope }
+func (task *ScopedFnTask) Scope() *model.ID { return task.scope }
 
 type MultiScopedFnTask struct {
 	*FnTask
-	scopes []common.ID
+	scopes []model.ID
 }
 
-func NewMultiScopedFnTask(ctx *Context, taskType TaskType, scopes []common.ID, fn FuncT) *MultiScopedFnTask {
+func NewMultiScopedFnTask(ctx *Context, taskType TaskType, scopes []model.ID, fn FuncT) *MultiScopedFnTask {
 	task := &MultiScopedFnTask{
 		FnTask: new(FnTask),
 		scopes: scopes,
@@ -161,6 +162,6 @@ func NewMultiScopedFnTask(ctx *Context, taskType TaskType, scopes []common.ID, f
 	return task
 }
 
-func (task *MultiScopedFnTask) Scopes() []common.ID {
+func (task *MultiScopedFnTask) Scopes() []model.ID {
 	return task.scopes
 }

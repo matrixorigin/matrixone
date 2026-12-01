@@ -47,7 +47,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
@@ -3515,7 +3514,7 @@ func doFormatExprInConsole(expr *plan.Expr, out *bytes.Buffer, depth int, option
 			if err := vec.UnmarshalBinary(t.Vec.Data); err != nil {
 				vecStr = fmt.Sprintf("error: %s", err.Error())
 			} else {
-				vecStr = common.MoVectorToString(&vec, expandVecMaxLen)
+				vecStr = vector.MoVectorToString(&vec, expandVecMaxLen)
 			}
 			out.WriteString(fmt.Sprintf("%sExpr_Vec(%s)", prefix, vecStr))
 		} else {

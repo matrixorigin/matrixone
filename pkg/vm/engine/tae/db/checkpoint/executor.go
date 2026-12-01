@@ -26,7 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -183,7 +183,7 @@ func (job *checkpointJob) doGlobalCheckpoint(
 			predecessor.GetVersion(),
 			predecessorTableIDLocation,
 			entry.end.Prev(),
-			common.CheckpointAllocator,
+			engine.CheckpointAllocator,
 			runner.rt.Fs,
 		)
 	if syncErr != nil {
@@ -429,7 +429,7 @@ func (job *checkpointJob) RunICKP(ctx context.Context) (err error) {
 		entry.GetVersion(),
 		preTableIDLocation,
 		requiredHistoryEnd,
-		common.CheckpointAllocator,
+		engine.CheckpointAllocator,
 		runner.rt.Fs,
 	)
 	if err != nil {

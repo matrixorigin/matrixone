@@ -24,13 +24,13 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 const (
@@ -102,9 +102,9 @@ type persistedTransferFile struct {
 }
 
 type TransferHashPage struct {
-	common.RefHelper
+	refs.RefHelper
 	bornTS     atomic.Pointer[time.Time]
-	id         *common.ID // not include blk offset
+	id         *ID // not include blk offset
 	objects    []*objectio.ObjectId
 	hashmap    atomic.Pointer[api.TransferMap]
 	pathMu     sync.Mutex
@@ -155,7 +155,7 @@ func GetTransferFS(fs *fileservice.TmpFileService) (fileservice.FileService, err
 	)
 }
 
-func NewTransferHashPage(id *common.ID, ts time.Time, _ bool, fs *fileservice.TmpFileService, ttl, diskTTL time.Duration, createdObjIDs []*objectio.ObjectId) *TransferHashPage {
+func NewTransferHashPage(id *ID, ts time.Time, _ bool, fs *fileservice.TmpFileService, ttl, diskTTL time.Duration, createdObjIDs []*objectio.ObjectId) *TransferHashPage {
 
 	transferFS, err := GetTransferFS(fs)
 	if err != nil {
@@ -175,7 +175,7 @@ func NewTransferHashPage(id *common.ID, ts time.Time, _ bool, fs *fileservice.Tm
 	return page
 }
 
-func (page *TransferHashPage) ID() *common.ID         { return page.id }
+func (page *TransferHashPage) ID() *ID                { return page.id }
 func (page *TransferHashPage) BornTS() time.Time      { return *page.bornTS.Load() }
 func (page *TransferHashPage) SetBornTS(ts time.Time) { page.bornTS.Store(&ts) }
 
@@ -219,9 +219,9 @@ func (page *TransferHashPage) String() string {
 	return w.String()
 }
 
-func (page *TransferHashPage) Pin() *common.PinnedItem[*TransferHashPage] {
+func (page *TransferHashPage) Pin() *refs.PinnedItem[*TransferHashPage] {
 	page.Ref()
-	return &common.PinnedItem[*TransferHashPage]{
+	return &refs.PinnedItem[*TransferHashPage]{
 		Val: page,
 	}
 }

@@ -12,26 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package util
 
-import (
-	"sync/atomic"
+import "sync/atomic"
 
-	"github.com/google/uuid"
-)
-
-var (
-	GlobalSeqNum atomic.Uint64
-)
-
-func NextGlobalSeqNum() uint64 {
-	return GlobalSeqNum.Add(1)
-}
-
-func GetGlobalSeqNum() uint64 {
-	return GlobalSeqNum.Load()
-}
-
+// IdAllocator allocates increasing ids.
 type IdAllocator struct {
 	id atomic.Uint64
 }
@@ -66,16 +51,4 @@ func (alloc *IdAllocator) AdvanceTo(id uint64) {
 			return
 		}
 	}
-}
-
-type TxnIDAllocator struct {
-}
-
-func NewTxnIDAllocator() *TxnIDAllocator {
-	return &TxnIDAllocator{}
-}
-
-func (alloc *TxnIDAllocator) Alloc() []byte {
-	v := uuid.Must(uuid.NewV7())
-	return v[:]
 }

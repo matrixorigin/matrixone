@@ -29,27 +29,28 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
-type BlockT[T common.IRef] interface {
-	common.IRef
-	Pin() *common.PinnedItem[T]
-	GetID() *common.ID
+type BlockT[T refs.IRef] interface {
+	refs.IRef
+	Pin() *refs.PinnedItem[T]
+	GetID() *model.ID
 }
 
 type baseObject struct {
-	common.RefHelper
+	refs.RefHelper
 	*sync.RWMutex
 	rt         *dbutils.Runtime
 	meta       atomic.Pointer[catalog.ObjectEntry]
@@ -233,7 +234,7 @@ func (obj *baseObject) WaitAppendCommittingBefore(
 }
 
 func (obj *baseObject) GetFs() fileservice.FileService { return obj.rt.Fs }
-func (obj *baseObject) GetID() *common.ID              { return obj.meta.Load().AsCommonID() }
+func (obj *baseObject) GetID() *model.ID               { return obj.meta.Load().AsCommonID() }
 
 func (obj *baseObject) buildMetalocation(bid uint16) (objectio.Location, error) {
 	if !obj.meta.Load().ObjectPersisted() {
@@ -611,13 +612,13 @@ func (obj *baseObject) MakeAppender() (appender data.ObjectAppender, err error) 
 
 func (obj *baseObject) IsAppendable() bool { return false }
 
-func (obj *baseObject) PPString(level common.PPLevel, depth int, prefix string, blkid int) string {
+func (obj *baseObject) PPString(level model.PPLevel, depth int, prefix string, blkid int) string {
 	rows, err := obj.Rows()
 	if err != nil {
 		logutil.Warnf("get object rows failed, obj: %v, err: %v", obj.meta.Load().ID().String(), err)
 	}
 	s := fmt.Sprintf("%s | [Rows=%d]", obj.meta.Load().PPString(level, depth, prefix), rows)
-	if level >= common.PPL1 {
+	if level >= model.PPL1 {
 		obj.RLock()
 		var appendstr, deletestr string
 		if obj.appendMVCC != nil {

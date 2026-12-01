@@ -19,12 +19,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -65,9 +65,9 @@ func (obj *object) PrepareCompactInfo() (result bool, reason string) {
 
 func (obj *object) FreezeAppend() {}
 
-func (obj *object) Pin() *common.PinnedItem[*object] {
+func (obj *object) Pin() *refs.PinnedItem[*object] {
 	obj.Ref()
-	return &common.PinnedItem[*object]{
+	return &refs.PinnedItem[*object]{
 		Val: obj,
 	}
 }

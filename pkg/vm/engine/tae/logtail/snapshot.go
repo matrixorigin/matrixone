@@ -35,10 +35,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 )
 
@@ -1547,8 +1547,8 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	bat := batch.NewBatchWithDeletes(0)
 	deltaBat := batch.NewBatchWithDeletes(0)
 	for i := range objectInfoSchemaAttr {
-		bat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
-		deltaBat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], engine.DebugAllocator))
+		deltaBat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], engine.DebugAllocator))
 	}
 	appendBatForMap := func(
 		bat *batch.BatchWithDeletes,
@@ -1557,16 +1557,16 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 		for _, entry := range objectMap {
 			vector.AppendBytes(
 				attrVector(bat, objectInfoSchemaAttr, catalog.ObjectAttr_ObjectStats),
-				entry.stats[:], false, common.DebugAllocator)
+				entry.stats[:], false, engine.DebugAllocator)
 			vector.AppendFixed[types.TS](
 				attrVector(bat, objectInfoSchemaAttr, catalog.EntryNode_CreateAt),
-				entry.createAt, false, common.DebugAllocator)
+				entry.createAt, false, engine.DebugAllocator)
 			vector.AppendFixed[types.TS](
 				attrVector(bat, objectInfoSchemaAttr, catalog.EntryNode_DeleteAt),
-				entry.deleteAt, false, common.DebugAllocator)
+				entry.deleteAt, false, engine.DebugAllocator)
 			vector.AppendFixed[uint64](
 				attrVector(bat, objectInfoSchemaAttr, SnapshotAttr_TID),
-				tid, false, common.DebugAllocator)
+				tid, false, engine.DebugAllocator)
 		}
 	}
 	appendBat := func(
@@ -1620,29 +1620,29 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	pitrTableBat := batch.NewBatchWithDeletes(0)
 	iscpTableBat := batch.NewBatchWithDeletes(0)
 	for i := range tableInfoSchemaAttr {
-		bat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
-		snapTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
-		pitrTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
-		iscpTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], engine.DebugAllocator))
+		snapTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], engine.DebugAllocator))
+		pitrTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], engine.DebugAllocator))
+		iscpTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], engine.DebugAllocator))
 	}
 	appendBat := func(bat *batch.BatchWithDeletes, table *tableInfo) {
 		vector.AppendFixed[uint32](
 			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemColAttr_AccID),
-			table.accountID, false, common.DebugAllocator)
+			table.accountID, false, engine.DebugAllocator)
 		vector.AppendFixed[uint64](
 			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemRelAttr_DBID),
-			table.dbID, false, common.DebugAllocator)
+			table.dbID, false, engine.DebugAllocator)
 		vector.AppendFixed[uint64](
 			attrVector(bat, tableInfoSchemaAttr, SnapshotAttr_TID),
-			table.tid, false, common.DebugAllocator)
+			table.tid, false, engine.DebugAllocator)
 		vector.AppendFixed[types.TS](
 			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemRelAttr_CreateAt),
-			table.createAt, false, common.DebugAllocator)
+			table.createAt, false, engine.DebugAllocator)
 		vector.AppendFixed[types.TS](
 			attrVector(bat, tableInfoSchemaAttr, catalog.EntryNode_DeleteAt),
-			table.deleteAt, false, common.DebugAllocator)
+			table.deleteAt, false, engine.DebugAllocator)
 		vector.AppendBytes(attrVector(bat, tableInfoSchemaAttr, MoTablesPK),
-			[]byte(table.pk), false, common.DebugAllocator)
+			[]byte(table.pk), false, engine.DebugAllocator)
 	}
 	for _, entry := range sm.tables {
 		for _, table := range entry {
@@ -1669,13 +1669,13 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 
 	aObjDelTsBat := batch.NewBatchWithDeletes(0)
 	for i := range aObjectDelSchemaAttr {
-		aObjDelTsBat.AddVector(vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator))
+		aObjDelTsBat.AddVector(vector.NewVec(aObjectDelSchemaTypes[i], engine.DebugAllocator))
 	}
 
 	for ts := range sm.aobjDelTsMap {
 		vector.AppendFixed[types.TS](
 			attrVector(aObjDelTsBat, aObjectDelSchemaAttr, catalog.EntryNode_DeleteAt),
-			ts, false, common.DebugAllocator)
+			ts, false, engine.DebugAllocator)
 	}
 	defer aObjDelTsBat.Close()
 
@@ -1905,7 +1905,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	if err != nil {
 		return err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	bs, err := reader.LoadAllBlocks(ctx, engine.DebugAllocator)
 	if err != nil {
 		return err
 	}
@@ -1913,7 +1913,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	for i := range objectInfoSchemaAttr {
 		idxes[i] = uint16(i)
 	}
-	mobat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), common.DebugAllocator)
+	mobat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), engine.DebugAllocator)
 	if err != nil {
 		return err
 	}
@@ -1924,7 +1924,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		pkgVec := mobat.Vecs[i]
 		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
-			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], engine.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1940,7 +1940,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	for i := range objectInfoSchemaAttr {
 		idxes[i] = uint16(i)
 	}
-	moDeltaBat, releaseDelta, err := reader.LoadColumns(ctx, idxes, nil, bs[1].GetID(), common.DebugAllocator)
+	moDeltaBat, releaseDelta, err := reader.LoadColumns(ctx, idxes, nil, bs[1].GetID(), engine.DebugAllocator)
 	if err != nil {
 		return err
 	}
@@ -1951,7 +1951,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		pkgVec := moDeltaBat.Vecs[i]
 		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
-			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], engine.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1966,7 +1966,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 	if err != nil {
 		return err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	bs, err := reader.LoadAllBlocks(ctx, engine.DebugAllocator)
 	if err != nil {
 		return err
 	}
@@ -1978,9 +1978,9 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		var mobat *batch.Batch
 		var release func()
 		if id == int(AObjectDelIdx) {
-			mobat, release, err = reader.LoadColumns(ctx, []uint16{0}, nil, block.GetID(), common.DebugAllocator)
+			mobat, release, err = reader.LoadColumns(ctx, []uint16{0}, nil, block.GetID(), engine.DebugAllocator)
 		} else {
-			mobat, release, err = reader.LoadColumns(ctx, idxes, nil, block.GetID(), common.DebugAllocator)
+			mobat, release, err = reader.LoadColumns(ctx, idxes, nil, block.GetID(), engine.DebugAllocator)
 		}
 		if err != nil {
 			return err
@@ -1993,7 +1993,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 				pkgVec := mobat.Vecs[i]
 				var vec *vector.Vector
 				if pkgVec.Length() == 0 {
-					vec = vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator)
+					vec = vector.NewVec(aObjectDelSchemaTypes[i], engine.DebugAllocator)
 				} else {
 					vec = pkgVec
 				}
@@ -2006,7 +2006,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			pkgVec := mobat.Vecs[i]
 			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
-				vec = vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator)
+				vec = vector.NewVec(tableInfoSchemaTypes[i], engine.DebugAllocator)
 			} else {
 				vec = pkgVec
 			}
@@ -2374,7 +2374,7 @@ func isSnapshotRefers(table *tableInfo, snapVec []types.TS, pitr *types.TS) bool
 		mid := left + (right-left)/2
 		snapTS := snapVec[mid]
 		if snapTS.GE(&table.createAt) && snapTS.LT(&table.deleteAt) {
-			common.DoIfDebugEnabled(func() {
+			logutil.DoIfDebugEnabled(func() {
 				logutil.Debug(
 					"isSnapshotRefers",
 					zap.String("snap-ts", snapTS.ToString()),
@@ -2405,7 +2405,7 @@ func ObjectIsSnapshotRefers(
 
 	// if dropTS is empty, it means the object is not dropped
 	if dropTS.IsEmpty() {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debug(
 				"GCJOB-DEBUG-1",
 				zap.String("obj", obj.ObjectName().String()),
@@ -2419,7 +2419,7 @@ func ObjectIsSnapshotRefers(
 	// if pitr is not empty, and pitr is greater than dropTS, it means the object is not dropped
 	if pitr != nil && !pitr.IsEmpty() {
 		if dropTS.GT(pitr) {
-			common.DoIfDebugEnabled(func() {
+			logutil.DoIfDebugEnabled(func() {
 				logutil.Debug(
 					"GCJOB-PITR-PIN",
 					zap.String("name", obj.ObjectName().String()),
@@ -2437,7 +2437,7 @@ func ObjectIsSnapshotRefers(
 		mid := left + (right-left)/2
 		snapTS := snapshots[mid]
 		if snapTS.GE(createTS) && snapTS.LT(dropTS) {
-			common.DoIfDebugEnabled(func() {
+			logutil.DoIfDebugEnabled(func() {
 				logutil.Debug(
 					"GCJOB-DEBUG-2",
 					zap.String("name", obj.ObjectName().String()),

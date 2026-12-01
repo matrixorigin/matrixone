@@ -20,23 +20,23 @@ import (
 	"io"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
 type mergeObjectsCmd struct {
 	txnbase.BaseCmd
 	tid         uint64
-	droppedObjs []*common.ID
-	createdObjs []*common.ID
+	droppedObjs []*model.ID
+	createdObjs []*model.ID
 	txn         txnif.AsyncTxn
 	id          uint32
 }
 
 func newMergeBlocksCmd(
 	tid uint64,
-	droppedObjs, createdObjs []*common.ID,
+	droppedObjs, createdObjs []*model.ID,
 	txn txnif.AsyncTxn,
 	id uint32) *mergeObjectsCmd {
 	return &mergeObjectsCmd{

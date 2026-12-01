@@ -20,8 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
@@ -56,7 +56,7 @@ func TestAppendCmdDamagedBatch(t *testing.T) {
 	defer cmd.Data.Close()
 	cmd.Attrs = schema.Attrs()
 	var batchSize bytes.Buffer
-	_, err := cmd.Data.WriteWAL(&batchSize, cmd.Attrs, common.DefaultAllocator)
+	_, err := cmd.Data.WriteWAL(&batchSize, cmd.Attrs, engine.DefaultAllocator)
 	require.NoError(t, err)
 	buf, err := cmd.MarshalBinary()
 	require.NoError(t, err)

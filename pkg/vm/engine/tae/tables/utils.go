@@ -26,9 +26,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 func PreparePhyAddrData(
@@ -50,7 +50,7 @@ func LoadPersistedColumnData(
 	ctx context.Context,
 	schema *catalog.Schema,
 	rt *dbutils.Runtime,
-	id *common.ID,
+	id *model.ID,
 	colIdxs []int,
 	location objectio.Location,
 	mp *mpool.MPool,

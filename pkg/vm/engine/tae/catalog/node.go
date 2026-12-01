@@ -19,24 +19,25 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type nodeList[T any] struct {
-	common.SSLLNode
-	getter       func(uint64) *common.GenericDLNode[T]
-	visibilityFn func(*common.GenericDLNode[T], txnif.TxnReader) (bool, bool, string)
+	linkedlist.SSLLNode
+	getter       func(uint64) *linkedlist.GenericDLNode[T]
+	visibilityFn func(*linkedlist.GenericDLNode[T], txnif.TxnReader) (bool, bool, string)
 	rwlocker     *sync.RWMutex
 	name         string
 }
 
-func newNodeList[T any](getter func(uint64) *common.GenericDLNode[T],
-	visibilityFn func(*common.GenericDLNode[T], txnif.TxnReader) (bool, bool, string),
+func newNodeList[T any](getter func(uint64) *linkedlist.GenericDLNode[T],
+	visibilityFn func(*linkedlist.GenericDLNode[T], txnif.TxnReader) (bool, bool, string),
 	rwlocker *sync.RWMutex,
 	name string) *nodeList[T] {
 	return &nodeList[T]{
-		SSLLNode:     *common.NewSSLLNode(),
+		SSLLNode:     *linkedlist.NewSSLLNode(),
 		getter:       getter,
 		visibilityFn: visibilityFn,
 		rwlocker:     rwlocker,
@@ -68,7 +69,7 @@ func (n *nodeList[T]) DeleteNode(id uint64) (deleted *nameNode[T], empty bool) {
 func (n *nodeList[T]) deleteNode(id uint64, exact *nameNode[T], before func(*nameNode[T])) (deleted *nameNode[T], empty bool) {
 	n.rwlocker.Lock()
 	defer n.rwlocker.Unlock()
-	var prev common.ISSLLNode
+	var prev linkedlist.ISSLLNode
 	prev = n
 	curr := n.GetNext()
 	depth := 0
@@ -101,7 +102,7 @@ func (n *nodeList[T]) deleteNode(id uint64, exact *nameNode[T], before func(*nam
 func (n *nodeList[T]) restoreNode(nn *nameNode[T]) error {
 	n.rwlocker.Lock()
 	defer n.rwlocker.Unlock()
-	var prev common.ISSLLNode = n
+	var prev linkedlist.ISSLLNode = n
 	for curr := n.GetNext(); curr != nil; curr = curr.GetNext() {
 		binding := curr.(*nameNode[T])
 		if binding == nn {
@@ -151,7 +152,7 @@ func (n *nodeList[T]) Length() int {
 	return n.LengthLocked()
 }
 
-func (n *nodeList[T]) GetNode() *common.GenericDLNode[T] {
+func (n *nodeList[T]) GetNode() *linkedlist.GenericDLNode[T] {
 	n.rwlocker.RLock()
 	defer n.rwlocker.RUnlock()
 	return n.GetNext().(*nameNode[T]).GetNode()
@@ -176,7 +177,7 @@ func (n *nodeList[T]) GetNode() *common.GenericDLNode[T] {
 // 8. Txn4 can still find "tb1"
 // 9. Txn5 start and cannot find "tb1"
 func (n *nodeList[T]) TxnGetNodeLocked(txn txnif.TxnReader, targetName string) (
-	tn *common.GenericDLNode[T], err error) {
+	tn *linkedlist.GenericDLNode[T], err error) {
 	fn := func(nn *nameNode[T]) bool {
 		dlNode := nn.GetNode()
 		visible, dropped, visibleName := n.visibilityFn(dlNode, txn)
@@ -200,14 +201,14 @@ func (n *nodeList[T]) TxnGetNodeLocked(txn txnif.TxnReader, targetName string) (
 	return
 }
 
-func (n *nodeList[T]) PString(level common.PPLevel) string {
+func (n *nodeList[T]) PString(level model.PPLevel) string {
 	curr := n.GetNext()
 	if curr == nil {
 		return fmt.Sprintf("TableNode[\"%s\"](Len=0)", n.name)
 	}
 	node := curr.(*nameNode[T])
 	s := fmt.Sprintf("TableNode[\"%s\"](Len=%d)->[%d", n.name, n.Length(), node.id)
-	if level == common.PPL0 {
+	if level == model.PPL0 {
 		s = fmt.Sprintf("%s]", s)
 		return s
 	}
@@ -223,22 +224,22 @@ func (n *nodeList[T]) PString(level common.PPLevel) string {
 }
 
 type nameNode[T any] struct {
-	common.SSLLNode
-	getter func(uint64) *common.GenericDLNode[T]
+	linkedlist.SSLLNode
+	getter func(uint64) *linkedlist.GenericDLNode[T]
 	id     uint64
 	order  uint64 // runtime admission order; never serialized
 }
 
 func newNameNode[T any](id uint64,
-	getter func(uint64) *common.GenericDLNode[T]) *nameNode[T] {
+	getter func(uint64) *linkedlist.GenericDLNode[T]) *nameNode[T] {
 	return &nameNode[T]{
-		SSLLNode: *common.NewSSLLNode(),
+		SSLLNode: *linkedlist.NewSSLLNode(),
 		getter:   getter,
 		id:       id,
 	}
 }
 
-func (n *nameNode[T]) GetNode() *common.GenericDLNode[T] {
+func (n *nameNode[T]) GetNode() *linkedlist.GenericDLNode[T] {
 	if n == nil {
 		return nil
 	}

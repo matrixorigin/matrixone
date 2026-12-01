@@ -22,9 +22,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	cnvector "github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 // anode corresponds to an appendable standalone-uncommitted block
@@ -61,7 +62,7 @@ func (n *anode) Rows() uint32 {
 func (n *anode) GetAppends() []*appendInfo {
 	return n.appends
 }
-func (n *anode) AddApplyInfo(srcOff, srcLen, destOff, destLen uint32, dest *common.ID) *appendInfo {
+func (n *anode) AddApplyInfo(srcOff, srcLen, destOff, destLen uint32, dest *model.ID) *appendInfo {
 	seq := len(n.appends)
 	info := &appendInfo{
 		dest:    *dest,
@@ -184,7 +185,7 @@ func (n *anode) GetValue(col int, row uint32) (any, bool, error) {
 }
 
 func (n *anode) RangeDelete(start, end uint32) error {
-	n.data.RangeDelete(int(start), int(end+1), common.DefaultAllocator)
+	n.data.RangeDelete(int(start), int(end+1), engine.DefaultAllocator)
 	return nil
 }
 
@@ -220,7 +221,7 @@ func (n *anode) WindowColumn(start, end uint32, pos int) (vec *cnvector.Vector, 
 func (n *anode) Window(start, end uint32) (bat *batch.BatchWithDeletes, err error) {
 	data := n.data
 	if data.HasDelete() {
-		bat = data.CloneWindow(int(start), int(end-start), common.DefaultAllocator)
+		bat = data.CloneWindow(int(start), int(end-start), engine.DefaultAllocator)
 		bat.Compact()
 	} else {
 		bat = data.Window(int(start), int(end-start))

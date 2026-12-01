@@ -30,14 +30,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -151,7 +152,7 @@ func TestIncrementalGetRowsByPKReleasesResultOnError(t *testing.T) {
 			),
 		},
 	})
-	pks := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
+	pks := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
 	defer vector.ReleaseVector(pks)
 	pks.MustAppendValue(int64(1), false)
 
@@ -213,7 +214,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
 				contains: func(keys *vector.Vector) error {
-					require.NoError(t, vector.UpdateAny(keys, 0, nil, true, common.WorkspaceAllocator))
+					require.NoError(t, vector.UpdateAny(keys, 0, nil, true, engine.WorkspaceAllocator))
 					return nil
 				},
 			}
@@ -429,7 +430,7 @@ func TestDedupSnapByPKClosesCandidatesOnWWConflict(t *testing.T) {
 	)
 	entry.AddEntryLocked(object)
 
-	keys := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
+	keys := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
 	defer vector.ReleaseVector(keys)
 	keys.MustAppendValue(int64(1), false)
 
@@ -1038,7 +1039,7 @@ func TestIndex(t *testing.T) {
 }
 
 func int64KeyVector(vals ...int64) *vector.Vector {
-	vec := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
+	vec := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
 	for _, v := range vals {
 		vec.MustAppendValue(v, false)
 	}
@@ -1364,7 +1365,7 @@ func TestTransaction1(t *testing.T) {
 	assert.Nil(t, err)
 	err = txn1.Commit(context.Background())
 	assert.Nil(t, err)
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 
 	txn2, _ := mgr.StartTxn(nil)
 	db2, err := txn2.DropDatabase(name)
@@ -1388,7 +1389,7 @@ func TestTransaction1(t *testing.T) {
 	t.Log(txn3.String())
 	t.Log(db2.String())
 	t.Log(rel.String())
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestTransaction2(t *testing.T) {
@@ -1579,7 +1580,7 @@ func TestObject2(t *testing.T) {
 	}
 	assert.Equal(t, objCnt, cnt)
 	assert.Nil(t, txn2.Commit(context.Background()))
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestIsEmptyDroppedAppendableObject(t *testing.T) {
@@ -1733,7 +1734,7 @@ func TestDedup1(t *testing.T) {
 		err = txn.Commit(context.Background())
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict))
 	}
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 func TestCreateAppendableObjectWithOptions(t *testing.T) {
 
@@ -1866,7 +1867,7 @@ type replayAObjectCreateRecorder struct {
 }
 
 type replayAObjectCreateRecord struct {
-	id          common.ID
+	id          model.ID
 	isTombstone bool
 	ts          types.TS
 }
@@ -1874,7 +1875,7 @@ type replayAObjectCreateRecord struct {
 func (*replayAObjectCreateRecorder) OnTimeStamp(types.TS) {}
 
 func (r *replayAObjectCreateRecorder) RecordReplayAObjectCreate(
-	id *common.ID,
+	id *model.ID,
 	isTombstone bool,
 	ts types.TS,
 ) {
@@ -2004,7 +2005,7 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 			conflict := moerr.NewTxnWWConflictNoCtx(0, "")
 			for _, isTombstone := range []bool{false, true} {
 				base := tbl.getBaseTable(isTombstone)
-				bat := batch.NewBatchWithDeletesTypes(base.schema.Types(), common.DefaultAllocator)
+				bat := batch.NewBatchWithDeletesTypes(base.schema.Types(), engine.DefaultAllocator)
 				defer bat.Close()
 				for _, vec := range bat.Vecs {
 					vec.MustAppendValue(nil, true)

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package vector
 
 import (
 	"testing"
@@ -20,7 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,10 +49,10 @@ func checkFixedVectorPrint[T types.FixedSizeT](t *testing.T, oid types.T, value 
 	t.Run(oid.String(), func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		defer mpool.DeleteMPool(mp)
-		vec := vector.NewVec(oid.ToType(), mp)
+		vec := NewVec(oid.ToType(), mp)
 		defer vec.Free(mp)
-		require.NoError(t, vector.AppendFixed(vec, value, false, mp))
-		require.NoError(t, vector.AppendFixed(vec, value, true, mp))
+		require.NoError(t, AppendFixed(vec, value, false, mp))
+		require.NoError(t, AppendFixed(vec, value, true, mp))
 		require.Equal(t, "[2]: "+want+",null", MoVectorToString(vec, 10))
 		require.Equal(t, "[2]: "+want, MoVectorToString(vec, 1))
 		require.Equal(t, "[2]: ", MoVectorToString(vec, 0))
@@ -66,21 +65,20 @@ func TestMoVectorToStringVariableAndEmpty(t *testing.T) {
 		t.Run(oid.String(), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
-			vec := vector.NewVec(oid.ToType(), mp)
+			vec := NewVec(oid.ToType(), mp)
 			defer vec.Free(mp)
 			require.Equal(t, "empty vector", MoVectorToString(vec, 10))
-			require.NoError(t, vector.AppendBytes(vec, []byte("ab"), false, mp))
+			require.NoError(t, AppendBytes(vec, []byte("ab"), false, mp))
 			require.Equal(t, "[1]: ab", MoVectorToString(vec, 10))
-			require.NoError(t, vector.AppendBytes(vec, []byte{0, 1}, false, mp))
-			require.NoError(t, vector.AppendBytes(vec, nil, true, mp))
+			require.NoError(t, AppendBytes(vec, []byte{0, 1}, false, mp))
+			require.NoError(t, AppendBytes(vec, nil, true, mp))
 			require.Equal(t, "[3]: ab,0001,null", MoVectorToString(vec, 10))
-			require.Equal(t, "[3]: ab,binary[2],null", MoVectorToString(vec, 10, WithDoNotPrintBin{}))
 		})
 	}
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	dec := vector.NewVec(types.T_decimal256.ToType(), mp)
+	dec := NewVec(types.T_decimal256.ToType(), mp)
 	defer dec.Free(mp)
-	require.NoError(t, vector.AppendFixed(dec, types.Decimal256{B0_63: 7}, false, mp))
+	require.NoError(t, AppendFixed(dec, types.Decimal256{B0_63: 7}, false, mp))
 	require.Equal(t, "[1]: 7", MoVectorToString(dec, 10))
 }

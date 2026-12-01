@@ -30,8 +30,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -120,7 +120,7 @@ func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithDeletes {
 		if attr == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(vector.NewVec(typs[i], common.CheckpointAllocator))
+		bat.AddVector(vector.NewVec(typs[i], engine.CheckpointAllocator))
 	}
 	return bat
 }
@@ -532,7 +532,7 @@ func ForEachColumnView(t *testing.T, rel handle.Relation, colIdx int, fn func(vi
 		blkCnt := blk.GetMeta().(*catalog.ObjectEntry).BlockCnt()
 		for i := 0; i < blkCnt; i++ {
 			var view *batch.BatchWithDeletes
-			err := blk.HybridScan(context.Background(), &view, uint16(i), []int{colIdx}, common.DefaultAllocator)
+			err := blk.HybridScan(context.Background(), &view, uint16(i), []int{colIdx}, engine.DefaultAllocator)
 			if err != nil {
 				t.Errorf("blk %v, %v", blk.String(), err)
 				return err
@@ -791,7 +791,7 @@ func DeleteAllWithCommitTS(t *testing.T, accountID uint32, db *db.DB, dbName, ta
 		blkCnt := uint16(blk.BlkCnt())
 		for i := uint16(0); i < blkCnt; i++ {
 			var view *batch.BatchWithDeletes
-			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, engine.DefaultAllocator)
 			require.NoError(t, err)
 			defer view.Close()
 			view.Compact()

@@ -21,24 +21,24 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
-type PageT[T common.IRef] interface {
-	common.IRef
-	Pin() *common.PinnedItem[T]
+type PageT[T refs.IRef] interface {
+	refs.IRef
+	Pin() *refs.PinnedItem[T]
 	TTL() uint8 // 0 skip, 1 clear memory, 2 clear disk
-	ID() *common.ID
+	ID() *ID
 	Length() int
 	Clear()
 }
 
 type TransferTable[T PageT[T]] struct {
 	sync.RWMutex
-	pages        map[common.ID]*common.PinnedItem[T]
-	deletedPages []*common.PinnedItem[T]
+	pages        map[ID]*refs.PinnedItem[T]
+	deletedPages []*refs.PinnedItem[T]
 }
 
 func NewTransferTable[T PageT[T]](ctx context.Context, fs fileservice.FileService) (*TransferTable[T], error) {
@@ -55,12 +55,12 @@ func NewTransferTable[T PageT[T]](ctx context.Context, fs fileservice.FileServic
 		}
 	}
 	table := &TransferTable[T]{
-		pages: make(map[common.ID]*common.PinnedItem[T]),
+		pages: make(map[ID]*refs.PinnedItem[T]),
 	}
 	return table, nil
 }
 
-func (table *TransferTable[T]) Pin(id common.ID) (pinned *common.PinnedItem[T], err error) {
+func (table *TransferTable[T]) Pin(id ID) (pinned *refs.PinnedItem[T], err error) {
 	table.RLock()
 	defer table.RUnlock()
 	var found bool
@@ -78,7 +78,7 @@ func (table *TransferTable[T]) Len() int {
 	return len(table.pages)
 }
 
-func (table *TransferTable[T]) prepareTTL() (mem, disk []*common.PinnedItem[T]) {
+func (table *TransferTable[T]) prepareTTL() (mem, disk []*refs.PinnedItem[T]) {
 	table.Lock()
 	defer table.Unlock()
 	for _, page := range table.pages {
@@ -94,7 +94,7 @@ func (table *TransferTable[T]) prepareTTL() (mem, disk []*common.PinnedItem[T]) 
 	return
 }
 
-func (table *TransferTable[T]) executeTTL(mem, disk []*common.PinnedItem[T]) {
+func (table *TransferTable[T]) executeTTL(mem, disk []*refs.PinnedItem[T]) {
 	for _, page := range mem {
 		page.Val.Clear()
 	}
@@ -139,7 +139,7 @@ func (table *TransferTable[T]) AddPage(page T) (dup bool) {
 	return
 }
 
-func (table *TransferTable[T]) DeletePage(id *common.ID) (deleted bool) {
+func (table *TransferTable[T]) DeletePage(id *ID) (deleted bool) {
 	table.Lock()
 	defer table.Unlock()
 	if _, deleted = table.pages[*id]; !deleted {
@@ -155,7 +155,7 @@ func (table *TransferTable[T]) Close() {
 	table.Lock()
 	pages := table.pages
 	deletedPages := table.deletedPages
-	table.pages = make(map[common.ID]*common.PinnedItem[T])
+	table.pages = make(map[ID]*refs.PinnedItem[T])
 	table.deletedPages = nil
 	table.Unlock()
 	for _, item := range pages {

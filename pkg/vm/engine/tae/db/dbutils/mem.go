@@ -21,7 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
@@ -52,7 +52,7 @@ func MakeDefaultSmallPool(name string) *vector.VectorPool {
 		name,
 		memtableCapacity,
 		vector.WithAllocationLimit(limit),
-		vector.WithMPool(common.SmallAllocator),
+		vector.WithMPool(engine.SmallAllocator),
 	)
 }
 
@@ -83,7 +83,7 @@ func MakeDefaultTransientPool(name string) *vector.VectorPool {
 		name,
 		trasientCapacity,
 		vector.WithAllocationLimit(limit),
-		vector.WithMPool(common.SmallAllocator),
+		vector.WithMPool(engine.SmallAllocator),
 	)
 }
 func FormatMemStats(memstats runtime.MemStats) string {

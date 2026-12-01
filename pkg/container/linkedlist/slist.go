@@ -12,20 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package linkedlist
 
-import "sync"
-
-type ISLLNode interface {
-	IRef
-}
-
+// ISSLLNode is a node of a singly linked list. A type joins a list by
+// embedding SSLLNode. The list does no locking.
 type ISSLLNode interface {
 	Insert(ISSLLNode)
 	GetNext() ISSLLNode
 	SetNext(ISSLLNode)
 	ReleaseNextNode() ISSLLNode
-	ReleaseFollowing() ISSLLNode
 }
 
 type SSLLNode struct {
@@ -58,72 +53,4 @@ func (n *SSLLNode) ReleaseNextNode() ISSLLNode {
 		return r
 	}
 	return nil
-}
-
-func (n *SSLLNode) ReleaseFollowing() ISSLLNode {
-	if n.next != nil {
-		next := n.next
-		n.next = nil
-		return next
-	}
-	return nil
-}
-
-// SLLNode represent a single node in linked list.
-// It is thread-safe.
-type SLLNode struct {
-	RefHelper
-	*sync.RWMutex
-	Next ISLLNode
-}
-
-func NewSLLNode(mu *sync.RWMutex) *SLLNode {
-	mtx := mu
-	if mtx == nil {
-		mtx = &sync.RWMutex{}
-	}
-	return &SLLNode{
-		RWMutex: mtx,
-	}
-}
-
-func (l *SLLNode) SetNextNode(next ISLLNode) {
-	l.Lock()
-	defer l.Unlock()
-	l.SetNextNodeNoLock(next)
-}
-
-func (l *SLLNode) SetNextNodeNoLock(next ISLLNode) {
-	if l.Next != nil {
-		l.Next.Unref()
-	}
-	l.Next = next
-}
-
-func (l *SLLNode) Insert(n ISLLNode) {
-	l.Lock()
-	defer l.Unlock()
-	next := l.Next
-	l.Next = n
-	n.(*SLLNode).Next = next
-}
-
-func (l *SLLNode) GetNextNode() ISLLNode {
-	var r ISLLNode
-	l.RLock()
-	if l.Next != nil {
-		l.Next.Ref()
-		r = l.Next
-	}
-	l.RUnlock()
-	return r
-}
-
-func (l *SLLNode) ReleaseNextNode() {
-	l.Lock()
-	defer l.Unlock()
-	if l.Next != nil {
-		l.Next.Unref()
-		l.Next = nil
-	}
 }

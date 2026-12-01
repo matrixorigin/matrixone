@@ -16,23 +16,22 @@ package catalog
 
 import (
 	"fmt"
-
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 type IDAllocator struct {
-	dbAlloc  *common.IdAllocator
-	tblAlloc *common.IdAllocator
-	objAlloc *common.IdAllocator
-	blkAlloc *common.IdAllocator
+	dbAlloc  *util.IdAllocator
+	tblAlloc *util.IdAllocator
+	objAlloc *util.IdAllocator
+	blkAlloc *util.IdAllocator
 }
 
 func NewIDAllocator() *IDAllocator {
 	return &IDAllocator{
-		dbAlloc:  common.NewIdAllocator(1000),
-		tblAlloc: common.NewIdAllocator(1000),
-		objAlloc: common.NewIdAllocator(1000),
-		blkAlloc: common.NewIdAllocator(1000),
+		dbAlloc:  util.NewIdAllocator(1000),
+		tblAlloc: util.NewIdAllocator(1000),
+		objAlloc: util.NewIdAllocator(1000),
+		blkAlloc: util.NewIdAllocator(1000),
 	}
 }
 

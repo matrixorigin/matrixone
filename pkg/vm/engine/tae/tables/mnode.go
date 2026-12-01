@@ -20,23 +20,25 @@ import (
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 )
 
 var _ NodeT = (*memoryNode)(nil)
 
 type memoryNode struct {
-	common.RefHelper
+	refs.RefHelper
 	object      *baseObject
 	writeSchema *catalog.Schema
 	data        *batch.BatchWithDeletes
@@ -62,7 +64,7 @@ func (node *memoryNode) mustData() *batch.BatchWithDeletes {
 		return node.data
 	}
 	schema := node.writeSchema
-	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.MutMemAllocator)
+	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), engine.MutMemAllocator)
 	return node.data
 }
 
@@ -157,7 +159,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 	if node.data == nil {
 		return nil
 	}
-	var selection index.RowSelection
+	var selection updates.RowSelection
 	var commitTSVec, abort *vector.Vector
 	preserveOffsets := preservePhysicalRows(ctx)
 	if preserveOffsets {

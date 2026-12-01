@@ -20,15 +20,18 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"unsafe"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"go.uber.org/zap"
 )
 
 type accessInfo struct {
@@ -54,7 +57,7 @@ func (ai *accessInfo) ReadFrom(r io.Reader) (n int64, err error) {
 	return AccessInfoSize, nil
 }
 
-func dbVisibilityFn[T *DBEntry](n *common.GenericDLNode[*DBEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
+func dbVisibilityFn[T *DBEntry](n *linkedlist.GenericDLNode[*DBEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
 	db := n.GetPayload()
 	visible, dropped = db.GetVisibility(txn)
 	return
@@ -68,10 +71,10 @@ type DBEntry struct {
 	fullName string
 	isSys    bool
 
-	entries map[uint64]*common.GenericDLNode[*TableEntry]
+	entries map[uint64]*linkedlist.GenericDLNode[*TableEntry]
 	// nameNodes[ABC] is a linked list of all table entries had been once named as ABC
 	nameNodes map[string]*nodeList[*TableEntry]
-	link      *common.GenericSortedDList[*TableEntry]
+	link      *linkedlist.GenericSortedDList[*TableEntry]
 
 	nodesMu    sync.RWMutex
 	nameOrder  uint64 // protected by the DB lock
@@ -103,9 +106,9 @@ func NewDBEntryWithID(catalog *Catalog, name string, createSql, datTyp string, i
 			createSql: createSql,
 			datType:   datTyp,
 		},
-		entries:   make(map[uint64]*common.GenericDLNode[*TableEntry]),
+		entries:   make(map[uint64]*linkedlist.GenericDLNode[*TableEntry]),
 		nameNodes: make(map[string]*nodeList[*TableEntry]),
-		link:      common.NewGenericSortedDList((*TableEntry).Less),
+		link:      linkedlist.NewGenericSortedDList((*TableEntry).Less),
 	}
 	if txn != nil {
 		// Only in unit test, txn can be nil
@@ -133,9 +136,9 @@ func NewSystemDBEntry(catalog *Catalog) *DBEntry {
 func NewReplayDBEntry() *DBEntry {
 	entry := &DBEntry{
 		BaseEntryImpl: NewBaseEntry[*EmptyMVCCNode](),
-		entries:       make(map[uint64]*common.GenericDLNode[*TableEntry]),
+		entries:       make(map[uint64]*linkedlist.GenericDLNode[*TableEntry]),
 		nameNodes:     make(map[string]*nodeList[*TableEntry]),
-		link:          common.NewGenericSortedDList((*TableEntry).Less),
+		link:          linkedlist.NewGenericSortedDList((*TableEntry).Less),
 	}
 	return entry
 }
@@ -176,33 +179,33 @@ func (e *DBEntry) String() string {
 }
 
 func (e *DBEntry) StringLocked() string {
-	return e.StringWithlevelLocked(common.PPL1)
+	return e.StringWithlevelLocked(model.PPL1)
 }
 
-func (e *DBEntry) StringWithLevel(level common.PPLevel) string {
+func (e *DBEntry) StringWithLevel(level model.PPLevel) string {
 	e.RLock()
 	defer e.RUnlock()
 	return e.StringWithlevelLocked(level)
 }
 
-func (e *DBEntry) StringWithlevelLocked(level common.PPLevel) string {
-	if level <= common.PPL1 {
+func (e *DBEntry) StringWithlevelLocked(level model.PPLevel) string {
+	if level <= model.PPL1 {
 		return fmt.Sprintf("DB[%d][name=%s][C@%s,D@%s]",
 			e.ID, e.GetFullName(), e.GetCreatedAtLocked().ToString(), e.GetDeleteAtLocked().ToString())
 	}
 	return fmt.Sprintf("DB%s[name=%s, id=%d]", e.BaseEntryImpl.StringLocked(), e.GetFullName(), e.ID)
 }
 
-func (e *DBEntry) MakeTableIt(reverse bool) *common.GenericSortedDListIt[*TableEntry] {
+func (e *DBEntry) MakeTableIt(reverse bool) *linkedlist.GenericSortedDListIt[*TableEntry] {
 	e.RLock()
 	defer e.RUnlock()
-	return common.NewGenericSortedDListIt(e.RWMutex, e.link, reverse)
+	return linkedlist.NewGenericSortedDListIt(e.RWMutex, e.link, reverse)
 }
 
-func (e *DBEntry) PPString(level common.PPLevel, depth int, prefix string) string {
+func (e *DBEntry) PPString(level model.PPLevel, depth int, prefix string) string {
 	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", common.RepeatStr("\t", depth), prefix, e.StringWithLevel(level)))
-	if level == common.PPL0 {
+	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", strings.Repeat("\t", depth+1), prefix, e.StringWithLevel(level)))
+	if level == model.PPL0 {
 		return w.String()
 	}
 	it := e.MakeTableIt(true)
@@ -214,12 +217,12 @@ func (e *DBEntry) PPString(level common.PPLevel, depth int, prefix string) strin
 	}
 	return w.String()
 }
-func (e *DBEntry) AsCommonID() *common.ID {
-	return &common.ID{
+func (e *DBEntry) AsCommonID() *model.ID {
+	return &model.ID{
 		DbID: e.ID,
 	}
 }
-func (e *DBEntry) GetObjectEntryByID(id *common.ID, isTombstone bool) (obj *ObjectEntry, err error) {
+func (e *DBEntry) GetObjectEntryByID(id *model.ID, isTombstone bool) (obj *ObjectEntry, err error) {
 	e.RLock()
 	table, err := e.GetTableEntryByID(id.TableID)
 	e.RUnlock()
@@ -230,7 +233,7 @@ func (e *DBEntry) GetObjectEntryByID(id *common.ID, isTombstone bool) (obj *Obje
 	return
 }
 
-func (e *DBEntry) GetItemNodeByIDLocked(id uint64) *common.GenericDLNode[*TableEntry] {
+func (e *DBEntry) GetItemNodeByIDLocked(id uint64) *linkedlist.GenericDLNode[*TableEntry] {
 	return e.entries[id]
 }
 
@@ -248,7 +251,7 @@ func (e *DBEntry) GetTableEntryByID(id uint64) (table *TableEntry, err error) {
 func (e *DBEntry) txnGetNodeByName(
 	tenantID uint32,
 	name string,
-	txn txnif.TxnReader) (*common.GenericDLNode[*TableEntry], error) {
+	txn txnif.TxnReader) (*linkedlist.GenericDLNode[*TableEntry], error) {
 	fullName := genTblFullName(tenantID, name)
 	for {
 		e.RLock()
@@ -267,7 +270,7 @@ func (e *DBEntry) txnGetNodeByName(
 
 // Caller holds the DB lock. No callback may wait while nodesMu is held.
 // excludedID models an intermediate binding removed by a same-name rename.
-func (e *DBEntry) tryGetTableNodeByNameLocked(list *nodeList[*TableEntry], txn txnif.TxnReader, name string, excludedID uint64) (node *common.GenericDLNode[*TableEntry], waitTxn txnif.TxnReader) {
+func (e *DBEntry) tryGetTableNodeByNameLocked(list *nodeList[*TableEntry], txn txnif.TxnReader, name string, excludedID uint64) (node *linkedlist.GenericDLNode[*TableEntry], waitTxn txnif.TxnReader) {
 	if list == nil {
 		return
 	}
@@ -558,8 +561,8 @@ func (e *DBEntry) RollbackRenameTable(fullname string, tid uint64) {
 }
 
 func (e *DBEntry) RemoveEntry(table *TableEntry) (err error) {
-	logutil.Info("[Catalog]", common.OperationField("remove"),
-		common.OperandField(table.String()))
+	logutil.Info("[Catalog]", zap.String("operation", "remove"),
+		zap.Any("operand", table.String()))
 	e.Lock()
 	defer e.Unlock()
 	if n, ok := e.entries[table.ID]; !ok {
@@ -652,7 +655,7 @@ func (e *DBEntry) tryAddNameConflictLocked(name string, tid uint64, nn *nodeList
 	if nn == nil {
 		return
 	}
-	var node *common.GenericDLNode[*TableEntry]
+	var node *linkedlist.GenericDLNode[*TableEntry]
 	nn.ForEachNodes(func(binding *nameNode[*TableEntry]) bool {
 		if excludedID != 0 && binding.id == excludedID {
 			return true
