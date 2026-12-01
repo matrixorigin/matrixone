@@ -34,23 +34,23 @@ type sqlDeflateWriter interface {
 }
 
 // Compress preserves the exact byte stream written by released 4.2 binaries.
-func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return compressVector(parameters, result, proc, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
+func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
 		return releasedflate.NewWriter(dst), nil
 	})
 }
 
 // CompressV2 writes raw DEFLATE using the published V2 encoder and level.
-func CompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return compressVector(parameters, result, proc, length, selectList, types.MaxBlobLen, func(dst io.Writer) (sqlDeflateWriter, error) {
+func CompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, length, selectList, types.MaxBlobLen, func(dst io.Writer) (sqlDeflateWriter, error) {
 		return flatev2.NewWriter(dst, 6)
 	})
 }
 
-func compressVector(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, maxInput int64, newWriter func(io.Writer) (sqlDeflateWriter, error)) error {
+func compressVector(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, maxInput int64, newWriter func(io.Writer) (sqlDeflateWriter, error)) error {
 	var buf bytes.Buffer
 	var writer sqlDeflateWriter
-	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(data []byte) ([]byte, error) {
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
 		if int64(len(data)) > maxInput {
 			return nil, io.ErrShortBuffer
 		}
@@ -80,7 +80,7 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 }
 
 // UncompressV2 reads a complete V1 or V2 stream into a binary SQL value.
-func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var src bytes.Reader
 	var dst bytes.Buffer
 	var reader io.ReadCloser
@@ -90,7 +90,7 @@ func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapp
 		}
 	}()
 
-	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(data []byte) ([]byte, error) {
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
 		if len(data) < 5 {
 			return nil, io.ErrUnexpectedEOF
 		}

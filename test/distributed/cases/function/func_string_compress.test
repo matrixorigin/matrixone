@@ -77,6 +77,15 @@ DROP TABLE t1;
 SELECT SHA2(COMPRESS_V2(REPEAT('A', 65535)), 256) AS stream_hash, LENGTH(UNCOMPRESS_V2(COMPRESS_V2(REPEAT('A', 65535)))) AS decoded_bytes;
 SELECT HEX(UNCOMPRESS_V2(COMPRESS_V2(UNHEX('00FF80')))) AS binary_roundtrip;
 
+# An unmatched join must still contribute a NULL result for each input row.
+CREATE TABLE compress_null_left (id INT PRIMARY KEY);
+CREATE TABLE compress_null_right (id INT PRIMARY KEY, payload VARCHAR(20));
+CREATE TABLE compress_null_out (id INT, v1 BLOB, v2 BLOB, decoded BLOB);
+INSERT INTO compress_null_left VALUES (1), (2);
+INSERT INTO compress_null_out SELECT l.id, COMPRESS(r.payload), COMPRESS_V2(r.payload), UNCOMPRESS_V2(r.payload) FROM compress_null_left l LEFT JOIN compress_null_right r ON l.id = r.id;
+SELECT COUNT(*) AS row_count, COUNT(v1) AS v1_count, COUNT(v2) AS v2_count, COUNT(decoded) AS decoded_count FROM compress_null_out;
+DROP TABLE compress_null_out, compress_null_right, compress_null_left;
+
 # RANDOM_BYTES function
 -- @ignore:0
 SELECT HEX(RANDOM_BYTES(16)) AS result1;

@@ -90,14 +90,16 @@ func TestSQLCompressionFrames(t *testing.T) {
 	}
 }
 
+// Released COMPRESS(REPEAT('A', 40)).
+const releasedRepeatAFrame = "\x28\x00\x00\x00\x72\x24\x12\x00\x02\x00\x00\xff\xff"
+
 func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	t.Cleanup(proc.Free)
 	input := vector.NewVec(types.T_blob.ToType())
 	t.Cleanup(func() { input.Free(proc.Mp()) })
 
-	// The released COMPRESS(REPEAT('A', 40)) frame.
-	valid := []byte{0x28, 0, 0, 0, 0x72, 0x24, 0x12, 0, 2, 0, 0, 0xff, 0xff}
+	valid := []byte(releasedRepeatAFrame)
 	withLength := func(length uint32) []byte {
 		frame := bytes.Clone(valid)
 		binary.LittleEndian.PutUint32(frame, length)
@@ -124,6 +126,47 @@ func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
 	last := decoded.Length() - 1
 	require.False(t, decoded.IsNull(uint64(last)))
 	require.Equal(t, bytes.Repeat([]byte("A"), 40), decoded.GetBytesAt(last))
+}
+
+func TestUncompressV2ConstantRows(t *testing.T) {
+	const rows = 3
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	t.Cleanup(proc.Free)
+	typ := types.T_blob.ToType()
+	valid, err := vector.NewConstBytes(typ, []byte(releasedRepeatAFrame), rows, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { valid.Free(proc.Mp()) })
+	invalid, err := vector.NewConstBytes(typ, []byte("bad"), rows, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { invalid.Free(proc.Mp()) })
+	result := vector.NewFunctionResultWrapper(typ, proc.Mp())
+	t.Cleanup(result.Free)
+
+	for _, tc := range []struct {
+		name  string
+		input *vector.Vector
+		mask  *FunctionSelectList
+		nulls [rows]bool
+	}{
+		{"partially selected", valid, &FunctionSelectList{
+			AnyNull: true, SelectList: []bool{true, false, true},
+		}, [rows]bool{false, true, false}},
+		{"malformed", invalid, nil, [rows]bool{true, true, true}},
+		{"none selected", valid, &FunctionSelectList{AllNull: true}, [rows]bool{true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, result.PreExtendAndReset(rows))
+			require.NoError(t, UncompressV2([]*vector.Vector{tc.input}, result, proc, rows, tc.mask))
+			out := result.GetResultVector()
+			require.Equal(t, rows, out.Length())
+			for row, isNull := range tc.nulls {
+				require.Equal(t, isNull, out.IsNull(uint64(row)), "row %d", row)
+				if !isNull {
+					require.Equal(t, bytes.Repeat([]byte("A"), 40), out.GetBytesAt(row))
+				}
+			}
+		})
+	}
 }
 
 func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOverload, input *vector.Vector) *vector.Vector {

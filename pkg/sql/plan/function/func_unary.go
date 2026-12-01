@@ -9428,21 +9428,3 @@ func CheckAsyncDatalinkSource(ivecs []*vector.Vector, result vector.FunctionResu
 	}
 	return nil
 }
-
-// appendRepeatedBytesResultWithSelection keeps a constant file read singular
-// while preserving the output cardinality and selection mask.
-func appendRepeatedBytesResultWithSelection(rs *vector.FunctionResult[types.Varlena], value []byte, length int, selection *FunctionSelectList) error {
-	if selection.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
-		return nil
-	}
-	if length == 0 {
-		return nil
-	}
-	for row := uint64(0); row < uint64(length); row++ {
-		if err := rs.AppendBytes(value, selection.Contains(row)); err != nil {
-			return err
-		}
-	}
-	return nil
-}

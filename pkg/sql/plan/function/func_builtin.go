@@ -3664,8 +3664,8 @@ func builtInSqrt(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	}, selectList)
 }
 
-func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(in []byte) (out []byte, err error) {
+func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(in []byte) (out []byte, err error) {
 		_in := types.BytesToArray[T](in)
 
 		_out, err := moarray.Sqrt(_in)

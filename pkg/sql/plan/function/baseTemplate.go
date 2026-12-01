@@ -3385,88 +3385,61 @@ func opUnaryBytesToBytesWithErrorCheck(
 }
 
 func opUnaryBytesToBytesWithNullOnError(
-	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int,
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, length int,
 	resultFn func(v []byte) ([]byte, error), selectList *FunctionSelectList) error {
-	result.UseOptFunctionParamFrame(1)
+	if length == 0 {
+		return nil
+	}
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
-	rsVec := rs.GetResultVector()
+	if selectList.IgnoreAllRow() {
+		rs.SetNullResult(uint64(length))
+		return nil
+	}
+	if selectList.ShouldEvalAllRow() {
+		selectList = nil
+	}
 
-	c1 := parameters[0].IsConst()
-	rsNull := rsVec.GetNulls()
-	rsAnyNull := false
-
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			nulls.AddRange(rsNull, 0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsAnyNull = true
-			for i := range selectList.SelectList {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
+	rs.UseOptFunctionParamFrame(1)
+	input := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
+	if parameters[0].IsConst() {
+		value, isNull := input.GetStrValue(0)
+		if !isNull {
+			out, err := resultFn(value)
+			if err == nil {
+				return appendRepeatedBytesResultWithSelection(rs, out, length, selectList)
 			}
 		}
+		rs.SetNullResult(uint64(length))
+		return nil
 	}
-	if c1 {
-		v1, null1 := p1.GetStrValue(0)
-		if null1 {
-			nulls.AddRange(rsNull, 0, uint64(length))
+
+	for row := uint64(0); row < uint64(length); row++ {
+		var value []byte
+		isNull := selectList.Contains(row)
+		if !isNull {
+			value, isNull = input.GetStrValue(row)
+			if !isNull {
+				var err error
+				value, err = resultFn(value)
+				isNull = err != nil
+			}
+		}
+		var err error
+		if isNull {
+			err = rs.AppendMustNullForBytesResult()
 		} else {
-			r, err := resultFn(v1)
-			if err != nil {
-				nulls.AddRange(rsNull, 0, uint64(length))
-			} else {
-				rowCount := uint64(length)
-				for i := uint64(0); i < rowCount; i++ {
-					if err = rs.AppendMustBytesValue(r); err != nil {
-						return err
-					}
-				}
-			}
+			err = rs.AppendMustBytesValue(value)
 		}
-		return nil
-	}
-
-	// basic case.
-	if p1.WithAnyNullValue() || rsAnyNull {
-		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
-		rowCount := uint64(length)
-		for i := uint64(0); i < rowCount; i++ {
-			if rsNull.Contains(i) {
-				if err := rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			v1, _ := p1.GetStrValue(i)
-			r, err := resultFn(v1)
-			if err != nil {
-				if err = rs.AppendMustNullForBytesResult(); err != nil {
-					return err
-				}
-				continue
-			}
-			if err = rs.AppendMustBytesValue(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		v1, _ := p1.GetStrValue(i)
-		r, err := resultFn(v1)
 		if err != nil {
-			if err = rs.AppendMustNullForBytesResult(); err != nil {
-				return err
-			}
-			continue
+			return err
 		}
-		if err = rs.AppendMustBytesValue(r); err != nil {
+	}
+	return nil
+}
+
+func appendRepeatedBytesResultWithSelection(rs *vector.FunctionResult[types.Varlena], value []byte, length int, selection *FunctionSelectList) error {
+	for row := uint64(0); row < uint64(length); row++ {
+		if err := rs.AppendBytes(value, selection.Contains(row)); err != nil {
 			return err
 		}
 	}
