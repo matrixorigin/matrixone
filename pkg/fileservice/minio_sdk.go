@@ -708,7 +708,7 @@ func (a *MinioSDK) getObjectWithOptions(
 				if etag != "" {
 					return mapReadCloserErrors(obj, mapMinioConditionalReadError), nil
 				}
-				return obj, nil
+				return &readCloser{r: &minioETagNoter{obj: obj, retry: retry}, closeFunc: obj.Close}, nil
 			}
 			if offset > 0 {
 				if _, err := obj.Seek(offset, 0); err != nil {
@@ -719,8 +719,12 @@ func (a *MinioSDK) getObjectWithOptions(
 					return nil, err
 				}
 			}
+			var body io.Reader = obj
+			if etag == "" {
+				body = &minioETagNoter{obj: obj, retry: retry}
+			}
 			return &readCloser{
-				r: obj,
+				r: body,
 				closeFunc: func() error {
 					// drain
 					io.Copy(io.Discard, obj)
@@ -845,4 +849,23 @@ func minioValidateEndpoint(args *ObjectStorageArguments) (isSecure bool, err err
 	args.Endpoint = strings.TrimLeft(args.Endpoint, "/")
 
 	return
+}
+
+// minioETagNoter reads obj and notes the ETag of its response in retry once its first
+// read has made the request.
+type minioETagNoter struct {
+	obj   *minio.Object
+	retry *bodyRetry
+	noted bool
+}
+
+func (m *minioETagNoter) Read(p []byte) (int, error) {
+	n, err := m.obj.Read(p)
+	if !m.noted {
+		m.noted = true
+		if info, statErr := m.obj.Stat(); statErr == nil {
+			m.retry.read(info.ETag)
+		}
+	}
+	return n, err
 }

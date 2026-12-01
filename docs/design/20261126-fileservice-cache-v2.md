@@ -182,15 +182,22 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   reads object storage, not a cache hit or a joined fill, reads its range as parts of at
   most 8 MiB, each one ranged request admitted on its own. A stream owns one part
   buffer, outside the server's memory budget, for as long as it is open; a part read
-  ahead is charged to the budget and taken only when it fits. It holds at most two
+  ahead is charged to the budget and taken only when it fits. The part buffer is no
+  larger than the stream's range, or, for a range of unknown length, than the rest of
+  the object as the first response tells it. It holds at most two
   parts: the one its caller reads and the next, read ahead once the caller has read half
   of the one before; without a part read ahead, the next part is read into its own
   buffer once the caller has read the one before. The read that opens a stream requests
   its first part and returns once that request is open, with its error when it ended
   before. Closing a stream stops its part in flight and frees its parts. A range of
   unknown length ends with a part shorter than asked, at the object size the first
-  response tells, or with a part answered as past the object's end. A stream of bytes its
-  read already holds in memory owns a copy of them, outside the budget.
+  response tells, or with a part answered as past the object's end. Every part after the
+  first reads the version of the object the first response named; a part that finds
+  another version fails the stream as changed (`ErrObjectChanged`), so a stream never
+  returns bytes of two versions.
+- A stream of bytes its read already holds in memory owns a copy of them: outside the
+  budget when they are at most a part, charged to the budget when that fits then;
+  otherwise it reads its range again as a stream of object storage.
 - A read owns the stream slots of its entries. It empties them when it starts; a stream a
   slot held before is neither closed nor kept. A read that fails closes the streams it
   opened and leaves their slots empty. Each read is a new request with its own entries.
@@ -350,6 +357,11 @@ So nothing waits in a cycle, whatever callers do.
 - **A stream gets its bytes a part at a time.** Its caller reads no byte of a part
   before the part's request ends; a writer of `WriterForRead` gets the parts before a
   later part fails, as on main.
+- **A stream on a backend without object versions reads later parts unconditionally.**
+  Disk object storage and HDFS name no version, so a stream's parts there read whatever
+  the object holds when each is read; their objects are written once (see "Paths
+  written again"). Without a size in the first response (MinIO), a stream of unknown
+  length owns a full 8 MiB part buffer.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds
