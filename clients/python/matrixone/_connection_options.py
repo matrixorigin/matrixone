@@ -78,88 +78,37 @@ def connect_required_tls(dialect, record, args, params):
     return TLSRequiredConnection(*args, **params)
 
 
-# Execution option for checkouts that must run statements in server autocommit
-# (standalone DDL, MERGE/PICK): no server BEGIN is sent for them.
+# Execution option marking execute() checkouts that must run statements in
+# server autocommit (standalone DDL, MERGE/PICK).
 STATEMENT_AUTOCOMMIT = 'matrixone_statement_autocommit'
-# Per-checkout marker: the begin hook (or session()) issued BEGIN on this
-# SQLAlchemy Connection. Stored on the Connection object itself so it does
-# not persist on the pooled DBAPI record the way Connection.info does.
-_SERVER_TXN_STARTED_ATTR = '_matrixone_server_txn_started'
 
 
-def _sync_engine(engine):
-    engine = getattr(engine, 'sync_engine', engine)
-    return getattr(engine, 'engine', engine)
-
-
-def _connections_for_marker(connection):
-    yield connection
-    sync = getattr(connection, 'sync_connection', None)
-    if sync is not None and sync is not connection:
-        yield sync
-
-
-def mark_server_txn_started(connection):
-    for conn in _connections_for_marker(connection):
-        try:
-            setattr(conn, _SERVER_TXN_STARTED_ATTR, True)
-        except AttributeError:
-            # AsyncConnection in some SQLAlchemy versions has no __dict__.
-            continue
-
-
-def server_txn_started(connection):
-    return any(bool(getattr(conn, _SERVER_TXN_STARTED_ATTR, False)) for conn in _connections_for_marker(connection))
-
-
-def install_server_transaction_begin(engine, autocommit):
-    """Give each logical SQLAlchemy transaction a real server transaction.
+def start_server_transactions(session, engine):
+    """Make every transaction of one SDK-owned session a real server transaction.
 
     With physical DBAPI autocommit on, SQLAlchemy's logical begin sends nothing
-    to the server, so every statement commits immediately and a later rollback
-    (``engine.begin()`` failure, ``client.session()`` error after a manual
-    commit) cannot undo it. Issue ``BEGIN`` on each logical begin instead,
-    keeping the selected physical mode for statements run outside a
-    transaction. Connections explicitly set to ``AUTOCOMMIT`` isolation keep
-    statement autocommit, as do checkouts marked with ``STATEMENT_AUTOCOMMIT``.
-    With physical autocommit off nothing is installed.
+    to the server, so session writes would commit one by one and a later
+    rollback could not undo them. Only ``Client.session()`` /
+    ``AsyncClient.session()`` install this, on their own Session object: each
+    time that session starts a (non-nested) transaction on a connection of the
+    SDK ``engine`` (or an ``execution_options()`` view of it), including again after a manual ``commit()``, ``BEGIN`` is
+    sent first (as session() already did for its first transaction). Other
+    binds routed through the session are left alone. Engines are never
+    hooked, so standalone checkouts (``engine.connect()``, SDK DDL such as
+    ``create_table``) keep server statement autocommit.
     """
-    if not autocommit:
-        return
     from sqlalchemy import event
 
-    target = getattr(engine, 'sync_engine', engine)
+    target = getattr(session, 'sync_session', session)
+    sdk_engine = getattr(engine, 'sync_engine', engine)
 
-    def begin(connection):
-        options = connection.get_execution_options()
-        if options.get('isolation_level') == 'AUTOCOMMIT' or options.get(STATEMENT_AUTOCOMMIT):
+    def after_begin(_session, transaction, connection):
+        # Same pool == the SDK engine or an execution_options() view of it.
+        if getattr(transaction, 'nested', False) or connection.engine.pool is not sdk_engine.pool:
             return
         connection.exec_driver_sql('BEGIN')
-        mark_server_txn_started(connection)
 
-    event.listen(target, 'begin', begin)
-    target._matrixone_server_begin = True
-
-
-def connection_execution_options(connection):
-    """Execution options for a sync or async SQLAlchemy connection."""
-    getter = getattr(connection, 'get_execution_options', None)
-    if getter is not None:
-        return getter()
-    sync = getattr(connection, 'sync_connection', None)
-    if sync is not None and hasattr(sync, 'get_execution_options'):
-        return sync.get_execution_options()
-    return {}
-
-
-def hook_skipped_server_begin(connection):
-    """True when the begin hook is installed but will not issue BEGIN here."""
-    options = connection_execution_options(connection)
-    return options.get('isolation_level') == 'AUTOCOMMIT' or options.get(STATEMENT_AUTOCOMMIT)
-
-
-def server_begin_installed(engine):
-    return getattr(_sync_engine(engine), '_matrixone_server_begin', False)
+    event.listen(target, 'after_begin', after_begin)
 
 
 def connection_uses_mysql_autocommit(connection):

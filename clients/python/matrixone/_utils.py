@@ -54,10 +54,10 @@ def require_non_empty(value: str, param_name: str) -> str:
 # Client.execute() is documented as per-statement autocommit and must not
 # send a server BEGIN: MatrixOne rejects a large, growing set of DDL/DCL
 # inside an explicit transaction (20101). Only a short allowlist of
-# transactional DML uses engine.begin() (so the existing begin hook can
-# still start a real transaction for that one statement). Everything else
-# is routed onto a STATEMENT_AUTOCOMMIT checkout. engine.begin() and
-# session() keep the hook for multi-statement transactions.
+# transactional DML uses engine.begin(); everything else is routed onto a
+# STATEMENT_AUTOCOMMIT checkout that is switched to server autocommit for
+# that statement. No engine-level BEGIN is installed; only client.session()
+# starts server transactions.
 # Classification is a bounded linear scan, not a regex: every user query
 # passes through it, so it must not backtrack.
 #

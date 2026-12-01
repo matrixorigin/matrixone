@@ -703,7 +703,6 @@ class AsyncClient(BaseMatrixOneClient):
             query={"charset": self._connection_params["charset"]},
         )
 
-        from ._connection_options import install_server_transaction_begin
         from ._local_infile import connection_options, configure_engine
 
         autocommit = self._connection_params.get('autocommit', self.auto_commit)
@@ -729,7 +728,6 @@ class AsyncClient(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine.sync_engine)
-        install_server_transaction_begin(engine, autocommit)
 
         return engine
 
@@ -1287,7 +1285,7 @@ class AsyncClient(BaseMatrixOneClient):
                 restore_autocommit = False
                 prev_autocommit = None
                 if non_transactional:
-                    # Keep this checkout in server autocommit: no engine BEGIN hook.
+                    # Mark this checkout as a server-autocommit statement.
                     # (SQLAlchemy 2.x updates the connection in place.)
                     apply = getattr(conn, 'execution_options', None)
                     if callable(apply):
@@ -1638,25 +1636,15 @@ class AsyncClient(BaseMatrixOneClient):
         tx_wrapper = None
         failed = False
         try:
-            from ._connection_options import (
-                hook_skipped_server_begin,
-                mark_server_txn_started,
-                server_begin_installed,
-                server_txn_started,
-            )
+            from ._connection_options import start_server_transactions
 
-            # Keep the original bind; see Client.session() for why isolation
-            # must not be changed, and for the residual write-after-commit
-            # case under AUTOCOMMIT isolation. Issue BEGIN when the hook opted out.
+            # Keep the original bind; see Client.session(). Only this session
+            # sends BEGIN for each transaction it starts.
             tx_wrapper = AsyncSession(bind=self._engine, client=self)
+            start_server_transactions(tx_wrapper, self._engine)
             await tx_wrapper.begin()
             pool_wait()
-            connection = await tx_wrapper.connection()
-            if hook_skipped_server_begin(connection) or (
-                not server_txn_started(connection) and not server_begin_installed(self._engine)
-            ):
-                await connection.exec_driver_sql('BEGIN')
-                mark_server_txn_started(connection)
+            await tx_wrapper.connection()
             yield tx_wrapper
             await tx_wrapper.commit()
         except BaseException:

@@ -771,7 +771,7 @@ class Client(BaseMatrixOneClient):
         """Create SQLAlchemy engine with connection pooling"""
         # Build connection URL using SQLAlchemy's URL.create() for proper escaping
         # of special characters in user/password (e.g., @, #, %, etc.)
-        from ._connection_options import install_server_transaction_begin, tls_options
+        from ._connection_options import tls_options
         from ._local_infile import connection_options, configure_engine
 
         connect_args = {
@@ -814,7 +814,6 @@ class Client(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine)
-        install_server_transaction_begin(engine, connect_args['autocommit'])
 
         return engine
 
@@ -1409,14 +1408,14 @@ class Client(BaseMatrixOneClient):
             # is not rejected (20101). Change only this checkout, restoring
             # its baseline before pool reuse.
             pool_wait()
-            # Prefer connect() so the begin hook does not issue BEGIN. Engines
-            # that only expose begin() (test doubles) still work.
+            # Prefer connect() for non-transactional statements. Engines that
+            # only expose begin() (test doubles) still work.
             use_connect = non_transactional and callable(getattr(self._engine, 'connect', None))
             with self._engine.connect() if use_connect else self._engine.begin() as conn:
                 restore_autocommit = False
                 prev_autocommit = None
                 if non_transactional:
-                    # Keep this checkout in server autocommit: no engine BEGIN hook.
+                    # Mark this checkout as a server-autocommit statement.
                     # (SQLAlchemy 2.x updates the connection in place.)
                     apply = getattr(conn, 'execution_options', None)
                     if callable(apply):
@@ -1753,32 +1752,21 @@ class Client(BaseMatrixOneClient):
         session_wrapper = None
         failed = False
         try:
-            from ._connection_options import (
-                hook_skipped_server_begin,
-                mark_server_txn_started,
-                server_begin_installed,
-                server_txn_started,
-            )
+            from ._connection_options import start_server_transactions
 
             # Keep the original bind. Changing isolation (e.g. to SERIALIZABLE)
             # is rejected by MatrixOne and can leak autocommit=False into the
-            # shared pool via the MySQL dialect. When the hook opts out of
-            # this checkout (isolation_level=AUTOCOMMIT), session() issues
-            # BEGIN itself so the first transaction still rolls back.
-            # Residual (unchanged): after a manual session.commit() under
-            # engine-wide AUTOCOMMIT isolation, later writes in the same
-            # session still autocommit because the hook continues to skip.
+            # shared pool via the MySQL dialect. This session (and only this
+            # session) sends BEGIN for each transaction it starts, including
+            # after a manual commit, so its writes roll back as a unit in every
+            # physical autocommit mode and isolation level.
             session_wrapper = Session(bind=self._engine, client=self)
+            start_server_transactions(session_wrapper, self._engine)
             session_wrapper.begin()
             # Logical SQLAlchemy begin alone does not start MatrixOne's DDL
             # transaction. Admit work only after BEGIN on this Session's owner.
             pool_wait()
-            connection = session_wrapper.connection()
-            if hook_skipped_server_begin(connection) or (
-                not server_txn_started(connection) and not server_begin_installed(self._engine)
-            ):
-                connection.exec_driver_sql('BEGIN')
-                mark_server_txn_started(connection)
+            session_wrapper.connection()
             yield session_wrapper
             session_wrapper.commit()
         except BaseException:

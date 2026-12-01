@@ -473,17 +473,48 @@ def _count(engine):
         return connection.exec_driver_sql('SELECT COUNT(*) FROM t').scalar()
 
 
-def test_sync_autocommit_engine_begin_rolls_back_on_error(monkeypatch, tmp_path):
+def _record_statements(engine):
+    from sqlalchemy import event
+
+    seen = []
+    target = getattr(engine, 'sync_engine', engine)
+    event.listen(target, 'before_cursor_execute', lambda c, cur, statement, *a: seen.append(statement))
+    return seen
+
+
+def test_engine_has_no_connection_level_begin_hook(monkeypatch, tmp_path):
+    """#32572 plan A: no engine-wide BEGIN listener; only client.session() begins."""
     client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
     try:
-        with pytest.raises(RuntimeError):
-            with client.get_sqlalchemy_engine().begin() as connection:
-                connection.exec_driver_sql('INSERT INTO t VALUES (1)')
-                raise RuntimeError('abort')
-        assert _count(client._engine) == 0
+        assert len(client._engine.dispatch.begin) == 0
+    finally:
+        client.disconnect()
+
+
+def test_implicit_checkout_keeps_statement_autocommit(monkeypatch, tmp_path):
+    """#32572 P1: an implicit checkout must not be wrapped in a server transaction,
+    so an auto_commit=True write is not rolled back when the checkout closes."""
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        seen = _record_statements(client._engine)
+        with client.get_sqlalchemy_engine().connect() as connection:
+            connection.exec_driver_sql('INSERT INTO t VALUES (1)')
         with client.get_sqlalchemy_engine().begin() as connection:
             connection.exec_driver_sql('INSERT INTO t VALUES (2)')
-        assert _count(client._engine) == 1
+        assert _count(client._engine) == 2
+        assert not any(statement.strip().upper() == 'BEGIN' for statement in seen), seen
+    finally:
+        client.disconnect()
+
+
+def test_create_table_sends_no_server_begin(monkeypatch, tmp_path):
+    """#32572 P2: create_table() must not send BEGIN before CREATE TABLE."""
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        seen = _record_statements(client._engine)
+        client.create_table(_probe_model())
+        assert any('CREATE TABLE' in statement.upper() for statement in seen), seen
+        assert not any(statement.strip().upper() == 'BEGIN' for statement in seen), seen
     finally:
         client.disconnect()
 
@@ -517,18 +548,8 @@ def test_explicit_autocommit_isolation_keeps_statement_autocommit(monkeypatch, t
         client.disconnect()
 
 
-def test_physical_autocommit_off_does_not_install_server_begin():
-    from sqlalchemy import create_engine as real_create_engine, event
-
-    from matrixone._connection_options import install_server_transaction_begin
-
-    engine = real_create_engine('sqlite://')
-    install_server_transaction_begin(engine, False)
-    assert not getattr(engine, '_matrixone_server_begin', False)
-
-
 @pytest.mark.asyncio
-async def test_async_autocommit_engine_begin_and_session_roll_back(monkeypatch, tmp_path):
+async def test_async_implicit_checkout_autocommits_and_session_rolls_back(monkeypatch, tmp_path):
     pytest.importorskip('aiosqlite')
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine as real_create_async_engine
@@ -551,10 +572,17 @@ async def test_async_autocommit_engine_begin_and_session_roll_back(monkeypatch, 
     try:
         async with client._engine.begin() as connection:
             await connection.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
-        with pytest.raises(RuntimeError):
-            async with client._engine.begin() as connection:
-                await connection.exec_driver_sql('INSERT INTO t VALUES (1)')
-                raise RuntimeError('abort')
+        assert len(client._engine.sync_engine.dispatch.begin) == 0
+        seen = _record_statements(client._engine)
+        # P1: implicit checkouts keep statement autocommit (no server BEGIN).
+        async with client._engine.connect() as connection:
+            await connection.exec_driver_sql('INSERT INTO t VALUES (1)')
+        # P2: create_table() sends no BEGIN.
+        await client.create_table(_probe_model())
+        assert any('CREATE TABLE' in statement.upper() for statement in seen), seen
+        assert not any(statement.strip().upper() == 'BEGIN' for statement in seen), seen
+        async with client._engine.connect() as connection:
+            await connection.exec_driver_sql('DELETE FROM t')
         with pytest.raises(RuntimeError):
             async with client.session() as session:
                 await session.execute(text('INSERT INTO t VALUES (2)'))
@@ -583,7 +611,7 @@ def test_statement_autocommit_checkout_sends_no_server_begin(monkeypatch, tmp_pa
 
 
 def test_sync_session_rolls_back_when_engine_isolation_is_autocommit(monkeypatch, tmp_path):
-    """#32572 P1: hook skips isolation_level=AUTOCOMMIT, but session() must still BEGIN."""
+    """#32572: session() must BEGIN even when the engine isolation is AUTOCOMMIT."""
     from sqlalchemy import text
 
     client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
@@ -669,11 +697,9 @@ def test_session_keeps_original_bind_and_isolation(monkeypatch, tmp_path):
         client.disconnect()
 
 
-def test_session_write_after_manual_commit_under_autocommit_isolation_commits(monkeypatch, tmp_path):
-    """Residual: engine-wide AUTOCOMMIT makes the hook skip later logical begins,
-    so a write after a manual session.commit() still autocommits. This matches
-    the pre-fix behaviour and is not made atomic by issuing only the first BEGIN.
-    """
+def test_session_write_after_manual_commit_under_autocommit_isolation_rolls_back(monkeypatch, tmp_path):
+    """client.session() sends BEGIN for every transaction it starts, so a write
+    after a manual session.commit() rolls back even under AUTOCOMMIT isolation."""
     from sqlalchemy import text
 
     client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
@@ -687,29 +713,37 @@ def test_session_write_after_manual_commit_under_autocommit_isolation_commits(mo
                 raise RuntimeError('abort')
         with client._engine.connect() as connection:
             rows = [row[0] for row in connection.exec_driver_sql('SELECT id FROM t ORDER BY id')]
-        assert rows == [1, 2]
+        assert rows == [1]
     finally:
         client.disconnect()
 
 
-def test_server_txn_marker_is_per_checkout_not_connection_info():
-    from sqlalchemy import create_engine as real_create_engine
+def test_session_begin_covers_sdk_engine_views_but_not_foreign_binds(tmp_path):
+    """BEGIN follows the SDK engine (incl. execution_options() views) and skips other binds."""
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import Session
 
-    from matrixone._connection_options import (
-        _SERVER_TXN_STARTED_ATTR,
-        mark_server_txn_started,
-        server_txn_started,
-    )
+    from matrixone._connection_options import start_server_transactions
 
-    engine = real_create_engine('sqlite://')
-    with engine.connect() as first:
-        mark_server_txn_started(first)
-        assert server_txn_started(first)
-        assert _SERVER_TXN_STARTED_ATTR not in first.info
-        first.info['probe'] = 'keep'
-    with engine.connect() as second:
-        assert not server_txn_started(second)
-        assert not hasattr(second, _SERVER_TXN_STARTED_ATTR)
-        # connection.info is the pooled record and can retain earlier keys;
-        # our marker must not have been stored there.
-        assert _SERVER_TXN_STARTED_ATTR not in second.info
+    sdk = create_engine('sqlite:///' + str(tmp_path / 'sdk.sqlite'), isolation_level=None)
+    other = create_engine('sqlite:///' + str(tmp_path / 'other.sqlite'), isolation_level=None)
+    seen = []
+    for engine in (sdk, other):
+        event.listen(
+            engine, 'before_cursor_execute', lambda c, cur, statement, *a: seen.append((c.engine.pool, statement))
+        )
+    session = Session(bind=sdk)
+    start_server_transactions(session, sdk)
+    session.execute(text('SELECT 1'), bind_arguments={'bind': sdk.execution_options(marker=1)})
+    session.execute(text('SELECT 2'), bind_arguments={'bind': other})
+    session.begin_nested()
+    session.execute(text('SELECT 3'))
+    session.rollback()
+    session.close()
+    begins = [pool for pool, statement in seen if statement == 'BEGIN']
+    # One BEGIN per SDK connection (the view's and the default bind's); none
+    # for the foreign bind and none for the SAVEPOINT.
+    assert begins == [sdk.pool, sdk.pool], seen
+    sdk_statements = [statement for pool, statement in seen if pool is sdk.pool]
+    at = sdk_statements.index('SAVEPOINT sa_savepoint_1')
+    assert sdk_statements[at - 1 : at + 2] == ['BEGIN', 'SAVEPOINT sa_savepoint_1', 'SELECT 3'], seen
