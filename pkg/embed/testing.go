@@ -128,14 +128,14 @@ const (
 	basicClusterTaskServicePoll      = 100 * time.Millisecond
 )
 
-func startBasicCluster(ctx context.Context) (Cluster, error) {
+func startBasicCluster(ctx context.Context, opts ...Option) (Cluster, error) {
 	if ctx == nil {
 		return nil, moerr.NewInvalidInputNoCtx("shared cluster requires a context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c, err := StartTestCluster(
+	defaults := []Option{
 		WithCNCount(3),
 		WithPreStart(func(svc ServiceOperator) {
 			switch svc.ServiceType() {
@@ -166,7 +166,8 @@ func startBasicCluster(ctx context.Context) (Cluster, error) {
 				)
 			}
 		}),
-	)
+	}
+	c, err := StartTestCluster(append(defaults, opts...)...)
 	if err != nil {
 		return c, err
 	}

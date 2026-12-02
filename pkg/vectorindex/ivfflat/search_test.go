@@ -319,7 +319,7 @@ func TestBuildSearchRoundSQLQuotesIdentifiers(t *testing.T) {
 	}
 	idx := &IvfflatSearchIndex[float32]{}
 
-	sql, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, []float32{1, 2, 3}, []int64{4}, 7, []string{"payload`col"}, "", 5)
+	sql, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, []float32{1, 2, 3}, []int64{4}, 7, []string{"payload`col"}, "", nil, 5)
 	require.NoError(t, err)
 
 	require.Contains(t, sql, sqlquote.QualifiedIdent("db`name", "entries`table"))

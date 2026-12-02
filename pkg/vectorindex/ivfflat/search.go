@@ -377,6 +377,7 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 	version int64,
 	includeCols []string,
 	pushdownFilterSQL string,
+	readerParam *plan.IndexReaderParam,
 	roundLimit uint,
 ) (string, error) {
 	inValues := make([]string, 0, len(activeCentroidIDs))
@@ -386,7 +387,7 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 
 	predicate := fmt.Sprintf("%s IN (%s)",
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","))
-	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL)
+	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL, readerParam)
 	if err != nil {
 		return "", err
 	}
@@ -401,6 +402,7 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 	includeCols []string,
 	predicate string,
 	pushdownFilterSQL string,
+	readerParam *plan.IndexReaderParam,
 ) (string, error) {
 	queryExpr, err := idx.entryQueryExpression(idxcfg, query)
 	if err != nil {
@@ -421,18 +423,49 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 	}
 
 	sql := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %d AND %s",
+		"SELECT %s FROM %s WHERE %s = %d AND %s AND %s IS NOT NULL",
 		strings.Join(selectCols, ", "),
 		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
 		version,
 		predicate,
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
 	)
 	if pushdownFilterSQL != "" {
 		// pushdownFilterSQL is produced by the optimizer's AST deparse path after
 		// column remap and validation, so this concatenation only stitches in
 		// controlled SQL emitted from bound plan expressions.
 		sql += " AND " + pushdownFilterSQL
+	}
+	if distRange := readerParam.GetDistRange(); distRange != nil {
+		// WHERE must qualify the original distance before each candidate LIMIT,
+		// including when the entries reader cannot push Top-K below a residual.
+		metricType, ok := metric.DistFuncNameToMetricType[readerParam.OrigFuncName]
+		if !ok {
+			return "", moerr.NewInternalErrorNoCtx("ivfflat: unknown distance function for range predicate")
+		}
+		distance := fmt.Sprintf("%s(%s, %s)", metric.MetricTypeToDistFuncName[metricType],
+			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry), queryExpr)
+		for _, side := range []struct {
+			kind  plan.BoundType
+			value *plan.Expr
+			op    string
+		}{
+			{distRange.LowerBoundType, distRange.LowerBound, ">"},
+			{distRange.UpperBoundType, distRange.UpperBound, "<"},
+		} {
+			if side.kind == plan.BoundType_UNBOUNDED {
+				continue
+			}
+			bound, ok := plan.GetLiteralFloat64(side.value)
+			if !ok || (side.kind != plan.BoundType_EXCLUSIVE && side.kind != plan.BoundType_INCLUSIVE) {
+				return "", moerr.NewInternalErrorNoCtx("ivfflat: invalid distance range")
+			}
+			if side.kind == plan.BoundType_INCLUSIVE {
+				side.op += "="
+			}
+			sql += " AND " + distance + " " + side.op + " " + strconv.FormatFloat(bound, 'e', -1, 64)
+		}
 	}
 	return sql + " ORDER BY vec_dist", nil
 }
@@ -596,7 +629,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		sqlproc = &scoped
 	}
 
-	sql, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, centroidIDs, idx.Version, includeCols, rt.PushdownFilterSQL, limit)
+	sql, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, centroidIDs, idx.Version, includeCols, rt.PushdownFilterSQL, sqlproc.IndexReaderParam, limit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -627,10 +660,9 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 ) ([]any, []float64, error) {
 	// Search the active index version across all lists. NULL entries cannot
 	// contribute a distance and must not use up the SQL Top-K budget.
-	predicate := fmt.Sprintf("%s IS NOT NULL AND %s(%s, ?)",
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry), defines.IvfExactPkInName,
+	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
-	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL)
+	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL, sqlproc.IndexReaderParam)
 	if err != nil {
 		return nil, nil, err
 	}

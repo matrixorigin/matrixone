@@ -31,6 +31,8 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 		c.InputColumns[i] = -1
 		if p, ok := positions[table.Name+"."+col.Name]; ok {
 			c.InputColumns[i] = p
+		} else if len(table.Checks) != 0 && col.Name != catalog.Row_ID {
+			return nil, moerr.NewInternalErrorf(builder.GetContext(), "cannot find column %s.%s for check constraint", table.Name, col.Name)
 		}
 	}
 	for i, name := range names {
@@ -46,6 +48,7 @@ func (builder *QueryBuilder) buildODKUActions(table *plan.TableDef, imageTag, so
 	if err != nil {
 		return nil, err
 	}
+	c.InputCheckCount = uint32(len(table.Checks))
 	for _, list := range [][]*plan.Expr{c.InsertChecks, c.UpdateChecks} {
 		for i, e := range list {
 			list[i], err = builder.normalizeODKUExpr(e, imageTag, sourceTag)

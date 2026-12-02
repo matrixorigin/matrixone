@@ -3602,9 +3602,8 @@ func TestS3FSCommittedDeleteSurvivesCancellation(t *testing.T) {
 }
 
 func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
-	const capacity = 1 << 20
-	ctx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
-	defer cancel()
+	const capacity = 64 << 10
+	ctx := t.Context()
 	dir := t.TempDir()
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
 		DiskPath: &dir, DiskCapacity: ptrTo[toml.ByteSize](capacity),
@@ -3613,7 +3612,8 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 	defer fs.Close(context.Background())
 
 	data := bytes.Repeat([]byte("abcd"), capacity/16)
-	keys := strings.Fields("a b c d e f g h i j k l m n o p")
+	// Four files fill the staging budget. The final two exercise admission under pressure.
+	keys := []string{"a", "b", "c", "d", "e", "overflow"}
 	for _, key := range keys {
 		require.NoError(t, fs.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache,
 			Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
@@ -3627,7 +3627,7 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 	require.NoError(t, fs.PrefetchFile(ctx, keys[0]))
 	select {
 	case <-started:
-	case <-ctx.Done():
+	case <-time.After(diskCacheLifecycleTestTimeout):
 		t.Fatal("prefetch did not reach sync")
 	}
 	for _, key := range keys[1:] {
@@ -3649,7 +3649,7 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 	// An optional fill under pressure must still deliver all requested bytes
 	// from a single source GET, and a successful upload must stay readable.
 	var counters perfcounter.CounterSet
-	v := &IOVector{FilePath: "p", Entries: []IOEntry{{Offset: 17, Size: 3}}}
+	v := &IOVector{FilePath: "overflow", Entries: []IOEntry{{Offset: 17, Size: 3}}}
 	defer v.Release()
 	require.NoError(t, fs.Read(perfcounter.WithCounterSet(ctx, &counters), v))
 	require.Equal(t, data[17:20], v.Entries[0].Data)
@@ -3658,9 +3658,11 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 		Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
 
 	release()
-	fs.FlushCache(ctx)
-	require.NoError(t, ctx.Err())
-	require.NoFileExists(t, fs.diskCache.pathForFile("p"))
+	flushCtx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+	defer cancel()
+	fs.FlushCache(flushCtx)
+	require.NoError(t, flushCtx.Err())
+	require.NoFileExists(t, fs.diskCache.pathForFile("overflow"))
 	require.NoFileExists(t, fs.diskCache.pathForFile("upload"))
 	require.NoError(t, fs.PrefetchFile(ctx, "upload"))
 	require.Equal(t, data, readReplayCache(t, fs, "upload"))
