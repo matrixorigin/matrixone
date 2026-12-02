@@ -28,6 +28,19 @@ import (
 )
 
 func TestCloneRewriteKeepsPersistedDeletesAcrossCNs(t *testing.T) {
+	testCloneRewriteKeepsInheritedDeletesAcrossCNs(t, true, false)
+}
+
+func TestCloneRewriteKeepsUnflushedDeletesAcrossCNs(t *testing.T) {
+	testCloneRewriteKeepsInheritedDeletesAcrossCNs(t, false, false)
+}
+
+func TestCloneRewriteKeepsUnflushedDeletesInUnchangedObjects(t *testing.T) {
+	testCloneRewriteKeepsInheritedDeletesAcrossCNs(t, false, true)
+}
+
+func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, flushDelete, secondObject bool) {
+	t.Helper()
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
@@ -73,6 +86,7 @@ func TestCloneRewriteKeepsPersistedDeletesAcrossCNs(t *testing.T) {
 		const dbName = "clone_persisted_delete_cross_cn"
 		const source = dbName + ".src"
 		const clone = dbName + ".copy_t"
+		const sibling = dbName + ".sibling"
 		// Finish cleanup before the fixture releases its lock. Use a new
 		// session for DROP so cleanup also works if the writer disconnected.
 		defer func() {
@@ -90,12 +104,26 @@ func TestCloneRewriteKeepsPersistedDeletesAcrossCNs(t *testing.T) {
 		exec("insert into " + source + " values (1,11), (2,22), (3,33), (4,44)")
 		flush := "select mo_ctl('dn','flush','" + source + "')"
 		exec(flush)
+		if secondObject {
+			// Keep an inherited delete in an object that this transaction
+			// will not rewrite. It must retain its original RowID at commit.
+			exec("insert into " + source + " values (5,55), (6,66), (7,77), (8,88)")
+			exec(flush)
+			exec("delete from " + source + " where id=6")
+		}
 		exec("delete from " + source + " where id=2")
-		exec(flush)
+		if flushDelete {
+			exec(flush)
+		}
 
 		wantSource := [][2]int{{1, 11}, {3, 33}, {4, 44}}
 		wantClone := [][2]int{{1, 11}, {4, 44}}
+		if secondObject {
+			wantSource = append(wantSource, [2]int{5, 55}, [2]int{7, 77}, [2]int{8, 88})
+			wantClone = append(wantClone, [2]int{5, 55}, [2]int{7, 77}, [2]int{8, 88})
+		}
 		checkRows(t, writer, source, wantSource)
+		exec("create table " + sibling + " clone " + source)
 
 		writerClient := services[0].RawService().(cnservice.Service).GetTxnClient()
 		before := writerClient.GetLatestCommitTS()
@@ -104,6 +132,7 @@ func TestCloneRewriteKeepsPersistedDeletesAcrossCNs(t *testing.T) {
 		checkRows(t, writer, clone, wantSource)
 		exec("delete from " + clone + " where id=3")
 		checkRows(t, writer, source, wantSource)
+		checkRows(t, writer, sibling, wantSource)
 		checkRows(t, writer, clone, wantClone)
 		exec("commit")
 
@@ -118,6 +147,7 @@ func TestCloneRewriteKeepsPersistedDeletesAcrossCNs(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, committed.Less(applied), "read snapshot must include the clone commit")
 				checkRows(t, conn, source, wantSource)
+				checkRows(t, conn, sibling, wantSource)
 				checkRows(t, conn, clone, wantClone)
 			})
 		}

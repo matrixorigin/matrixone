@@ -2221,6 +2221,95 @@ func (txn *Transaction) resolveCompactTablesLocked(ctx context.Context) (map[tab
 	}
 }
 
+// mergeCloneRowDeletesLocked snapshots inherited in-memory tombstones into
+// objects already scheduled for rewriting. CLONE imports these as TN DELETE
+// entries, not deletedBlocks: eagerly compacting them would defeat object
+// sharing. A later DELETE must nevertheless apply them before assigning new
+// RowIDs to the surviving rows. The caller holds txn.Lock, before workers start.
+func (txn *Transaction) mergeCloneRowDeletesLocked(objects map[cnObjectKey]map[objectio.Blockid][]int64) {
+	for _, blocks := range objects {
+		for block, offsets := range blocks {
+			// These slices may alias deletedBlocks. Keep its marks unchanged
+			// until all rewrites succeed, including on the error path.
+			blocks[block] = slices.Clone(offsets)
+		}
+	}
+	for _, entry := range txn.writes {
+		if entry.typ != DELETE || entry.fileName != "" || entry.bat == nil || entry.bat.IsEmpty() ||
+			entry.bat.Vecs[0].GetType().Oid != types.T_Rowid {
+			continue
+		}
+		selected := txn.batchSelectList[entry.bat]
+		nextSelected := 0
+		for i, row := range vector.MustFixedColWithTypeCheck[types.Rowid](entry.bat.Vecs[0]) {
+			if nextSelected < len(selected) && selected[nextSelected] == int64(i) {
+				nextSelected++
+				continue
+			}
+			key := cnObjectKey{tableID: entry.tableId, objectID: *row.BorrowObjectID()}
+			if blocks := objects[key]; blocks != nil {
+				block := *row.BorrowBlockID()
+				blocks[block] = append(blocks[block], int64(row.GetRowOffset()))
+			}
+		}
+	}
+	for _, blocks := range objects {
+		for block, offsets := range blocks {
+			slices.Sort(offsets)
+			blocks[block] = slices.Compact(offsets)
+		}
+	}
+}
+
+// retireCloneRowDeletesLocked removes deletes that were materialized into the
+// replacement objects. Their old RowIDs must not be sent to TN at commit. Keep
+// unrelated deletes (including siblings sharing the same object) intact, and
+// detach pinned batches instead of modifying an active reader's snapshot.
+// Only call this after every object rewrite has succeeded.
+func (txn *Transaction) retireCloneRowDeletesLocked(objects map[cnObjectKey]struct{}) error {
+	for i := range txn.writes {
+		entry := &txn.writes[i]
+		if entry.typ != DELETE || entry.fileName != "" || entry.bat == nil || entry.bat.IsEmpty() ||
+			entry.bat.Vecs[0].GetType().Oid != types.T_Rowid {
+			continue
+		}
+		var sels []int64
+		for j, row := range vector.MustFixedColWithTypeCheck[types.Rowid](entry.bat.Vecs[0]) {
+			if _, ok := objects[cnObjectKey{tableID: entry.tableId, objectID: *row.BorrowObjectID()}]; ok {
+				sels = append(sels, int64(j))
+			}
+		}
+		if len(sels) == 0 {
+			continue
+		}
+		sels = append(sels, txn.batchSelectList[entry.bat]...)
+		slices.Sort(sels)
+		sels = slices.Compact(sels)
+		if len(sels) == entry.bat.RowCount() {
+			txn.releaseWorkspaceEntryBatchLocked(i)
+			continue
+		}
+		bat := entry.bat
+		if txn.batchPinned(bat) {
+			copy, err := bat.Dup(txn.proc.Mp())
+			if err != nil {
+				return err
+			}
+			txn.releaseWorkspaceEntryBatchLocked(i)
+			bat = copy
+		} else {
+			txn.unaccountWorkspaceEntryLocked(entry)
+			delete(txn.batchSelectList, bat)
+		}
+		// Unlike INSERT compaction, shrinking deletes must preserve the
+		// original RowIDs of surviving entries, not renumber their offsets.
+		bat.Shrink(sels, true)
+		entry.bat = bat
+		txn.accountWorkspaceEntryLocked(entry)
+	}
+	return nil
+}
+
 // CN blocks compaction for txn
 func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err error) {
 
@@ -2289,6 +2378,10 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 
 			return true
 		})
+
+	if txn.isCloneTxn.Load() {
+		txn.mergeCloneRowDeletesLocked(objBlkDeletion)
+	}
 
 	var waiter sync.WaitGroup
 	var locker sync.Mutex
@@ -2465,6 +2558,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 		}
 	}
 	retiredStats := make([]objectio.ObjectStats, 0, len(dirtyObjects))
+	retiredObjects := make(map[cnObjectKey]struct{}, len(dirtyObjects))
 	for _, object := range dirtyObjects {
 		locker.Lock()
 		failed := rewriteErr != nil
@@ -2473,6 +2567,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 			break
 		}
 		retiredStats = append(retiredStats, object.stats)
+		retiredObjects[object.key] = struct{}{}
 		waiter.Add(1)
 		if submitErr := txn.compactWorker.Submit(func() {
 			defer waiter.Done()
@@ -2495,6 +2590,11 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 	waiter.Wait()
 	if rewriteErr != nil {
 		return rewriteErr
+	}
+	if txn.isCloneTxn.Load() {
+		if err := txn.retireCloneRowDeletesLocked(retiredObjects); err != nil {
+			return err
+		}
 	}
 	// The originals and the marks remain transaction-owned until every
 	// replacement has been recorded, including objects shared by siblings.
@@ -2741,6 +2841,16 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 	if err := txn.dumpBatchLocked(ctx, -1); err != nil {
 		txn.Unlock()
 		return nil, err
+	}
+	if txn.isCloneTxn.Load() {
+		// Compaction can re-append unchanged imported objects after their
+		// inherited row deletes, including during the final commit merge.
+		// Re-establish source attachment before delete application even when
+		// the remaining deletes are too small to trigger a tombstone spill.
+		if err := txn.adjustUpdateOrderLocked(0); err != nil {
+			txn.Unlock()
+			return nil, err
+		}
 	}
 	txn.Unlock()
 
