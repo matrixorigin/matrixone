@@ -106,6 +106,10 @@ type CoveredScalar struct {
 	Value  string `json:"value"`
 }
 
+// MaxCoveredL2CandidateKeys caps the native hint even for a sparse Sorted64
+// set (one-byte tag, eight-byte count and eight bytes per integer key).
+const MaxCoveredL2CandidateKeys = (keycodec.MembershipKeyChunkBytes - 1 - 8) / 8
+
 // HNSW have two secondary index tables, metadata and index storage.  For new vector index algorithm that share the same secondary tables,
 // can use the same IndexTableConfig struct
 type IndexTableConfig struct {

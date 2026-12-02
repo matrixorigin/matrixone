@@ -39,6 +39,7 @@ func TestMembershipFilterSourcePropagation(t *testing.T) {
 	// 1. Setup Source and Process
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, expectedBF)
+	ctx = context.WithValue(ctx, defines.IvfCandidateSearch{}, true)
 
 	txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOperator.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{}, nil).AnyTimes()
@@ -77,6 +78,19 @@ func TestMembershipFilterSourcePropagation(t *testing.T) {
 	require.Equal(t, expectedBF, decodedScope.DataSource.MembershipFilterBytes, "Decoded Source should have the membership filter")
 	require.True(t, decodedScope.DataSource.IndexReaderParam.GetSkipNaN())
 	require.EqualValues(t, 1, decodedScope.DataSource.IndexReaderParam.GetPartitionCnIdx())
+	hint := decodedScope.DataSource.ivfEntriesHint(remoteProc, s.DataSource.node.TableDef)
+	require.True(t, hint.CertifiedIVFCandidate)
+	require.Equal(t, expectedBF, hint.MembershipFilterBytes)
+
+	// Without native Top-K, send no hint. SQL ranks a superset and the
+	// coordinator checks it under exactly the same certificate.
+	s.DataSource.node.IndexReaderParam = nil
+	s.DataSource.MembershipFilterBytes = expectedBF
+	data, err = encodeScope(s)
+	require.NoError(t, err)
+	p.Reset()
+	require.NoError(t, p.Unmarshal(data))
+	require.Empty(t, p.DataSource.MembershipFilter)
 }
 
 func TestMembershipFilterSourceDirectPropagation(t *testing.T) {
@@ -106,6 +120,8 @@ func TestMembershipFilterSourceDirectPropagation(t *testing.T) {
 		},
 	}
 
+	// Direct wire bytes are self-contained even without a process context.
+	proc.Ctx = nil
 	// 2. Encode Scope: fillPipeline should prioritize s.DataSource.MembershipFilterBytes
 	data, err := encodeScope(s)
 	require.NoError(t, err)
@@ -123,4 +139,22 @@ func TestMembershipFilterSourceDirectPropagation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, decodedScope.DataSource)
 	require.Equal(t, expectedBF, decodedScope.DataSource.MembershipFilterBytes, "Decoded Source should have the membership filter")
+}
+
+func TestMembershipFilterOrdinaryEntries(t *testing.T) {
+	payload := []byte("ordinary PRE")
+	entries := &plan.TableDef{TableType: catalog.SystemSI_IVFFLAT_TblType_Entries}
+	proc := &process.Process{Ctx: context.WithValue(t.Context(), defines.IvfMembershipFilter{}, payload)}
+	source := &Source{}
+	hint := source.ivfEntriesHint(proc, entries)
+	require.Equal(t, payload, hint.MembershipFilterBytes)
+	require.False(t, hint.CertifiedIVFCandidate)
+
+	source.MembershipFilterBytes = []byte("wire PRE")
+	require.Equal(t, source.MembershipFilterBytes, source.ivfEntriesHint(proc, entries).MembershipFilterBytes)
+	require.Equal(t, source.MembershipFilterBytes, source.ivfEntriesHint(nil, entries).MembershipFilterBytes)
+	source.IndexReaderParam = &plan.IndexReaderParam{SkipNaN: true}
+	hint = source.ivfEntriesHint(nil, &plan.TableDef{})
+	require.Empty(t, hint.MembershipFilterBytes)
+	require.False(t, hint.CertifiedIVFCandidate)
 }

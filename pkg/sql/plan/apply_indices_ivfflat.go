@@ -1857,17 +1857,25 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			},
 		})
 
+		joinType := plan.Node_INNER
+		if tblCfg.CoveredScalar != nil {
+			// The first extra PK disables the native hint. Strict entries SQL
+			// then qualifies against the complete scalar relation. Its answers
+			// may lie outside this prefix, so preserve every search row. The
+			// equality producer contains at most one row per source PK.
+			builder.qry.Nodes[secondProjectNodeID].Limit = MakePlan2Uint64ConstExprWithType(vectorindex.MaxCoveredL2CandidateKeys + 1)
+			joinType = plan.Node_LEFT
+		}
 		innerJoinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{tableFuncNodeID, secondProjectNodeID},
-			JoinType: plan.Node_INNER,
+			JoinType: joinType,
 			OnList:   []*Expr{innerJoinOn},
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
-		// The filtered PKs are the PRE search domain, even for a plain scalar
-		// predicate. A missing or approximate domain lets nonmembers displace
-		// candidates before LIMIT; the joins above cannot recover those rows.
+		// PRE needs the full qualifying domain before ranking. Covered search
+		// can also receive the overflow sentinel and qualify in strict SQL.
 		rfTag := builder.genNewMsgTag()
 
 		// build side: primary key from secondScanNode (consistent with BloomFilter build column)
@@ -1900,9 +1908,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		probeSpec.UseMembershipFilter = true
 		probeSpec.MustApply = true
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
-		// Runtime-filter messages only travel within one CN message board. Keep
-		// this outer join tree on the current CN; the background entries query can
-		// still distribute the serialized membership payload across CNs.
+		// Keep both ends of the runtime filter on the same CN message board.
+		// Background entries scans can still use distributed execution.
 		tableFuncNode.Stats.ForceOneCN = true
 
 		outerScanNodeID := scanNode.NodeId
