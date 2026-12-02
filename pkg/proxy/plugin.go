@@ -104,11 +104,12 @@ func (r *pluginRouter) RouteForTransfer(
 		}
 		v2.ProxyConnectSelectCounter.Inc()
 		return &CNServer{
-			reqLabel: ci.labelInfo,
-			cnLabel:  re.CN.Labels,
-			uuid:     re.CN.ServiceID,
-			addr:     re.CN.SQLAddress,
-			hash:     ci.hash,
+			reqLabel:       ci.labelInfo,
+			cnLabel:        re.CN.Labels,
+			pluginSelected: true,
+			uuid:           re.CN.ServiceID,
+			addr:           re.CN.SQLAddress,
+			hash:           ci.hash,
 		}, nil
 	case plugin.Reject:
 		v2.ProxyConnectRejectCounter.Inc()
@@ -155,11 +156,12 @@ func (r *pluginRouter) Route(
 		}
 		v2.ProxyConnectSelectCounter.Inc()
 		cn := &CNServer{
-			reqLabel: ci.labelInfo,
-			cnLabel:  re.CN.Labels,
-			uuid:     re.CN.ServiceID,
-			addr:     re.CN.SQLAddress,
-			hash:     ci.hash,
+			reqLabel:       ci.labelInfo,
+			cnLabel:        re.CN.Labels,
+			pluginSelected: true,
+			uuid:           re.CN.ServiceID,
+			addr:           re.CN.SQLAddress,
+			hash:           ci.hash,
 		}
 		// In plugin mode, a plugin-selected CN must still honor the same
 		// breaker/probe gate as normal routing: a CN in active cooldown should

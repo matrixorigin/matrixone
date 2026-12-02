@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -84,6 +85,7 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToEntriesSQL(t *testing.T) {
 	require.Len(t, statements, 1)
 	require.NotContains(t, statements[0], "crc32")
 	require.NotContains(t, statements[0], "mod(")
+	require.Contains(t, statements[0], "`__mo_index_centroid_fk_entry` IS NOT NULL")
 	require.Contains(t, statements[0], "ORDER BY vec_dist LIMIT 4")
 }
 
@@ -120,7 +122,32 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 	require.Contains(t, statement, defines.IvfExactPkInName+"(`__mo_index_pri_col`, ?)")
 	require.NotContains(t, statement, "crc32")
 	require.NotContains(t, statement, "mod(")
-	require.Contains(t, statement, "ORDER BY vec_dist LIMIT 4")
+	if gpumode.GpuMode {
+		require.Contains(t, statement, "`__mo_index_centroid_fk_entry` IS NOT NULL")
+	} else {
+		require.NotContains(t, statement, "`__mo_index_centroid_fk_entry` IS NOT NULL")
+		require.Contains(t, statement, "ORDER BY `__mo_index_centroid_fk_entry` IS NULL, vec_dist LIMIT 4")
+	}
+	// An exact chunk still qualifies the original range before its local LIMIT.
+	sqlproc.IndexReaderParam.OrigFuncName = metric.DistFn_L2Distance
+	sqlproc.IndexReaderParam.DistRange = &plan.DistRange{
+		UpperBoundType: plan.BoundType_INCLUSIVE,
+		UpperBound: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+			Value: &plan.Literal_Dval{Dval: 2},
+		}}},
+	}
+	_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2)}, 1)
+	require.NoError(t, err)
+	if !gpumode.GpuMode {
+		require.Contains(t, statement, "CASE WHEN l2_distance(")
+		require.Contains(t, statement, " <= 2e+00 THEN ")
+		require.Contains(t, statement, "ORDER BY vec_dist IS NULL, vec_dist LIMIT 4")
+	}
+	f64 := &IvfflatSearchIndex[float64]{Version: 9}
+	_, _, err = f64.Search(sqlproc, idxcfg, tblcfg, []float64{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2)}, 1)
+	require.NoError(t, err)
+	require.Contains(t, statement, "`__mo_index_centroid_fk_entry` IS NOT NULL")
+	require.Contains(t, statement, " <= 2e+00 ORDER BY vec_dist LIMIT 4")
 }
 
 func integerSearchKeys(t *testing.T, mp *mpool.MPool, keys ...int64) *keycodec.KeyPayload {
@@ -534,7 +561,7 @@ func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {
 		calls := 0
 		runIvfExactSearch = func(p *sqlexec.SqlProcess, sql string, encoded []byte) (executor.Result, error) {
 			calls++
-			require.Contains(t, sql, "ORDER BY vec_dist LIMIT 1")
+			require.Contains(t, sql, "vec_dist LIMIT 1")
 			var candidates vector.Vector
 			require.NoError(t, candidates.UnmarshalBinary(encoded))
 			defer candidates.Free(nil)
