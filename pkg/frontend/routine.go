@@ -833,15 +833,17 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
 		ses.userLevelLocksMigrated = false
 		return nil
+	case query.MigrateConnFromAction_MigrateConnFromExport:
+		// The proxy verifies the full principal on the destination.
+	default:
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	resp.Principal = &query.MigrateSessionPrincipal{
-		AccountID: tenant.GetTenantID(),
-		UserID:    tenant.GetUserID(),
-	}
+	principal := tenant.migrationPrincipal()
+	resp.Principal = &principal
 	if !lastInsertIDMigrationSupported {
 		// A legacy Proxy cannot forward the value or prove that a zero is
 		// authoritative. Keep the source session on this CN instead of allowing

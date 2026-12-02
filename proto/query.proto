@@ -664,12 +664,14 @@ message MigrateTempTable {
 }
 
 enum MigrateConnFromAction {
-  // Default: export session state for connection migration.
-  MigrateConnFromExport = 0;
+  // Older proxies use zero to export without checking the active role.
+  MigrateConnFromUnspecified = 0;
   // Legacy compatibility mode used only by old proxies.
   MigrateConnFromSkipUserLevelLockRelease = 1;
   // Legacy compatibility mode used only by old proxies.
   MigrateConnFromEnableUserLevelLockRelease = 2;
+  // The proxy requires role-aware verification before replay and handoff.
+  MigrateConnFromExport = 3;
 }
 
 message MigrateConnFromRequest {
@@ -686,10 +688,14 @@ message MigrateConnFromRequest {
   bool PreparedStatementProtocolSupported = 6;
 }
 
-// Presence distinguishes authenticated zero IDs from absent identity proof.
+// Authenticated IDs can be zero. A nonempty primary role name distinguishes
+// the complete authorization identity from an older account/user-only payload.
 message MigrateSessionPrincipal {
   uint32 AccountID = 1;
   uint32 UserID = 2;
+  uint32 PrimaryRoleID = 3;
+  bool AllSecondaryRoles = 4;
+  string PrimaryRoleName = 5;
 }
 
 message MigrateConnFromResponse {
@@ -779,7 +785,8 @@ message UserLevelLock {
 
 message MigrateConnToResponse {
   bool Success = 1;
-  bool PrincipalVerified = 2;
+  reserved 2; // Older CNs acknowledge only the account and user IDs here.
+  bool PrincipalVerified = 3;
 }
 
 

@@ -119,9 +119,38 @@ func TestRenameUserProxyMigrationPrincipal(t *testing.T) {
 		}
 		checkA()
 		require.NoError(t, old.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
+		// An active role can differ from the role chosen by a fresh login of the same user.
+		exec("grant migration_rb to migration_a")
+		_, err = old.ExecContext(ctx, "set role migration_rb")
+		require.NoError(t, err)
+		before, after, err := proxy.MigrationTestTransfer(ctx, server, connID)
+		require.NoError(t, err)
+		require.Equal(t, before, after, "a role mismatch must keep the original backend")
+		checkSwitchedRole := func() {
+			t.Helper()
+			var role string
+			require.NoError(t, old.QueryRowContext(ctx, "select current_role(), v from migration_identity.b").Scan(&role, &value))
+			require.Equal(t, "migration_rb", role)
+			require.Equal(t, 9, value)
+			require.ErrorContains(t, old.QueryRowContext(ctx, "select v from migration_identity.a").Scan(&value), "privilege")
+		}
+		checkSwitchedRole()
+
+		// Changing the login default makes the same active role eligible on the next attempt.
+		exec("set default role migration_rb to migration_a")
+		before, after, err = proxy.MigrationTestTransfer(ctx, server, connID)
+		require.NoError(t, err)
+		require.NotEqual(t, before, after)
+		checkSwitchedRole()
+
+		exec("set default role migration_ra to migration_a")
+		_, err = old.ExecContext(ctx, "set role migration_ra")
+		require.NoError(t, err)
+		exec("revoke migration_rb from migration_a")
+
 		canceled, cancelTransfer := context.WithCancel(ctx)
 		cancelTransfer()
-		before, after, err := proxy.MigrationTestTransfer(canceled, server, connID)
+		before, after, err = proxy.MigrationTestTransfer(canceled, server, connID)
 		require.Error(t, err)
 		require.Equal(t, before, after)
 		checkA()

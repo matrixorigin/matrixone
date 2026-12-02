@@ -98,7 +98,6 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 					execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+deniedRole)
 					execSQLRequire(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+deniedRole)
 					execSQLRequire(t, ctx, adminDB, "create user "+deniedUser+" identified by '123456' default role "+deniedRole)
-					execSQLRequire(t, ctx, adminDB, "grant "+deniedRole+" to "+userName)
 				}
 
 				innerSQL := "select id from " + dbName + ".t order by id"
@@ -158,14 +157,7 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 					testutils.WaitLogtailApplied(t, commitTS, targetCN)
 					mismatched := openUser(targetCN, deniedUser, false)
 					restricted := openUser(targetCN, userName, true)
-					_, err := restricted.ExecContext(ctx, "set secondary role none")
-					require.NoError(t, err)
-					_, err = restricted.ExecContext(ctx, "set role "+deniedRole)
-					require.NoError(t, err)
-					var activeRole string
-					require.NoError(t, restricted.QueryRowContext(ctx, "select current_role()").Scan(&activeRole))
-					require.Equal(t, deniedRole, activeRole)
-					target := migrateIssue29148PreparedConnection(t, ctx, sourceCN, targetCN, conn, mismatched, restricted, func() *sql.Conn {
+					target := migrateIssue29148PreparedConnection(t, ctx, sourceCN, targetCN, adminDB, conn, mismatched, restricted, func() *sql.Conn {
 						return openUser(targetCN, userName, false)
 					})
 					conn = target
@@ -200,7 +192,7 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 	})
 }
 
-func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sourceCN, targetCN embed.ServiceOperator, source, mismatched, restricted *sql.Conn, openTarget func() *sql.Conn) *sql.Conn {
+func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sourceCN, targetCN embed.ServiceOperator, admin *sql.DB, source, mismatched, restricted *sql.Conn, openTarget func() *sql.Conn) *sql.Conn {
 	t.Helper()
 	var sourceID, mismatchedID, restrictedID uint32
 	require.NoError(t, source.QueryRowContext(ctx, "select connection_id()").Scan(&sourceID))
@@ -246,8 +238,8 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	}
 	assertSourceUsable()
 	request := client.NewRequest(query.CmdMethod_MigrateConnFrom)
-	// The same-binary path does not require a feature-specific capability bit.
 	request.MigrateConnFromRequest = &query.MigrateConnFromRequest{
+		Action: query.MigrateConnFromAction_MigrateConnFromExport,
 		ConnID: sourceID, TempTableMigrationSupported: true, LastInsertIDMigrationSupported: true,
 	}
 	response, err := client.SendMessage(ctx, sourceAddress, request)
@@ -290,8 +282,8 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	require.NoError(t, mismatched.PingContext(ctx))
 	assertSourceUsable()
 	t.Log("mismatched target principal rejected before replay; target and source sessions remain usable")
-	// The restricted target is the same user, so preflight succeeds. The
-	// final import must authorize PREPARE in the target's active role.
+	// The same user and active role pass preflight. A grant revoked before
+	// final import must still be enforced when the target prepares the handle.
 	preflight := newTargetRequest(restrictedID)
 	preflight.MigrateConnToRequest.VerifyPrincipalOnly = true
 	verified, err := client.SendMessage(ctx, targetAddress, preflight)
@@ -299,7 +291,17 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	defer client.Release(verified)
 	require.NotNil(t, verified.MigrateConnToResponse)
 	require.True(t, verified.MigrateConnToResponse.PrincipalVerified)
+	selectOnTable := "select on table " + snapshot.DB + ".t"
+	role := snapshot.Principal.PrimaryRoleName
+	applyGrant := func(statement string) {
+		t.Helper()
+		execSQLRequire(t, ctx, admin, statement)
+		ts := sourceCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		testutils.WaitLogtailApplied(t, ts, targetCN)
+	}
+	applyGrant("revoke " + selectOnTable + " from " + role)
 	failed, authErr = client.SendMessage(ctx, targetAddress, newTargetRequest(restrictedID))
+	applyGrant("grant " + selectOnTable + " to " + role)
 	if failed != nil {
 		client.Release(failed)
 	}

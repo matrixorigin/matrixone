@@ -4560,6 +4560,20 @@ func migrateTempTables(
 	return nil
 }
 
+// migrationPrincipal snapshots the identity used for authorization. SET ROLE
+// updates DefaultRoleID and DefaultRole on the authenticated TenantInfo.
+func (tenant *TenantInfo) migrationPrincipal() query.MigrateSessionPrincipal {
+	tenant.mu.Lock()
+	defer tenant.mu.Unlock()
+	return query.MigrateSessionPrincipal{
+		AccountID:         tenant.TenantID,
+		UserID:            tenant.UserID,
+		PrimaryRoleID:     tenant.DefaultRoleID,
+		PrimaryRoleName:   tenant.DefaultRole,
+		AllSecondaryRoles: tenant.useAllSecondaryRole,
+	}
+}
+
 // verifyMigrationPrincipal never rebinds authentication or imports session state.
 // Callers hold the routine operation lease while inspecting its session.
 func verifyMigrationPrincipal(ctx context.Context, ses *Session, principal *query.MigrateSessionPrincipal) error {
@@ -4568,11 +4582,11 @@ func verifyMigrationPrincipal(ctx context.Context, ses *Session, principal *quer
 			return err
 		}
 	}
-	if ses == nil || principal == nil {
+	if ses == nil || principal == nil || principal.PrimaryRoleName == "" {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	tenant := ses.GetTenantInfo()
-	if tenant == nil || tenant.GetTenantID() != principal.AccountID || tenant.GetUserID() != principal.UserID {
+	if tenant == nil || tenant.migrationPrincipal() != *principal {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	return nil
