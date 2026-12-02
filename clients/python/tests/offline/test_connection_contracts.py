@@ -749,6 +749,21 @@ def test_session_begin_covers_sdk_engine_views_but_not_foreign_binds(tmp_path):
     assert sdk_statements[at - 1 : at + 2] == ['BEGIN', 'SAVEPOINT sa_savepoint_1', 'SELECT 3'], seen
 
 
+def test_sessionmaker_respects_explicit_autocommit_view(monkeypatch, tmp_path):
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
+
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        engine = client.get_sqlalchemy_engine()
+        with Session(bind=engine.execution_options(isolation_level='AUTOCOMMIT')) as session:
+            session.execute(text('INSERT INTO t VALUES (1)'))
+            session.rollback()
+        assert _count(engine) == 1
+    finally:
+        client.disconnect()
+
+
 def test_sessionmaker_flush_rollback_on_default_engine(monkeypatch, tmp_path):
     """#32572 P1: sessionmaker(bind=get_sqlalchemy_engine()) must undo a flush."""
     from sqlalchemy import text

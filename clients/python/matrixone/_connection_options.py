@@ -192,6 +192,10 @@ def _session_class_after_begin(_session, transaction, connection):
     pool = getattr(getattr(connection, 'engine', None), 'pool', None)
     if pool not in _SDK_SESSION_POOLS:
         return
+    # SDK-owned sessions enforce their own transaction contract in their listener.
+    isolation = connection.get_execution_options().get('isolation_level')
+    if isinstance(isolation, str) and isolation.upper() == 'AUTOCOMMIT':
+        return
     _begin_server_transaction(connection, pool, transaction)
 
 
