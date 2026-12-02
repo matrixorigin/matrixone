@@ -22,8 +22,8 @@ import (
 )
 
 type TunnelDeliver interface {
-	// Deliver tries to enqueue a tunnel for transfer. Busy tunnels can be
-	// reconsidered by the next rebalance or scaling pass.
+	// Deliver tries to enqueue a tunnel for transfer. Busy rebalance tunnels
+	// can be reconsidered by the next pass; busy scaling tunnels keep intent.
 	Deliver(*tunnel, transferType)
 
 	// Count returns the number of tunnels in the queue.
@@ -42,7 +42,7 @@ type tunnelDeliver struct {
 }
 
 // newTunnelDeliver creates a new tunnel deliver.
-func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) TunnelDeliver {
+func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) *tunnelDeliver {
 	return &tunnelDeliver{
 		logger: logger,
 		queue:  queue,
@@ -51,7 +51,23 @@ func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) TunnelDeliver 
 
 // Deliver implements the TunnelDeliver interface.
 func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
-	if t == nil || !t.mu.TryLock() {
+	d.deliver(t, typ, nil)
+}
+
+func (d *tunnelDeliver) deliverRebalanceCandidate(candidate rebalanceCandidate) {
+	d.deliver(candidate.tunnel, transferByRebalance, &candidate)
+}
+
+func (d *tunnelDeliver) deliver(t *tunnel, typ transferType, candidate *rebalanceCandidate) {
+	if t == nil {
+		return
+	}
+	if !t.mu.TryLock() {
+		if typ == transferByScaling {
+			// Discovery may remove the draining CN before the next scan. Keep
+			// its scaling intent so the next safe response boundary migrates it.
+			t.setTransferIntentForType(true, transferByScaling)
+		}
 		return
 	}
 	defer t.mu.Unlock()
@@ -72,6 +88,7 @@ func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
 	preDeliver := func() {
 		// Set the transfer type according to the parameter.
 		t.setTransferType(typ)
+		t.mu.rebalanceCandidate = candidate
 		// Before enqueue the entry, set the transfer state to true.
 		t.mu.inTransfer = true
 	}
@@ -79,7 +96,11 @@ func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
 	// If the queue is full, we reset transfer state and transfer type.
 	queueFullAction := func() {
 		t.mu.inTransfer = false
+		t.mu.rebalanceCandidate = nil
 		t.setTransferType(transferByRebalance)
+		if typ == transferByScaling {
+			t.setTransferIntentForType(true, transferByScaling)
+		}
 		d.logger.WarnEventLazy(eventProxyRebalanceQueueFull, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID()), zap.Int("queue-capacity", cap(d.queue))}
 		})

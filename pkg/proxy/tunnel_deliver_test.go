@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTunnelDeliver_Deliver(t *testing.T) {
@@ -77,4 +78,35 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 			assert.Equal(t, 10, deliver.Count())
 		}
 	}
+}
+
+func TestTunnelDeliverBusyScalingRetainsIntent(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	tun := newTunnel(t.Context(), rt.Logger(), newCounterSet(), withRebalancePolicy(RebalancePolicyPassive))
+	tun.cc = &clientConn{connID: 1}
+	tun.mu.started = true
+	queue := make(chan *tunnel, 1)
+	deliver := newTunnelDeliver(queue, rt.Logger())
+
+	tun.mu.Lock()
+	returned := make(chan struct{})
+	go func() {
+		deliver.Deliver(tun, transferByScaling)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		tun.mu.Unlock()
+		t.Fatal("scaling delivery blocked on a busy tunnel")
+	}
+	require.True(t, tun.transferIntent.Load())
+	require.Empty(t, queue)
+	tun.mu.Unlock()
+
+	// Once discovery forgets this source there may be no later scaling pass.
+	// The intent survives until a response boundary or tunnel close.
+	require.True(t, tun.transferIntent.Load())
+	require.NoError(t, tun.Close())
+	require.False(t, tun.transferIntent.Load())
 }

@@ -202,6 +202,9 @@ type tunnel struct {
 		started bool
 		// inTransfer means a transfer of server connection is in progress.
 		inTransfer bool
+		// rebalanceCandidate records the registration selected for this queued
+		// transfer. A newer backend registration invalidates the request.
+		rebalanceCandidate *rebalanceCandidate
 
 		// sc is the server connection which this tunnel holds. when the connection transfer,
 		// close the old one.
@@ -1120,6 +1123,9 @@ func (t *tunnel) setTransferIntent(i bool) {
 }
 
 func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
+	if i && t.ctx != nil && t.ctx.Err() != nil {
+		return
+	}
 	if i &&
 		t.rebalancePolicy == RebalancePolicyPassive &&
 		typ == transferByRebalance {
@@ -1133,6 +1139,9 @@ func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
 		v2.ProxyConnectionsTransferIntentGauge.Inc()
 	} else {
 		v2.ProxyConnectionsTransferIntentGauge.Dec()
+	}
+	if i && t.ctx != nil && t.ctx.Err() != nil {
+		t.setTransferIntentForType(false, typ)
 	}
 }
 
@@ -1151,6 +1160,7 @@ func (t *tunnel) finishTransferAttempt() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.mu.inTransfer = false
+	t.mu.rebalanceCandidate = nil
 }
 
 func (t *tunnel) finishTransfer(start time.Time) {
@@ -1159,6 +1169,7 @@ func (t *tunnel) finishTransfer(start time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.mu.inTransfer = false
+	t.mu.rebalanceCandidate = nil
 	resume := func(p *pipe) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1338,6 +1349,7 @@ func (t *tunnel) Close() error {
 		if t.ctxCancel != nil {
 			t.ctxCancel()
 		}
+		t.setTransferIntentForType(false, transferByScaling)
 		// cc.Close() just only close the raw net connection, and it
 		// is closed in goetty module, so do NOT need to close it here:
 		// cc, sc := t.getConns()

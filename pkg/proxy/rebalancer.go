@@ -51,7 +51,7 @@ type rebalancer struct {
 	// queue takes the tunnels which need to do migration.
 	queue chan *tunnel
 	// tunnelDeliver is used to deliver tunnels to the queue.
-	tunnelDeliver TunnelDeliver
+	tunnelDeliver *tunnelDeliver
 	// If disabled is true, rebalance does nothing.
 	disabled bool
 	// interval indicates that how often the rebalance is act.
@@ -156,13 +156,13 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		tuns := r.collectTunnelsContext(ctx, hash, pass)
-		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(tuns)))
-		for _, tun := range tuns {
+		candidates := r.collectRebalanceCandidatesContext(ctx, hash, pass)
+		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(candidates)))
+		for _, candidate := range candidates {
 			if ctx.Err() != nil {
 				return
 			}
-			r.tunnelDeliver.Deliver(tun, transferByRebalance)
+			r.tunnelDeliver.deliverRebalanceCandidate(candidate)
 		}
 	}
 }
@@ -228,9 +228,22 @@ type rebalanceCandidate struct {
 	source string
 	tunnel *tunnel
 	reg    tunnelRegistration
+	hash   LabelHash
+	// evacuate marks a source outside the selected route. Its eligibility
+	// must be checked again when the queued transfer actually starts.
+	evacuate bool
 }
 
 func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, pass *rebalancePass) []*tunnel {
+	candidates := r.collectRebalanceCandidatesContext(ctx, hash, pass)
+	tunnels := make([]*tunnel, 0, len(candidates))
+	for _, candidate := range candidates {
+		tunnels = append(tunnels, candidate.tunnel)
+	}
+	return tunnels
+}
+
+func (r *rebalancer) collectRebalanceCandidatesContext(ctx context.Context, hash LabelHash, pass *rebalancePass) []rebalanceCandidate {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -281,7 +294,7 @@ func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, 
 		current := ci != nil && ci.cnTunnels[candidate.source][candidate.tunnel] == candidate.reg
 		r.connManager.Unlock()
 		if current {
-			result = append(result, candidate.tunnel)
+			result = append(result, candidate)
 		}
 	}
 	return result
@@ -289,7 +302,7 @@ func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, 
 
 func (r *rebalancer) selectRebalanceTunnels(
 	hash LabelHash, pass *rebalancePass, selected map[string]struct{},
-) ([]*tunnel, []rebalanceCandidate) {
+) ([]rebalanceCandidate, []rebalanceCandidate) {
 	r.connManager.Lock()
 	defer r.connManager.Unlock()
 	ci := r.connManager.conns[hash]
@@ -319,12 +332,14 @@ func (r *rebalancer) selectRebalanceTunnels(
 		upperLimit, pluginUpperLimit = limit(routeCount), limit(total)
 	}
 
-	var result []*tunnel
+	var result []rebalanceCandidate
 	var needsTarget []rebalanceCandidate
 	for source, tuns := range ci.cnTunnels {
 		if _, inRoute := selected[source]; inRoute {
 			excess := tuns.countWithoutIntent(pass.cutoff, false) - upperLimit
-			result = append(result, pickTunnels(tuns, excess, pass.cutoff, false)...)
+			for _, tun := range pickTunnels(tuns, excess, pass.cutoff, false) {
+				result = append(result, rebalanceCandidate{source: source, tunnel: tun, reg: tuns[tun], hash: hash})
+			}
 			continue
 		}
 
@@ -338,16 +353,18 @@ func (r *rebalancer) selectRebalanceTunnels(
 				continue
 			}
 			if len(selected) > 0 {
-				result = append(result, tun)
+				result = append(result, rebalanceCandidate{source: source, tunnel: tun, reg: reg, hash: hash, evacuate: true})
 			} else if len(pass.candidates) > 0 {
-				needsTarget = append(needsTarget, rebalanceCandidate{source, tun, reg})
+				needsTarget = append(needsTarget, rebalanceCandidate{source: source, tunnel: tun, reg: reg, hash: hash, evacuate: true})
 			}
 		}
 		if serving && len(selected) > 0 {
 			// Preserve load balancing on live plugin-selected sources without
 			// treating a label mismatch as a reason to evacuate them.
 			excess := tuns.countWithoutIntent(pass.cutoff, true) - pluginUpperLimit
-			result = append(result, pickTunnels(tuns, excess, pass.cutoff, true)...)
+			for _, tun := range pickTunnels(tuns, excess, pass.cutoff, true) {
+				result = append(result, rebalanceCandidate{source: source, tunnel: tun, reg: tuns[tun], hash: hash})
+			}
 		}
 	}
 	return result, needsTarget
@@ -396,13 +413,77 @@ func (p *rebalancePass) hasTarget(ctx context.Context, candidate rebalanceCandid
 	return ok && canRouteToCN(target) && target.SQLAddress == rec.CN.SQLAddress
 }
 
+// A queued selection may outlive both its backend registration and the CN
+// labels that made its source look obsolete. Check both before transferring.
+func (r *rebalancer) shouldTransferCandidate(ctx context.Context, candidate rebalanceCandidate) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	r.connManager.Lock()
+	ci := r.connManager.conns[candidate.hash]
+	var current tunnelRegistration
+	var registered bool
+	var label labelInfo
+	if ci != nil {
+		current, registered = ci.cnTunnels[candidate.source][candidate.tunnel]
+		label = ci.label
+	}
+	r.connManager.Unlock()
+	if !registered || current != candidate.reg {
+		return false
+	}
+	if !candidate.evacuate {
+		return true
+	}
+
+	var source metadata.CNService
+	var sourcePresent bool
+	cns := make([]metadata.CNService, 0)
+	r.mc.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		if cn.ServiceID == candidate.source {
+			source, sourcePresent = cn, true
+		}
+		if canRouteToCN(cn) {
+			cns = append(cns, cn)
+		}
+		return true
+	})
+	if candidate.reg.origin == routeOriginPlugin {
+		return !sourcePresent || !canRouteToCN(source)
+	}
+	if !sourcePresent || !canRouteToCN(source) {
+		return true
+	}
+
+	var username string
+	candidate.tunnel.mu.Lock()
+	if cc, ok := candidate.tunnel.cc.(*clientConn); ok {
+		username = cc.clientInfo.username
+	}
+	candidate.tunnel.mu.Unlock()
+	selector := label.genSelector(clusterservice.EQ_Globbing)
+	eligible := false
+	appendCN := func(cn *metadata.CNService) {
+		if cn.ServiceID == candidate.source {
+			eligible = true
+		}
+	}
+	var err error
+	if label.isSuperTenant() {
+		err = route.RouteForSuperTenantCandidates(ctx, cns, selector, username, nil, appendCN)
+	} else {
+		err = route.RouteForCommonTenantCandidates(ctx, cns, selector, nil, appendCN)
+	}
+	return err == nil && !eligible
+}
+
 // handlerTransfer gets the tunnel transfer request from queue and handles it.
 func (r *rebalancer) handleTransfer(ctx context.Context) {
 	for {
 		select {
 		case tun := <-r.queue:
 			v2.ProxyTransferQueueSizeGauge.Set(float64(len(r.queue)))
-			if err := tun.transfer(ctx); err != nil {
+			if err := r.handleQueuedTransfer(ctx, tun); err != nil {
 				if !moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer) {
 					r.logger.Error("failed to do transfer", zap.Error(err))
 				}
@@ -413,4 +494,15 @@ func (r *rebalancer) handleTransfer(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (r *rebalancer) handleQueuedTransfer(ctx context.Context, tun *tunnel) error {
+	tun.mu.Lock()
+	candidate := tun.mu.rebalanceCandidate
+	tun.mu.Unlock()
+	if candidate != nil && !r.shouldTransferCandidate(ctx, *candidate) {
+		tun.finishTransferAttempt()
+		return nil
+	}
+	return tun.transfer(ctx)
 }

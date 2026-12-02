@@ -465,6 +465,66 @@ func TestCollectTunnelsDoesNotSelectLateBuiltinRegistration(t *testing.T) {
 	}
 }
 
+func TestRebalanceCandidateChecksCurrentRouteAndRegistration(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("candidate-route-change")
+	tenantLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	}
+	otherLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t2"}},
+	}
+	source := prepareCN("source", hc, hash, labels, otherLabels)
+	target := prepareCN("target", hc, hash, labels, tenantLabels)
+	prepareCN("shared", hc, hash, labels, nil)
+	mc.ForceRefresh(true)
+	re := &rebalancer{mc: mc, connManager: newConnManager()}
+	tun := newTunnel(t.Context(), rt.Logger(), nil)
+	tun.cc = &clientConn{clientInfo: clientInfo{labelInfo: labels, hash: hash}}
+	re.connManager.connect(source, tun)
+	pass := re.startRebalancePass()
+	candidates := re.collectRebalanceCandidatesContext(t.Context(), hash, pass)
+	require.Len(t, candidates, 1)
+	candidate := candidates[0]
+	require.True(t, candidate.evacuate)
+	require.True(t, re.shouldTransferCandidate(t.Context(), candidate))
+
+	// The old snapshot says source is invalid, but the current tenant route
+	// now selects source and excludes target. Delivering the old choice would
+	// move the session to the shared fallback.
+	hc.updateCN(source.uuid, source.addr, tenantLabels)
+	hc.updateCN(target.uuid, target.addr, otherLabels)
+	mc.ForceRefresh(true)
+	require.False(t, re.shouldTransferCandidate(t.Context(), candidate))
+	queue := make(chan *tunnel, 1)
+	deliver := newTunnelDeliver(queue, rt.Logger())
+	tun.mu.started = true
+	deliver.deliverRebalanceCandidate(candidate)
+	require.Len(t, queue, 1)
+	require.NoError(t, re.handleQueuedTransfer(t.Context(), <-queue))
+	tun.mu.Lock()
+	require.False(t, tun.mu.inTransfer)
+	tun.mu.Unlock()
+
+	// A completed transfer replaces the registration. Its queued selection
+	// must not move the same tunnel a second time.
+	re.connManager.disconnect(source, tun)
+	re.connManager.connect(target, tun)
+	require.False(t, re.shouldTransferCandidate(t.Context(), candidate))
+	deliver.deliverRebalanceCandidate(candidate)
+	require.Len(t, queue, 1)
+	require.NoError(t, re.handleQueuedTransfer(t.Context(), <-queue))
+	tun.mu.Lock()
+	require.False(t, tun.mu.inTransfer)
+	tun.mu.Unlock()
+}
+
 func TestCollectTunnelsUsesSysSessionFallback(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)
