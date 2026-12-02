@@ -536,6 +536,7 @@ func TestRandomBytesBatchesMixedLengthsWithoutReusingBytes(t *testing.T) {
 
 	out := tc.GetResultVectorDirectly()
 	require.Equal(t, rows, out.Length())
+	require.True(t, out.VarlenaAreaIsDisjoint())
 	var expected [randomBytesMaxLength]byte
 	offset := 0
 	for row, size := range sizes {

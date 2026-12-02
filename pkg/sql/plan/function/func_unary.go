@@ -10138,7 +10138,10 @@ func uncompressedLengthResult[Tr types.FixedSizeTExceptStrType](parameters []*ve
 	return nil
 }
 
-const randomBytesMaxLength = 1024
+const (
+	randomBytesMaxLength = 1024
+	randomBytesBatchRows = 256
+)
 
 func randomBytesCheck(_ []overload, inputs []types.Type) checkResult {
 	if len(inputs) != 1 {
@@ -10546,7 +10549,7 @@ func randomBytesWithReader(
 	// Read only the bytes needed by a bounded batch, then give each non-NULL
 	// row a disjoint slice. The result vector copies the bytes before reuse.
 	const maxBatchBytes = 32 * 1024
-	var sizes [256]uint16
+	var sizes [randomBytesBatchRows]uint16
 	var randomBytes []byte
 	for row := 0; row < length; {
 		count, byteCount := 0, 0
@@ -10582,13 +10585,14 @@ func randomBytesWithReader(
 				return moerr.NewInternalErrorf(proc.Ctx, "random_bytes failed to generate %d bytes: %v", byteCount, err)
 			}
 		}
-		offset := 0
-		for _, size := range sizes[:count] {
-			end := offset + int(size)
-			if err := rs.AppendBytes(randomBytes[offset:end], size == 0); err != nil {
+		if count == 1 {
+			if err := rs.AppendBytes(randomBytes, sizes[0] == 0); err != nil {
 				return err
 			}
-			offset = end
+		} else if count > 1 {
+			if err := appendRandomBytesBatch(rs, randomBytes, sizes[:count]); err != nil {
+				return err
+			}
 		}
 		// Report an invalid row after processing its valid predecessors.
 		if inputErr != nil {
@@ -10598,6 +10602,17 @@ func randomBytesWithReader(
 	}
 
 	return nil
+}
+
+func appendRandomBytesBatch(rs *vector.FunctionResult[types.Varlena], data []byte, sizes []uint16) error {
+	var values [randomBytesBatchRows][]byte
+	var isNull [randomBytesBatchRows]bool
+	for i, size := range sizes {
+		values[i], data = data[:size], data[size:]
+		isNull[i] = size == 0
+	}
+	// RANDOM_BYTES returns a flat BLOB, so no text collation checks are needed.
+	return vector.AppendBytesList(rs.GetResultVector(), values[:len(sizes)], isNull[:len(sizes)], rs.MPool())
 }
 
 // validatePasswordStrength calculates password strength score (0-100)
