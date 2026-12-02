@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,13 +32,11 @@ import (
 // bindCte while the declaration is still being bound as the initial
 // statement, before it is published; without a guard that recursion grows
 // without bound until the planner dies of a stack overflow. Every case below
-// therefore runs in a child process with a bounded stack, a bounded deadline,
-// and a terminated-and-reaped run, so an unfixed planner produces a recorded
-// child failure instead of dying in-process.
+// runs in a bounded child process, so a planner regression cannot
+// crash the package test runner.
 
 const (
-	recursiveReentryCaseEnv      = "MO_TEST_PLAN_RECURSIVE_REENTRY_CASE"
-	recursiveReentrySequenceEnv  = "MO_TEST_PLAN_RECURSIVE_REENTRY_SEQUENCE"
+	recursiveReentryChildEnv     = "MO_TEST_PLAN_RECURSIVE_REENTRY_CHILD"
 	recursiveReentryMsgFragment  = "initial statement of Recursive Common Table Expression"
 	recursiveReentryChildStack   = 128 << 20
 	recursiveReentryChildTimeout = 180 * time.Second
@@ -196,21 +193,21 @@ func runRecursiveReentryCase(t *testing.T, c recursiveReentryCase) {
 	}
 }
 
-// TestRecursiveCteAnchorReentrySubprocess is the child of
-// TestRecursiveCteAnchorReentry; it is a no-op unless one of the private
-// environment variables selects a case or the sequential same-context probe.
+// TestRecursiveCteAnchorReentrySubprocess runs the scenarios with independent
+// compiler contexts in one child test process.
 func TestRecursiveCteAnchorReentrySubprocess(t *testing.T) {
-	caseIdx, hasCase := os.LookupEnv(recursiveReentryCaseEnv)
-	_, hasSeq := os.LookupEnv(recursiveReentrySequenceEnv)
-	if !hasCase && !hasSeq {
+	if os.Getenv(recursiveReentryChildEnv) != "1" {
 		return
 	}
-	// Bound the stack: the unfixed planner dies here within seconds instead of
-	// exhausting the default 1 GiB stack, so the parent records a fast,
-	// deterministic child failure.
+	// Bound the stack so a recursion regression is reported by the parent.
 	debug.SetMaxStack(recursiveReentryChildStack)
 
-	if hasSeq {
+	for _, c := range recursiveReentryCases {
+		t.Run(c.name, func(t *testing.T) {
+			runRecursiveReentryCase(t, c)
+		})
+	}
+	t.Run("same-compiler-context-across-rejection", func(t *testing.T) {
 		opts := NewMockOptimizer(false, newPlanTestProcess(t))
 		_, err := runOneStmt(opts, t, recursiveReentrySequenceValidSQL)
 		require.NoError(t, err, "valid recursive query before the rejected one")
@@ -226,14 +223,7 @@ func TestRecursiveCteAnchorReentrySubprocess(t *testing.T) {
 
 		_, err = runOneStmt(opts, t, recursiveReentrySequencePrepareSQL)
 		require.NoError(t, err, "prepared binding on the same compiler context must still work")
-		return
-	}
-
-	idx, err := strconv.Atoi(caseIdx)
-	if err != nil || idx < 0 || idx >= len(recursiveReentryCases) {
-		t.Fatalf("invalid case index %q", caseIdx)
-	}
-	runRecursiveReentryCase(t, recursiveReentryCases[idx])
+	})
 }
 
 // childFatalHeader surfaces the fatal-error header of a crashed child from the
@@ -253,54 +243,36 @@ func childFatalHeader(out []byte) string {
 	return strings.Join(headers, "\n")
 }
 
-func runRecursiveReentryChild(t *testing.T, env []string) (int, string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), recursiveReentryParentWait)
+func TestRecursiveCteAnchorReentry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), recursiveReentryParentWait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0],
 		"-test.run=^TestRecursiveCteAnchorReentrySubprocess$",
 		"-test.timeout="+recursiveReentryChildTimeout.String(),
 		"-test.v")
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(os.Environ(), recursiveReentryChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	rc := -1
-	if cmd.ProcessState != nil {
-		rc = cmd.ProcessState.ExitCode()
+	if err == nil {
+		return
 	}
-	// Keep the tail bounded so a stack-overflow trace stays readable in logs,
-	// and prepend the fatal header that sits before the tail window.
+
+	// The bounded tail can be deep inside a stack dump. Keep the fatal
+	// header and the active subtest so the failure remains attributable.
 	const tailLen = 4096
-	tail := string(out)
+	output := string(out)
+	tail := output
 	if len(tail) > tailLen {
 		tail = "..." + tail[len(tail)-tailLen:]
 	}
 	if header := childFatalHeader(out); header != "" {
+		if start := strings.LastIndex(output, "=== RUN"); start >= 0 {
+			caseName, _, _ := strings.Cut(output[start:], "\n")
+			header = caseName + "\n" + header
+		}
 		tail = header + "\n" + tail
 	}
 	if ctx.Err() != nil {
-		t.Fatalf("child hit the parent wait deadline and was killed (rc=%d, err=%v); child output tail:\n%s",
-			rc, err, tail)
+		t.Fatalf("recursive CTE planner child timed out: %v\n%s", ctx.Err(), tail)
 	}
-	return rc, tail
-}
-
-func TestRecursiveCteAnchorReentry(t *testing.T) {
-	for i, c := range recursiveReentryCases {
-		t.Run(c.name, func(t *testing.T) {
-			rc, tail := runRecursiveReentryChild(t, []string{
-				recursiveReentryCaseEnv + "=" + strconv.Itoa(i),
-			})
-			if rc != 0 {
-				t.Fatalf("case %q: child planner exited rc=%d; child output tail:\n%s",
-					c.name, rc, tail)
-			}
-		})
-	}
-
-	t.Run("same-compiler-context-across-rejection", func(t *testing.T) {
-		rc, tail := runRecursiveReentryChild(t, []string{recursiveReentrySequenceEnv + "=1"})
-		if rc != 0 {
-			t.Fatalf("sequence child exited rc=%d; child output tail:\n%s", rc, tail)
-		}
-	})
+	t.Fatalf("recursive CTE planner child failed: %v\n%s", err, tail)
 }
