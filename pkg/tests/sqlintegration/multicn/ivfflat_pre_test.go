@@ -221,6 +221,8 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 						require.Regexp(t, `NProbe: 1\b`, explain)
 						if filter.requireVectorFilter {
 							require.Regexp(t, `Vector Index Scan on idx[^\n]*\n[^\n]*Analyze:[^\n]*\n[ \t]*Runtime Filter Probe:`, explain)
+						} else if workers == 1 {
+							require.Contains(t, explain, "Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1 ")
 						}
 						if workers == 2 {
 							physical := strings.Join(query(t, "explain phyplan analyze "+statement), "\n")

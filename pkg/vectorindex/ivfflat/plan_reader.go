@@ -541,7 +541,8 @@ func searchPlanReader[T types.RealNumbers](
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
 		cursor = &vectorindex.IvfSearchCursor{RankedCentroidIDs: r.generation.route}
-	} else if widen {
+	} else if widen || r.recordExplainDiagnostics {
+		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
