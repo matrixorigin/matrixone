@@ -32,6 +32,8 @@ type remapDbContext struct {
 	// Cloned routines use catalog identities. Hint rules keep their existing
 	// case-insensitive matching in mode 2.
 	matchCatalogDatabase bool
+	cloneSourceDatabase  string
+	cloneColumnBindings  *cloneColumnBindingScope
 	remapUseDatabase     bool
 	unsupported          *bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
@@ -70,9 +72,73 @@ type remapDbContext struct {
 }
 
 type cloneStarlarkRemap struct {
-	sourceDatabase  string
 	remapped        bool
 	tableDefinition bool
+}
+
+type cloneColumnBindingScope struct {
+	databases map[string][]string
+	parent    *cloneColumnBindingScope
+}
+
+// Capture physical bindings before mutating FROM. In mode 2 the binder folds
+// column qualifiers even though catalog lookup preserves each database name.
+func (remap remapDbContext) withCloneColumnBindings(groups ...tree.TableExprs) remapDbContext {
+	if !remap.matchCatalogDatabase || remap.lowerCaseTableNames != 2 {
+		return remap
+	}
+	dbs := make(map[string][]string)
+	var collect func(tree.TableExpr, tree.Identifier)
+	collect = func(expr tree.TableExpr, alias tree.Identifier) {
+		switch table := expr.(type) {
+		case *tree.TableName:
+			if alias == "" {
+				alias = table.ObjectName
+			}
+			key := tree.NewCStr(string(alias), 2).Compare()
+			dbs[key] = append(dbs[key], string(table.SchemaName))
+		case *tree.AliasedTableExpr:
+			collect(table.Expr, table.As.Alias)
+		case *tree.ParenTableExpr:
+			collect(table.Expr, alias)
+		case *tree.JoinTableExpr:
+			collect(table.Left, "")
+			collect(table.Right, "")
+		case *tree.ApplyTableExpr:
+			collect(table.Left, "")
+			collect(table.Right, "")
+		}
+	}
+	for _, group := range groups {
+		for _, table := range group {
+			collect(table, "")
+		}
+	}
+	if len(dbs) != 0 {
+		remap.cloneColumnBindings = &cloneColumnBindingScope{databases: dbs, parent: remap.cloneColumnBindings}
+	}
+	return remap
+}
+
+func (remap remapDbContext) cloneColumnDatabase(database *tree.CStr, table string) (string, bool) {
+	if !remap.matchCatalogDatabase || remap.lowerCaseTableNames != 2 ||
+		database.Compare() != tree.NewCStr(remap.cloneSourceDatabase, 2).Compare() {
+		return database.Origin(), true
+	}
+	for scope := remap.cloneColumnBindings; scope != nil; scope = scope.parent {
+		bindings := scope.databases[table]
+		if len(bindings) == 0 {
+			continue
+		}
+		if len(bindings) != 1 || bindings[0] == "" {
+			break
+		}
+		if tree.NewCStr(bindings[0], 2).Compare() == database.Compare() {
+			return bindings[0], true
+		}
+	}
+	remap.fail(moerr.NewNotSupported(remap.ctx, "cannot resolve a database-qualified column in a cloned routine with lower_case_table_names=2"))
+	return "", false
 }
 
 func lookupRemappedDatabase(databases map[string]string, database string, lowerCaseTableNames int64) (string, bool) {
@@ -208,11 +274,11 @@ func remapCloneRoutineStatements(
 	var walkErr error
 	walk := remapDbContext{
 		ctx: ctx, databases: map[string]string{sourceKey: targetKey}, lowerCaseTableNames: lowerCaseTableNames,
-		matchCatalogDatabase: true, remapUseDatabase: true, unsupported: &unsupported,
+		matchCatalogDatabase: true, cloneSourceDatabase: sourceKey, remapUseDatabase: true,
+		unsupported: &unsupported, err: &walkErr,
 	}
 	if starlarkSQL {
-		walk.starlark = &cloneStarlarkRemap{sourceDatabase: sourceDatabase}
-		walk.err = &walkErr
+		walk.starlark = new(cloneStarlarkRemap)
 	}
 	remappable := remapDbInStatements(stmts, walk)
 	if walkErr != nil {
@@ -312,23 +378,25 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInSelect(s.Select, remap)
 	case *tree.Insert:
 		scoped := remapDbInWithScope(s.With, remap)
+		bound := scoped.withCloneColumnBindings(tree.TableExprs{s.Table})
 		// INTO is a physical target; only the read side can name a CTE.
-		targetScope := scoped
+		targetScope := bound
 		targetScope.cteNames = nil
 		remapDbInTableExpr(s.Table, targetScope)
 		remapInsertTarget(s.ColumnNames, &s.TargetDatabaseName, targetScope)
 		if s.Rows != nil {
 			remapDbInSelect(s.Rows, scoped)
 		}
-		remapDbInUpdateExprs(s.OnDuplicateUpdate, scoped)
-		remapDbInSelectExprs(s.Returning, scoped)
+		remapDbInUpdateExprs(s.OnDuplicateUpdate, bound)
+		remapDbInSelectExprs(s.Returning, bound)
 	case *tree.MultiInsert:
 		scoped := remapDbInWithScope(s.With, remap)
 		targetScope := scoped
 		targetScope.cteNames = nil
 		for _, target := range s.AllTargets() {
-			remapDbInTableExpr(target.Table, targetScope)
-			remapInsertTarget(target.ColumnNames, nil, targetScope)
+			bindingScope := targetScope.withCloneColumnBindings(tree.TableExprs{target.Table})
+			remapDbInTableExpr(target.Table, bindingScope)
+			remapInsertTarget(target.ColumnNames, nil, bindingScope)
 			remapDbInExprs(target.Values, scoped)
 		}
 		for _, when := range s.Whens {
@@ -338,6 +406,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 			remapDbInSelect(s.Source, scoped)
 		}
 	case *tree.Replace:
+		remap = remap.withCloneColumnBindings(tree.TableExprs{s.Table})
 		remapDbInTableExpr(s.Table, remap)
 		remapInsertTarget(s.ColumnNames, &s.TargetDatabaseName, remap)
 		if s.Rows != nil {
@@ -346,6 +415,11 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInSelectExprs(s.Returning, remap)
 	case *tree.Update:
 		scoped := remapDbInWithScope(s.With, remap)
+		var from tree.TableExprs
+		if s.From != nil {
+			from = s.From.Tables
+		}
+		scoped = scoped.withCloneColumnBindings(s.Tables, from)
 		remapDbInTableExprs(s.Tables, scoped)
 		if s.From != nil {
 			remapDbInTableExprs(s.From.Tables, scoped)
@@ -358,6 +432,11 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remap.fail(remapRewriteOption(s.RewriteOption, remap))
 	case *tree.Delete:
 		scoped := remapDbInWithScope(s.With, remap)
+		if len(s.TableRefs) != 0 {
+			scoped = scoped.withCloneColumnBindings(s.TableRefs)
+		} else {
+			scoped = scoped.withCloneColumnBindings(s.Tables)
+		}
 		remapDbInTableExprs(s.Tables, scoped)
 		remapDbInTableExprs(s.TableRefs, scoped)
 		remapDbInWhere(s.Where, scoped)
@@ -780,10 +859,14 @@ func remapDbInSelect(sel *tree.Select, remap remapDbContext) []string {
 	} else {
 		scoped = remapDbInWithScope(sel.With, remap)
 	}
+	clauseScope := scoped
+	if clause, ok := sel.Select.(*tree.SelectClause); ok && clause.From != nil {
+		clauseScope = scoped.withCloneColumnBindings(clause.From.Tables)
+	}
 	generatedAliases := remapDbInSelectStatement(sel.Select, scoped)
-	remapDbInTimeWindow(sel.TimeWindow, scoped)
-	remapDbInOrderBy(sel.OrderBy, scoped.guardCloneProjectionAliases(generatedAliases))
-	remapDbInLimit(sel.Limit, scoped)
+	remapDbInTimeWindow(sel.TimeWindow, clauseScope)
+	remapDbInOrderBy(sel.OrderBy, clauseScope.guardCloneProjectionAliases(generatedAliases))
+	remapDbInLimit(sel.Limit, clauseScope)
 	// Role/session/inline rewrite keys and rule bodies must stay aligned with
 	// the remapped table references. The planner builds its lookup key from the
 	// post-remap schema+table, so a source-keyed rewrite would otherwise miss
@@ -796,6 +879,7 @@ func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) []st
 	switch c := s.(type) {
 	case *tree.SelectClause:
 		if c.From != nil {
+			remap = remap.withCloneColumnBindings(c.From.Tables)
 			remapDbInTableExprs(c.From.Tables, remap)
 		}
 		var generatedAliases []string
@@ -918,7 +1002,7 @@ func remapDbInShowTablesWhere(stmt *tree.ShowTables, originalDatabase string, re
 		return
 	}
 	if originalDatabase == "" {
-		originalDatabase = remap.starlark.sourceDatabase
+		originalDatabase = remap.cloneSourceDatabase
 	}
 	// An omitted FROM follows the invocation database. Only mark the
 	// literal as changed if its predicate actually names the SHOW column.
@@ -1384,7 +1468,11 @@ func remapColumnName(name *tree.UnresolvedName, remap remapDbContext) {
 	if name.NumParts <= databasePart {
 		return
 	}
-	if target, ok := remap.lookup(name.CStrParts[databasePart].Origin()); ok {
+	database, resolved := remap.cloneColumnDatabase(name.CStrParts[databasePart], name.CStrParts[databasePart-1].Compare())
+	if !resolved {
+		return
+	}
+	if target, ok := remap.lookup(database); ok {
 		name.CStrParts[databasePart] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }

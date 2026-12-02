@@ -630,13 +630,13 @@ $$;
 create procedure clone_case_src.p_case_pair_sql() 'begin select concat((select clone_case_src.t.n from clone_case_src.t), '':'', (select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t)) as case_pair; end';
 create procedure clone_case_src.p_case_pair(out seen varchar(20)) language 'starlark'
 $$
-local_rows, local_err = mo.sql("select clone_case_src.t.n from clone_case_src.t")
-other_rows, other_err = mo.sql("select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t")
+local_rows, local_err = mo.sql("select CLONE_CASE_SRC.t.n from clone_case_src.t")
+other_rows, other_err = mo.sql("select clone_case_src.t.n from CLONE_CASE_SRC.t")
 out_seen = "error" if local_err != None or other_err != None else str(local_rows[0][0]) + ":" + str(other_rows[0][0])
 $$;
 create procedure clone_case_src.p_case_other_write(out ok int) language 'starlark'
 $$
-unused, err = mo.sql("update CLONE_CASE_SRC.t set n = n + 1")
+unused, err = mo.sql("update CLONE_CASE_SRC.t set n = n + 1 where clone_case_src.t.n = 99")
 out_ok = 1 if err == None else 0
 $$;
 create database CloneCaseCopy clone clone_case_src;
