@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -216,46 +217,64 @@ func TestReadRetryExhaustsPeersBeforeReusingOne(t *testing.T) {
 	}
 }
 
-func TestReadRetryRemembersFailuresAcrossChangingViews(t *testing.T) {
-	original := connectToLogServiceAddressFn
-	defer func() { connectToLogServiceAddressFn = original }()
+func TestReadRetryRevisitsRecoveredFollower(t *testing.T) {
+	originalConnect := connectToLogServiceAddressFn
+	originalQuery := queryShardInfoRawFn
+	t.Cleanup(func() {
+		connectToLogServiceAddressFn = originalConnect
+		queryShardInfoRawFn = originalQuery
+	})
 	var closeMu sync.Mutex
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
-	var dialMu sync.Mutex
-	var dials []string
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
-		dialMu.Lock()
-		dials = append(dials, addr)
-		dialMu.Unlock()
-		if addr == "C" {
-			return nil, errors.New("C temporarily unavailable")
+	var reads int
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+		if addr == "C" && reads == 5 {
+			// The recovered follower's CONNECT is slower than the usual hedge.
+			timer := time.NewTimer(2 * logServiceConnectFallbackDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		return &client{addr: addr, client: conn}, nil
 	}
-	c := &managedClient{cfg: ClientConfig{ServiceAddresses: []string{"B", "C"}}}
-	defer func() { require.NoError(t, c.Close()) }()
-	failed, err := c.reconnectForRead(t.Context(), []string{"A"})
-	require.NoError(t, err)
-	require.Equal(t, "B", c.client.addr)
-	require.Equal(t, []string{"A"}, failed, "a temporarily absent peer remains failed for this read")
-	c.resetClient()
 
-	// The next view reintroduces A alongside C. C must be the sole untried
-	// address, regardless of the order returned for ServiceAddresses.
-	c.cfg.ServiceAddresses = []string{"A", "C"}
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
-		dialMu.Lock()
-		dials = append(dials, addr)
-		dialMu.Unlock()
-		return &client{addr: addr, client: conn}, nil
+	a := pb.ReplicaInfo{ServiceAddress: "A"}
+	b := pb.ReplicaInfo{ServiceAddress: "B"}
+	c := pb.ReplicaInfo{ServiceAddress: "C"}
+	queryShardInfoRawFn = func(context.Context, string, string, uint64, bool, bool) (pb.ShardInfoQueryResult, bool, error) {
+		switch reads {
+		case 1:
+			return pb.ShardInfoQueryResult{LeaderID: 2, Replicas: map[uint64]pb.ReplicaInfo{2: b}}, true, nil
+		case 2:
+			// A was missing from the preceding view and already failed this read.
+			return pb.ShardInfoQueryResult{LeaderID: 1, Replicas: map[uint64]pb.ReplicaInfo{1: a, 3: c}}, true, nil
+		default:
+			return pb.ShardInfoQueryResult{LeaderID: 1, Replicas: map[uint64]pb.ReplicaInfo{1: a, 2: b, 3: c}}, true, nil
+		}
 	}
-	dials = nil
-	failed, err = c.reconnectForRead(t.Context(), append(failed, "B"))
+	reader := &managedClient{
+		cfg:    ClientConfig{DiscoveryAddress: "seed"},
+		client: &client{addr: "A", client: conn},
+	}
+	defer func() { require.NoError(t, reader.Close()) }()
+
+	// Each replica accepts CONNECT. C recovers for its second read while A and
+	// B continue returning the retryable error.
+	want := []string{"A", "B", "C", "A", "B", "C"}
+	err := reader.readWithRetry(t.Context(), func(cc *client, _ context.Context) error {
+		require.Equal(t, want[reads], cc.addr, "read attempt %d", reads+1)
+		reads++
+		if reads == len(want) {
+			return nil
+		}
+		return dragonboat.ErrShardNotFound
+	})
 	require.NoError(t, err)
-	require.Equal(t, "C", c.client.addr)
-	require.Equal(t, []string{"A", "B"}, failed)
-	require.Equal(t, []string{"C"}, dials)
+	require.Equal(t, len(want), reads)
 }
 
 func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {

@@ -362,10 +362,11 @@ func (c *managedClient) readWithRetry(ctx context.Context, read func(*client, co
 		if ctx.Err() != nil || !(expired || morpc.IsConnectionError(err) || c.isRetryableError(err)) {
 			break
 		}
-		if !slices.Contains(failed, addr) {
-			failed = append(failed, addr)
+		if i := slices.Index(failed, addr); i >= 0 {
+			failed = slices.Delete(failed, i, i+1)
 		}
-		failed, err = c.reconnectForRead(ctx, failed)
+		failed = append(failed, addr)
+		err = c.reconnectForRead(ctx, failed)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -373,32 +374,37 @@ func (c *managedClient) readWithRetry(ctx context.Context, read func(*client, co
 	return err
 }
 
-// CONNECT can succeed on a peer whose reads stall. Try each currently
-// advertised peer before retrying one that already failed this read.
-func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) ([]string, error) {
+// Prefer peers that have not failed this read. Revisit failed peers in order
+// from least to most recently failed, even when the discovery view changes.
+func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) error {
 	addresses, err := logServiceAddresses(ctx, c.sid, c.cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	untried := addresses[:0]
-	var previous []string
+	untried := make([]string, 0, len(addresses))
 	for _, addr := range addresses {
-		if slices.Contains(failed, addr) {
-			previous = append(previous, addr)
-		} else {
+		if !slices.Contains(failed, addr) {
 			untried = append(untried, addr)
 		}
 	}
 	if len(untried) > 0 {
 		c.client, err = connectToLogServiceAddresses(ctx, c.sid, untried, c.cfg)
-		if err == nil || len(previous) == 0 || ctx.Err() != nil {
-			return failed, err
+		if err == nil || len(untried) == len(addresses) || ctx.Err() != nil {
+			return err
 		}
 	}
-	// All alternatives failed their read or handshake. The original peer
-	// may have recovered, including when it is the only advertised replica.
-	c.client, err = connectToLogServiceAddresses(ctx, c.sid, previous, c.cfg)
-	return failed, err
+	// Give each failed peer its bounded CONNECT attempt. Hedging here could
+	// keep selecting faster handshakes from peers that still cannot read.
+	for _, addr := range failed {
+		if !slices.Contains(addresses, addr) {
+			continue
+		}
+		c.client, err = connectToLogServiceAddressWithTimeout(ctx, c.sid, addr, c.cfg)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
 }
 
 func (c *managedClient) GetTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {
@@ -671,6 +677,12 @@ type connectResult struct {
 	err    error
 }
 
+func connectToLogServiceAddressWithTimeout(ctx context.Context, sid, addr string, cfg ClientConfig) (*client, error) {
+	ctx, cancel := context.WithTimeout(ctx, logServiceConnectAttemptTimeout)
+	defer cancel()
+	return connectToLogServiceAddressFn(ctx, sid, addr, cfg)
+}
+
 func connectToLogServiceAddresses(
 	ctx context.Context,
 	sid string,
@@ -686,9 +698,7 @@ func connectToLogServiceAddresses(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			attemptCtx, attemptCancel := context.WithTimeout(ctx, logServiceConnectAttemptTimeout)
-			c, err := connectToLogServiceAddressFn(attemptCtx, sid, addr, cfg)
-			attemptCancel()
+			c, err := connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg)
 			if err == nil {
 				select {
 				case results <- connectResult{client: c}:
