@@ -26,6 +26,7 @@ import (
 )
 
 func ivfExactRankableOverloads() []overload {
+	// typeswitch:partial IVF-FLAT DDL does not accept vecf8 or vecf4 base columns.
 	oids := [...]types.T{types.T_array_float32, types.T_array_float64, types.T_array_bf16,
 		types.T_array_float16, types.T_array_int8, types.T_array_uint8}
 	res := make([]overload, len(oids))
@@ -103,6 +104,7 @@ func ivfExactRankable(args []*vector.Vector, result vector.FunctionResultWrapper
 }
 
 func ivfSQLDistance(oid types.T, m metric.MetricType) (func([]byte, []byte) (float64, error), error) {
+	// typeswitch:partial Only IVF-FLAT's supported base vector types reach this fallback.
 	switch oid {
 	case types.T_array_float32:
 		return byteSQLDistance(nativeSQLDistance[float32](m))

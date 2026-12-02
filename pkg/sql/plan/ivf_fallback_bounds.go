@@ -31,6 +31,7 @@ import (
 func (builder *QueryBuilder) attachIvfFallbackBounds(ctx *BindContext, input int32,
 	scan *plan.Node, meta *plan.IndexDef, quant string) (int32, *plan.Expr, *plan.Expr, error) {
 	qt, _ := quantizer.ToVectorType(quant)
+	// typeswitch:partial Only the two integer quantizers have affine training bounds.
 	if qt != types.T_array_int8 && qt != types.T_array_uint8 {
 		null := makePlan2NullConstExprWithType()
 		null.Typ = makePlan2Type(&doubleType)
