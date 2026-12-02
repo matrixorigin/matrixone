@@ -37,7 +37,6 @@ func TestMigrationPrincipalGuard(t *testing.T) {
 		{"missing-role-name", &TenantInfo{}, &query.MigrateSessionPrincipal{}, false},
 		{"role-id", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 10, PrimaryRoleName: "reader"}, false},
 		{"role-name", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "other"}, false},
-		{"secondary-roles", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader", AllSecondaryRoles: true}, false},
 		{"missing-proof", &TenantInfo{}, nil, false},
 		{"missing-auth", nil, &query.MigrateSessionPrincipal{PrimaryRoleName: "reader"}, false},
 		{"account", role, &query.MigrateSessionPrincipal{AccountID: 10, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, false},
@@ -52,8 +51,6 @@ func TestMigrationPrincipalGuard(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
-			}
-			if !tc.ok {
 				req.VerifyPrincipalOnly = false
 				err = Migrate(context.Background(), ses, req)
 				require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
@@ -69,11 +66,9 @@ func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
-	tenant := ses.GetTenantInfo()
-	tenant.SetUseSecondaryRole(true)
 	principal := &query.MigrateSessionPrincipal{
 		AccountID: sysAccountID, UserID: rootID, PrimaryRoleID: moAdminRoleID,
-		PrimaryRoleName: moAdminRoleName, AllSecondaryRoles: true,
+		PrimaryRoleName: moAdminRoleName,
 	}
 	req := &query.MigrateConnToRequest{Principal: principal, VerifyPrincipalOnly: true, LastInsertIDExported: true}
 	for i := 0; i < 2; i++ {

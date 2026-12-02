@@ -691,7 +691,7 @@ message MigrateSessionPrincipal {
   uint32 AccountID = 1;
   uint32 UserID = 2;
   uint32 PrimaryRoleID = 3;
-  bool AllSecondaryRoles = 4;
+  reserved 4; // The 4.2 role snapshot uses this tag for secondary roles.
   string PrimaryRoleName = 5;
 }
 

@@ -4566,11 +4566,10 @@ func (tenant *TenantInfo) migrationPrincipal() query.MigrateSessionPrincipal {
 	tenant.mu.Lock()
 	defer tenant.mu.Unlock()
 	return query.MigrateSessionPrincipal{
-		AccountID:         tenant.TenantID,
-		UserID:            tenant.UserID,
-		PrimaryRoleID:     tenant.DefaultRoleID,
-		PrimaryRoleName:   tenant.DefaultRole,
-		AllSecondaryRoles: tenant.useAllSecondaryRole,
+		AccountID:       tenant.TenantID,
+		UserID:          tenant.UserID,
+		PrimaryRoleID:   tenant.DefaultRoleID,
+		PrimaryRoleName: tenant.DefaultRole,
 	}
 }
 
