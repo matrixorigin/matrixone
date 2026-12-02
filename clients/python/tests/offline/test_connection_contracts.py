@@ -824,12 +824,14 @@ def test_session_does_not_begin_over_caller_owned_connection(tmp_path):
     event.listen(sdk, 'before_cursor_execute', lambda c, cur, statement, *a: seen.append(statement))
     with sdk.connect() as conn:
         conn.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+        # SQLAlchemy 1.4 ends an explicit transaction after exec_driver_sql
+        # DML, so leave the caller-owned BEGIN open and write through the
+        # session bind instead.
         conn.exec_driver_sql('BEGIN')
-        conn.exec_driver_sql('INSERT INTO t VALUES (1)')
         session = Session()
         start_server_transactions(session, sdk)
         view = conn.execution_options(marker=1)
-        session.execute(text('INSERT INTO t VALUES (2)'), bind_arguments={'bind': view})
+        session.execute(text('INSERT INTO t VALUES (1)'), bind_arguments={'bind': view})
         begins = [statement for statement in seen if statement == 'BEGIN']
         assert begins == ['BEGIN'], seen
         session.rollback()

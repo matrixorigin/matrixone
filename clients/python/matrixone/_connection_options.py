@@ -98,23 +98,39 @@ def _sdk_pool(engine):
 
 
 def _driver_connection(connection):
-    """Unwrap SQLAlchemy / asyncio adapters to the DBAPI connection."""
-    seen = []
+    """Unwrap SQLAlchemy / asyncio / pool adapters to the DBAPI connection.
+
+    SQLAlchemy 1.4's ``_ConnectionFairy`` exposes a non-live ``in_transaction``
+    flag (always false here) and is not the sqlite3/PyMySQL object. Always
+    descend through ``dbapi_connection`` / pool wrappers before inspecting
+    transaction state.
+    """
     current = connection
+    seen = set()
     for _ in range(8):
-        if current is None or current in seen:
+        if current is None or id(current) in seen:
             break
-        seen.append(current)
-        if any(hasattr(current, name) for name in ('in_transaction', 'server_status', '_server_status')) and not hasattr(current, 'exec_driver_sql'):
-            return current
-        for name in ('dbapi_connection', 'driver_connection', 'sync_connection', 'connection', '_connection'):
+        seen.add(id(current))
+        descended = False
+        for name in ('dbapi_connection', 'driver_connection'):
             nxt = getattr(current, name, None)
             if nxt is not None and nxt is not current:
                 current = nxt
+                descended = True
                 break
-        else:
-            break
-    return getattr(connection, 'connection', None)
+        if descended:
+            continue
+        module = getattr(type(current), '__module__', '') or ''
+        if module.startswith('sqlalchemy'):
+            for name in ('sync_connection', 'connection', '_connection'):
+                nxt = getattr(current, name, None)
+                if nxt is not None and nxt is not current:
+                    current = nxt
+                    descended = True
+                    break
+        if not descended:
+            return current
+    return current
 
 
 def connection_has_server_transaction(connection):
