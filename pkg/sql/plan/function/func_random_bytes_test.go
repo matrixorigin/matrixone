@@ -56,6 +56,32 @@ func TestRandomBytesTypeCheckAcceptsMysqlCoercibleArguments(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRandomBytesEvaluatesConstantLengthPerRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for overload, tc := range []struct {
+		typ    types.T
+		values any
+	}{
+		{types.T_int64, []int64{16}},
+		{types.T_uint64, []uint64{16}},
+		{types.T_varchar, []string{"16"}}, // generic overload
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			input := newVectorByType(proc.Mp(), tc.typ.ToType(), tc.values, nil)
+			defer input.Free(proc.Mp())
+			input.ToConst()
+			input.SetLength(2)
+
+			id := EncodeOverloadID(RANDOM_BYTES, int32(overload))
+			result, err := RunFunctionDirectly(proc, id, []*vector.Vector{input}, 2)
+			require.NoError(t, err)
+			defer result.Free(proc.Mp())
+			require.False(t, result.IsConst(), "each row must get its own draw")
+			require.Equal(t, 2, result.Length())
+		})
+	}
+}
+
 func TestRandomBytesCoercesBoolTextFloatAndDecimalLengths(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	decimalValue, err := types.Decimal64FromFloat64(1.5, 10, 1)
