@@ -97,7 +97,8 @@ insert into c_members values (2,'[1,2]'),(4,null),(5,null);
 select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
 -- A NULL search vector includes the ignored base row; its score is NULL too.
 select a from (select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=4)) limit 3) ranked order by a;
--- Reuse the same statement with a membership subquery and alternating binds.
+-- The derived Top-K under an outer sort is relational even with an IVF index.
+-- Its eligible overflow is an error for non-NULL binds, not a short page.
 prepare ignored_members from select a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
 set @ignored_query = '[1,2]';
 execute ignored_members using @ignored_query;
@@ -109,11 +110,17 @@ deallocate prepare ignored_members;
 
 create table c_ranked(path int, a int, primary key(path,a));
 prepare ignored_members_write from insert into c_ranked select 2,a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3;
+prepare exact_members_write from insert into c_ranked select 4,a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
 begin;
 insert into c_ranked select 1,a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
 execute ignored_members_write using @ignored_query;
 commit;
 deallocate prepare ignored_members_write;
+-- Committing after the failed derived statement must not publish a short page.
+begin;
+execute exact_members_write using @ignored_query;
+commit;
+deallocate prepare exact_members_write;
 -- @session:id=1{
 select path,a from ivf_ignored.c_ranked order by path,a;
 -- @session}

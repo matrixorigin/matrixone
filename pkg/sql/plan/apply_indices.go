@@ -663,7 +663,7 @@ func (builder *QueryBuilder) applyVectorIndicesEarly(
 		}
 		vecCtx := builder.buildVectorSortContextFromSort(node)
 		if vecCtx == nil {
-			return builder.guardIvfMembershipSort(nodeID, node)
+			return nodeID, nil
 		}
 		newNodeID, _, err := builder.applyLogicalVectorIndexForSortContext(nodeID, vecCtx, colRefCnt, idxColMap)
 		return newNodeID, err
@@ -1102,7 +1102,7 @@ func (builder *QueryBuilder) applyIndicesForSort(nodeID int32, sortNode *plan.No
 	defer builder.clearProjectGuard(nodeID)
 	vecCtx := builder.buildVectorSortContextFromSort(sortNode)
 	if vecCtx == nil {
-		return builder.guardIvfMembershipSort(nodeID, sortNode)
+		return nodeID, nil
 	}
 	newNodeID, _, err := builder.applyVectorIndexForSortContext(nodeID, vecCtx, colRefCnt, idxColMap)
 	return newNodeID, err

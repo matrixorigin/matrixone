@@ -137,9 +137,7 @@ select a from (select a from c where visible=1 order by l2_distance(v,(select q 
 prepare ignored_members from select a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
 set @ignored_query = '[1,2]';
 execute ignored_members using @ignored_query;
-➤ a[4,32,0]  𝄀
-2  𝄀
-4
+internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
 set @ignored_query = null;
 execute ignored_members using @ignored_query;
 ➤ a[4,32,0]  𝄀
@@ -148,17 +146,21 @@ execute ignored_members using @ignored_query;
 5
 set @ignored_query = '[5,6]';
 execute ignored_members using @ignored_query;
-➤ a[4,32,0]  𝄀
-2  𝄀
-4
+internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
 deallocate prepare ignored_members;
 create table c_ranked(path int, a int, primary key(path,a));
 prepare ignored_members_write from insert into c_ranked select 2,a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3;
+prepare exact_members_write from insert into c_ranked select 4,a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
 begin;
 insert into c_ranked select 1,a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
 execute ignored_members_write using @ignored_query;
 commit;
 deallocate prepare ignored_members_write;
+begin;
+execute exact_members_write using @ignored_query;
+internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
+commit;
+deallocate prepare exact_members_write;
 select path,a from ivf_ignored.c_ranked order by path,a;
 ➤ path[4,32,0]  ¦  a[4,32,0]  𝄀
 1  ¦  2  𝄀

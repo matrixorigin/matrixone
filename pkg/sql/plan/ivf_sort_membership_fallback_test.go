@@ -21,34 +21,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDerivedPreparedIVFMembershipGuard(t *testing.T) {
+func TestDerivedPreparedIVFMembershipKeepsExactSort(t *testing.T) {
 	const sql = `prepare p from 'select id from (select id from scalar_vector_items where id in
 		(select id from scalar_vector_provider) order by l2_distance(v,cast(? as vecf64(3))) limit 3) ranked order by id'`
-	for _, tc := range []struct {
-		name, params string
-		guard        bool
-	}{
-		{"tolerant", `{"op_type":"vector_l2_ops","lists":"1","async":"true","max_bad_records":"2","quantization":"float16"}`, true},
-		{"strict", `{"op_type":"vector_l2_ops","lists":"1","async":"true","max_bad_records":"0","quantization":"float16"}`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q := scalarVectorPlanFixtureForIndex(t, sql, false, tc.params)
-			var top *plan.Node
-			for id := range reachableNodeIDsFrom(q, q.Steps[0]) {
-				n := q.Nodes[id]
-				if n.NodeType == plan.Node_SORT && n.Limit != nil {
-					top = n
-				}
-				require.NotEqual(t, plan.Node_INDEX_SEARCH_SCAN, n.NodeType, "the outer order does not enable ANN")
-			}
-			require.NotNil(t, top)
-			input := q.Nodes[top.Children[0]]
-			require.Equal(t, tc.guard, input.ExtraOptions == ivfGuardedExactFilter)
-			if tc.guard {
-				require.Equal(t, plan.Node_FILTER, input.NodeType)
-				input = q.Nodes[input.Children[0]]
-			}
-			require.Equal(t, plan.Node_SEMI, input.JoinType)
-		})
+	const params = `{"op_type":"vector_l2_ops","lists":"1","async":"true","max_bad_records":"2","quantization":"float16"}`
+	q := scalarVectorPlanFixtureForIndex(t, sql, false, params)
+	var top *plan.Node
+	for id := range reachableNodeIDsFrom(q, q.Steps[0]) {
+		n := q.Nodes[id]
+		if n.NodeType == plan.Node_SORT && n.Limit != nil {
+			top = n
+		}
+		require.NotEqual(t, plan.Node_INDEX_SEARCH_SCAN, n.NodeType, "the outer order does not enable ANN")
 	}
+	require.NotNil(t, top)
+	require.Len(t, top.Children, 1)
+	input := q.Nodes[top.Children[0]]
+	require.Equal(t, plan.Node_JOIN, input.NodeType, "the exact sort must receive all eligible rows")
+	require.Equal(t, plan.Node_SEMI, input.JoinType)
 }

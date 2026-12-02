@@ -1291,9 +1291,11 @@ func vectorRankMode(vecCtx *vectorSortContext) string {
 
 const ivfGuardedExactFilter = "ivf_guarded_exact_filter"
 
-// Qualify the rows before pagination. For tolerant async IVF, skip a current
-// unindexable row only if it also overflows the exact SQL score. A finite
-// score must participate even if the vector cannot be quantized by the index.
+// Preserve the tolerant ANN domain when a recognized IVF rewrite has to fall
+// back for eligibility or NULL ordering. Skip a current unindexable row only
+// if it also overflows the SQL score. A finite score must still participate.
+// A sort that was never eligible for an IVF rewrite must use its original
+// relational distance expression and report its errors unchanged.
 func (builder *QueryBuilder) ivfExactFallback(nodeID int32, ivf *ivfIndexContext, async bool) (int32, error) {
 	if !async || !ivf.preserveSQLNulls {
 		return nodeID, nil
