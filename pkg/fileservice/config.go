@@ -47,8 +47,6 @@ type Config struct {
 	Cache CacheConfig `toml:"cache"`
 	// DataDir used to create fileservice using DISK as the backend
 	DataDir string `toml:"data-dir"`
-	// FixMissing inidicates the file service to try its best to fix missing files
-	FixMissing bool `toml:"fix-missing"`
 }
 
 // NewFileServicesFunc creates a new *FileServices
@@ -175,8 +173,6 @@ func newS3FileService(
 ) (FileService, error) {
 
 	cfg.S3.Name = cfg.Name
-	fixMissing := cfg.FixMissing || *fixMissingFlag || fixMissingFromEnv
-	cfg.Cache.fixMissing = fixMissing
 	fs, err := NewS3FS(
 		ctx,
 		cfg.S3,
@@ -189,10 +185,5 @@ func newS3FileService(
 		return nil, err
 	}
 	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
-
-	if fixMissing {
-		fs.startRestore()
-	}
-
 	return fs, nil
 }

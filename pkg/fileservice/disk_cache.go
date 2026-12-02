@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"hash/maphash"
 	"io"
 	"io/fs"
@@ -93,8 +92,6 @@ type DiskCache struct {
 	hooks diskCacheHooks
 	// loadDeletes holds the objects deleted while the cache loads its files.
 	loadDeletes loadDeletes
-	// legacy holds the whole-object files cached by main that the load kept.
-	legacy legacyFiles
 }
 
 // diskCacheHooks are test-only phase barriers; production instances leave them nil.
@@ -155,9 +152,6 @@ type diskCacheOptions struct {
 	// openFilesMax is the most cache files kept open for later reads; 0 is
 	// DefaultDiskOpenFilesMax, and less keeps none.
 	openFilesMax int
-	// keepLegacy keeps the whole-object files cached by main found at startup, for
-	// restoreFromDiskCache, instead of removing them.
-	keepLegacy bool
 }
 
 func newDiskCache(
@@ -210,7 +204,6 @@ func newDiskCache(
 		memoryPrefetchMax: cmp.Or(opts.memoryPrefetchMax, DefaultDiskPrefetchMemoryMax),
 		preloads:          newPreloadUsage(),
 	}
-	ret.legacy.keep = opts.keepLegacy
 	ret.trash.limit.Store(-1)
 
 	postSet := func(_ context.Context, path string, _ struct{}, size int64, _ uint64) {
@@ -292,9 +285,7 @@ func newDiskCache(
 func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileInfo) {
 	objectPath, _, _, ok := parseRangeFile(d.path, diskPath, info.Size())
 	if !ok {
-		if !d.keepLegacyFile(diskPath) {
-			_ = os.Remove(diskPath)
-		}
+		_ = os.Remove(diskPath)
 		return
 	}
 	runPathHook(d.hooks.beforeLoadFile, diskPath)
@@ -671,8 +662,8 @@ func (d *DiskCache) Read(
 		var rangeOffset int64
 		// Published ranges are read before a fill is joined; when the join finds no fill,
 		// they are read again, as a fill publishes before it leaves the registry. The
-		// reads of a download join no other, nor does a large streamed entry.
-		joinable := !isDownload(ctx) && entry.materializes(d.memoryPrefetchMax)
+		// reads of a download join no other, nor does a streamed entry.
+		joinable := !isDownload(ctx) && !entry.streams()
 		for pass := 0; ; pass++ {
 			// try a cached range that contains the entry
 			for tried := []string(nil); !openedOK; {
@@ -1359,11 +1350,26 @@ func (d *DiskCache) pathForIOEntry(path string, entry IOEntry) string {
 	// so the shard has to be derived from the same cleaned form or the two
 	// spellings would be sharded apart even though the filename collides.
 	path = pathpkg.Clean(path)
-	return filepath.Join(
-		d.path,
-		diskCacheShard(path),
-		fmt.Sprintf("%s%x-%x%s%s%s", rangeFilePrefix, entry.Offset, entry.Size, rangeFileSeparator, toOSPath(path), cacheFileSuffix),
-	)
+	const sep = string(filepath.Separator)
+	osPath := toOSPath(path)
+	dir := diskCacheShard(path)
+	if d.path != "" {
+		dir = d.path + sep + dir
+	}
+	var digits [2 * 17]byte
+	hex := strconv.AppendInt(digits[:0], entry.Offset, 16)
+	hex = append(hex, '-')
+	hex = strconv.AppendInt(hex, entry.Size, 16)
+	var b strings.Builder
+	b.Grow(len(dir) + len(sep) + len(rangeFilePrefix) + len(hex) + len(rangeFileSeparator) + len(osPath) + len(cacheFileSuffix))
+	b.WriteString(dir)
+	b.WriteString(sep)
+	b.WriteString(rangeFilePrefix)
+	b.Write(hex)
+	b.WriteString(rangeFileSeparator)
+	b.WriteString(osPath)
+	b.WriteString(cacheFileSuffix)
+	return filepath.Clean(b.String())
 }
 
 // removeEvictedFile removes, on the publisher, the file of size bytes at path of object,
@@ -1506,19 +1512,12 @@ func (d *DiskCache) DeletePaths(
 func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
 	d.loadDeletes.deleted(key)
-	object := pathpkg.Clean(path)
-	d.legacy.drop(object)
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	for _, r := range d.ranges.of(key) {
 		d.ranges.retire(r.diskPath, key)
 	}
-	return key, func() error {
-		for _, p := range d.legacy.takeRemoving(object) {
-			_ = os.Remove(p)
-		}
-		return d.removeRanges(key)
-	}
+	return key, func() error { return d.removeRanges(key) }
 }
 
 // removeRanges removes the cached ranges of the object with key, stale or not, each one

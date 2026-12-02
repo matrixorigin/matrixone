@@ -45,15 +45,8 @@ func NewQCloudSDKWithTransportForTest(transport http.RoundTripper) *QCloudSDK {
 // NewQCloudFileServiceWithTransportForTest supplies the real cache-free S3FS
 // stream wrappers as well as the COS adapter to the external consumer test.
 func NewQCloudFileServiceWithTransportForTest(transport http.RoundTripper) *S3FS {
-	return &S3FS{name: "etl", server: newObjectStorageServer(NewQCloudSDKWithTransportForTest(transport), 1024), ioMerger: NewIOMerger()}
-}
-
-// SetStreamPartSizeForTest sets the most bytes one request of a stream reads until t
-// ends.
-func SetStreamPartSizeForTest(t *testing.T, n int64) {
-	prev := streamPartSize
-	streamPartSize = n
-	t.Cleanup(func() { streamPartSize = prev })
+	storage := NewQCloudSDKWithTransportForTest(transport)
+	return &S3FS{name: "etl", server: newObjectStorageServer(storage, 1024), streams: storage, ioMerger: NewIOMerger()}
 }
 
 type qcloudCloseBody struct {

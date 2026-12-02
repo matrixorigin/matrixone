@@ -45,6 +45,10 @@ type QCloudSDK struct {
 	copyCredentialDomain objectStorageCopyCredentialDomain
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int
+	// baseURL is the base URL of the client.
+	baseURL *cos.BaseURL
+	// auth is the transport of the client, which signs its requests.
+	auth *cos.AuthorizationTransport
 }
 
 const (
@@ -99,25 +103,8 @@ func NewQCloudSDK(
 		)
 	}
 
-	// http client
-	httpClient := newHTTPClient(args)
-	httpClient.Transport = &cos.AuthorizationTransport{
-		SecretID:     keyID,
-		SecretKey:    keySecret,
-		SessionToken: sessionToken,
-		Transport:    httpClient.Transport,
-	}
-
-	// client
-	client := cos.NewClient(
-		&cos.BaseURL{BucketURL: baseURL},
-		httpClient,
-	)
-
-	// Disable COS SDK built-in retry — MatrixOne wraps all operations in
-	// its own DoWithRetry, and SDK retry would double the request count
-	// and stretch failure latency.
-	client.Conf.RetryOpt.Count = 0
+	cosBaseURL := &cos.BaseURL{BucketURL: baseURL}
+	client, auth := newQCloudClient(args, cosBaseURL, keyID, keySecret, sessionToken)
 
 	logutil.Info("new object storage",
 		zap.Any("sdk", "qcloud"),
@@ -142,6 +129,44 @@ func NewQCloudSDK(
 			keyID, keySecret, sessionToken,
 		),
 		perfCounterSets: perfCounterSets,
+		baseURL:         cosBaseURL,
+		auth:            auth,
+	}, nil
+}
+
+// newQCloudClient returns the client of baseURL and its transport, which signs the
+// requests with the credentials and sends them through an HTTP transport made from args.
+func newQCloudClient(args ObjectStorageArguments, baseURL *cos.BaseURL, secretID, secretKey, sessionToken string) (*cos.Client, *cos.AuthorizationTransport) {
+	httpClient := newHTTPClient(args)
+	auth := &cos.AuthorizationTransport{
+		SecretID:     secretID,
+		SecretKey:    secretKey,
+		SessionToken: sessionToken,
+		Transport:    httpClient.Transport,
+	}
+	httpClient.Transport = auth
+	client := cos.NewClient(baseURL, httpClient)
+	// Disable COS SDK built-in retry — MatrixOne wraps all operations in
+	// its own DoWithRetry, and SDK retry would double the request count
+	// and stretch failure latency.
+	client.Conf.RetryOpt.Count = 0
+	return client, auth
+}
+
+var _ objectStorageWithStreams = new(QCloudSDK)
+
+func (a *QCloudSDK) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	secretID, secretKey, sessionToken := a.auth.GetCredential()
+	client, auth := newQCloudClient(args, a.baseURL, secretID, secretKey, sessionToken)
+	return &QCloudSDK{
+		name:                 a.name,
+		copySourceHost:       a.copySourceHost,
+		client:               client,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		baseURL:              a.baseURL,
+		auth:                 auth,
 	}, nil
 }
 

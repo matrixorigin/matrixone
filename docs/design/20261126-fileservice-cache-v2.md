@@ -124,10 +124,11 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - **One per file service.** It owns that file service's HTTP connection pool and memory
   budget. Nothing is shared with another file service or CN, also in one process. A server
   never calls another server.
-- **Every request goes through it.** `Do(ctx, request)`: the request is data — read a range
-  into a buffer or a fill's file, write bytes or a part, multipart create/complete/abort,
-  list a page, stat, delete, copy — never a function. No other code reaches object storage,
-  except the bucket validation at construction.
+- **Every request of the cache path goes through it.** `Do(ctx, request)`: the request is
+  data — read a range into a buffer or a fill's file, write bytes or a part, multipart
+  create/complete/abort, list a page, stat, delete, copy — never a function. No other code
+  reaches object storage, except the bucket validation at construction and streams (see
+  "Streams").
 - **Nothing else runs while a request holds room.** No caller code, file, registry, path,
   eviction or publisher work runs inside `Do`; only bytes move and a fill's progress is
   noted.
@@ -152,7 +153,11 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 - One budget per server: `object-storage-memory`; by default 5% of available memory,
   re-measured about every second, or 256 MiB when it cannot be measured.
-- **Nobody waits for memory.** Every take is "fits now, otherwise a file": foreground up
+- **The budget is at least 128 MiB (decision, 2026-12-01).** A configured
+  `object-storage-memory` above 0 and below 128 MiB is a misconfiguration: the file
+  service fails to start with an invalid-input error. A measured budget below 128 MiB is
+  raised to 128 MiB.
+- **Nobody waits for the server's memory.** Every take is "fits now, otherwise a file": foreground up
   to the whole budget, background up to half.
 - Memory stays charged to the class it was taken in until it is freed. Promotion changes
   the order of requests, not the charge of memory already taken.
@@ -167,48 +172,53 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 | Caller code | How it runs |
 |---|---|
-| reads a stream | parts of at most 4 MiB, each one request into a buffer of the stream that ends before the caller reads it |
+| reads a stream | reads the body of the stream's own request, outside the server (see "Streams") |
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
-- A stream holds its own backing until it closes: its part buffers, a copy of bytes its
-  read held in memory, or a section of a cache or fill file it holds open. A stream of a
-  cache hit reads the cache file; an open stream keeps its bytes after the file is
-  evicted or deleted.
-- **A stream of object storage reads in parts** (decision, 2026-12-01). A stream that
-  reads object storage, not a cache hit or a joined fill, reads its range as parts of at
-  most 4 MiB, each one ranged request admitted on its own. A stream owns two part
-  buffers, outside the server's memory budget, for as long as it is open, and never
-  charges the budget. A part's buffer is no larger than the bytes of the range from the
-  part's start, as the first response tells the object's size for a range of unknown
-  length; a range of one part has one buffer. The read that opens a stream requests only
-  its first part; the caller's second read, or a writer the stream is written to, requests
-  the next part into the other buffer, so a caller that reads a prefix and closes makes
-  one request. A buffer is free once the caller's read copies the last byte of its part, and the next
-  part is requested into it then, so up to two parts are in flight while the caller
-  parses. While the object's size is unknown (no size in the first response), the second
-  part is requested only once a part ended with a full part's bytes, so an object shorter
-  than a part is one request; from then on the stream reads ahead as with a known size,
-  and its last part may be one request past the object's end. A part the caller waits for, and the first part, are
-  foreground requests; a part requested before the caller needs it is a background
-  request, promoted to foreground when the caller reaches it while it still waits for
-  room. On a server with no background share (a room of 1) a stream owns one buffer and
-  has one request at a time. The read that opens a stream requests its first part and
-  returns once that request is open, with its error when it ended before. Closing a
-  stream stops its parts in flight and frees its buffers. A range of unknown length ends
-  with a part shorter than asked, at the object size the first response tells, or with a
-  part answered as past the object's end. Every part after the first reads the version of
-  the object the first response named; a part that finds another version fails the
-  stream as changed (`ErrObjectChanged`), so a stream never returns bytes of two
-  versions.
-- A stream of bytes its read already holds in memory owns a copy of them: outside the
-  budget when they are at most the part buffers a stream of the server owns (one part
-  with a room of 1), charged to the budget when that fits then; otherwise it reads its
-  range again as a stream of object storage.
-- A read owns the stream slots of its entries. It empties them when it starts; a stream a
-  slot held before is neither closed nor kept. A read that fails closes the streams it
-  opened and leaves their slots empty. Each read is a new request with its own entries.
+### Streams (decision, 2026-12-02)
+
+A stream is an entry read through `ReadCloserForRead` or `WriterForRead`: LOAD and external
+tables, parquet and arrow, Iceberg, backup, table dump, log archive, export, upgrade
+snapshots, `load_file` and datalinks, legacy column replay.
+
+- **Two governors.** The object storage server governs the cache path only: scans, index
+  reads, prefetches and fills, with its room, order, memory budget and floor. Streams are
+  governed by the stream governor. Neither takes room, connections or memory from the
+  other.
+- **Streams have connections of their own.** A file service reads its streams through
+  a connection pool of its own, sized to the open stream limit. Only the pool is apart:
+  the credentials and the rest of the client are the server's, set up once per file
+  service. A stream never goes through the server, never waits for its room, and its
+  connections do not count toward `max-conns-per-host` or `concurrency`.
+- **A stream is one request, as on main.** A stream that reads object storage is one
+  request of its range whose body the caller reads: no parts, no read-ahead, no buffers of
+  its own and no memory budget. Its retries, and the object version a retry reads, are
+  those of the object storage, as on main. A response body closed before its end is read
+  for at most 64 KiB more, then its connection is dropped; main read the rest.
+- **Open streams are limited per process.** At most max(256, `GOMAXPROCS` × 16) streams
+  of every file service of the process are open at once; the limit is not a setting. A
+  LOAD opens about `GOMAXPROCS` streams on a CN, so about 16 LOADs run on a CN with all
+  their streams open; a stream holds a connection and no buffers of its own. A
+  stream takes its slot before its request opens and holds it until its body ends, fails
+  or closes, whichever comes first; a stream that fails to open frees it, and a stream its
+  caller drops unclosed frees it once it is collected. An open waits for a slot in
+  arrival order; the wait holds nothing and ends only with a slot or with the caller's
+  context, never with a file-service timeout.
+- **Streams look up the caches and never fill them.** A stream entry is looked up in the
+  memory and disk caches as on main. A hit is read from the cache with no slot and no
+  connection, and holds its own backing until it closes: a section of the cache file it
+  holds open, or the entry's bytes; an open stream keeps its bytes after the file is
+  evicted or deleted. A stream never joins a fill and caches nothing.
+- **One stream entry per read.** A read with more than one stream entry fails with invalid
+  input before it opens or reads anything. Its other entries take the cache path before
+  its stream entry is read, except in a read of entries apart, which reads them by offset.
+- A read owns the stream slot of its entry. It empties it when it starts; a stream the slot
+  held before is neither closed nor kept. A read that fails closes the stream it opened
+  and leaves its slot empty. Each read is a new request with its own entries.
+- **Later, not now.** A stream may use the disk cache by a lookup and a tee above the
+  stream governor, opt-in per caller. No caller does.
 
 ### Publication and files (decision)
 
@@ -229,8 +239,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   several, cover `[0, size)` for the size the disk cache knows; with no known size, it
   does not (decision A, 2026-11-30).
 - A read's wait time (`ReadWaitTracker`) counts what the read itself blocks on: its own
-  requests, waits for a fill's bytes, its stream's waits for bytes and cache file opens and
-  reads. A fill or a stream's request runs apart from the read and records nothing.
+  requests, waits for a fill's bytes, its stream's open and reads of its body, and cache
+  file opens and reads. A fill runs apart from the read and records nothing.
 
 ### Deletes, eviction and close (decision)
 
@@ -263,9 +273,15 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - A submitter waiting for the publisher holds nothing the publisher needs. A delete
   waiting for room to queue removals holds nothing either; the publisher never waits for
   that room.
-- Nothing waits for memory. No server calls another.
+- Nothing waits for a server's memory. No server calls another.
+- The only wait of a stream is at its open, for a slot, before it holds anything; an open
+  stream waits for nothing of the server. Slots are freed by the callers of streams, as
+  they read them to the end or close them.
 
-So nothing waits in a cycle, whatever callers do.
+So nothing waits in a cycle, unless a caller holds as many unread streams as the limit
+while it opens another: that open waits until other callers end or close theirs, or its
+context ends, as a per-file-service stream semaphore on main does. One read never waits
+on its own streams: it has at most one.
 
 ## Alternatives
 
@@ -282,17 +298,11 @@ So nothing waits in a cycle, whatever callers do.
   without leading zeros, so that one name cannot belong to two objects and one range has
   one name. A cache file not named as a range file
   (one cached by main, or any other) is removed at startup,
-  so the table-data cache starts cold after an upgrade and refills on use. With
-  fix-missing on, main's whole-object files are kept until the restore has written their
-  objects (or found them present), then removed; a delete of the object removes them.
-- Fix-missing (`fix-missing`, `-fs-fix-missing`, `MO_FS_FIX_MISSING`) works as on main:
-  at startup, in the background after the cache loads, the file service writes the
-  objects missing from object storage of which the disk cache holds the whole, through
-  its object storage server: from main's whole-object files, and from cached ranges that
-  cover `[0, size)` for the size the disk cache knows. Close stops the restore and waits for it
-  to end. A delete of an object the restore is writing waits for that write, then
-  deletes, so the delete wins.
-- New setting: `object-storage-memory`. Settings made pointless (e.g. the extra-wait
+  so the table-data cache starts cold after an upgrade and refills on use.
+- Fix-missing is removed (see "Fix-missing removed"): a `fix-missing` key in a
+  configuration file is ignored, and `-fs-fix-missing` and `MO_FS_FIX_MISSING` no longer
+  exist.
+- New setting: `object-storage-memory` (0 or at least 128 MiB). Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
   fill and join counts.
@@ -348,10 +358,10 @@ So nothing waits in a cycle, whatever callers do.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
-  construction, on the file service's own pool, and the only one outside the server.
-- **A large streamed entry reads its own range.** An entry read through `WriterForRead` or
-  `ReadCloserForRead` that is larger than `disk-prefetch-memory-max` does not join a
-  covering file-backed fill, so its caller gets its parts as they are read.
+  construction, on the file service's own pool; it and streams are the only requests
+  outside the server.
+- **A streamed entry reads its own range.** A stream that misses the caches does not join
+  a fill that covers it, so it may read bytes a fill is reading.
 - **`ColumnPrefetch` implies `SkipFullFilePreloads`.** A read that prefetches only its
   columns never preloads the whole object.
 - **`IndexFileObject` never comes with `SkipAllCache` (decision, 2026-12-01).** The two
@@ -372,15 +382,6 @@ So nothing waits in a cycle, whatever callers do.
   the disk cache is enabled; with it disabled they are read from the file service.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
   reads object storage itself; overlapping reads of that kind do not share a download.
-- **A stream gets its bytes a part at a time.** Its caller reads no byte of a part
-  before the part's request ends; a writer of `WriterForRead` gets the parts before a
-  later part fails, as on main.
-- **A stream on a backend without object versions reads later parts unconditionally.**
-  Disk object storage and HDFS name no version, so a stream's parts there read whatever
-  the object holds when each is read; their objects are written once (see "Paths
-  written again"). Without a size in the first response (MinIO), a stream of unknown
-  length owns full 4 MiB part buffers, requests one part until a part comes back full, and
-  may make one request past the object's end.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds
@@ -390,10 +391,13 @@ So nothing waits in a cycle, whatever callers do.
 - **A merge follower waits for its leader's caller code.** A read that joined a merged
   read before its leader started a decoder waits for that decoder, up to the merge wait,
   as on main.
-- **Fix-missing does not use range files after a restart.** A range `[0, n)` file does not
-  tell whether `n` is the object's size, and sizes are not persisted. The restore runs at
-  startup, when no size is known yet, so in practice it restores from main's whole-object
-  files only; ranges count only for sizes learned in the running process.
+- **Fix-missing removed (decision, 2026-12-02).** Fix-missing was a buggy feature and is
+  removed. It wrote disk-cache files to object storage as objects without a catalog check
+  or a checksum, so it could bring back objects GC deleted (deletes by other processes are
+  invisible to it) and upload corrupt cache bytes as objects; and the cache rarely holds
+  whole objects, so it restored almost nothing. The `fix-missing` setting, the
+  `-fs-fix-missing` flag and `MO_FS_FIX_MISSING` are gone; lost objects are recovered from
+  backup.
 - **An object name that does not fit in a range file's name is not cached.** The range
   file name adds `r<offset>-<size>_` (at least 5 bytes, at most 35) to the first
   component of the object's path and `.mofscache` (10 bytes) to the last, so a component the
@@ -406,10 +410,6 @@ So nothing waits in a cycle, whatever callers do.
   `r1f400-4000_0193c3c6-6b1e-7a2f-9c4d-1a2b3c4d5e6f_00000.mofscache` (64 bytes), and with the
   largest tag the name is 87 bytes. MatrixOne names its
   objects far below this.
-- **Kept files of main are not charged to the disk cache.** A file of main whose object
-  the restore could not write stays on disk, outside the capacity, until a delete of its
-  object or a later startup: with fix-missing the restore retries it, without it the file
-  is removed.
 
 ## Open questions
 

@@ -145,6 +145,9 @@ const (
 	serverMemoryPercent = 5
 	// serverMemoryRefresh is how often the memory available on the node is measured.
 	serverMemoryRefresh = time.Second
+	// serverMemoryFloor is the least memory budget of a server: a configured budget below
+	// it is an error, a measured one is raised to it.
+	serverMemoryFloor = 128 << 20
 )
 
 // memoryAvailable measures the memory available on the node.
@@ -446,7 +449,8 @@ func waitingGauge(c requestClass) prometheus.Gauge {
 
 // memoryBudget returns the memory budget of g: memoryLimit when set, otherwise
 // serverMemoryPercent of the memory available on the node, measured at most once a
-// serverMemoryRefresh, or serverMemoryDefault when it cannot be measured; 0 for a nil g.
+// serverMemoryRefresh, or serverMemoryDefault when it cannot be measured, at least
+// serverMemoryFloor; 0 for a nil g.
 func (g *objectStorageServer) memoryBudget() int64 {
 	if g == nil {
 		return 0
@@ -464,6 +468,7 @@ func (g *objectStorageServer) memoryBudget() int64 {
 	if avail, ok := memoryAvailable(); ok {
 		bytes = int64(min(avail/100*serverMemoryPercent, math.MaxInt64))
 	}
+	bytes = max(bytes, serverMemoryFloor)
 	g.measured.Store(bytes)
 	g.measuredAt.Store(now)
 	return bytes
@@ -824,15 +829,12 @@ type rangeRead struct {
 	firstPart bool
 	// rest marks the read to the end of a whole object of unknown size after a first part
 	// that read all its bytes.
-	rest bool
-	// reportClose makes an error closing the body after its bytes are read the error of
-	// the read, as a bodyCloseError.
-	reportClose bool
-	buf         []byte
-	file        *os.File
-	offset      int64
-	progress    fillProgress
-	idle        *idleReader
+	rest     bool
+	buf      []byte
+	file     *os.File
+	offset   int64
+	progress fillProgress
+	idle     *idleReader
 }
 
 // readRangeBody makes rr and returns the bytes it read into neither buf nor file, and how
@@ -851,10 +853,6 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		}
 		return nil, 0, err
 	}
-	rr.progress.opened()
-	if rr.buf == nil && rr.progress.stream != nil {
-		rr.buf = rr.progress.stream.openedBuf()
-	}
 	activeReads.Inc()
 	defer activeReads.Dec()
 	var data []byte
@@ -872,9 +870,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		noteObjectSize(withObjectSize(ctx, rr.objectSize), 0)
 		data, err = nil, nil
 	}
-	if closeErr := body.Close(); err == nil && closeErr != nil && rr.reportClose {
-		err = &bodyCloseError{err: closeErr}
-	}
+	_ = body.Close()
 	metric.S3ReadIOBytesHistogram.Observe(float64(n))
 	if err == nil && rr.end >= 0 && n == rr.end-rr.start {
 		rangeReadCosts.observe(n, time.Since(t0))
@@ -974,32 +970,17 @@ func readIntoFile(body io.Reader, rr rangeRead) (int64, error) {
 // activeReads counts the reads whose body is open.
 var activeReads = metric.FSObjectStorageOperations.WithLabelValues("s3", "active-read")
 
-// bodyCloseError is the error closing the body of a read that read its bytes.
-type bodyCloseError struct{ err error }
-
-func (e *bodyCloseError) Error() string { return e.err.Error() }
-func (e *bodyCloseError) Unwrap() error { return e.err }
-
-// fillProgress is where a read records the bytes it writes into a part of a download,
-// or that the request of a stream's part is open, and takes that part's buffer then. Recording takes only the download's own
-// short lock and never waits.
+// fillProgress is where a read records the bytes it writes into a part of a download.
+// Recording takes only the download's own short lock and never waits.
 type fillProgress struct {
 	download *objectDownload
 	part     int
-	stream   *streamPart
 }
 
 // began records that the read holds room.
 func (p fillProgress) began() {
 	if p.download != nil {
 		p.download.begin(p.part)
-	}
-}
-
-// opened records that the read's request is open.
-func (p fillProgress) opened() {
-	if p.stream != nil {
-		p.stream.markOpened()
 	}
 }
 

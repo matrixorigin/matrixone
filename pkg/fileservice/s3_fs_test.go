@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/csv"
 	"encoding/xml"
@@ -35,6 +36,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -1542,6 +1544,7 @@ func TestS3FSCacheFillDoesNotWaitForNonProducingLeader(t *testing.T) {
 	releaseFollower := sync.OnceFunc(func() { close(storage.releaseFollower) })
 	fs.server.raw = storage
 	fs.rawStorage = storage
+	fs.streams = storage
 	t.Cleanup(releaseFollower)
 
 	writer := &heldWriter{
@@ -2673,7 +2676,7 @@ func TestS3FSReadWrapperOwnership(t *testing.T) {
 				return &readCloser{r: strings.NewReader("abc"), closeFunc: func() error { closes[1]++; return closeErr }}, nil
 			}, 0, func(err error) bool { return errors.Is(err, io.ErrUnexpectedEOF) })
 		}}
-		fs := &S3FS{name: "test", server: newObjectStorageServer(source, minRequestRoom), rawStorage: source, ioMerger: NewIOMerger()}
+		fs := &S3FS{name: "test", server: newObjectStorageServer(source, minRequestRoom), rawStorage: source, streams: source, ioMerger: NewIOMerger()}
 		var reader io.ReadCloser
 		vector := IOVector{FilePath: "test:key", Policy: SkipAllCache | SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ReadCloserForRead: &reader}}}
 		t.Cleanup(vector.Release)
@@ -2700,7 +2703,7 @@ func TestS3FSReadWrapperOwnership(t *testing.T) {
 			require.Equal(t, &ObjectIdentity{ETag: "version1", Size: 8}, expected)
 			return &readCloser{r: strings.NewReader("abc"), closeFunc: func() error { closes++; return closeErr }}, nil
 		}}
-		fs := &S3FS{name: "test", server: newObjectStorageServer(source, minRequestRoom), rawStorage: source}
+		fs := &S3FS{name: "test", server: newObjectStorageServer(source, minRequestRoom), rawStorage: source, streams: source}
 		reader := NewLeasedRangeReader(fs).(ConditionalLeasedRangeReader)
 		identity, err := reader.StatIdentity(t.Context(), "test:key")
 		require.NoError(t, err)
@@ -3162,8 +3165,8 @@ func TestS3FSSparsePartialCacheAndStreaming(t *testing.T) {
 		require.Same(t, &buf[0], &vector.Entries[0].Data[0])
 	})
 	t.Run("mixed read closer", func(t *testing.T) {
-		storage := &sparseTrackingStorage{}
-		fs.server.raw = storage
+		storage, streams := &sparseTrackingStorage{}, &sparseTrackingStorage{}
+		fs.server.raw, fs.streams = storage, streams
 		var reader io.ReadCloser
 		vector := &IOVector{FilePath: "foo", Policy: SkipAllCache, Entries: []IOEntry{
 			{Offset: 0, Size: 4096}, {Offset: 16 << 20, Size: 4096, ReadCloserForRead: &reader},
@@ -3171,15 +3174,17 @@ func TestS3FSSparsePartialCacheAndStreaming(t *testing.T) {
 		t.Cleanup(vector.Release)
 		require.NoError(t, fs.Read(ctx, vector))
 		require.Equal(t, 1, storage.opens)
+		require.Equal(t, 1, streams.opens)
 		data, err := io.ReadAll(reader)
 		require.NoError(t, err)
 		require.NoError(t, reader.Close())
 		require.Len(t, data, 4096)
 		require.Equal(t, 1, storage.closes)
+		require.Equal(t, 1, streams.closes)
 	})
 	t.Run("mixed writer", func(t *testing.T) {
-		storage := &sparseTrackingStorage{}
-		fs.server.raw = storage
+		storage, streams := &sparseTrackingStorage{}, &sparseTrackingStorage{}
+		fs.server.raw, fs.streams = storage, streams
 		var output bytes.Buffer
 		vector := &IOVector{FilePath: "foo", Policy: SkipAllCache, Entries: []IOEntry{
 			{Offset: 0, Size: 4096}, {Offset: 16 << 20, Size: 4096, WriterForRead: &output},
@@ -3188,6 +3193,8 @@ func TestS3FSSparsePartialCacheAndStreaming(t *testing.T) {
 		require.NoError(t, fs.Read(ctx, vector))
 		require.Equal(t, 1, storage.opens)
 		require.Equal(t, 1, storage.closes)
+		require.Equal(t, 1, streams.opens)
+		require.Equal(t, 1, streams.closes)
 		require.Equal(t, 4096, output.Len())
 	})
 }
@@ -3433,7 +3440,7 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 				if tc.cancel {
 					storage.cancel = cancel
 				}
-				fs.server.raw = storage
+				fs.server.raw, fs.streams = storage, storage
 				cache := &publicationVectorCache{}
 				hitCache := &sparseFirstEntryCache{}
 				first := IOEntry{Offset: tc.first, Size: 4096}
@@ -3664,126 +3671,6 @@ func (c *closeCountingETLFS) Close(context.Context) { c.closed.Add(1) }
 
 // CloseOwnedETL closes a file service GetForETL created for a local path or a path with
 // service arguments, and leaves the named service GetForETL returns open.
-
-// heldTailStorage returns the first head bytes of a read at once and the rest once
-// proceed is closed.
-type heldTailStorage struct {
-	ObjectStorage
-	head    int
-	proceed chan struct{}
-}
-
-func (s *heldTailStorage) Read(ctx context.Context, path string, min, max *int64) (io.ReadCloser, error) {
-	r, err := s.ObjectStorage.Read(ctx, path, min, max)
-	if err != nil {
-		return nil, err
-	}
-	return &heldTailReader{ReadCloser: r, left: s.head, proceed: s.proceed, ctx: ctx}, nil
-}
-
-type heldTailReader struct {
-	io.ReadCloser
-	left    int
-	proceed chan struct{}
-	ctx     context.Context
-}
-
-func (r *heldTailReader) Read(p []byte) (int, error) {
-	if r.left <= 0 {
-		select {
-		case <-r.proceed:
-		case <-r.ctx.Done():
-			return 0, r.ctx.Err()
-		}
-		return r.ReadCloser.Read(p)
-	}
-	n, err := r.ReadCloser.Read(p[:min(len(p), r.left)])
-	r.left -= n
-	return n, err
-}
-
-// firstWriteWriter signals first once it is written to.
-type firstWriteWriter struct {
-	mu    sync.Mutex
-	buf   bytes.Buffer
-	once  sync.Once
-	first chan struct{}
-}
-
-func (w *firstWriteWriter) Write(p []byte) (int, error) {
-	w.once.Do(func() { close(w.first) })
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
-}
-
-func (w *firstWriteWriter) bytes() []byte {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return bytes.Clone(w.buf.Bytes())
-}
-
-// A streamed entry gets the bytes of a part once the part's request ends, never while it
-// runs.
-func TestStreamedRangeReadWaitsForItsPart(t *testing.T) {
-	const size = minDiskPrefetchMemoryMax + 1<<20
-	for _, tc := range []struct {
-		name   string
-		writer bool
-	}{
-		{name: "read_closer"},
-		{name: "writer_for_read", writer: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs, _, data := newPrefetchRangeFS(t, 0, size)
-			fs.diskCache.memoryPrefetchMax = minDiskPrefetchMemoryMax
-			<-fs.diskCache.load.done
-			storage := &heldTailStorage{ObjectStorage: fs.server.raw, head: 64 << 10, proceed: make(chan struct{})}
-			fs.server.raw = storage
-			release := sync.OnceFunc(func() { close(storage.proceed) })
-			defer release()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-
-			w := &firstWriteWriter{first: make(chan struct{})}
-			var rc io.ReadCloser
-			entry := IOEntry{Offset: 0, Size: size}
-			if tc.writer {
-				entry.WriterForRead = w
-			} else {
-				entry.ReadCloserForRead = &rc
-			}
-			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache, Entries: []IOEntry{entry}}
-			done := make(chan error, 1)
-			copied := make(chan error, 1)
-			go func() {
-				err := fs.Read(ctx, vector)
-				if err == nil && rc != nil {
-					go func() {
-						defer rc.Close()
-						_, err := io.Copy(w, rc)
-						copied <- err
-					}()
-				} else {
-					copied <- nil
-				}
-				done <- err
-			}()
-			require.Never(t, func() bool {
-				select {
-				case <-w.first:
-					return true
-				default:
-					return false
-				}
-			}, 100*time.Millisecond, time.Millisecond)
-			release()
-			require.NoError(t, <-done)
-			require.NoError(t, <-copied)
-			require.Equal(t, data, w.bytes())
-		})
-	}
-}
 
 // openProbeStreams opens n streams of size bytes each of the object, from offset 0 on, and
 // returns them open.
@@ -5231,9 +5118,8 @@ func TestUncachingReadJoinsUncachingFlight(t *testing.T) {
 	go func() { firstDone <- fs.Read(ctx, first) }()
 	diskPath := fs.diskCache.objectKey("object")
 	require.Eventually(t, s.hit.Load, 5*time.Second, time.Millisecond)
-	var out bytes.Buffer
 	second := &IOVector{FilePath: "object", Policy: ColumnPrefetch | SkipFullFilePreloads | SkipDiskCacheWrites | SkipMemoryCache,
-		Entries: []IOEntry{{Offset: r.Offset, Size: r.Size, WriterForRead: &out}}}
+		Entries: []IOEntry{{Offset: r.Offset, Size: r.Size}}}
 	defer second.Release()
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- fs.Read(ctx, second) }()
@@ -5242,7 +5128,7 @@ func TestUncachingReadJoinsUncachingFlight(t *testing.T) {
 	release()
 	require.NoError(t, <-firstDone)
 	require.NoError(t, <-secondDone)
-	require.Equal(t, data[r.Offset:r.Offset+r.Size], out.Bytes())
+	require.Equal(t, data[r.Offset:r.Offset+r.Size], second.Entries[0].Data)
 	require.Zero(t, s.others.Load())
 }
 
@@ -5350,9 +5236,9 @@ func (w *firstWriteSignal) Bytes() []byte {
 	return w.buf
 }
 
-// A streamed entry larger than a prefetch object buffers opens its own reader: a reader
-// or a writer gets its bytes once its part is read, not from a running range download
-// that holds them; one of at most that many bytes joins the download.
+// A streamed entry, small or large, a reader or a writer, never joins a running range
+// download that holds its bytes: it reads its own range through the object storage of
+// streams while the download waits, and the download is not read again.
 func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 	const max = minDiskPrefetchMemoryMax
 	for _, tc := range []struct {
@@ -5365,7 +5251,8 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 		{name: "writer_skip_disk_reads", size: max + 1<<20, policy: SkipDiskCacheReads},
 		{name: "reader", size: max + 1<<20, reader: true},
 		{name: "reader_skip_disk_reads", size: max + 1<<20, reader: true, policy: SkipDiskCacheReads},
-		{name: "writer_joins_at_most_buffer", size: 128 << 10},
+		{name: "small_writer", size: 128 << 10},
+		{name: "small_reader", size: 128 << 10, reader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _, data := newPrefetchRangeFS(t, 0, max+2<<20)
@@ -5373,8 +5260,9 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 			d.memoryPrefetchMax = max
 			d.objectSplit.parts = 1
 			<-d.load.done
+			streams := &countingStorage{ObjectStorage: fs.server.raw}
 			storage := &tailHeldStorage{ObjectStorage: fs.server.raw, gate: make(chan struct{})}
-			fs.server.raw = storage
+			fs.server.raw, fs.streams = storage, streams
 			release := sync.OnceFunc(func() { close(storage.gate) })
 			t.Cleanup(release)
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -5398,46 +5286,21 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 			}
 			vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache | tc.policy, Entries: []IOEntry{entry}}
 			defer vec.Release()
-			result := make(chan error, 1)
-			go func() { result <- fs.Read(ctx, vec) }()
-			if tc.size <= max {
-				require.Eventually(t, func() bool {
-					download.mu.Lock()
-					defer download.mu.Unlock()
-					return len(download.waiters) == 1
-				}, 60*time.Second, time.Millisecond, "the read joins the download")
-				release()
-				require.NoError(t, <-result)
-				require.Equal(t, data[:tc.size], writer.Bytes())
-				require.EqualValues(t, 1, storage.opens.Load())
-				return
-			}
+			require.NoError(t, fs.Read(ctx, vec), "a stream waited for the download")
 			if tc.reader {
-				require.NoError(t, <-result)
-				read := make(chan []byte, 1)
-				go func() {
-					got, err := io.ReadAll(stream)
-					assert.NoError(t, err)
-					read <- got
-				}()
-				require.Never(t, func() bool { return len(read) > 0 }, 100*time.Millisecond, time.Millisecond,
-					"the reader gets bytes once its part is read")
-				release()
-				require.Equal(t, data[:tc.size], <-read)
+				got, err := io.ReadAll(stream)
+				require.NoError(t, err)
+				require.Equal(t, data[:tc.size], got)
 				require.NoError(t, stream.Close())
-				return
+			} else {
+				require.Equal(t, data[:tc.size], writer.Bytes())
 			}
-			require.Never(t, func() bool {
-				select {
-				case <-writer.first:
-					return true
-				default:
-					return false
-				}
-			}, 100*time.Millisecond, time.Millisecond, "the writer runs once its range is read")
-			release()
-			require.NoError(t, <-result)
-			require.Equal(t, data[:tc.size], writer.Bytes())
+			require.EqualValues(t, 1, streams.reads.Load())
+			download.mu.Lock()
+			waiters := len(download.waiters)
+			download.mu.Unlock()
+			require.Zero(t, waiters, "a stream joined the download")
+			require.EqualValues(t, 1, storage.opens.Load())
 		})
 	}
 }
@@ -5480,9 +5343,8 @@ func TestJoinedFileRangeWaitsForCaller(t *testing.T) {
 			download, _ := d.fileDownload(d.objectKey("object"), 16, 80)
 			require.NotNil(t, download)
 
-			var dst bytes.Buffer
 			vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheWrites,
-				Entries: []IOEntry{{Offset: 16, Size: 64, WriterForRead: &dst}}}
+				Entries: []IOEntry{{Offset: 16, Size: 64}}}
 			defer vec.Release()
 			result := make(chan error, 1)
 			readDone := make(chan struct{})
@@ -5507,7 +5369,7 @@ func TestJoinedFileRangeWaitsForCaller(t *testing.T) {
 			}
 			unblock()
 			require.NoError(t, <-result)
-			require.Equal(t, data[16:80], dst.Bytes())
+			require.Equal(t, data[16:80], vec.Entries[0].Data)
 			_, _, total := storage.counts(key)
 			require.Equal(t, 1, total, "the joined range alone supplies the bytes")
 		})
@@ -6212,9 +6074,10 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 			var stream io.ReadCloser
 			var opened *objectStream
 			decodeErr := errors.New("unable to decode entry")
-			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+			// An exact read of entries apart reads them by offset: the stream opens first.
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache | ExactRead, Entries: []IOEntry{
 				{Size: 8, ReadCloserForRead: &stream},
-				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				{Offset: 9, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 					opened = stream.(*objectStream)
 					if tc.goexit {
 						runtime.Goexit()
@@ -6241,51 +6104,7 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 			assert.True(t, closed, "the abandoned read left its stream open")
 			assert.Nil(t, stream, "the abandoned read must clear its new output stream")
 			assert.Zero(t, heldRoom(fs.server), "the abandoned stream still holds storage room")
-			assert.Equal(t, [2]int64{}, fs.server.memoryInUse(), "the abandoned stream still owns its buffer")
-		})
-	}
-}
-
-func TestWriterStreamReleasesBackingBeforeNextEntry(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		splitRead bool
-	}{
-		{name: "separate_reads", splitRead: true},
-		{name: "same_vector"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const size = 8
-			ctx := context.Background()
-			fs, _, data := newPrefetchRangeFS(t, 0, 2*size)
-			charge := flightBufSize(size)
-			fs.server.memoryLimit = 2 * charge
-			var beforeSecond [2]int64
-			storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool {
-				if offset == size {
-					beforeSecond = fs.server.memoryInUse()
-				}
-				return false
-			})
-			fs.server.raw = storage
-			var first, second bytes.Buffer
-			entries := []IOEntry{
-				{Size: size, WriterForRead: &first},
-				{Offset: size, Size: size, WriterForRead: &second},
-			}
-			read := func(entries []IOEntry) {
-				require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: entries}))
-			}
-			if tc.splitRead {
-				read(entries[:1])
-				read(entries[1:])
-			} else {
-				read(entries)
-			}
-			assert.Equal(t, data[:size], first.Bytes())
-			assert.Equal(t, data[size:], second.Bytes())
-			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-			assert.Equal(t, [2]int64{}, beforeSecond, "a stream's own buffer is not charged and the first entry's read-ahead is freed")
+			assert.Zero(t, openStreamsInUse(), "the abandoned stream still holds its slot")
 		})
 	}
 }
@@ -6400,15 +6219,12 @@ func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 				Entries: []IOEntry{{Size: 4, ReadCloserForRead: &prior}},
 			}))
 			defer prior.Close()
+			held := openStreamsInUse()
 
 			output := prior
-			var fresh io.ReadCloser
-			var opened *objectStream
 			decodeErr := moerr.NewInternalErrorNoCtx("review decoder failure")
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
-				{Size: 8, ReadCloserForRead: &fresh},
 				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
-					opened = fresh.(*objectStream)
 					if tc.abandon {
 						panic(decodeErr)
 					}
@@ -6422,14 +6238,7 @@ func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 			} else {
 				require.ErrorIs(t, fs.Read(ctx, vector), decodeErr)
 			}
-			require.NotNil(t, opened)
-			defer opened.Close()
-			require.NotSame(t, prior, opened)
-			opened.mu.Lock()
-			closed := opened.closed
-			opened.mu.Unlock()
-			require.True(t, closed, "the abandoned read left the replacement stream open")
-			require.Nil(t, fresh, "the abandoned read must clear its new stream")
+			require.Equal(t, held, openStreamsInUse(), "the failed read opened a stream")
 			got, err := io.ReadAll(prior)
 			require.NoError(t, err)
 			require.Equal(t, data[:4], got, "the prior stream remains usable through another reference")
@@ -6489,12 +6298,19 @@ func TestDiskCacheHitStreamHoldsCacheFile(t *testing.T) {
 	require.NoError(t, fs.Read(ctx, warm))
 	warm.Release()
 	fs.FlushCache(ctx)
+	setOpenStreamLimit(t, 1)
 	before := counting.reads.Load()
 
 	var stream io.ReadCloser
 	vector := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 10, Size: 8, ReadCloserForRead: &stream}}}
 	require.NoError(t, fs.Read(ctx, vector))
 	require.Equal(t, before, counting.reads.Load(), "the stream is served from the disk cache")
+	require.Zero(t, openStreamsInUse(), "a stream served from the disk cache holds a slot")
+	var other io.ReadCloser
+	require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache,
+		Entries: []IOEntry{{Offset: 40, Size: 8, ReadCloserForRead: &other}}}), "the one slot is free")
+	require.Equal(t, int64(1), openStreamsInUse())
+	require.NoError(t, other.Close())
 	require.Nil(t, vector.Entries[0].Data, "the stream reads the cache file, not a copy")
 	require.Zero(t, fs.server.memoryInUse())
 
@@ -6559,8 +6375,6 @@ func TestWholeReadOfSmallObjects(t *testing.T) {
 		}
 	}
 }
-
-const testStreamPart = 4 << 20
 
 // partRecordingStorage records the ranges read of its ObjectStorage and the bytes their bodies
 // gave. With noSize it tells no object size and answers a range past the object's end
@@ -6627,329 +6441,69 @@ func newStreamPartFS(t *testing.T, sizes ...int) (*S3FS, *partRecordingStorage, 
 			Entries: []IOEntry{{Size: int64(size), Data: data}}, Policy: SkipAllCache}))
 	}
 	p := &partRecordingStorage{ObjectStorage: fs.server.raw}
-	fs.server.raw = p
+	fs.server.raw, fs.streams = p, p
 	return fs, p, objects
 }
 
-// A stream of an object reads it in parts: at most two before the caller reads, none
-// after an early close, which stops the parts in flight and frees their buffers and room. Control: whole reads of every size,
-// known or unknown, also without an object size in the response and with the cache
-// directory not writable, give the object's bytes.
-func TestStreamReadsBoundedParts(t *testing.T) {
-	ctx := context.Background()
-	t.Run("spools at most two parts before the caller reads", func(t *testing.T) {
-		fs, p, _ := newStreamPartFS(t, 4*testStreamPart)
-		r := openStream(t, ctx, fs, strconv.Itoa(4*testStreamPart), 0, -1)
-		defer r.Close()
-		require.Never(t, func() bool { return p.delivered.Load() > 2*testStreamPart },
-			300*time.Millisecond, 10*time.Millisecond, "the stream read more than two parts before its caller read a byte")
-		require.LessOrEqual(t, p.reads(), 2)
-	})
-	t.Run("early close requests no more parts", func(t *testing.T) {
-		fs, p, objects := newStreamPartFS(t, 4*testStreamPart)
-		r := openStream(t, ctx, fs, strconv.Itoa(4*testStreamPart), 0, -1)
-		b := make([]byte, 10)
-		_, err := io.ReadFull(r, b)
-		require.NoError(t, err)
-		require.Equal(t, objects[4*testStreamPart][:10], b)
-		require.NoError(t, r.Close())
-		require.Equal(t, 1, p.reads(), "a prefix read and close requested a part read ahead")
-		time.Sleep(50 * time.Millisecond)
-		require.Equal(t, 1, p.reads())
-		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-		require.Zero(t, heldRoom(fs.server))
-	})
-	t.Run("early close stops both parts in flight", func(t *testing.T) {
-		SetStreamPartSizeForTest(t, 4<<10)
-		fs, p, _ := newStreamPartFS(t, 64<<10)
-		g := &partGateStorage{ObjectStorage: p}
-		fs.server.raw = g
-		r := openStream(t, ctx, fs, strconv.Itoa(64<<10), 0, -1)
-		g.release(strconv.Itoa(64<<10), 0)
-		_, err := io.ReadFull(r, make([]byte, 4<<10))
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { return g.running() == 2 }, 5*time.Second, time.Millisecond)
-		require.NoError(t, r.Close())
-		require.Zero(t, g.running())
-		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-		require.Zero(t, heldRoom(fs.server))
-		s := r.(*objectStream)
-		_, err = s.Read(make([]byte, 1))
-		require.ErrorIs(t, err, os.ErrClosed)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		require.Empty(t, s.parts)
-		require.Equal(t, [streamBufs][]byte{}, s.bufs)
-		require.Equal(t, [streamBufs]bool{}, s.used)
-	})
-	t.Run("an object shorter than a part with no size is one request", func(t *testing.T) {
-		fs, p, objects := newStreamPartFS(t, 100)
-		p.noSize = true
-		g := &partGateStorage{ObjectStorage: p}
-		fs.server.raw = g
-		var got bytes.Buffer
-		done := make(chan error, 1)
-		go func() {
-			done <- fs.Read(ctx, &IOVector{FilePath: "100", Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: -1, WriterForRead: &got}}})
-		}()
-		require.Eventually(t, func() bool { return g.running() == 1 }, 5*time.Second, time.Millisecond)
-		require.Never(t, func() bool { return len(g.opened()) > 1 }, 50*time.Millisecond, time.Millisecond,
-			"a part past an unknown end was requested before the part before ended")
-		g.release("100", 0)
-		require.NoError(t, <-done)
-		require.Equal(t, objects[100], got.Bytes())
-		require.Equal(t, 1, p.reads())
-	})
-	t.Run("an object of several parts with no size reads ahead after a full part", func(t *testing.T) {
-		size := 3*testStreamPart + 7
-		fs, p, objects := newStreamPartFS(t, size)
-		p.noSize = true
-		g := &partGateStorage{ObjectStorage: p}
-		fs.server.raw = g
-		key := strconv.Itoa(size)
-		var r io.ReadCloser
-		require.NoError(t, fs.Read(ctx, &IOVector{FilePath: key, Policy: SkipAllCache,
-			Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}}))
-		defer r.Close()
-		g.release(key, 0)
-		buf := make([]byte, 16)
-		_, err := io.ReadFull(r, buf)
-		require.NoError(t, err)
-		_, err = io.ReadFull(r, buf)
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { return len(g.opened()) >= 2 }, 5*time.Second, time.Millisecond,
-			"the stream requested no part after a full part")
-		// Draining the first part frees its buffer while the second part is still in
-		// flight: the third part is requested then, as with a known size.
-		_, err = io.ReadFull(r, make([]byte, testStreamPart-32))
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { return g.running() == 2 }, 5*time.Second, time.Millisecond,
-			"after a full part, a stream of unknown length did not read ahead")
-		for off := int64(testStreamPart); off < int64(size)+testStreamPart; off += testStreamPart {
-			g.release(key, off)
-		}
-		rest, err := io.ReadAll(r)
-		require.NoError(t, err)
-		require.Equal(t, objects[size][testStreamPart:], rest)
-	})
-	t.Run("reads without memory when the budget is taken", func(t *testing.T) {
-		fs, _, objects := newStreamPartFS(t, 3*testStreamPart+7)
-		fs.server.memoryLimit = 64 << 20
-		budget := fs.server.memoryBudget()
-		require.True(t, fs.server.takeMemory(budget, foregroundRequest))
-		defer fs.server.freeMemory(budget, foregroundRequest)
-		for _, size := range []int64{-1, 3*testStreamPart + 7} {
-			type result struct {
-				r   io.ReadCloser
-				got []byte
-				err error
-			}
-			done := make(chan result, 1)
-			go func() {
-				var res result
-				vec := &IOVector{FilePath: strconv.Itoa(3*testStreamPart + 7), Policy: SkipAllCache,
-					Entries: []IOEntry{{Size: size, ReadCloserForRead: &res.r}}}
-				if res.err = fs.Read(ctx, vec); res.err == nil {
-					res.got, res.err = io.ReadAll(res.r)
+// One read with more than one stream entry, of a ReadCloserForRead or a WriterForRead,
+// fails with invalid input before it opens anything or reads any entry, also when its
+// entries are cached; one stream entry beside entries that do not stream reads them all.
+func TestReadMoreThanOneStreamEntry(t *testing.T) {
+	setOpenStreamLimit(t, 4)
+	fs, p, objects := newStreamPartFS(t, 64<<10)
+	name := strconv.Itoa(64 << 10)
+	data := objects[64<<10]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var w1, w2 bytes.Buffer
+	for _, tc := range []struct {
+		name    string
+		streams func(r1, r2 *io.ReadCloser) []IOEntry
+	}{
+		{"two readers", func(r1, r2 *io.ReadCloser) []IOEntry {
+			return []IOEntry{{Offset: 1, Size: 100, ReadCloserForRead: r1}, {Offset: 101, Size: 100, ReadCloserForRead: r2}}
+		}},
+		{"two writers", func(_, _ *io.ReadCloser) []IOEntry {
+			return []IOEntry{{Offset: 1, Size: 100, WriterForRead: &w1}, {Offset: 101, Size: 100, WriterForRead: &w2}}
+		}},
+		{"a reader and a writer", func(r1, _ *io.ReadCloser) []IOEntry {
+			return []IOEntry{{Offset: 1, Size: 100, ReadCloserForRead: r1}, {Offset: 101, Size: 100, WriterForRead: &w1}}
+		}},
+	} {
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cached=%v", tc.name, cached), func(t *testing.T) {
+				var policy Policy = SkipAllCache
+				if cached {
+					policy = SkipMemoryCache
+					warm := &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 100}, {Offset: 101, Size: 100}}}
+					require.NoError(t, fs.Read(ctx, warm))
+					warm.Release()
 				}
-				done <- res
-			}()
-			var res result
-			select {
-			case res = <-done:
-			case <-time.After(2 * time.Second):
-				t.Fatal("a stream blocked on memory the budget does not have")
-			}
-			require.NoError(t, res.err)
-			require.Equal(t, objects[3*testStreamPart+7], res.got)
-			require.Equal(t, [2]int64{budget, 0}, fs.server.memoryInUse(), "a stream charged the budget")
-			require.NoError(t, res.r.Close())
-		}
-	})
-	sizes := []int{0, 1, testStreamPart - 1, testStreamPart, testStreamPart + 1, 3*testStreamPart + 7}
-	for _, mode := range []string{"sized", "no size", "unwritable cache"} {
-		t.Run(mode, func(t *testing.T) {
-			fs, p, objects := newStreamPartFS(t, sizes...)
-			p.noSize = mode == "no size"
-			if mode == "unwritable cache" {
-				require.NoError(t, os.Chmod(fs.diskCache.path, 0o500))
-				t.Cleanup(func() { _ = os.Chmod(fs.diskCache.path, 0o700) })
-			}
-			for _, size := range sizes {
-				data := objects[size]
-				for _, c := range []struct{ offset, size int64 }{{0, -1}, {int64(size), -1}, {0, int64(size)}, {int64(size / 2), -1}} {
-					// MinIO answers a read from the end of an object that has bytes as
-					// not satisfiable, which the read returns.
-					if c.size == 0 || p.noSize && c.offset == int64(size) && size > 0 {
-						continue
-					}
-					r := openStream(t, ctx, fs, strconv.Itoa(size), c.offset, c.size)
-					got, err := io.ReadAll(r)
-					require.NoError(t, err, "size %d at %d of %d", c.size, c.offset, size)
-					require.NoError(t, r.Close())
-					want := data[c.offset:]
-					if c.size > 0 {
-						want = data[c.offset : c.offset+c.size]
-					}
-					require.Equal(t, len(want), len(got), "size %d at %d of %d", c.size, c.offset, size)
-					require.Equal(t, want, got, "size %d at %d of %d", c.size, c.offset, size)
-					require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-				}
-			}
-		})
-	}
-}
-
-// A stream's parts read one version of the object: a part after the object is replaced
-// fails the stream as changed, never returning bytes of two versions. Control: an
-// unchanged object reads whole.
-func TestStreamPartsReadOneVersion(t *testing.T) {
-	SetStreamPartSizeForTest(t, 4<<10)
-	for _, replace := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replace=%v", replace), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
-			v1, v2 := bytes.Repeat([]byte("a"), 10<<10), bytes.Repeat([]byte("b"), 10<<10)
-			var mu sync.Mutex
-			data, etag := v1, `"v1"`
-			fs.server.raw = awsStorageOver(func(r *http.Request) (*http.Response, error) {
-				first, last, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-")
-				start, _ := strconv.Atoi(first)
-				end, _ := strconv.Atoi(last)
-				mu.Lock()
-				if replace && start > 0 {
-					data, etag = v2, `"v2"`
-				}
-				cur, tag := data, etag
-				mu.Unlock()
-				if m := r.Header.Get("If-Match"); m != "" && m != tag {
-					return &http.Response{StatusCode: http.StatusPreconditionFailed, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
-				}
-				end = min(end+1, len(cur))
-				return &http.Response{StatusCode: http.StatusPartialContent, ContentLength: int64(end - start),
-					Header: http.Header{"Content-Length": {strconv.Itoa(end - start)}, "Etag": {tag},
-						"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end-1, len(cur))}},
-					Body: io.NopCloser(bytes.NewReader(cur[start:end])), Request: r}, nil
+				reads := p.reads()
+				var r1, r2 io.ReadCloser
+				var first [1]byte
+				entries := append([]IOEntry{{Size: 1, Data: first[:]}}, tc.streams(&r1, &r2)...)
+				err := fs.Read(ctx, &IOVector{FilePath: name, Policy: policy, Entries: entries})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.Nil(t, r1)
+				require.Nil(t, r2)
+				require.Zero(t, w1.Len()+w2.Len())
+				require.Equal(t, [1]byte{}, first, "a rejected read read an entry")
+				require.Equal(t, reads, p.reads(), "a rejected read made a request")
+				require.Zero(t, openStreamsInUse())
 			})
-			for _, size := range []int64{-1, 10 << 10} {
-				var stream io.ReadCloser
-				require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache,
-					Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
-				got, err := io.ReadAll(stream)
-				require.NoError(t, stream.Close())
-				if replace {
-					require.ErrorIs(t, err, ErrObjectChanged, "read %d bytes: %q...", len(got), got[len(got)-1:])
-					mu.Lock()
-					data, etag = v1, `"v1"`
-					mu.Unlock()
-					continue
-				}
-				require.NoError(t, err)
-				require.Equal(t, v1, got)
-			}
-		})
-	}
-}
-
-// A stream owns part buffers no larger than its range from each part's start, or than its
-// object from there once the first response tells its size: one when the range is one
-// part, a full part and the rest when it is one part and a byte.
-func TestStreamBufferFitsSmallObject(t *testing.T) {
-	for _, size := range []int64{-1, testStreamPart + 1} {
-		t.Run("part and a byte "+strconv.FormatInt(size, 10), func(t *testing.T) {
-			fs, _, objects := newStreamPartFS(t, testStreamPart+1)
-			var stream io.ReadCloser
-			require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(testStreamPart + 1), Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
-			defer stream.Close()
-			got, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Equal(t, objects[testStreamPart+1], got)
-			r := stream.(*objectStream)
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			require.Equal(t, testStreamPart, cap(r.bufs[0]))
-			require.Equal(t, 1, cap(r.bufs[1]))
-		})
-	}
-	for _, size := range []int64{-1, 1 << 10} {
-		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
-			fs, _, objects := newStreamPartFS(t, 1<<10)
-			var stream io.ReadCloser
-			require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(1 << 10), Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
-			defer stream.Close()
-			got, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Equal(t, objects[1<<10], got)
-			r := stream.(*objectStream)
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			require.Equal(t, 1<<10, cap(r.bufs[0]))
-			require.Nil(t, r.bufs[1])
-		})
-	}
-}
-
-// A stream of bytes the read already holds copies them outside the budget when they are at
-// most the part buffers a stream of the server owns, two parts with a background share
-// and one without; a byte more is copied only into memory of the budget that fits,
-// otherwise its range is read in parts. All give the bytes and free every charge once
-// closed.
-func TestHeldBytesStreamBounded(t *testing.T) {
-	const part = 4 << 10
-	SetStreamPartSizeForTest(t, part)
-	for _, share := range []bool{true, false} {
-		for _, budget := range []int64{1, 64 << 20} {
-			for _, over := range []int64{0, 1} {
-				t.Run(fmt.Sprintf("share=%v/budget=%d/over=%d", share, budget, over), func(t *testing.T) {
-					fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
-					if !share {
-						running, _ := fs.server.counts()
-						fs.server.mu.Lock()
-						fs.server.capacity, fs.server.backgroundMax = running[0]+running[1]+1, 0
-						fs.server.mu.Unlock()
-					}
-					limit := int64(fs.server.streamBufs()) * part
-					require.Equal(t, map[bool]int64{true: 2 * part, false: part}[share], limit)
-					size := limit + over
-					fs.server.memoryLimit = budget
-					fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-					var stream io.ReadCloser
-					var first [1]byte
-					vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
-						{Size: 1, Data: first[:]}, {Offset: 1, Size: size, ReadCloserForRead: &stream}}}
-					defer vector.Release()
-					require.NoError(t, fs.Read(t.Context(), vector))
-					used := fs.server.memoryInUse()
-					charged := used[foregroundRequest] + used[backgroundRequest]
-					held, isHeld := stream.(*streamReader)
-					switch {
-					case over == 0:
-						require.True(t, isHeld, "bytes within the part buffers are not copied")
-						require.Zero(t, charged)
-					case budget == 1:
-						require.IsType(t, &objectStream{}, stream)
-						require.Zero(t, charged)
-					default:
-						require.True(t, isHeld)
-						require.Equal(t, flightBufSize(size), charged)
-					}
-					got, err := io.ReadAll(stream)
-					require.NoError(t, err)
-					require.Equal(t, data[1:1+size], got)
-					require.NoError(t, stream.Close())
-					require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-					if isHeld {
-						require.Nil(t, held.at, "a closed stream keeps its copy")
-						require.Nil(t, held.release, "a closed stream keeps its copy")
-					}
-				})
-			}
 		}
 	}
+	var r io.ReadCloser
+	var first [1]byte
+	require.NoError(t, fs.Read(ctx, &IOVector{FilePath: name, Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: 1, Data: first[:]}, {Offset: 1, Size: 100, ReadCloserForRead: &r}}}))
+	require.Equal(t, data[:1], first[:])
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, data[1:101], got)
+	require.NoError(t, r.Close())
+	require.Zero(t, openStreamsInUse())
 }
 
 // partGateStorage is object storage whose range reads it records in the order they open,
@@ -6991,18 +6545,6 @@ func (g *partGateStorage) gateLocked(key string, start int64) chan struct{} {
 		g.gates[k] = c
 	}
 	return c
-}
-
-// release lets the body of the read of key at start give its bytes.
-func (g *partGateStorage) release(key string, start int64) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	c := g.gateLocked(key, start)
-	select {
-	case <-c:
-	default:
-		close(c)
-	}
 }
 
 func (g *partGateStorage) Read(ctx context.Context, key string, lo, hi *int64) (io.ReadCloser, error) {
@@ -7070,13 +6612,6 @@ func (g *partGateStorage) running() int {
 	return g.open
 }
 
-// ended reports whether the body of the read of key at start closed.
-func (g *partGateStorage) ended(key string, start int64) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.closed[fmt.Sprintf("%s@%d", key, start)]
-}
-
 // opened returns the reads open so far, in order.
 func (g *partGateStorage) opened() []partOpen {
 	g.mu.Lock()
@@ -7084,240 +6619,576 @@ func (g *partGateStorage) opened() []partOpen {
 	return slices.Clone(g.opens)
 }
 
-// A caller that parses each part slower than the link delivers it never waits on a
-// request: the stream requests no part ahead before its caller reads, then has a part in
-// flight in each of its two buffers, frees a buffer inside the Read that copies its last
-// byte and requests the next part into it then, as a background request never promoted
-// because the caller never reaches it before it ends. The memory budget, all taken, is not needed. Control: the first part, which the
-// open waits for, is foreground.
-func TestStreamReadsAheadWhileCallerParses(t *testing.T) {
-	const part, parts = 4 << 10, 6
-	SetStreamPartSizeForTest(t, part)
-	ctx := context.Background()
-	fs, p, objects := newStreamPartFS(t, parts*part)
-	name := strconv.Itoa(parts * part)
-	g := &partGateStorage{ObjectStorage: p}
-	fs.server.raw = g
-	fs.server.memoryLimit = 64 << 20
-	budget := fs.server.memoryBudget()
-	require.True(t, fs.server.takeMemory(budget, foregroundRequest))
-	defer fs.server.freeMemory(budget, foregroundRequest)
-
-	r := openStream(t, ctx, fs, name, 0, -1)
-	defer r.Close()
-	opensAt := func(start int64) bool {
-		return slices.ContainsFunc(g.opened(), func(o partOpen) bool { return o.start == start })
-	}
-	require.Never(t, func() bool { return opensAt(part) }, 50*time.Millisecond, time.Millisecond,
-		"the stream read ahead before its caller read")
-	g.release(name, 0)
-	require.Eventually(t, func() bool { return g.ended(name, 0) }, 5*time.Second, time.Millisecond)
-	buf := make([]byte, part)
-	for k := int64(0); k < parts; k++ {
-		if k > 0 && k+1 < parts {
-			g.release(name, (k+1)*part)
-			require.Eventually(t, func() bool { return g.ended(name, (k+1)*part) }, 5*time.Second, time.Millisecond)
-		}
-		_, err := io.ReadFull(r, buf)
-		require.NoError(t, err)
-		require.Equal(t, objects[parts*part][k*part:(k+1)*part], buf)
-		if k+2 < parts {
-			require.Eventually(t, func() bool { return opensAt((k+1)*part) && opensAt((k+2)*part) }, 5*time.Second, time.Millisecond,
-				"the Read that copied the last byte of part %d did not request part %d", k, k+2)
-		}
-		if k == 0 {
-			g.release(name, part)
-			require.Eventually(t, func() bool { return g.ended(name, part) }, 5*time.Second, time.Millisecond)
-		}
-	}
-	_, err := r.Read(buf)
-	require.Equal(t, io.EOF, err)
-	opens := g.opened()
-	require.Len(t, opens, parts)
-	require.Equal(t, foregroundRequest, requestClassOf(opens[0].ctx))
-	for _, o := range opens[1:] {
-		require.Equal(t, backgroundRequest, requestClassOf(o.ctx), "the caller waited on the part at %d", o.start)
-	}
-	g.mu.Lock()
-	require.Equal(t, 2, g.most)
-	g.mu.Unlock()
+// setOpenStreamLimit sets the most open streams of object storage in the process until t
+// ends, once none is open.
+func setOpenStreamLimit(t *testing.T, n int64) {
+	requireNoOpenStreams(t)
+	prev := openStreamLimit.Load()
+	openStreamLimit.Store(n)
+	t.Cleanup(func() {
+		openStreamLimit.Store(prev)
+		openStreams.mu.Lock()
+		openStreams.grantLocked()
+		openStreams.mu.Unlock()
+	})
 }
 
-// With a room of 8, half of it background, 8 streams read ahead into the room and their
-// callers then wait on 8 other reads: those needed reads are admitted before any read
-// ahead that waits, and at once into the room the read aheads leave.
-func TestStreamReadAheadYieldsToNeededReads(t *testing.T) {
-	const part = 4 << 10
-	SetStreamPartSizeForTest(t, part)
-	ctx := context.Background()
-	fs, _ := newRoomFS(t, 8, append(names("s", 8), names("n", 8)...), 3*part)
-	g := &partGateStorage{ObjectStorage: fs.server.raw}
-	fs.server.raw = g
-	streams := make([]io.ReadCloser, 8)
-	for i, name := range names("s", 8) {
-		streams[i] = openStream(t, ctx, fs, name, 0, -1)
-		defer streams[i].Close()
-		g.release(name, 0)
-	}
-	quarter := make([]byte, part/4)
-	for _, r := range streams {
-		for range 2 {
-			_, err := io.ReadFull(r, quarter)
-			require.NoError(t, err)
-		}
-	}
-	readAheads := func(opens []partOpen) int {
-		return len(slices.DeleteFunc(opens, func(o partOpen) bool { return o.start != part }))
-	}
-	require.Eventually(t, func() bool { return readAheads(g.opened()) >= 4 }, 5*time.Second, time.Millisecond)
+// openStreamsInUse returns the open streams of object storage in the process.
+func openStreamsInUse() int64 { return openStreams.inUse() }
 
+// requireNoOpenStreams waits until no stream of object storage is open, collecting the
+// streams no one holds.
+func requireNoOpenStreams(t *testing.T) {
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return openStreamsInUse() == 0
+	}, 5*time.Second, 10*time.Millisecond, "open streams: %d", openStreamsInUse())
+}
+
+// openStreamAsync opens the stream of the whole object name of fs under ctx and sends it,
+// or the error, on the channels returned.
+func openStreamAsync(ctx context.Context, fs *S3FS, name string) (<-chan io.ReadCloser, <-chan error) {
+	streams, errs := make(chan io.ReadCloser, 1), make(chan error, 1)
+	go func() {
+		var r io.ReadCloser
+		err := fs.Read(ctx, &IOVector{FilePath: name, Policy: SkipAllCache, Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}})
+		if err != nil {
+			errs <- err
+			return
+		}
+		streams <- r
+	}()
+	return streams, errs
+}
+
+// awaitStream returns the stream opened on streams, failing t on an error or after 5s.
+func awaitStream(t *testing.T, streams <-chan io.ReadCloser, errs <-chan error, msg string) io.ReadCloser {
+	select {
+	case r := <-streams:
+		return r
+	case err := <-errs:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+	}
+	return nil
+}
+
+// Open streams of object storage are capped per process: with a limit of 3, three open
+// unread streams of two file services hold every slot; a fourth open waits, holding no
+// room and making no request, and does not fail, while an ordinary read of either file
+// service completes; a stream read to its end frees its slot for the fourth, and a closed
+// one for a fifth. Each stream is one request of the object storage of streams, none of
+// the server. Every stream reads its bytes whole, and no slot is held once they close.
+func TestOpenStreamsCappedAcrossFileServices(t *testing.T) {
+	const size = 64 << 10
+	setOpenStreamLimit(t, 3)
+	ctx := context.Background()
+	fs1, p1, objects := newStreamPartFS(t, size)
+	fs2, p2, _ := newStreamPartFS(t, size)
+	streams1, streams2 := &partRecordingStorage{ObjectStorage: p1.ObjectStorage}, &partRecordingStorage{ObjectStorage: p2.ObjectStorage}
+	fs1.streams, fs2.streams = streams1, streams2
+	name := strconv.Itoa(size)
+	data := objects[size]
+	streams := []io.ReadCloser{openStream(t, ctx, fs1, name, 0, -1), openStream(t, ctx, fs1, name, 0, -1),
+		openStream(t, ctx, fs2, name, 0, -1)}
+	defer func() {
+		for _, r := range streams {
+			_ = r.Close()
+		}
+	}()
+	require.Equal(t, 2, streams1.reads())
+	require.Equal(t, 1, streams2.reads())
+	fourth, fourthErrs := openStreamAsync(ctx, fs2, name)
+	require.Never(t, func() bool { return len(fourth)+len(fourthErrs) > 0 }, 200*time.Millisecond, 5*time.Millisecond,
+		"a fourth stream opened past the open stream limit")
+	require.Equal(t, int64(3), openStreamsInUse())
+	require.Equal(t, 1, streams2.reads(), "a wait for an open stream slot made a request")
+	require.Zero(t, heldRoom(fs1.server), "a wait for an open stream slot holds room")
+	require.Zero(t, heldRoom(fs2.server), "a wait for an open stream slot holds room")
+	for _, fs := range []*S3FS{fs1, fs2} {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		vec := &IOVector{FilePath: name, Policy: SkipAllCache, Entries: []IOEntry{{Offset: 7, Size: 100}}}
+		require.NoError(t, fs.Read(rctx, vec), "an ordinary read waited on open streams")
+		require.Equal(t, data[7:107], vec.Entries[0].Data)
+		cancel()
+	}
+	require.Zero(t, p1.reads()+p2.reads()-2, "a stream read through the server")
+	got, err := io.ReadAll(streams[0])
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	streams = append(streams, awaitStream(t, fourth, fourthErrs, "the fourth stream did not open once a stream ended"))
+	fifth, fifthErrs := openStreamAsync(ctx, fs1, name)
+	require.Never(t, func() bool { return len(fifth)+len(fifthErrs) > 0 }, 100*time.Millisecond, 5*time.Millisecond)
+	require.NoError(t, streams[1].Close())
+	streams = append(streams, awaitStream(t, fifth, fifthErrs, "the fifth stream did not open once a stream closed"))
+	for _, r := range streams[2:] {
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+		require.LessOrEqual(t, openStreamsInUse(), int64(3))
+		require.NoError(t, r.Close())
+	}
+	require.NoError(t, streams[0].Close())
+	require.Zero(t, openStreamsInUse())
+	require.Equal(t, 5, streams1.reads()+streams2.reads(), "a stream is one request")
+	require.Zero(t, heldRoom(fs1.server))
+	require.Zero(t, heldRoom(fs2.server))
+}
+
+// failingBodyStorage gives bodies that fail after their first n bytes.
+type failingBodyStorage struct {
+	ObjectStorage
+	n int64
+}
+
+func (s failingBodyStorage) Read(ctx context.Context, key string, lo, hi *int64) (io.ReadCloser, error) {
+	r, err := s.ObjectStorage.Read(ctx, key, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	return &readCloser{r: io.MultiReader(io.LimitReader(r, s.n), iotest.ErrReader(moerr.NewInternalErrorNoCtx("body failed"))),
+		closeFunc: r.Close}, nil
+}
+
+// A stream frees its open stream slot, and closes its body, once on every path: read to
+// its end, before its Close; closed with its body open; dropped by its caller unclosed; an
+// open of a missing object; a body that fails, before its Close; and an open canceled
+// while it waits for a slot, which fails with the cancel and holds no room and no body
+// meanwhile.
+func TestOpenStreamSlotReleasedOnEveryPath(t *testing.T) {
+	const size = 64 << 10
+	ctx := context.Background()
+	name := strconv.Itoa(size)
+	setup := func(t *testing.T, limit int64) (*S3FS, *partGateStorage, []byte) {
+		setOpenStreamLimit(t, limit)
+		fs, p, objects := newStreamPartFS(t, size)
+		g := &partGateStorage{ObjectStorage: p}
+		fs.streams = g
+		return fs, g, objects[size]
+	}
+	t.Run("read to its end", func(t *testing.T) {
+		fs, g, data := setup(t, 2)
+		g.releaseAll()
+		r := openStream(t, ctx, fs, name, 0, -1)
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+		require.Zero(t, openStreamsInUse(), "a stream read to its end holds its slot")
+		require.Zero(t, g.running(), "a stream read to its end holds its body")
+		_, err = r.Read(make([]byte, 1))
+		require.Equal(t, io.EOF, err)
+		require.NoError(t, r.Close())
+		require.Zero(t, openStreamsInUse())
+	})
+	t.Run("close with its body open", func(t *testing.T) {
+		fs, g, _ := setup(t, 2)
+		r := openStream(t, ctx, fs, name, 0, -1)
+		require.Equal(t, int64(1), openStreamsInUse())
+		require.Equal(t, 1, g.running())
+		require.NoError(t, r.Close())
+		require.Zero(t, openStreamsInUse())
+		require.Zero(t, g.running())
+		require.NoError(t, r.Close())
+		_, err := r.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.Zero(t, openStreamsInUse())
+	})
+	t.Run("dropped unclosed", func(t *testing.T) {
+		fs, g, _ := setup(t, 2)
+		func() {
+			r := openStream(t, ctx, fs, name, 0, -1)
+			require.Equal(t, int64(1), openStreamsInUse())
+			_ = r
+		}()
+		requireNoOpenStreams(t)
+		require.Zero(t, g.running(), "a dropped stream holds its body")
+	})
+	t.Run("open of a missing object", func(t *testing.T) {
+		fs, g, _ := setup(t, 1)
+		g.releaseAll()
+		var r io.ReadCloser
+		err := fs.Read(ctx, &IOVector{FilePath: "missing", Policy: SkipAllCache, Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}})
+		require.Error(t, err)
+		require.Nil(t, r)
+		require.Zero(t, openStreamsInUse())
+	})
+	t.Run("a body fails", func(t *testing.T) {
+		fs, g, data := setup(t, 2)
+		g.releaseAll()
+		fs.streams = failingBodyStorage{ObjectStorage: g, n: size / 2}
+		r := openStream(t, ctx, fs, name, 0, -1)
+		got, err := io.ReadAll(r)
+		require.Error(t, err)
+		require.Equal(t, data[:size/2], got)
+		require.Zero(t, openStreamsInUse(), "a failed stream holds its slot")
+		require.Zero(t, g.running(), "a failed stream holds its body")
+		_, again := r.Read(make([]byte, 1))
+		require.Equal(t, err, again)
+		require.NoError(t, r.Close())
+		require.Zero(t, openStreamsInUse())
+	})
+	t.Run("cancel while waiting for a slot", func(t *testing.T) {
+		fs, g, _ := setup(t, 1)
+		g.releaseAll()
+		held := openStream(t, ctx, fs, name, 0, -1)
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		streams, errs := openStreamAsync(cctx, fs, name)
+		require.Never(t, func() bool { return len(streams)+len(errs) > 0 }, 100*time.Millisecond, 5*time.Millisecond)
+		require.Zero(t, heldRoom(fs.server), "a wait for an open stream slot holds room")
+		require.Len(t, g.opened(), 1, "a wait for an open stream slot made a request")
+		cancel()
+		select {
+		case err := <-errs:
+			require.ErrorIs(t, err, context.Canceled)
+		case r := <-streams:
+			_ = r.Close()
+			t.Fatal("a canceled stream opened")
+		case <-time.After(5 * time.Second):
+			t.Fatal("a canceled wait for an open stream slot did not end")
+		}
+		require.Equal(t, int64(1), openStreamsInUse())
+		require.Len(t, g.opened(), 1)
+		require.NoError(t, held.Close())
+		require.Zero(t, openStreamsInUse())
+		require.Zero(t, heldRoom(fs.server))
+	})
+}
+
+// Fault injection on the open stream limit, with a limit of 1: opens whose contexts end
+// while waiting, reads to the end racing their Close, and reads after a cancel followed
+// by Close leave no slot held, no body open and no room held, and a later stream reads
+// whole.
+func TestOpenStreamSlotRaces(t *testing.T) {
+	const size = 64 << 10
+	name := strconv.Itoa(size)
+	setOpenStreamLimit(t, 1)
+	fs, p, objects := newStreamPartFS(t, size)
+	g := &partGateStorage{ObjectStorage: p, free: true, delay: 100 * time.Microsecond}
+	fs.streams = g
 	var wg sync.WaitGroup
-	defer wg.Wait()
-	defer g.releaseAll()
-	for _, name := range names("n", 8) {
+	for i := range 12 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			vec := &IOVector{FilePath: name, Policy: SkipAllCache, Entries: []IOEntry{{Offset: 0, Size: part}}}
-			assert.NoError(t, fs.Read(ctx, vec))
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i+1)*time.Millisecond)
+			defer cancel()
+			var r io.ReadCloser
+			if err := fs.Read(ctx, &IOVector{FilePath: name, Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}}); err != nil {
+				return
+			}
+			switch i % 3 {
+			case 0:
+				b := make([]byte, 1000)
+				for k := 0; k < i; k++ {
+					if _, err := r.Read(b); err != nil {
+						break
+					}
+				}
+				assert.NoError(t, r.Close())
+			case 1:
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _ = io.Copy(io.Discard, r)
+				}()
+				_ = r.Close()
+				<-done
+			case 2:
+				cancel()
+				_, _ = io.Copy(io.Discard, r)
+				_ = r.Close()
+			}
 		}()
 	}
-	isNeeded := func(o partOpen) bool { return strings.HasPrefix(path.Base(o.key), "n-") }
-	needed := func(opens []partOpen) int {
-		return len(slices.DeleteFunc(opens, func(o partOpen) bool { return !isNeeded(o) }))
-	}
-	require.Eventually(t, func() bool { return needed(g.opened()) >= 4 }, 5*time.Second, time.Millisecond,
-		"no needed read was admitted while read aheads ran")
-	for _, name := range names("s", 8) {
-		g.release(name, part)
-	}
-	require.Eventually(t, func() bool { return needed(g.opened()) == 8 }, 5*time.Second, time.Millisecond)
-	opens := g.opened()
-	lastNeeded := 0
-	for i, o := range opens {
-		if isNeeded(o) {
-			lastNeeded = i
-		}
-	}
-	require.LessOrEqual(t, readAheads(opens[:lastNeeded]), 4, "a read ahead was admitted before a needed read that waited")
-}
-
-// On a server with no background share a stream owns one buffer and has at most one
-// request at a time, and reads its bytes whole.
-func TestStreamOneBufferWithoutBackgroundShare(t *testing.T) {
-	SetStreamPartSizeForTest(t, 4<<10)
-	fs, p, objects := newStreamPartFS(t, 64<<10)
-	g := &partGateStorage{ObjectStorage: p, free: true}
-	fs.server.raw = g
-	running, _ := fs.server.counts()
-	fs.server.mu.Lock()
-	fs.server.capacity, fs.server.backgroundMax = running[0]+running[1]+1, 0
-	fs.server.mu.Unlock()
-	r := openStream(t, context.Background(), fs, strconv.Itoa(64<<10), 0, -1)
-	s := r.(*objectStream)
-	var got []byte
-	b := make([]byte, 1000)
-	for {
-		n, err := r.Read(b)
-		got = append(got, b[:n]...)
-		s.mu.Lock()
-		require.LessOrEqual(t, len(s.parts), 1)
-		require.Nil(t, s.bufs[1])
-		s.mu.Unlock()
-		if err == io.EOF {
-			break
-		}
-		require.NoError(t, err)
-	}
-	require.Equal(t, objects[64<<10], got)
+	wg.Wait()
+	require.Zero(t, openStreamsInUse())
+	require.Zero(t, g.running())
+	require.Zero(t, heldRoom(fs.server))
+	r := openStream(t, context.Background(), fs, name, 0, -1)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, objects[size], got)
 	require.NoError(t, r.Close())
-	require.Equal(t, 1, s.nbufs)
-	g.mu.Lock()
-	require.Equal(t, 1, g.most)
-	g.mu.Unlock()
-	require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+	require.Zero(t, openStreamsInUse())
 }
 
-// With a room of 8, half of it background, 8 streams whose callers read as fast as parts
-// arrive have at most two requests each running or waiting, at most 16 in all; a read
-// ahead its caller reaches while it waits for room runs as foreground; every stream reads
-// its bytes whole and no request waits forever.
-func TestStreamsShareRoomTwoRequestsEach(t *testing.T) {
-	const part, parts = 4 << 10, 6
-	SetStreamPartSizeForTest(t, part)
-	ctx := context.Background()
-	objects := names("s", 8)
-	fs, data := newRoomFS(t, 8, objects, parts*part)
-	g := &partGateStorage{ObjectStorage: fs.server.raw, free: true, delay: time.Millisecond}
-	fs.server.raw = g
-	stop := make(chan struct{})
-	sampled := make(chan int, 1)
-	go func() {
-		most := 0
-		defer func() { sampled <- most }()
-		for {
-			running, waiting := fs.server.counts()
-			n := running[0] + running[1] - int(occupiedRoom(fs.server).Load()) + waiting[0] + waiting[1]
-			most = max(most, n)
+// A read of the cache path proceeds while every open stream slot is held by a stream whose
+// body is open and unread: the streams hold no room of the server, and none of its
+// connections. With a max-conns-per-host of 64 and as many open streams, on object
+// storage over HTTP, a range read of another object completes.
+func TestCacheReadWhileStreamsHeldOpen(t *testing.T) {
+	const limit = 64
+	setOpenStreamLimit(t, limit)
+	release := make(chan struct{})
+	releaseBodies := sync.OnceFunc(func() { close(release) })
+	var bodies atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const object = "0123456789"
+		var lo, hi int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &lo, &hi); err != nil {
+			hi = len(object) - 1
+		}
+		hi = min(hi, len(object)-1)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", lo, hi, len(object)))
+		w.Header().Set("Content-Length", strconv.Itoa(hi-lo+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if strings.HasSuffix(r.URL.Path, "/stream") {
+			bodies.Add(1)
+			defer bodies.Add(-1)
+			_, _ = io.WriteString(w, object[lo:lo+1])
+			w.(http.Flusher).Flush()
 			select {
-			case <-stop:
+			case <-release:
+			case <-r.Context().Done():
 				return
-			default:
-				runtime.Gosched()
+			}
+			_, _ = io.WriteString(w, object[lo+1:hi+1])
+			return
+		}
+		_, _ = io.WriteString(w, object[lo:hi+1])
+	}))
+	defer srv.Close()
+	defer releaseBodies()
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		KeyID: "id", KeySecret: "secret", NoBucketValidation: true, MaxConnsPerHost: limit}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.Equal(t, limit, fs.server.capacity)
+	streams := make([]io.ReadCloser, limit)
+	defer func() {
+		releaseBodies()
+		for _, r := range streams {
+			if r != nil {
+				_ = r.Close()
 			}
 		}
 	}()
-	finishes(t, func() {
-		var wg sync.WaitGroup
-		for _, name := range objects {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				var r io.ReadCloser
-				if !assert.NoError(t, fs.Read(ctx, &IOVector{FilePath: name, Policy: SkipAllCache,
-					Entries: []IOEntry{{Size: -1, ReadCloserForRead: &r}}})) {
-					return
-				}
-				defer r.Close()
-				s := r.(*objectStream)
-				var got []byte
-				b := make([]byte, part)
-				for {
-					n, err := r.Read(b)
-					got = append(got, b[:n]...)
-					s.mu.Lock()
-					outstanding := len(s.parts)
-					s.mu.Unlock()
-					assert.LessOrEqual(t, outstanding, 2)
-					if err == io.EOF {
-						break
-					}
-					if !assert.NoError(t, err) {
-						return
-					}
-				}
-				assert.Equal(t, data, got)
-			}()
-		}
-		wg.Wait()
-	})
-	close(stop)
-	require.LessOrEqual(t, <-sampled, 16)
-	promoted := 0
-	for _, o := range g.opened() {
-		ch := promotionOf(o.ctx)
-		if ch == nil {
-			continue
-		}
-		select {
-		case <-ch:
-			if o.class == foregroundRequest {
-				promoted++
-			}
-		default:
-			require.Equal(t, backgroundRequest, o.class, "a read ahead not reached ran as foreground")
-		}
+	for i := range streams {
+		streams[i] = openStream(t, ctx, fs, "stream", 0, -1)
 	}
-	require.Positive(t, promoted, "no read ahead reached while waiting ran as foreground")
-	require.Zero(t, heldRoom(fs.server))
+	require.Eventually(t, func() bool { return bodies.Load() == limit }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int64(limit), openStreamsInUse())
+	require.Zero(t, heldRoom(fs.server), "an open stream holds room")
+	finishes(t, func() {
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		vec := &IOVector{FilePath: "data", Policy: SkipAllCache, Entries: []IOEntry{{Offset: 2, Size: 3}}}
+		require.NoError(t, fs.Read(rctx, vec), "a read of the cache path waited on open streams")
+		require.Equal(t, "234", string(vec.Entries[0].Data))
+		vec.Release()
+	})
+	releaseBodies()
+	for i, r := range streams {
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.Equal(t, "0123456789", string(got))
+		require.NoError(t, r.Close())
+		streams[i] = nil
+	}
+	require.Zero(t, openStreamsInUse())
+}
+
+// sizedTestTransport is a transport of conns connections to each host that counts its
+// requests and answers them with 403 Forbidden.
+type sizedTestTransport struct {
+	conns    int
+	requests atomic.Int64
+}
+
+func (t *sizedTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.requests.Add(1)
+	return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+}
+
+// The object storage of streams shares the client credentials of the server's storage:
+// on every HTTP backend it has a transport of its own, with the open stream limit as its
+// connections to each host, and the server's has the room of the server; on the disk
+// backend it is the server's storage.
+func TestStreamsHaveObjectStorageOfTheirOwn(t *testing.T) {
+	const limit = 96
+	setOpenStreamLimit(t, limit)
+	prev := newHTTPTransport
+	newHTTPTransport = func(n int) http.RoundTripper { return &sizedTestTransport{conns: n} }
+	t.Cleanup(func() { newHTTPTransport = prev })
+	ctx := context.Background()
+	for name, args := range map[string]ObjectStorageArguments{
+		"aws":    {Endpoint: "http://127.0.0.1:1", Region: "us-east-1"},
+		"minio":  {Endpoint: "http://127.0.0.1:1", Region: "us-east-1", IsMinio: true},
+		"qcloud": {Endpoint: "https://cos.ap-guangzhou.myqcloud.com", Region: "ap-guangzhou", Bucket: "bucket-1250000000"},
+		"aliyun": {Endpoint: "https://oss-cn-hangzhou.aliyuncs.com", Region: "cn-hangzhou"},
+		"disk":   {Endpoint: "disk", Bucket: t.TempDir()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args.Name, args.KeyID, args.KeySecret, args.NoBucketValidation = "s3", "id", "secret", true
+			args.Bucket = cmp.Or(args.Bucket, "bucket")
+			args.MaxConnsPerHost = minRequestRoom
+			fs, err := NewS3FS(ctx, args, DisabledCacheConfig, nil, true, true)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			require.IsType(t, fs.rawStorage, fs.streams)
+			var server, streams http.RoundTripper
+			switch raw := fs.rawStorage.(type) {
+			case *diskObjectStorage:
+				require.Same(t, raw, fs.streams)
+				return
+			case *AwsSDKv2:
+				s := fs.streams.(*AwsSDKv2)
+				require.Same(t, raw.client, s.client, "streams share the client and its credentials")
+				require.Nil(t, raw.readClient)
+				server = raw.client.Options().HTTPClient.(*http.Client).Transport
+				streams = s.readClient.Transport
+			case *MinioSDK:
+				s := fs.streams.(*MinioSDK)
+				require.Same(t, raw.options.Creds, s.options.Creds)
+				require.NotSame(t, raw.client, s.client)
+				server, streams = raw.options.Transport, s.options.Transport
+			case *AliyunSDK:
+				s := fs.streams.(*AliyunSDK)
+				require.NotNil(t, raw.credentialsProvider)
+				require.Same(t, raw.credentialsProvider, s.credentialsProvider)
+				require.Same(t, raw.credentialsProvider, s.bucket.Client.Config.CredentialsProvider)
+				server, streams = raw.bucket.Client.HTTPClient.Transport, s.bucket.Client.HTTPClient.Transport
+			case *QCloudSDK:
+				s := fs.streams.(*QCloudSDK)
+				id, secret, token := raw.auth.GetCredential()
+				streamID, streamSecret, streamToken := s.auth.GetCredential()
+				require.Equal(t, []string{"id", "secret", ""}, []string{id, secret, token})
+				require.Equal(t, []string{id, secret, token}, []string{streamID, streamSecret, streamToken})
+				require.Same(t, raw.baseURL, s.baseURL)
+				server, streams = raw.auth.Transport, s.auth.Transport
+			default:
+				t.Fatalf("unexpected storage %T", raw)
+			}
+			require.NotSame(t, server, streams, "the client of streams has a transport of its own")
+			require.Equal(t, fs.server.capacity, server.(*sizedTestTransport).conns)
+			require.Equal(t, limit, streams.(*sizedTestTransport).conns)
+			require.Contains(t, fs.transports.transports, server)
+			require.Contains(t, fs.transports.transports, streams)
+			r, err := fs.streams.Read(ctx, "key", ptrTo[int64](0), ptrTo[int64](1))
+			if err == nil {
+				_, err = io.ReadAll(r)
+				r.Close()
+			}
+			require.Error(t, err)
+			require.Positive(t, streams.(*sizedTestTransport).requests.Load())
+			require.Zero(t, server.(*sizedTestTransport).requests.Load())
+		})
+	}
+}
+
+type schemeRecorder struct {
+	conns   int
+	mu      sync.Mutex
+	schemes []string
+}
+
+func (t *schemeRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	t.schemes = append(t.schemes, r.URL.Scheme+"://"+r.URL.Host)
+	t.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+}
+
+func TestStreamsUseTheServersEndpoint(t *testing.T) {
+	const limit = 96
+	setOpenStreamLimit(t, limit)
+	var mu sync.Mutex
+	var recs []*schemeRecorder
+	prev := newHTTPTransport
+	newHTTPTransport = func(n int) http.RoundTripper {
+		r := &schemeRecorder{conns: n}
+		mu.Lock()
+		recs = append(recs, r)
+		mu.Unlock()
+		return r
+	}
+	t.Cleanup(func() { newHTTPTransport = prev })
+	ctx := context.Background()
+	for _, ep := range []string{"https://oss-cn-hangzhou.aliyuncs.com", "oss-cn-hangzhou.aliyuncs.com"} {
+		t.Run(ep, func(t *testing.T) {
+			mu.Lock()
+			recs = nil
+			mu.Unlock()
+			args := ObjectStorageArguments{Name: "s3", Endpoint: ep, Region: "cn-hangzhou", Bucket: "bucket",
+				KeyID: "id", KeySecret: "secret", NoBucketValidation: true, MaxConnsPerHost: minRequestRoom}
+			fs, err := NewS3FS(ctx, args, DisabledCacheConfig, nil, true, true)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			if r, err := fs.rawStorage.Read(ctx, "key", ptrTo[int64](0), ptrTo[int64](1)); err == nil {
+				r.Close()
+			}
+			if r, err := fs.streams.Read(ctx, "key", ptrTo[int64](0), ptrTo[int64](1)); err == nil {
+				r.Close()
+			}
+			var server, streams []string
+			for _, rec := range recs {
+				if rec.conns == limit {
+					streams = append(streams, rec.schemes...)
+				} else {
+					server = append(server, rec.schemes...)
+				}
+			}
+			require.NotEmpty(t, server)
+			require.NotEmpty(t, streams)
+			require.Equal(t, "https://bucket.oss-cn-hangzhou.aliyuncs.com", server[0])
+			require.Equal(t, server[0], streams[0])
+		})
+	}
+}
+
+func TestStreamClosedEarlyDoesNotReadTheRest(t *testing.T) {
+	const total = 256 << 20
+	var written atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(total))
+		w.WriteHeader(http.StatusOK)
+		buf := make([]byte, 64<<10)
+		for n := 0; n < total; n += len(buf) {
+			m, err := w.Write(buf)
+			written.Add(int64(m))
+			if err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	sdk := newTestAWSClient(t, srv)
+	streams, err := sdk.streamStorage(ObjectStorageArguments{transports: new(httpTransports)})
+	require.NoError(t, err)
+	fs := &S3FS{streams: streams}
+	r, err := fs.openStream(context.Background(), "key", 0, -1, nil)
+	require.NoError(t, err)
+	_, err = io.ReadFull(r, make([]byte, 1))
+	require.NoError(t, err)
+	_ = r.Close()
+	require.Zero(t, openStreamsInUse())
+	time.Sleep(100 * time.Millisecond)
+	require.Less(t, written.Load(), int64(64<<20))
+}
+
+type panicWriter struct{}
+
+func (panicWriter) Write([]byte) (int, error) { panic("writer panics") }
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
+
+func TestWriterForReadFreesItsStreamOnPanic(t *testing.T) {
+	const size = 64 << 10
+	name := strconv.Itoa(size)
+	for _, w := range []io.Writer{errWriter{}, panicWriter{}} {
+		setOpenStreamLimit(t, 4)
+		fs, _, _ := newStreamPartFS(t, size)
+		func() {
+			defer func() { _ = recover() }()
+			_ = fs.Read(context.Background(), &IOVector{FilePath: name, Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: -1, WriterForRead: w}}})
+		}()
+		require.Zero(t, openStreamsInUse(), "%T", w)
+	}
 }

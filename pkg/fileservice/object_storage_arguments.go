@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -35,6 +36,9 @@ type ObjectStorageArguments struct {
 	callerCredentialsOnly bool
 	// transports collects the transports of the HTTP clients made with these arguments.
 	transports *httpTransports
+	// streamConns, when set, is the connections to each host of the HTTP clients made with
+	// these arguments, in place of MaxConnsPerHost.
+	streamConns int
 	// misc
 	Name                 string `toml:"name"`
 	KeyPrefix            string `toml:"key-prefix"`
@@ -44,8 +48,8 @@ type ObjectStorageArguments struct {
 	Concurrency          int64  `toml:"concurrency"`
 	MaxConnsPerHost      int    `toml:"max-conns-per-host"`
 	// ObjectStorageMemory is the memory budget of the object storage server of the file
-	// service; 0 for 5% of the memory available on the node, measured about every second,
-	// or 256 MiB when it cannot be measured.
+	// service, 0 or at least 128 MiB; 0 for 5% of the memory available on the node,
+	// measured about every second, or 256 MiB when it cannot be measured, at least 128 MiB.
 	ObjectStorageMemory toml.ByteSize `json:",string" toml:"object-storage-memory"`
 	ParallelMode        ParallelMode  `toml:"parallel-mode"`
 
@@ -199,6 +203,11 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 	return nil
 }
 
+// connsPerHost returns the connections to each host of the HTTP clients made with o.
+func (o ObjectStorageArguments) connsPerHost() int {
+	return cmp.Or(o.streamConns, o.MaxConnsPerHost, maxConnsPerHost)
+}
+
 // checkRequestRoom returns an error when max-conns-per-host or concurrency is negative,
 // set below minRequestRoom, or, for arguments supplied by SQL, above the configured
 // max-conns-per-host.
@@ -228,6 +237,15 @@ func (o *ObjectStorageArguments) checkRequestRoom() error {
 	return nil
 }
 
+// checkObjectStorageMemory returns an error when object-storage-memory is set below
+// serverMemoryFloor.
+func (o *ObjectStorageArguments) checkObjectStorageMemory() error {
+	if o.ObjectStorageMemory > 0 && o.ObjectStorageMemory < serverMemoryFloor {
+		return moerr.NewInvalidInputNoCtxf("object-storage-memory must be 0 (default) or at least %d, got %d", serverMemoryFloor, o.ObjectStorageMemory)
+	}
+	return nil
+}
+
 var qcloudEndpointPattern = regexp.MustCompile(`cos\.([^.]+)\.myqcloud\.com`)
 
 func (o *ObjectStorageArguments) validate() error {
@@ -239,6 +257,9 @@ func (o *ObjectStorageArguments) validateWithRegionProbe(
 ) error {
 
 	if err := o.checkRequestRoom(); err != nil {
+		return err
+	}
+	if err := o.checkObjectStorageMemory(); err != nil {
 		return err
 	}
 

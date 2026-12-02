@@ -58,6 +58,8 @@ type AwsSDKv2 struct {
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int32
 	disableMultiDelete   atomic.Bool
+	// readClient, when set, is the HTTP client of the object reads.
+	readClient *nethttp.Client
 }
 
 const awsMultipartAbortTimeout = 30 * time.Second
@@ -247,6 +249,21 @@ func NewAwsSDKv2(
 }
 
 var _ ObjectStorage = new(AwsSDKv2)
+
+var _ objectStorageWithStreams = new(AwsSDKv2)
+
+func (a *AwsSDKv2) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	return &AwsSDKv2{
+		name:                 a.name,
+		endpoint:             a.endpoint,
+		bucket:               a.bucket,
+		client:               a.client,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		readClient:           newHTTPClient(args),
+	}, nil
+}
 
 func (a *AwsSDKv2) List(
 	ctx context.Context,
@@ -788,6 +805,11 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 	if min == nil {
 		min = ptrTo[int64](0)
 	}
+	if a.readClient != nil {
+		optFns = append(slices.Clip(optFns), func(opts *s3.Options) {
+			opts.HTTPClient = a.readClient
+		})
+	}
 	retry := &bodyRetry{ctx: ctx}
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
@@ -832,9 +854,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 			return &readCloser{
 				r: output.Body,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, output.Body)
-					return output.Body.Close()
+					return drainAndClose(output.Body, output.Body)
 				},
 			}, nil
 		},

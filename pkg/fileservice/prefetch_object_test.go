@@ -1961,8 +1961,8 @@ func TestJoinedWholeFillFailureOutsideReadIsNotReturned(t *testing.T) {
 	}
 }
 
-// A large streamed entry reads its own range, and the other entries of its vector join the
-// fill holding their bytes.
+// A streamed entry, small or large, reads its own range through the object storage of
+// streams, and the other entries of its vector join the fill holding their bytes.
 func TestLargeStreamReadsApartFromJoinedEntries(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1981,7 +1981,7 @@ func TestLargeStreamReadsApartFromJoinedEntries(t *testing.T) {
 
 			key := fs.pathToKey("object")
 			g := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return offset == 0 })
-			fs.server.raw = g
+			fs.server.raw, fs.streams = g, g
 			release := sync.OnceFunc(func() { close(g.gate) })
 			defer release()
 			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{

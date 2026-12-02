@@ -15,9 +15,9 @@
 package fileservice
 
 import (
-	"cmp"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -36,6 +36,15 @@ var (
 	maxConnsPerHost  = 128
 	idleConnTimeout  = 10 * time.Second
 )
+
+// maxDrainBytes is the most a response body closed before its end is read on close.
+const maxDrainBytes = 64 << 10
+
+// drainAndClose reads at most maxDrainBytes of r, then closes c.
+func drainAndClose(r io.Reader, c io.Closer) error {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
+	return c.Close()
+}
 
 var dnsResolver = dns.NewCachingResolver(
 	nil,
@@ -204,7 +213,7 @@ func newHTTPClient(args ObjectStorageArguments) *http.Client {
 	}
 
 	// Each client has a transport of its own, shared with no other.
-	transport := newHTTPTransport(cmp.Or(args.MaxConnsPerHost, maxConnsPerHost))
+	transport := newHTTPTransport(args.connsPerHost())
 	args.transports.add(transport)
 
 	// client

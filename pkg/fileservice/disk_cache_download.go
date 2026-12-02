@@ -430,6 +430,14 @@ func (o *objectDownload) failure(off, end int64) error {
 	return o.err
 }
 
+// failedOutside reports whether a failed read of object storage ended the download, of a
+// part that does not hold the bytes [off, end).
+func (o *objectDownload) failedOutside(off, end int64) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err != nil && o.failedEnd > 0 && (end <= o.failedStart || off >= o.failedEnd)
+}
+
 // failPart records that the read of the part with the bytes [start, end) failed.
 func (o *objectDownload) failPart(start, end int64) {
 	o.mu.Lock()
@@ -1130,20 +1138,6 @@ func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error 
 func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector) (downloading, filled bool, err error) {
 	base := p.start
 	end := entry.Offset + entry.Size
-	// A stream reads the fill's bytes where they are, holding them from before it waits
-	// until it closes.
-	var stream io.ReaderAt
-	if entry.streamsOnly() {
-		var ok bool
-		if stream, ok = o.acquire(); !ok {
-			return false, false, nil
-		}
-		defer func() {
-			if stream != nil {
-				o.release()
-			}
-		}()
-	}
 	if o.writtenTo(entry.Offset-base, end-base) {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
@@ -1156,13 +1150,6 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 			return true, false, nil
 		}
 		metric.FSDiskCacheDownloadReadWaitedCounter.Inc()
-	}
-	if stream != nil {
-		*entry.ReadCloserForRead = heldStream(io.NewSectionReader(stream, entry.Offset-base, entry.Size), entry.Size, o.release)
-		stream = nil
-		entry.done = true
-		o.serve(entry.Size)
-		return true, true, nil
 	}
 	held, err := o.with(func(f io.ReaderAt) error {
 		if _, err := d.readEntryFrom(ctx, entry, io.NewSectionReader(f, entry.Offset-base, entry.Size)); err != nil {

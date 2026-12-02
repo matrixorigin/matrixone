@@ -363,9 +363,12 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 			require.NoError(t, <-filled)
 		}, -1},
 		{"read across publication", acrossPublication(nil, func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
-			vec := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 4096, WriterForRead: w}}}
-			defer vec.Release()
-			return cache.Read(ctx, vec)
+			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
+			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{})
+			if err == nil && !filled {
+				return io.ErrUnexpectedEOF
+			}
+			return err
 		}), -1},
 		{"failed read across publication", acrossPublication(errors.New("injected writer error"), func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
@@ -923,41 +926,37 @@ func TestRangeFillReturnsShortWrite(t *testing.T) {
 	}
 }
 
+// A read whose stream fails to open, or whose entry after an opened stream fails, returns
+// the error with its stream closed, its slot free and its output empty.
 func TestFailedReadClosesItsStreams(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		failOffset int64
 	}{
-		{"baseline_first_open_fails", 0},
-		{"second_open_fails", 32},
+		{"baseline_stream_open_fails", 0},
+		{"later_entry_fails", 64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const size = 32
 			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
-			fs.server.memoryLimit = 1 << 20
+			setOpenStreamLimit(t, 1)
 			want := errors.New("storage open failed")
-			fs.server.raw = &readTestObjectStorage{open: func(_ context.Context, _ string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+			storage := &readTestObjectStorage{open: func(_ context.Context, _ string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
 				if *from == tc.failOffset {
 					return nil, want
 				}
 				return io.NopCloser(bytes.NewReader(make([]byte, *to-*from))), nil
 			}}
-			var first, second io.ReadCloser
-			vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: size, ReadCloserForRead: &first}, {Offset: size, Size: size, ReadCloserForRead: &second}}}
-			defer func() {
-				for _, r := range []io.ReadCloser{first, second} {
-					if r != nil {
-						_ = r.Close()
-					}
-				}
-			}()
+			fs.server.raw, fs.streams = storage, storage
+			var stream io.ReadCloser
+			// An exact read of entries apart reads them by offset: the stream opens first.
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache | ExactRead,
+				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}, {Offset: 64, Size: size}}}
 			err := fs.Read(context.Background(), vector)
 			require.ErrorIs(t, err, want)
 			vector.ReleaseReadResultOnError()
-			require.Zero(t, fs.server.memoryInUse()[foregroundRequest], "a failed Read retained its first stream's buffer")
-			require.Nil(t, first)
-			require.Nil(t, second)
+			require.Nil(t, stream)
+			require.Zero(t, openStreamsInUse(), "a failed Read holds its stream's slot")
 		})
 	}
 }
@@ -1066,69 +1065,6 @@ func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("Read did not return")
 			}
-		})
-	}
-}
-
-func TestStreamJoiningFileFillReadsTheFill(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		policy Policy
-	}{
-		{name: "standalone_file_backed_stream", policy: SkipDiskCacheReads},
-		{name: "stream_joins_file_backed_fill"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const budget, offset, size = 64 << 10, 4096, 256 << 10
-			fs, _, data := newPrefetchRangeFS(t, 0, 512<<10)
-			fs.server.memoryLimit = budget
-			key := fs.pathToKey("object")
-			storage := newBlackBoxStorage(fs.server.raw, func(k string, start int64) bool {
-				return k == key && start == 0
-			})
-			fs.server.raw = storage
-			unblock := sync.OnceFunc(func() { close(storage.gate) })
-			defer unblock()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
-				FilePath: "object", Size: int64(len(data)),
-				Ranges: []PrefetchRange{{Size: offset + size}},
-			}))
-			require.Eventually(t, func() bool {
-				cur, _, _ := storage.counts(key)
-				return cur == 1
-			}, 5*time.Second, time.Millisecond, "the prefetch is reading into a file")
-			_, download := fs.diskCache.fileFill(fs.diskCache.objectKey("object"), false, offset, offset+size)
-			require.NotNil(t, download)
-
-			var stream io.ReadCloser
-			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache | tc.policy,
-				Entries: []IOEntry{{Offset: offset, Size: size, ReadCloserForRead: &stream}}}
-			allocator := &limitedReadAllocator{successes: 1}
-			readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(readCtx, vector) }()
-			if tc.policy == 0 {
-				require.Eventually(t, func() bool {
-					download.mu.Lock()
-					defer download.mu.Unlock()
-					return len(download.waiters) == 1
-				}, 5*time.Second, time.Millisecond, "the stream joined the active fill")
-			}
-			unblock()
-			require.NoError(t, awaitTransition(t, ctx, done))
-			defer vector.Release()
-			require.NotNil(t, stream)
-			defer stream.Close()
-			got, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Equal(t, data[offset:offset+size], got)
-
-			buffered := len(vector.Entries[0].Data)
-			require.LessOrEqual(t, buffered, budget,
-				"the open stream retained %d bytes with a %d-byte server budget, %d entry allocations, and server charges %v",
-				buffered, budget, allocator.calls, fs.server.memoryInUse())
 		})
 	}
 }

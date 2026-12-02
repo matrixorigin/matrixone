@@ -403,10 +403,11 @@ func TestAbandonedWritePartReleasesMemory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			const budget = 64 << 10
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
-				ObjectStorageMemory: budget}, CacheConfig{}, nil, true, false)
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{}, nil, true, false)
 			require.NoError(t, err)
 			t.Cleanup(func() { fs.Close(ctx) })
+			fs.server.memoryLimit = budget
 			fs.server.raw = newProbeParts(newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false }))
 
 			sourceErr := errors.New("part reader failed")
@@ -462,10 +463,11 @@ func TestAbandonedMultipartUploadIsAborted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
-				ObjectStorageMemory: 1}, CacheConfig{}, nil, true, false)
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{}, nil, true, false)
 			require.NoError(t, err)
 			t.Cleanup(func() { fs.Close(ctx) })
+			fs.server.memoryLimit = 1
 			storage := &abortRecordingParts{
 				probeParts: probeParts{newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })},
 				created:    make(chan struct{}),
@@ -592,10 +594,11 @@ func TestAbortWhileWriteSourceIsBlocked(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
 				fs, err := NewS3FS(ctx, ObjectStorageArguments{
-					Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), ObjectStorageMemory: 1,
+					Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
 				}, CacheConfig{}, nil, true, false)
 				require.NoError(t, err)
 				defer fs.Close(ctx)
+				fs.server.memoryLimit = 1
 				storage := &abortedPartStorage{
 					partStorage: newPartStorage(), started: make(chan struct{}), proceed: make(chan struct{}),
 				}

@@ -26,7 +26,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1083,7 +1082,8 @@ func TestServerProbeMemoryWithinBudget(t *testing.T) {
 	const unit = 64 << 10
 	for _, tc := range []struct {
 		name string
-		// budget is the memory limit; noMemory measures no memory available.
+		// budget is the memory limit; noMemory measures no memory available, which holds
+		// the floor.
 		budget   int64
 		noMemory bool
 		readers  int
@@ -1189,7 +1189,11 @@ func TestServerProbeMemoryWithinBudget(t *testing.T) {
 			fs.diskCache.prefetchObjects.reads.Wait()
 			close(stop)
 			<-sampled
-			require.LessOrEqual(t, peak.Load(), tc.budget, "the memory held never passes the budget")
+			budget := tc.budget
+			if tc.noMemory {
+				budget = serverMemoryFloor
+			}
+			require.LessOrEqual(t, peak.Load(), budget, "the memory held never passes the budget")
 			require.Zero(t, probeMemoryHeld(fs))
 			require.Empty(t, fs.diskCache.prefetchObjects.m)
 		})
@@ -1334,35 +1338,47 @@ func TestServerProbePartBuffersReused(t *testing.T) {
 	require.Less(t, n/parts, uint64(minMultipartPartSize), "allocated %d for %d parts", n, parts)
 }
 
-// object-storage-memory sets the memory budget of the server; unset, the budget is 5% of
-// the memory available, also below an oversized disk-prefetch-memory-max. A budget that
+// object-storage-memory sets the memory budget of the server, 0 or at least 128 MiB, a
+// smaller one failing the file service; unset, the budget is 5% of the memory available,
+// at least 128 MiB, also below an oversized disk-prefetch-memory-max. A budget that
 // shrinks below the memory in use takes nothing back, and new memory is taken only once it
 // fits again.
 func TestServerProbeMemoryBudgetConfig(t *testing.T) {
 	var args ObjectStorageArguments
-	require.NoError(t, args.SetFromString([]string{"object-storage-memory=3MiB"}))
-	require.Equal(t, toml.ByteSize(3<<20), probeArgsMemory(args))
-	newFS := func(args ObjectStorageArguments) *S3FS {
+	require.NoError(t, args.SetFromString([]string{"object-storage-memory=192MiB"}))
+	require.Equal(t, toml.ByteSize(192<<20), probeArgsMemory(args))
+	open := func(args ObjectStorageArguments) (*S3FS, error) {
 		args.Name, args.Endpoint, args.Bucket = "s3", "disk", t.TempDir()
 		fs, err := NewS3FS(context.Background(), args, CacheConfig{
 			DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20), MemoryCapacity: ptrTo[toml.ByteSize](0),
 		}, nil, false, false)
+		if err == nil {
+			t.Cleanup(func() { fs.Close(context.Background()) })
+		}
+		return fs, err
+	}
+	newFS := func(args ObjectStorageArguments) *S3FS {
+		fs, err := open(args)
 		require.NoError(t, err)
-		t.Cleanup(func() { fs.Close(context.Background()) })
 		return fs
 	}
-	require.Equal(t, int64(3<<20), probeMemoryBudget(newFS(args)))
+	require.Equal(t, int64(192<<20), probeMemoryBudget(newFS(args)))
+	_, err := open(ObjectStorageArguments{ObjectStorageMemory: serverMemoryFloor - 1})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "a budget below the floor: %v", err)
+	sqlArgs := ObjectStorageArguments{ObjectStorageMemory: serverMemoryFloor - 1}
+	require.True(t, moerr.IsMoErrCode(sqlArgs.validateWithRegionProbe(nil), moerr.ErrInvalidInput))
+	require.Equal(t, int64(serverMemoryFloor), probeMemoryBudget(newFS(ObjectStorageArguments{ObjectStorageMemory: serverMemoryFloor})))
 
 	prev := memoryAvailable
 	t.Cleanup(func() { memoryAvailable = prev })
-	memoryAvailable = func() (uint64, bool) { return 1 << 30, true }
+	memoryAvailable = func() (uint64, bool) { return 4 << 30, true }
 	fs := newFS(ObjectStorageArguments{})
-	require.Equal(t, int64((1<<30)/100*5), probeMemoryBudget(fs), "the default is 5% of the memory available")
+	require.Equal(t, int64((4<<30)/100*5), probeMemoryBudget(fs), "the default is 5% of the memory available")
 	prefetchMax := fs.diskCache.memoryPrefetchMax
 	for _, limit := range []toml.ByteSize{DefaultDiskPrefetchMemoryMax, 1 << 57} {
 		cfg := CacheConfig{DiskPrefetchMemoryMax: &limit}
 		fs.diskCache.memoryPrefetchMax = cfg.diskPrefetchMemoryMax()
-		require.Equal(t, int64((1<<30)/100*5), probeMemoryBudget(fs), "the measured ceiling bounds disk-prefetch-memory-max %d", limit)
+		require.Equal(t, int64((4<<30)/100*5), probeMemoryBudget(fs), "the measured ceiling bounds disk-prefetch-memory-max %d", limit)
 	}
 	fs.diskCache.memoryPrefetchMax = prefetchMax
 
@@ -2145,39 +2161,6 @@ func TestPromotedRequestTakesNextRoom(t *testing.T) {
 			})
 		})
 	}
-}
-
-// A stream never charges the memory of the server: none is in use while it reads, also
-// with a budget of one buffer, it holds at most two parts, and every part is freed once
-// it closes.
-func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
-	SetStreamPartSizeForTest(t, 4<<10)
-	fs, p, objects := newStreamPartFS(t, 64<<10)
-	g := &partGateStorage{ObjectStorage: p, free: true}
-	fs.server.raw = g
-	fs.server.memoryLimit = flightBufSize(4 << 10)
-	r := openStream(t, context.Background(), fs, strconv.Itoa(64<<10), 0, -1)
-	s := r.(*objectStream)
-	var got []byte
-	b := make([]byte, 1000)
-	for {
-		n, err := r.Read(b)
-		got = append(got, b[:n]...)
-		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-		s.mu.Lock()
-		require.LessOrEqual(t, len(s.parts), 2)
-		s.mu.Unlock()
-		if err == io.EOF {
-			break
-		}
-		require.NoError(t, err)
-	}
-	require.Equal(t, objects[64<<10], got)
-	require.NoError(t, r.Close())
-	require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-	g.mu.Lock()
-	require.LessOrEqual(t, g.most, 2)
-	g.mu.Unlock()
 }
 
 // A ranged read notes the size of the object its response tells: from Content-Range for

@@ -50,6 +50,8 @@ type MinioSDK struct {
 	copyCredentialDomain objectStorageCopyCredentialDomain
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int
+	// options are the options the clients are made with.
+	options minio.Options
 }
 
 var _ objectStorageCopier = new(MinioSDK)
@@ -218,17 +220,18 @@ func NewMinioSDK(
 	}
 	options.Secure = isSecure
 
-	retryingClient, err := minio.New(args.Endpoint, options)
-	if err != nil {
-		return nil, err
+	ret := &MinioSDK{
+		name:                   args.Name,
+		endpoint:               args.Endpoint,
+		supportsConditionalPut: args.IsMinio && !minioEndpointIsKnownUnsupported(args.Endpoint),
+		bucket:                 args.Bucket,
+		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
+			keyID, keySecret, sessionToken, args.RoleARN, args.ExternalID,
+		),
+		perfCounterSets: perfCounterSets,
+		options:         *options,
 	}
-	options.MaxRetries = 1
-	client, err := minio.New(args.Endpoint, options)
-	if err != nil {
-		return nil, err
-	}
-	core, err := minio.NewCore(args.Endpoint, options)
-	if err != nil {
+	if err := ret.newClients(); err != nil {
 		return nil, err
 	}
 
@@ -239,7 +242,7 @@ func NewMinioSDK(
 
 	if !args.NoBucketValidation {
 		// validate
-		ok, err := retryingClient.BucketExists(ctx, args.Bucket)
+		ok, err := ret.retryingClient.BucketExists(ctx, args.Bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -251,19 +254,43 @@ func NewMinioSDK(
 		}
 	}
 
-	return &MinioSDK{
-		name:                   args.Name,
-		endpoint:               args.Endpoint,
-		supportsConditionalPut: args.IsMinio && !minioEndpointIsKnownUnsupported(args.Endpoint),
-		bucket:                 args.Bucket,
-		client:                 client,
-		core:                   core,
-		retryingClient:         retryingClient,
-		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
-			keyID, keySecret, sessionToken, args.RoleARN, args.ExternalID,
-		),
-		perfCounterSets: perfCounterSets,
-	}, nil
+	return ret, nil
+}
+
+// newClients makes the clients of a from its options.
+func (a *MinioSDK) newClients() (err error) {
+	options := a.options
+	a.retryingClient, err = minio.New(a.endpoint, &options)
+	if err != nil {
+		return err
+	}
+	options.MaxRetries = 1
+	a.client, err = minio.New(a.endpoint, &options)
+	if err != nil {
+		return err
+	}
+	a.core, err = minio.NewCore(a.endpoint, &options)
+	return err
+}
+
+var _ objectStorageWithStreams = new(MinioSDK)
+
+func (a *MinioSDK) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	ret := &MinioSDK{
+		name:                   a.name,
+		endpoint:               a.endpoint,
+		supportsConditionalPut: a.supportsConditionalPut,
+		bucket:                 a.bucket,
+		copyCredentialDomain:   a.copyCredentialDomain,
+		perfCounterSets:        a.perfCounterSets,
+		listMaxKeys:            a.listMaxKeys,
+		options:                a.options,
+	}
+	ret.options.Transport = newHTTPClient(args).Transport
+	if err := ret.newClients(); err != nil {
+		return nil, err
+	}
+	return ret, nil
 }
 
 // MinIO's STS provider creates requests without a context. SQL dynamic services
@@ -726,9 +753,7 @@ func (a *MinioSDK) getObjectWithOptions(
 			return &readCloser{
 				r: body,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, obj)
-					return obj.Close()
+					return drainAndClose(obj, obj)
 				},
 			}, nil
 		},

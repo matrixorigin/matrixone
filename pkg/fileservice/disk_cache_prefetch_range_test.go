@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -83,7 +82,7 @@ func newPrefetchRangeFS(t testing.TB, unit int64, size int) (*S3FS, *countingSto
 	size64 := int64(len(data))
 	require.NoError(t, fs.rawStorage.Write(ctx, fs.pathToKey("object"), bytes.NewReader(data), &size64, nil))
 	storage := &countingStorage{ObjectStorage: fs.server.raw}
-	fs.server.raw = storage
+	fs.server.raw, fs.streams = storage, storage
 	return fs, storage, data
 }
 
@@ -360,8 +359,9 @@ func TestPrefetchFlightBufferReusedAfterLastHolder(t *testing.T) {
 	require.Nil(t, o.buf)
 }
 
-// The memory budget of a server is a share of the memory available, measured at most once
-// per refresh, the default when it cannot be measured, or the configured budget.
+// The memory budget of a server is a share of the memory available, at least the floor,
+// measured at most once per refresh, the default when it cannot be measured, or the
+// configured budget.
 func TestServerMemoryFollowsAvailableMemory(t *testing.T) {
 	prev := memoryAvailable
 	t.Cleanup(func() { memoryAvailable = prev })
@@ -375,10 +375,13 @@ func TestServerMemoryFollowsAvailableMemory(t *testing.T) {
 	require.Equal(t, share, d.server.memoryBudget(), "measured once per refresh")
 	require.Equal(t, 1, calls)
 	d.server.measuredAt.Store(0)
-	require.Equal(t, int64(avail/100*serverMemoryPercent), d.server.memoryBudget(), "a small cgroup holds its share")
+	require.Equal(t, int64(serverMemoryFloor), d.server.memoryBudget(), "a small cgroup holds the floor")
+	avail = (serverMemoryFloor + 1<<20) * 100 / serverMemoryPercent
+	d.server.measuredAt.Store(0)
+	require.Equal(t, int64(avail/100*serverMemoryPercent), d.server.memoryBudget(), "a share above the floor")
 	avail = 0
 	d.server.measuredAt.Store(0)
-	require.Zero(t, d.server.memoryBudget(), "exhausted memory holds none")
+	require.Equal(t, int64(serverMemoryFloor), d.server.memoryBudget(), "exhausted memory holds the floor")
 	memoryAvailable = func() (uint64, bool) { return 0, false }
 	d.server.measuredAt.Store(0)
 	require.Equal(t, int64(serverMemoryDefault), d.server.memoryBudget())
@@ -478,14 +481,22 @@ func TestDiskCacheBadRangeFileIsDropped(t *testing.T) {
 	}
 }
 
+// failingRangeStorage fails the reads from failFrom while fail is set. With holdStart set,
+// a read from the object's start waits until ctx ends and fails with its error.
 type failingRangeStorage struct {
 	ObjectStorage
-	fail atomic.Bool
+	fail      atomic.Bool
+	failFrom  int64
+	holdStart bool
 }
 
 func (f *failingRangeStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
-	if f.fail.Load() && min != nil && *min > 0 {
+	if f.fail.Load() && min != nil && *min >= f.failFrom {
 		return nil, errors.New("injected range read failure")
+	}
+	if f.fail.Load() && f.holdStart && (min == nil || *min == 0) {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return f.ObjectStorage.Read(ctx, key, min, max)
 }
@@ -568,22 +579,30 @@ func TestS3FSObjectSplitWithManyDownloads(t *testing.T) {
 	}
 }
 
-// A failed part fails the download, which publishes no whole object; the read has its
-// bytes from the part that did not fail.
+// A failed second part fails the download, which publishes no whole object; the read has
+// its bytes from the first part, or, when the failure stopped the first part before it
+// wrote them, from its own range read. "failed first" holds the first part until the
+// failure of the second stops it.
 func TestS3FSObjectSplitFailedPartPublishesNothing(t *testing.T) {
-	fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: 128 << 10}, 300<<10)
-	failing := &failingRangeStorage{ObjectStorage: fs.server.raw}
-	failing.fail.Store(true)
-	fs.server.raw = failing
-	got, err := readFullObjectOf(fs, 10, 10)
-	require.NoError(t, err)
-	require.Equal(t, data[10:20], got)
-	require.False(t, fs.diskCache.cache.Contains(fs.diskCache.wholePath("object", int64(len(data)))))
+	for _, failedFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "any order", true: "failed first"}[failedFirst], func(t *testing.T) {
+			fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: 128 << 10}, 300<<10)
+			bounds := fs.diskCache.objectSplit.bounds(int64(len(data)), 0)
+			require.Len(t, bounds, 3)
+			failing := &failingRangeStorage{ObjectStorage: fs.server.raw, failFrom: bounds[1], holdStart: failedFirst}
+			failing.fail.Store(true)
+			fs.server.raw = failing
+			got, err := readFullObjectOf(fs, 10, 10)
+			require.NoError(t, err)
+			require.Equal(t, data[10:20], got)
+			require.False(t, fs.diskCache.cache.Contains(fs.diskCache.wholePath("object", int64(len(data)))))
 
-	failing.fail.Store(false)
-	got, err = readFullObjectOf(fs, 10, 10)
-	require.NoError(t, err)
-	require.Equal(t, data[10:20], got)
+			failing.fail.Store(false)
+			got, err = readFullObjectOf(fs, 10, 10)
+			require.NoError(t, err)
+			require.Equal(t, data[10:20], got)
+		})
+	}
 }
 
 // disk-prefetch-memory-max defaults to 32 MiB and is at least 8 MiB.
@@ -2735,243 +2754,6 @@ func TestStartupRemovesFilesNotNamedAsRanges(t *testing.T) {
 	}
 }
 
-// newFixMissingFS returns an S3FS on a disk bucket with the disk cache at cacheDir.
-func newFixMissingFS(t *testing.T, cacheDir string, fixMissing bool) *S3FS {
-	ctx := context.Background()
-	fs, err := NewFileService(ctx, Config{
-		Name:       "s3",
-		Backend:    s3FileServiceBackend,
-		S3:         ObjectStorageArguments{Endpoint: "disk", Bucket: t.TempDir()},
-		Cache:      CacheConfig{DiskPath: &cacheDir, DiskCapacity: ptrTo[toml.ByteSize](1 << 20)},
-		FixMissing: fixMissing,
-	}, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { fs.Close(ctx) })
-	return fs.(*S3FS)
-}
-
-func readWhole(t *testing.T, fs FileService, path string) (string, error) {
-	vector := &IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: -1}}}
-	defer vector.Release()
-	if err := fs.Read(context.Background(), vector); err != nil {
-		return "", err
-	}
-	return string(vector.Entries[0].Data), nil
-}
-
-// Fix-missing writes an object missing from object storage from a whole-object file
-// cached by main, before the load removes it, set by the config or by -fs-fix-missing;
-// without it the object stays missing and the file is removed.
-func TestFixMissingRestoresFromLegacyFile(t *testing.T) {
-	require.NotNil(t, flag.Lookup("fs-fix-missing"))
-	for _, tc := range []struct {
-		name               string
-		config, flag, sets bool
-	}{
-		{name: "config", config: true, sets: true},
-		{name: "flag", flag: true, sets: true},
-		{name: "off"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cacheDir := t.TempDir()
-			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix)
-			require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0o755))
-			require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
-			if tc.flag {
-				require.NoError(t, flag.Set("fs-fix-missing", "true"))
-			}
-			fs := newFixMissingFS(t, cacheDir, tc.config)
-			require.NoError(t, flag.Set("fs-fix-missing", "false"))
-			<-fs.diskCache.load.done
-			if tc.sets {
-				require.Eventually(t, func() bool {
-					_, err := os.Stat(legacy)
-					return os.IsNotExist(err)
-				}, 10*time.Second, 10*time.Millisecond)
-				got, err := readWhole(t, fs, "dir/obj")
-				require.NoError(t, err)
-				require.Equal(t, "whole", got)
-				return
-			}
-			require.NoFileExists(t, legacy)
-			_, err := readWhole(t, fs, "dir/obj")
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-		})
-	}
-}
-
-type failWriteStorage struct{ ObjectStorage }
-
-func (failWriteStorage) Write(context.Context, string, io.Reader, *int64, *time.Time) error {
-	return moerr.NewInternalErrorNoCtx("write failed")
-}
-
-// gatedWriteStorage holds each write until its context ends or release closes, then
-// writes it.
-type gatedWriteStorage struct {
-	ObjectStorage
-	entered chan string
-	release chan struct{}
-	writes  atomic.Int64
-}
-
-func newGatedWriteStorage(raw ObjectStorage) *gatedWriteStorage {
-	return &gatedWriteStorage{ObjectStorage: raw, entered: make(chan string, 64), release: make(chan struct{})}
-}
-
-func (g *gatedWriteStorage) Write(ctx context.Context, key string, r io.Reader, size *int64, expire *time.Time) error {
-	g.writes.Add(1)
-	g.entered <- key
-	select {
-	case <-ctx.Done():
-	case <-g.release:
-	}
-	return g.ObjectStorage.Write(context.Background(), key, r, size, expire)
-}
-
-// keepLegacyFiles writes and keeps a file cached by main for each of objects.
-func keepLegacyFiles(t *testing.T, fs *S3FS, objects ...string) {
-	fs.diskCache.legacy.keep = true
-	for _, object := range objects {
-		legacy := filepath.Join(fs.diskCache.path, "full"+object+cacheFileSuffix)
-		require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
-		require.True(t, fs.diskCache.keepLegacyFile(legacy))
-	}
-}
-
-// Close stops the restore: no write starts after it, and it does not wait for a write
-// held by object storage.
-func TestFixMissingCloseStopsRestore(t *testing.T) {
-	fs := newFixMissingFS(t, t.TempDir(), false)
-	<-fs.diskCache.load.done
-	objects := make([]string, 16)
-	for i := range objects {
-		objects[i] = fmt.Sprintf("obj%d", i)
-	}
-	keepLegacyFiles(t, fs, objects...)
-	g := newGatedWriteStorage(fs.server.raw)
-	fs.server.raw = g
-	defer close(g.release)
-	fs.startRestore()
-	<-g.entered
-
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		fs.Close(context.Background())
-	}()
-	select {
-	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close hangs")
-	}
-	select {
-	case <-fs.restore.done:
-	default:
-		t.Fatal("the restore runs after Close")
-	}
-	require.Equal(t, int64(1), g.writes.Load())
-}
-
-// A delete of an object the restore is writing ends after that write, so the object
-// stays deleted.
-func TestFixMissingDeleteWinsOverRestoreWrite(t *testing.T) {
-	ctx := context.Background()
-	fs := newFixMissingFS(t, t.TempDir(), false)
-	<-fs.diskCache.load.done
-	keepLegacyFiles(t, fs, "obj")
-	g := newGatedWriteStorage(fs.server.raw)
-	fs.server.raw = g
-	fs.startRestore()
-	<-g.entered
-
-	require.NoError(t, fs.Delete(ctx, "obj"))
-	close(g.release)
-	<-fs.restore.done
-	fs.server.raw = g.ObjectStorage
-	_, err := readWhole(t, fs, "obj")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-}
-
-// A file cached by main whose object the restore fails to write stays for a later
-// restore; a delete of the object removes it, and a later restore writes nothing.
-func TestFixMissingLegacyFileAfterFailedWriteAndDelete(t *testing.T) {
-	ctx := context.Background()
-	cacheDir := t.TempDir()
-	fs := newFixMissingFS(t, cacheDir, false)
-	<-fs.diskCache.load.done
-	fs.diskCache.legacy.keep = true
-	legacy := filepath.Join(cacheDir, "fullobj"+cacheFileSuffix)
-	require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
-	require.True(t, fs.diskCache.keepLegacyFile(legacy))
-	raw := fs.server.raw
-	fs.server.raw = failWriteStorage{raw}
-	fs.restoreFromDiskCache(ctx)
-	fs.server.raw = raw
-	require.FileExists(t, legacy)
-
-	require.NoError(t, fs.Delete(ctx, "obj"))
-	fs.diskCache.Flush(ctx)
-	require.NoFileExists(t, legacy)
-	fs.restoreFromDiskCache(ctx)
-	_, err := readWhole(t, fs, "obj")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-}
-
-// Fix-missing writes an object missing from object storage from its cached ranges when
-// they cover it to the size the cache knows; with no known size, it does not.
-func TestFixMissingRestoresFromCachedRanges(t *testing.T) {
-	ctx := context.Background()
-	const path = "obj"
-	data := []byte("abcde")
-	for _, tc := range []struct {
-		name     string
-		ranges   [][2]int64
-		sized    bool
-		restored bool
-	}{
-		{name: "whole fill", sized: true, restored: true},
-		{name: "overlapping ranges", ranges: [][2]int64{{0, 3}, {1, 5}}, sized: true, restored: true},
-		{name: "size unknown", ranges: [][2]int64{{0, 5}}},
-		{name: "partial", ranges: [][2]int64{{0, 3}}, sized: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs := newFixMissingFS(t, t.TempDir(), false)
-			<-fs.diskCache.load.done
-			require.NoError(t, writeUncached(ctx, fs, path, data))
-			if tc.ranges == nil {
-				require.NoError(t, fs.PrefetchFile(ctx, path))
-				fs.diskCache.Flush(ctx)
-				require.True(t, IsWholeObjectCached(fs, path))
-			}
-			for _, r := range tc.ranges {
-				require.NoError(t, fs.diskCache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
-					{Offset: r[0], Size: r[1] - r[0], Data: data[r[0]:r[1]]},
-				}}, false))
-			}
-			fs.diskCache.Flush(ctx)
-			key := fs.diskCache.objectKey(path)
-			if tc.sized {
-				fs.diskCache.prefetched.store(key, int64(len(data)))
-			} else {
-				fs.diskCache.prefetched.forget(key)
-			}
-			require.NoError(t, fs.server.raw.Delete(ctx, fs.pathToKey(path)))
-			_, err := readWhole(t, fs, path)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-
-			fs.restoreFromDiskCache(ctx)
-			got, err := readWhole(t, fs, path)
-			if !tc.restored {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, string(data), got)
-		})
-	}
-}
-
 // ProbeStallStorage returns readers of whole reads that send their first n bytes, then wait
 // For their context to end.
 type probeStallStorage struct {
@@ -4433,158 +4215,6 @@ func TestSQLRequestCapOfOneSetting(t *testing.T) {
 			defer fs.Close(ctx)
 			if got := fs.(*S3FS).server.capacity; got != tc.want {
 				t.Errorf("SQL options %s: room = %d, want %d", strings.TrimPrefix(tc.options, ","), got, tc.want)
-			}
-		})
-	}
-}
-
-// The kept file of an object deleted twice while the publisher is busy is removed.
-func TestFixMissingRepeatedDeleteRemovesKeptFile(t *testing.T) {
-	for _, count := range []int{1, 2} {
-		name := "ControlSingleDelete"
-		if count > 1 {
-			name = "DuplicateQueuedDelete"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			cacheDir := t.TempDir()
-			fs := newFixMissingFS(t, cacheDir, false)
-			<-fs.diskCache.load.done
-			keepLegacyFiles(t, fs, "deleted")
-			legacy := filepath.Join(cacheDir, "fulldeleted"+cacheFileSuffix)
-			require.FileExists(t, legacy)
-
-			held, release := holdPublisher(t, fs.diskCache)
-			require.NoError(t, fs.Write(ctx, IOVector{
-				FilePath: "unrelated",
-				Entries:  []IOEntry{{Size: 1, Data: []byte("x")}},
-			}))
-			<-held
-			for range count {
-				require.NoError(t, fs.Delete(ctx, "deleted"))
-			}
-			require.FileExists(t, legacy, "publisher is still gated")
-			release()
-			fs.FlushCache(ctx)
-
-			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
-				t.Fatalf("after %d successful deletes and publisher drain, legacy file stat error = %v, want file removed", count, err)
-			}
-		})
-	}
-}
-
-// blockedRestoreStorage is object storage whose writes block until their context ends
-// and then until release closes.
-type blockedRestoreStorage struct {
-	ObjectStorage
-	started, canceled, release chan struct{}
-}
-
-func (s *blockedRestoreStorage) Write(ctx context.Context, _ string, _ io.Reader, _ *int64, _ *time.Time) error {
-	close(s.started)
-	<-ctx.Done()
-	close(s.canceled)
-	<-s.release
-	return ctx.Err()
-}
-
-// waitClosed waits for ch to close, failing after 5 seconds.
-func waitClosed(t *testing.T, ch <-chan struct{}, operation string) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for %s", operation)
-	}
-}
-
-// startBlockedRestore keeps a file of object "restoring" and starts a restore whose write
-// blocks.
-func startBlockedRestore(t *testing.T, fs *S3FS) (*blockedRestoreStorage, func()) {
-	t.Helper()
-	<-fs.diskCache.load.done
-	keepLegacyFiles(t, fs, "restoring")
-	raw := &blockedRestoreStorage{
-		ObjectStorage: fs.server.raw,
-		started:       make(chan struct{}),
-		canceled:      make(chan struct{}),
-		release:       make(chan struct{}),
-	}
-	fs.server.raw = raw
-	release := sync.OnceFunc(func() { close(raw.release) })
-	t.Cleanup(release)
-	fs.startRestore()
-	waitClosed(t, raw.started, "restore write to start")
-	return raw, release
-}
-
-// A delete whose context ends while it waits for a restore write still removes the kept
-// file.
-func TestFixMissingCanceledDeleteRemovesKeptFile(t *testing.T) {
-	for _, name := range []string{"ControlLiveDelete", "CanceledDelete"} {
-		t.Run(name, func(t *testing.T) {
-			cacheDir := t.TempDir()
-			fs := newFixMissingFS(t, cacheDir, false)
-			raw, release := startBlockedRestore(t, fs)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- fs.Delete(ctx, "restoring") }()
-			waitClosed(t, raw.canceled, "delete to cancel the restore write")
-			if name == "CanceledDelete" {
-				cancel()
-			} else {
-				release()
-			}
-			select {
-			case err := <-done:
-				if name == "CanceledDelete" {
-					require.ErrorIs(t, err, context.Canceled)
-				} else {
-					require.NoError(t, err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("delete did not return")
-			}
-			release()
-			waitClosed(t, fs.restore.done, "restore to stop")
-			fs.FlushCache(t.Context())
-			legacy := filepath.Join(cacheDir, "fullrestoring"+cacheFileSuffix)
-			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
-				t.Errorf("after %s and publisher drain, legacy file stat error = %v, want file removed", name, err)
-			}
-		})
-	}
-}
-
-// Close closes the server before it waits for the restore, so no request is admitted while
-// it waits.
-func TestFixMissingCloseAdmitsNoRequest(t *testing.T) {
-	for _, name := range []string{"ControlNoRestore", "RestoreUnwinding"} {
-		t.Run(name, func(t *testing.T) {
-			fs := newFixMissingFS(t, t.TempDir(), false)
-			ctx := t.Context()
-			require.NoError(t, writeUncached(ctx, fs, "bystander", []byte("x")))
-			if name == "ControlNoRestore" {
-				fs.Close(ctx)
-			} else {
-				raw, release := startBlockedRestore(t, fs)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					fs.Close(context.Background())
-				}()
-				defer func() {
-					release()
-					waitClosed(t, done, "close to finish")
-				}()
-				waitClosed(t, raw.canceled, "close to cancel the restore write")
-			}
-			bystander := &IOVector{FilePath: "bystander", Policy: SkipAllCache, Entries: []IOEntry{{Size: 1}}}
-			defer bystander.Release()
-			if err := fs.Read(ctx, bystander); !errors.Is(err, errServerClosed) {
-				t.Errorf("bystander read after Close started: data = %q, error = %v; want server closed", bystander.Entries[0].Data, err)
 			}
 		})
 	}

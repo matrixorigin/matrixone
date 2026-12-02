@@ -42,8 +42,6 @@ var (
 	str_io_readfull_end                     = internString("io.ReadFull end")
 	str_get_data_begin                      = internString("getData begin")
 	str_get_data_end                        = internString("getData end")
-	str_write_writerforread_begin           = internString("write WriterForRead begin")
-	str_write_writerforread_end             = internString("write WriterForRead end")
 	str_io_copybuffer_begin                 = internString("io.CopyBuffer begin")
 	str_io_copybuffer_end                   = internString("io.CopyBuffer end")
 	str_disk_cache_setfile_begin            = internString("disk cache SetFile begin")

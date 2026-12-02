@@ -983,6 +983,20 @@ func (d *DiskCache) fileDownload(objectPath string, lo, hi int64) (*objectDownlo
 // A range file is named by its offset, its size and its object path, under the shard
 // directory of its object, also for objects with nested paths and names starting with
 // digits; its size is the file's length. Any other name is no range file.
+func TestPathForIOEntryNamesRangeFile(t *testing.T) {
+	for _, root := range []string{"", "cache", "/var/cache/", "a/../cache"} {
+		d := &DiskCache{path: root}
+		for _, object := range []string{"obj", "dir/obj", "dir/./obj", "/abs//obj", "a/../b"} {
+			for _, entry := range []IOEntry{{Offset: 0, Size: 0}, {Offset: 16, Size: 100}, {Offset: math.MaxInt64 - 1, Size: 1}} {
+				clean := pathpkg.Clean(object)
+				want := filepath.Join(root, diskCacheShard(clean),
+					fmt.Sprintf("%s%x-%x%s%s%s", rangeFilePrefix, entry.Offset, entry.Size, rangeFileSeparator, toOSPath(clean), cacheFileSuffix))
+				require.Equal(t, want, d.pathForIOEntry(object, entry), "root %q object %q entry %+v", root, object, entry)
+			}
+		}
+	}
+}
+
 func TestParseRangeFile(t *testing.T) {
 	root := "cache"
 	in := func(object, name string) string {

@@ -636,11 +636,10 @@ func (r *mappedErrorReadCloser) Close() error {
 type objectSizeKey struct{}
 
 // objectSizeNote is where the provider of a range read notes the size of the object it
-// reads, and its ETag, as the response tells them; known is closed once the size is noted.
+// reads, as the response tells it; known is closed once the size is noted.
 type objectSizeNote struct {
 	n     atomic.Int64
 	known chan struct{}
-	etag  atomic.Pointer[string]
 }
 
 func newObjectSizeNote() *objectSizeNote {
@@ -652,14 +651,6 @@ func newObjectSizeNote() *objectSizeNote {
 // size returns the size noted, or -1.
 func (s *objectSizeNote) size() int64 {
 	return s.n.Load()
-}
-
-// eTag returns the ETag noted, or "".
-func (s *objectSizeNote) eTag() string {
-	if e := s.etag.Load(); e != nil {
-		return *e
-	}
-	return ""
 }
 
 // withObjectSize returns ctx under which the provider of a range read notes into size the
@@ -725,14 +716,10 @@ func (b *bodyRetry) next() (string, error) {
 	return b.etag, nil
 }
 
-// read notes the ETag of a response, also where the read under b.ctx notes the size of
-// its object.
+// read notes the ETag of a response.
 func (b *bodyRetry) read(etag string) {
 	if b.etag == "" {
 		b.etag = etag
-		if s, ok := b.ctx.Value(objectSizeKey{}).(*objectSizeNote); ok && etag != "" {
-			s.etag.CompareAndSwap(nil, &etag)
-		}
 	}
 }
 

@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"math/bits"
 	"net/http"
@@ -83,7 +82,7 @@ func (d *DiskCache) prefetchUnit(vector *IOVector) (int64, bool) {
 	}
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
-		if !e.done && (e.Size <= 0 || !e.materializes(d.memoryPrefetchMax)) {
+		if !e.done && e.Size <= 0 {
 			return 0, false
 		}
 	}
@@ -556,44 +555,6 @@ func acquireUntil(ctx context.Context, g *objectStorageServer, closing context.C
 	return g.acquire(ctx)
 }
 
-// joinStreams gives each entry of vector not done that takes its bytes only as a stream,
-// of bytes a file-backed fill of its cache holds, a stream of the fill's bytes where they
-// are, holding them until it closes. A read that caches, caches, joins only fills whose
-// bytes end cached. The other entries take their bytes from fills through readFills.
-func (d *DiskCache) joinStreams(ctx context.Context, filePath string, vector *IOVector, caches bool) error {
-	diskPath := d.objectKey(filePath)
-	f := &d.prefetchObjects
-	for i := range vector.Entries {
-		e := &vector.Entries[i]
-		if !e.ranged() || !e.streamsOnly() || !e.materializes(d.memoryPrefetchMax) {
-			continue
-		}
-		f.mu.Lock()
-		fl, release := heldLocked(f.joinableLocked(diskPath, vector.indexTier, e.Offset, e.Offset+e.Size, caches))
-		f.mu.Unlock()
-		if fl == nil {
-			continue
-		}
-		o := fl.joinableDownload()
-		if o == nil {
-			release()
-			continue
-		}
-		_, filled, err := d.readDownloadEntry(ctx, fl, o, e, vector)
-		release()
-		if failing, ok := err.(*failingReadError); ok {
-			err = failing.err
-		}
-		if err != nil {
-			return err
-		}
-		if filled {
-			e.fromCache = d
-		}
-	}
-	return nil
-}
-
 // readCachedBytes reads len(dst) bytes at offset of the object at filePath from what the
 // disk cache holds of them: the smallest cached range holding them, or the cached ranges
 // holding them together. It reports whether it read them.
@@ -718,15 +679,6 @@ func getFlightBuf(n int64) []byte {
 		return (*b)[:n]
 	}
 	return make([]byte, n, 1<<shift)
-}
-
-// getStreamBuf returns a buffer of n bytes: of capacity n when n is below the smallest
-// flight buffer, which putFlightBuf then does not keep; otherwise from getFlightBuf.
-func getStreamBuf(n int64) []byte {
-	if n < 1<<flightBufMinShift {
-		return make([]byte, n)
-	}
-	return getFlightBuf(n)
 }
 
 // putFlightBuf keeps b, from getFlightBuf, for reuse.
@@ -1539,13 +1491,6 @@ func (o *prefetchedObjects) store(diskPath string, size int64) {
 		o.m = make(map[string]int64)
 	}
 	o.m[diskPath] = size
-}
-
-// snapshot returns a copy of the known sizes by object key.
-func (o *prefetchedObjects) snapshot() map[string]int64 {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return maps.Clone(o.m)
 }
 
 func (o *prefetchedObjects) size(diskPath string) (int64, bool) {

@@ -40,21 +40,14 @@ func (i *IOEntry) ranged() bool {
 	return !i.done && i.Size > 0
 }
 
-// materializes reports whether the entry may take its bytes from a shared source that
-// hands them over once all arrived: one that does not stream them to its caller, or
-// streams at most max bytes. A larger or read-to-end streamed entry opens its own reader.
-func (i *IOEntry) materializes(max int64) bool {
-	return !i.streams() || i.Size > 0 && i.Size <= max
-}
-
-// materializes reports whether every entry not done materializes under max.
-func (i *IOVector) materializes(max int64) bool {
+// streams reports whether an entry not done streams.
+func (i *IOVector) streams() bool {
 	for j := range i.Entries {
-		if e := &i.Entries[j]; !e.done && !e.materializes(max) {
-			return false
+		if e := &i.Entries[j]; !e.done && e.streams() {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func (i *IOVector) allDone() bool {
@@ -247,9 +240,7 @@ func (i *IOVector) shouldSplitSparseRead(min, max *int64) bool {
 		if entry.done {
 			continue
 		}
-		if misses == 4 || entry.streams() ||
-
-			(misses > 0 && entry.Offset < previousOffset) {
+		if misses == 4 || (misses > 0 && entry.Offset < previousOffset) {
 			return false
 		}
 		previousOffset = entry.Offset

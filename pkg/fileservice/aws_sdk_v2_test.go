@@ -520,7 +520,7 @@ func TestStreamRetryReadsOneVersion(t *testing.T) {
 			gate := make(chan struct{})
 			var deleted, replaced atomic.Bool
 			var gets atomic.Int32
-			fs.server.raw = awsStorageOver(func(r *http.Request) (*http.Response, error) {
+			storage := awsStorageOver(func(r *http.Request) (*http.Response, error) {
 				switch r.Method {
 				case http.MethodDelete:
 					deleted.Store(true)
@@ -550,6 +550,7 @@ func TestStreamRetryReadsOneVersion(t *testing.T) {
 				}
 				return rangeResponse(r, io.NopCloser(strings.NewReader(data)), 4), nil
 			})
+			fs.server.raw, fs.streams = storage, storage
 			var stream io.ReadCloser
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Size: 8, ReadCloserForRead: &stream}}}
 			require.NoError(t, fs.Read(ctx, vector))

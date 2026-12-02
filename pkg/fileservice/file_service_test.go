@@ -52,6 +52,44 @@ func testFileService(
 	})
 }
 
+// readStreamsApart reads vector on fs; on an S3FS, also under a sub path, which reads one
+// stream entry per read, each stream entry by a read of its own after the other entries.
+func readStreamsApart(ctx context.Context, fs FileService, vector *IOVector) error {
+	upstream := fs
+	if sub, ok := fs.(*subPathFS); ok {
+		upstream = sub.upstream
+	}
+	if _, ok := upstream.(*S3FS); !ok {
+		return fs.Read(ctx, vector)
+	}
+	var groups [][]int
+	var rest []int
+	for i := range vector.Entries {
+		if e := &vector.Entries[i]; e.WriterForRead != nil || e.ReadCloserForRead != nil {
+			groups = append(groups, []int{i})
+		} else {
+			rest = append(rest, i)
+		}
+	}
+	if len(rest) > 0 {
+		groups = append([][]int{rest}, groups...)
+	}
+	for _, g := range groups {
+		sub := &IOVector{FilePath: vector.FilePath, Policy: vector.Policy}
+		for _, i := range g {
+			sub.Entries = append(sub.Entries, vector.Entries[i])
+		}
+		err := fs.Read(ctx, sub)
+		for j, i := range g {
+			vector.Entries[i] = sub.Entries[j]
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func testFileServiceWithContext(
 	t *testing.T,
 	policy Policy,
@@ -142,7 +180,7 @@ func testFileServiceWithContext(
 			},
 			Policy: policy,
 		}
-		err = fs.Read(ctx, &vec)
+		err = readStreamsApart(ctx, fs, &vec)
 		assert.Nil(t, err)
 		assert.Equal(t, []byte("34"), vec.Entries[0].Data)
 		assert.Equal(t, []byte("3456"), vec.Entries[1].Data)
@@ -407,7 +445,7 @@ func testFileServiceWithContext(
 				})
 				offset += int64(len(part))
 			}
-			err = fs.Read(ctx, readVector)
+			err = readStreamsApart(ctx, fs, readVector)
 			assert.Nil(t, err)
 			wg := new(sync.WaitGroup)
 			errCh := make(chan error, 1)

@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -47,6 +46,8 @@ type AliyunSDK struct {
 	copyCredentialDomain objectStorageCopyCredentialDomain
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int
+	// credentialsProvider is the credentials provider of the client, nil when none.
+	credentialsProvider oss.CredentialsProvider
 }
 
 var _ objectStorageCopier = new(AliyunSDK)
@@ -87,37 +88,11 @@ func NewAliyunSDK(
 		return nil, err
 	}
 
-	opts := []oss.ClientOption{
-		oss.HTTPClient(newHTTPClient(args)),
-		oss.Timeout(
-			int64(connectTimeout/time.Second),
-			int64(readWriteTimeout/time.Second),
-		),
-		oss.MaxConns(
-			cmp.Or(args.MaxConnsPerHost, maxConnsPerHost),
-			cmp.Or(args.MaxConnsPerHost, maxConnsPerHost),
-			cmp.Or(args.MaxConnsPerHost, maxConnsPerHost),
-		),
-	}
-	if args.Region != "" {
-		opts = append(opts, oss.Region(args.Region))
-	}
-	if args.SecurityToken != "" {
-		opts = append(opts, oss.SecurityToken(args.SecurityToken))
-	}
 	credentialsProvider, err := args.credentialProviderForAliyunSDK(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if credentialsProvider != nil {
-		opts = append(opts, oss.SetCredentialsProvider(credentialsProvider))
-	}
-
-	client, err := oss.New(
-		args.Endpoint,
-		"", "",
-		opts...,
-	)
+	client, err := newAliyunClient(args, credentialsProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +122,54 @@ func NewAliyunSDK(
 		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
 			args.KeyID, args.KeySecret, args.SecurityToken, args.RoleARN, args.ExternalID,
 		),
-		perfCounterSets: perfCounterSets,
+		perfCounterSets:     perfCounterSets,
+		credentialsProvider: credentialsProvider,
+	}, nil
+}
+
+// newAliyunClient returns the client of args with credentialsProvider, when not nil.
+func newAliyunClient(args ObjectStorageArguments, credentialsProvider oss.CredentialsProvider) (*oss.Client, error) {
+	opts := []oss.ClientOption{
+		oss.HTTPClient(newHTTPClient(args)),
+		oss.Timeout(
+			int64(connectTimeout/time.Second),
+			int64(readWriteTimeout/time.Second),
+		),
+		oss.MaxConns(args.connsPerHost(), args.connsPerHost(), args.connsPerHost()),
+	}
+	if args.Region != "" {
+		opts = append(opts, oss.Region(args.Region))
+	}
+	if args.SecurityToken != "" {
+		opts = append(opts, oss.SecurityToken(args.SecurityToken))
+	}
+	if credentialsProvider != nil {
+		opts = append(opts, oss.SetCredentialsProvider(credentialsProvider))
+	}
+	return oss.New(args.Endpoint, "", "", opts...)
+}
+
+var _ objectStorageWithStreams = new(AliyunSDK)
+
+func (a *AliyunSDK) streamStorage(args ObjectStorageArguments) (_ ObjectStorage, err error) {
+	defer catch(&err)
+	args.Endpoint = a.endpoint
+	client, err := newAliyunClient(args, a.credentialsProvider)
+	if err != nil {
+		return nil, err
+	}
+	bucket, err := client.Bucket(a.bucket.BucketName)
+	if err != nil {
+		return nil, err
+	}
+	return &AliyunSDK{
+		name:                 a.name,
+		endpoint:             a.endpoint,
+		bucket:               bucket,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		credentialsProvider:  a.credentialsProvider,
 	}, nil
 }
 
@@ -607,9 +629,7 @@ func (a *AliyunSDK) getObject(
 			return &readCloser{
 				r: r,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, r)
-					return r.Close()
+					return drainAndClose(r, r)
 				},
 			}, nil
 		},
