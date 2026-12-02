@@ -500,6 +500,11 @@ func Test_convertColIntoSql(t *testing.T) {
 			want:    []byte("1"), // the member ordinal; '1' would name a member labelled 1
 			wantErr: assert.NoError,
 		},
+		{
+			args:    args{ctx: context.Background(), data: types.Enum(0), typ: &types.Type{Oid: types.T_enum}, sqlBuff: []byte{}},
+			want:    []byte("0"),
+			wantErr: assert.NoError,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

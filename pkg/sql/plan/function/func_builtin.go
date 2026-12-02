@@ -745,7 +745,27 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 	return nil
 }
 
+func sessionNoBackslashEscapes(proc *process.Process) bool {
+	if proc == nil || proc.Base == nil {
+		return false
+	}
+
+	mode := proc.GetSessionInfo().SqlMode
+	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
+		if value, err := resolver("sql_mode", true, false); err == nil {
+			if sessionMode, ok := value.(string); ok {
+				mode = sessionMode
+			}
+		}
+	}
+	if mode == process.EmptySqlModeSentinel {
+		mode = ""
+	}
+	return mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
+}
+
 func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	noBackslashEscapes := sessionNoBackslashEscapes(proc)
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	enumVal := vector.GenerateFunctionStrParameter(parameters[1])
 
@@ -801,10 +821,13 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 			}
 			members = types.DecodeSetValues(enumStr)
 		} else {
-			members = strings.Split(enumStr, ",")
+			members, err = types.DecodeEnumMembers(enumStr, typ.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
 		}
 		for i := range members {
-			members[i] = sqlquote.String(members[i])
+			members[i] = sqlquote.StringWithMode(members[i], noBackslashEscapes)
 		}
 		ret := typeName + "(" + strings.Join(members, ",") + ")"
 
@@ -884,37 +907,38 @@ func moShowColUnique(constraintStr string, colName string) bool {
 // internalDeclaredLabelCharLength derives the information_schema character
 // metadata of a declared ENUM or SET column from the catalog label list:
 // ENUM reports its longest member, SET reports every member joined by the
-// separating commas. A T_enum with an empty label string is the declared
-// single empty member of ENUM(”): a zero-length domain, absent only as a
-// NULL label argument. A T_uint64 type carries declared labels only for SET
+// separating commas. ENUM uses the member encoding in the native column type.
+// A released ENUM with an empty label string declares one empty member.
+// A T_uint64 type carries declared labels only for SET
 // columns, so an empty or NULL label argument keeps the ordinary unsigned
 // integer identity. Geometry SRID annotations and JSON array declarations
 // share the attribute storage but never under these two OIDs.
-func internalDeclaredLabelCharLength(oid types.T, declaredLabels string) (int64, bool) {
-	switch oid {
+func internalDeclaredLabelCharLength(typ types.Type, declaredLabels string) (int64, bool, error) {
+	switch typ.Oid {
 	case types.T_enum:
-		if len(declaredLabels) == 0 {
-			return 0, true
+		members, err := types.DecodeEnumMembers(declaredLabels, typ.GetEnumEncoding())
+		if err != nil {
+			return 0, false, err
 		}
 		longest := 0
-		for _, member := range strings.Split(declaredLabels, ",") {
+		for _, member := range members {
 			if width := utf8.RuneCountInString(member); width > longest {
 				longest = width
 			}
 		}
-		return int64(longest), true
+		return int64(longest), true, nil
 	case types.T_uint64:
 		members := types.DecodeSetValues(declaredLabels)
 		if len(members) == 0 {
-			return 0, false
+			return 0, false, nil
 		}
 		length := int64(len(members) - 1)
 		for _, member := range members {
 			length += int64(utf8.RuneCountInString(member))
 		}
-		return length, true
+		return length, true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // builtInInternalIndexSubPart reports the retained prefix length of one
@@ -983,11 +1007,7 @@ func declaredLabelColumn(declaredLabels vector.FunctionParameterWrapper[types.Va
 		return false
 	}
 	labels, labelNull := declaredLabels.GetStrValue(i)
-	if labelNull {
-		return false
-	}
-	_, declared := internalDeclaredLabelCharLength(oid, functionUtil.QuickBytesToStr(labels))
-	return declared
+	return !labelNull && (oid == types.T_enum || oid == types.T_uint64 && len(labels) != 0)
 }
 
 func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
@@ -1016,8 +1036,11 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(charLength, false); err != nil {
 							return err
 						}
@@ -1067,8 +1090,11 @@ func builtInInternalCharSize(parameters []*vector.Vector, result vector.Function
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(internalDeclaredLabelOctetLength(charLength), false); err != nil {
 							return err
 						}
@@ -1348,6 +1374,27 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 				return err
 			}
 			switch typ.Oid {
+			case types.T_enum:
+				// Legacy ENUM metadata has no known SQL collation. New ENUM
+				// identities share the physical byte but not text semantics.
+				var code int64
+				switch uint32(typ.Charset) {
+				case types.EnumCollationUTF8Bin:
+					code = 1
+				case types.EnumCollationGeneralCI:
+					code = 3
+				case types.EnumCollationUTF8MB4UnicodeCI:
+					code = 5
+				default:
+					if err := rs.Append(0, true); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := rs.Append(code, false); err != nil {
+					return err
+				}
+				continue
 			case types.T_binary, types.T_varbinary, types.T_blob:
 				if err := rs.Append(2, false); err != nil {
 					return err

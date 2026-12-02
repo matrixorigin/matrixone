@@ -50,10 +50,10 @@ func (s *Scope) handleUniqueIndexTable(
 	}
 	// the logic of detecting whether the unique constraint is violated does not need to be done separately,
 	// it will be processed when inserting into the hidden table.
-	return s.createAndInsertForUniqueOrRegularIndexTable(c, indexDef, qryDatabase, originalTableDef, indexInfo)
+	return s.createAndInsertForUniqueOrRegularIndexTable(c, mainTableID, indexDef, qryDatabase, originalTableDef, indexInfo)
 }
 
-func (s *Scope) createAndInsertForUniqueOrRegularIndexTable(c *Compile, indexDef *plan.IndexDef,
+func (s *Scope) createAndInsertForUniqueOrRegularIndexTable(c *Compile, sourceID uint64, indexDef *plan.IndexDef,
 	qryDatabase string, originalTableDef *plan.TableDef, indexInfo *plan.CreateTable) error {
 	// Skip index data population for CCPR tables when this is a CCPR task transaction.
 	// The index data will be synced via CCPR data synchronization instead.
@@ -69,7 +69,7 @@ func (s *Scope) createAndInsertForUniqueOrRegularIndexTable(c *Compile, indexDef
 	// one ordinary range lock for that ID rather than preparing every row's
 	// key again during backfill. The base-table lock is not used as proof of
 	// ownership of the new target's keyspace.
-	stmtOpt := executor.StatementOption{}.WithPrePipelineLockTable(indexInfo.GetIndexTables()[0].GetTblId())
+	stmtOpt := executor.StatementOption{}.WithPrePipelineLockTable(indexInfo.GetIndexTables()[0].GetTblId()).WithIndexBackfillSourceID(sourceID)
 	if indexDef.Unique {
 		return c.precheckAndInsertUniqueIndexTable(qryDatabase, originalTableDef, indexDef, insertSQL, stmtOpt)
 	}
@@ -159,7 +159,7 @@ func (c *Compile) precheckAndInsertUniqueIndexTable(
 	if err != nil {
 		return err
 	}
-	duplicateCheckRes, err := c.runSqlWithResultAndOptions(duplicateCheckSQL, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	duplicateCheckRes, err := c.runSqlWithResultAndOptions(duplicateCheckSQL, NoAccountId, executor.StatementOption{}.WithDisableLog().WithIndexBackfillSourceID(stmtOpt.IndexBackfillSourceID()))
 	if err != nil {
 		c.proc.Errorf(c.proc.Ctx, "create unique index duplicate check failed, sql is %s", duplicateCheckSQL)
 		return err
@@ -212,7 +212,7 @@ func (s *Scope) handleRegularSecondaryIndexTable(
 		return err
 	}
 
-	return s.createAndInsertForUniqueOrRegularIndexTable(c, indexDef, qryDatabase, originalTableDef, indexInfo)
+	return s.createAndInsertForUniqueOrRegularIndexTable(c, mainTableID, indexDef, qryDatabase, originalTableDef, indexInfo)
 }
 
 func (s *Scope) handleMasterIndexTable(
@@ -241,7 +241,7 @@ func (s *Scope) handleMasterIndexTable(
 		return nil
 	}
 
-	return c.populateMasterIndexTable(qryDatabase, originalTableDef, indexDef, executor.StatementOption{})
+	return c.populateMasterIndexTable(qryDatabase, originalTableDef, indexDef, executor.StatementOption{}.WithIndexBackfillSourceID(mainTableID))
 }
 
 func (c *Compile) populateMasterIndexTable(

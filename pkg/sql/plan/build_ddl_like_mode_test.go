@@ -491,6 +491,7 @@ func TestCreateTableLikePreservesLegacyPaddedEnumDomain(t *testing.T) {
 	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	source := built.GetDdl().GetCreateTable().GetTableDef()
+	FindColumn(source.Cols, "v").Typ.Charset = types.EnumEncodingLegacy
 	FindColumn(source.Cols, "v").Typ.Enumvalues = " ,red,"
 	mock.ctxt.tables["legacy_enum_src"] = source
 

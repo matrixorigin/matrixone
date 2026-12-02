@@ -1017,21 +1017,10 @@ func projectColumns(tableName string, coldefs []engine.TableDef) ([]*plan.ColDef
 			name2index[name] = i
 			col := &colValues[i]
 			*col = plan.ColDef{
-				ColId:      attr.Attr.ID,
-				Name:       name,
-				OriginName: attr.Attr.Name,
-				Typ: plan.Type{
-					Id:                int32(attr.Attr.Type.Oid),
-					Width:             attr.Attr.Type.Width,
-					Scale:             attr.Attr.Type.Scale,
-					AutoIncr:          attr.Attr.AutoIncrement,
-					Table:             tableName,
-					NotNullable:       attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-					Enumvalues:        attr.Attr.EnumVlaues,
-					Charset:           uint32(attr.Attr.Type.Charset),
-					CollationVersion:  uint32(attr.Attr.Type.CollationVersion),
-					NumericAttributes: uint32(attr.Attr.NumericAttributes),
-				},
+				ColId:        attr.Attr.ID,
+				Name:         name,
+				OriginName:   attr.Attr.Name,
+				Typ:          attr.Attr.Type.PlanType(),
 				Primary:      attr.Attr.Primary,
 				Default:      plan.CopyDefaultInto(&defaults[i], attr.Attr.Default),
 				OnUpdate:     cloneOnUpdate(attr.Attr.OnUpdate),
@@ -1041,6 +1030,11 @@ func projectColumns(tableName string, coldefs []engine.TableDef) ([]*plan.ColDef
 				Hidden:       attr.Attr.IsHidden,
 				Seqnum:       uint32(attr.Attr.Seqnum),
 			}
+			col.Typ.AutoIncr = attr.Attr.AutoIncrement
+			col.Typ.Table = tableName
+			col.Typ.NotNullable = attr.Attr.Default != nil && !attr.Attr.Default.NullAbility
+			col.Typ.Enumvalues = attr.Attr.EnumVlaues
+			col.Typ.NumericAttributes = uint32(attr.Attr.NumericAttributes)
 			cols = append(cols, col)
 			if attr.Attr.ClusterBy {
 				clusterByDef = &plan.ClusterByDef{
@@ -1230,32 +1224,33 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	// IsTemporary is session state, not a projection of the durable marker.
 	// The compiler sets it only after resolving a session's temporary alias.
 	return &plan.TableDef{
-		TblId:            tblItem.Id,
-		Name:             tblItem.Name,
-		DbName:           tblItem.DatabaseName,
-		Cols:             cols,
-		Name2ColIndex:    name2index,
-		Defs:             defs,
-		TableType:        TableType,
-		Createsql:        Createsql,
-		Pkey:             primarykey,
-		ViewSql:          viewSql,
-		Fkeys:            foreignKeys,
-		RefChildTbls:     refChildTbls,
-		ClusterBy:        clusterByDef,
-		Indexes:          indexes,
-		Version:          tblItem.Version,
-		DbId:             tblItem.DatabaseId,
-		Partition:        partition,
-		FeatureFlag:      tblItem.ExtraInfo.GetFeatureFlag(),
-		AutoIncrOffset:   tblItem.ExtraInfo.GetAutoIncrOffset(),
-		AutoIncrEpoch:    tblItem.ExtraInfo.GetAutoIncrEpoch(),
-		AutoIdCache:      tblItem.ExtraInfo.GetAutoIdCache(),
-		DefaultCharset:   tblItem.ExtraInfo.GetDefaultCharset(),
-		CollationVersion: tblItem.ExtraInfo.GetCollationVersion(),
-		KeyFormat:        tblItem.ExtraInfo.GetKeyFormat(),
-		Checks:           checks,
-		LogicalId:        tblItem.LogicalId,
+		TblId:                  tblItem.Id,
+		Name:                   tblItem.Name,
+		DbName:                 tblItem.DatabaseName,
+		Cols:                   cols,
+		Name2ColIndex:          name2index,
+		Defs:                   defs,
+		TableType:              TableType,
+		Createsql:              Createsql,
+		Pkey:                   primarykey,
+		ViewSql:                viewSql,
+		Fkeys:                  foreignKeys,
+		RefChildTbls:           refChildTbls,
+		ClusterBy:              clusterByDef,
+		Indexes:                indexes,
+		Version:                tblItem.Version,
+		DbId:                   tblItem.DatabaseId,
+		Partition:              partition,
+		FeatureFlag:            tblItem.ExtraInfo.GetFeatureFlag(),
+		AutoIncrOffset:         tblItem.ExtraInfo.GetAutoIncrOffset(),
+		AutoIncrEpoch:          tblItem.ExtraInfo.GetAutoIncrEpoch(),
+		AutoIdCache:            tblItem.ExtraInfo.GetAutoIdCache(),
+		DefaultCharset:         tblItem.ExtraInfo.GetDefaultCharset(),
+		EnumUnsupportedDefault: tblItem.ExtraInfo.GetEnumUnsupportedDefault(),
+		CollationVersion:       tblItem.ExtraInfo.GetCollationVersion(),
+		KeyFormat:              tblItem.ExtraInfo.GetKeyFormat(),
+		Checks:                 checks,
+		LogicalId:              tblItem.LogicalId,
 	}, coldefs
 }
 

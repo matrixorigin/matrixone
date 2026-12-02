@@ -1784,7 +1784,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		}
 	}
 	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, true, nil) {
+		builder.canMaterializeSetBitmap(expr) {
 		bitmap, ok := builder.materializeProjectedSetBitmap(expr, nil)
 		if !ok {
 			return nil, false, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven SET bitmap projection")
@@ -1802,13 +1802,14 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
-	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, visited)
+	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, nil, visited)
 }
 
 func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	expr *Expr,
 	isDisplayValue func(*Expr) bool,
 	requireAllSetInputs bool,
+	allowProjection func(*Node, int32) bool,
 	visited map[[2]int32]struct{},
 ) bool {
 	if isDisplayValue(expr) {
@@ -1822,13 +1823,14 @@ func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	if !ok {
 		return false
 	}
-	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, allowProjection, visited)
 }
 
 func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	nodeID, colPos int32,
 	isDisplayValue func(*Expr) bool,
 	requireAllSetInputs bool,
+	allowProjection func(*Node, int32) bool,
 	visited map[[2]int32]struct{},
 ) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -1845,7 +1847,7 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 	defer delete(visited, key)
 
 	node := builder.qry.Nodes[nodeID]
-	if colPos < 0 || int(colPos) >= len(node.ProjectList) {
+	if colPos < 0 || int(colPos) >= len(node.ProjectList) || (allowProjection != nil && !allowProjection(node, colPos)) {
 		return false
 	}
 	switch node.NodeType {
@@ -1856,14 +1858,14 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 			if len(node.Children) == 0 || node.Children[0] < 0 || int(node.Children[0]) >= len(builder.qry.Nodes) {
 				return false
 			}
-			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, visited)
+			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, allowProjection, visited)
 		}
 		if len(node.Children) == 0 {
 			return false
 		}
 		hasDisplayValue := false
 		for _, childID := range node.Children {
-			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, visited) {
+			if builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, allowProjection, visited) {
 				hasDisplayValue = true
 				continue
 			}
@@ -1878,7 +1880,7 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 		return hasDisplayValue
 	}
 
-	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, visited)
+	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, allowProjection, visited)
 }
 
 // isProjectedNullValueAtNode follows a projection boundary to prove that an
@@ -2008,6 +2010,43 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	return GetColExpr(raw.Typ, col.RelPos, pos)
 }
 
+// Restore an ENUM ordinal or SET bitmap above DISTINCT. Adding it to
+// the input projection would change which visible rows compare equal.
+func (builder *QueryBuilder) isDistinctResultProjection(node *Node) bool {
+	if node.NodeType != plan.Node_PROJECT || len(node.Children) != 1 {
+		return false
+	}
+	child := node.Children[0]
+	return child >= 0 && int(child) < len(builder.qry.Nodes) && builder.qry.Nodes[child].NodeType == plan.Node_DISTINCT
+}
+
+// DISTINCT compares the visible SET labels. Only a shared declaration
+// can decode that output back to a bitmap; a mixed domain stays ordinary text.
+func (builder *QueryBuilder) distinctSetDomain(display *Expr) *Type {
+	var domain *Type
+	compatible := func(e *Expr) bool {
+		if !isSetDisplayValueExpr(e) || len(e.GetF().Args) != 2 || !isSetPlanType(&e.GetF().Args[1].Typ) {
+			return false
+		}
+		source := &e.GetF().Args[1].Typ
+		if domain == nil {
+			domain = source
+		}
+		return mysqlSpecialOrderTypesCompatible(domain, source)
+	}
+	if builder.isProjectedDisplayValueExpr(display, compatible, true, nil, nil) {
+		return domain
+	}
+	return nil
+}
+
+func (builder *QueryBuilder) canMaterializeSetBitmap(e *Expr) bool {
+	allow := func(n *Node, pos int32) bool {
+		return !builder.isDistinctResultProjection(n) || builder.distinctSetDomain(n.ProjectList[pos]) != nil
+	}
+	return builder.isProjectedDisplayValueExpr(e, isSetDisplayValueExpr, true, allow, nil)
+}
+
 // materializeProjectedSetBitmap carries a proven SET bitmap through projection
 // boundaries. Set-operation inputs are materialized at the same hidden position
 // so the node can expose one physical uint64 output. The proof phase above runs
@@ -2096,9 +2135,23 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 		return GetColExpr(bitmap.Typ, outputTag, pos), true
 	}
 
-	bitmap, found := builder.materializeProjectedSetBitmap(displayExpr, visited)
-	if !found {
-		return nil, false
+	var bitmap *Expr
+	if builder.isDistinctResultProjection(node) {
+		domain := builder.distinctSetDomain(displayExpr)
+		if domain == nil {
+			return nil, false
+		}
+		var err error
+		bitmap, err = makeCanonicalSetValue(builder.GetContext(), displayExpr, domain)
+		if err != nil {
+			return nil, false
+		}
+	} else {
+		var found bool
+		bitmap, found = builder.materializeProjectedSetBitmap(displayExpr, visited)
+		if !found {
+			return nil, false
+		}
 	}
 	pos := int32(len(node.ProjectList))
 	node.ProjectList = append(node.ProjectList, bitmap)

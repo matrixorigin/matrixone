@@ -286,6 +286,13 @@ func (opts StatementOption) AlterCopyDedupOpt() *plan.AlterCopyOpt {
 	return opts.alterCopyOpt
 }
 
+func (opts StatementOption) WithIndexBackfillSourceID(id uint64) StatementOption {
+	opts.indexBackfillSourceID = id
+	return opts
+}
+
+func (opts StatementOption) IndexBackfillSourceID() uint64 { return opts.indexBackfillSourceID }
+
 // WithPrePipelineLockTable requests an Exclusive table-range lock before an
 // internal INSERT starts. The caller must own the newly created physical target
 // in the same transaction. This requests normal lock acquisition; it does not

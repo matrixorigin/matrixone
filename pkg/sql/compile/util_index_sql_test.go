@@ -560,7 +560,7 @@ func TestCreateIndexBackfillScopesPrePipelineLockToInsert(t *testing.T) {
 			originalCtx := proc.Ctx
 			if tc.targetID == 0 {
 				// An unresolved target remains on the ordinary row-lock path.
-				err = (&Scope{}).createAndInsertForUniqueOrRegularIndexTable(c, indexDef, "test", tableDef, indexInfo)
+				err = (&Scope{}).createAndInsertForUniqueOrRegularIndexTable(c, tableDef.TblId, indexDef, "test", tableDef, indexInfo)
 			} else {
 				// Exercise each DDL caller through the real indexTableBuild and
 				// maybeCreateAutoIncrement path. Only the engine boundary is mocked:

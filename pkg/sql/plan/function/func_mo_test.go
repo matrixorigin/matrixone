@@ -146,7 +146,7 @@ func TestEnumValueIndexPreservesParseEnumSemantics(t *testing.T) {
 		"low,LOW,2,high,high",
 		"K,K,Σ,ς,σ",
 	} {
-		index := buildEnumValueIndex(definition)
+		index := newEnumValueIndex(strings.Split(definition, ","))
 		require.NotNil(t, index)
 		for _, input := range []string{
 			"low", "LOW", "LoW", "2", "0x2", "K", "k", "Σ", "ς", "σ",
@@ -164,12 +164,6 @@ func TestEnumValueIndexPreservesParseEnumSemantics(t *testing.T) {
 		}
 	}
 
-	require.Nil(t, buildEnumValueIndex(""))
-	largeDefinition := strings.Repeat("a,", 1023) + "a"
-	require.Nil(t, buildEnumValueIndexForBatch(largeDefinition, 8))
-	require.Nil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g", 1024))
-	require.Nil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g,h", enumValueIndexMinRows-1))
-	require.NotNil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g,h", enumValueIndexMinRows))
 }
 
 func BenchmarkEnumValueIndex(b *testing.B) {
@@ -203,7 +197,7 @@ func BenchmarkEnumValueIndex(b *testing.B) {
 			b.Run(prefix+"/indexed", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					index := buildEnumValueIndexForBatch(definition, batchSize)
+					index := newEnumValueIndex(strings.Split(definition, ","))
 					if index == nil {
 						b.Fatal("batch should use the enum value index")
 					}

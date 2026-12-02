@@ -85,7 +85,9 @@ func applyAlterTableCharsetDefault(ctx CompilerContext, table *plan.TableDef, op
 	if err != nil {
 		return err
 	}
+	marker := enumUnsupportedTableDefault(ctx, defaults, false)
 	table.DefaultCharset = identity
+	table.EnumUnsupportedDefault = marker
 	table.CollationVersion = uint32(types.CollationVersionLegacy)
 	// V1 physical unique keys also own this schema marker; changing only
 	// inheritance must not revoke optimizer-pruned native-unique table shells.
@@ -152,7 +154,7 @@ func convertAlterTableCharacterColumns(ctx CompilerContext, alter *plan.AlterTab
 		switch types.T(old.Typ.Id) {
 		case types.T_char, types.T_varchar, types.T_text:
 		default:
-			// Existing binary strings and non-character values are not converted.
+			// Preserve existing ENUM domains, binary strings and non-character values.
 			continue
 		}
 		oldID := old.ColId

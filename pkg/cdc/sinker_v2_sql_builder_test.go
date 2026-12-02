@@ -99,6 +99,62 @@ func atomicStringBatch(t *testing.T, mp *mpool.MPool, values []string) *AtomicBa
 
 func unpaddedSQL(sql []byte) string { return string(sql[v2SQLBufReserved:]) }
 
+func TestCDCStatementBuilderEnumOrdinalInsertAndDelete(t *testing.T) {
+	ctx := t.Context()
+	def := &plan.TableDef{
+		Cols:          []*plan.ColDef{{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "2,x,", EnumCollation: types.EnumCollationUTF8Bin}}},
+		Name2ColIndex: map[string]int32{"e": 0},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"e"}},
+	}
+	builder, err := NewCDCStatementBuilder("dst", "t", def, 1<<20, true)
+	require.NoError(t, err)
+	row, err := builder.formatInsertRow(ctx, []any{types.Enum(2)})
+	require.NoError(t, err)
+	require.Equal(t, "(2)", string(row))
+	_, err = builder.formatInsertRow(ctx, []any{types.Enum(0)})
+	require.ErrorContains(t, err, "ENUM error ordinal 0")
+	row, err = builder.formatInsertRow(ctx, []any{nil})
+	require.NoError(t, err)
+	require.Equal(t, "(NULL)", string(row))
+
+	mp := newBuilderTestMPool(t)
+	bat := batch.NewWithTypes([]types.Type{types.T_enum.ToType(), types.T_TS.ToType()}, mp)
+	defer func() {
+		if bat != nil {
+			bat.Clean(mp)
+		}
+	}()
+	for _, ordinal := range []types.Enum{0, 2} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], ordinal, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], builderFromTS, false, mp))
+	}
+	bat.SetRowCount(2)
+	packer := types.NewPacker()
+	defer packer.Close()
+	single := NewAtomicBatch(mp)
+	defer single.Close()
+	single.Append(packer, bat, 1, 0)
+	bat = nil // the atomic batch owns the vectors
+	sqls, err := builder.BuildDeleteSQL(ctx, single, builderFromTS, builderToTS)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	require.Contains(t, unpaddedSQL(sqls[0]), "WHERE `e` IN ((0),(2));")
+
+	def.Cols = append(def.Cols, &plan.ColDef{Name: "k", Typ: plan.Type{Id: int32(types.T_int32)}})
+	def.Name2ColIndex["k"] = 1
+	def.Pkey.Names = append(def.Pkey.Names, "k")
+	composite, err := NewCDCStatementBuilder("dst", "t", def, 1<<20, true)
+	require.NoError(t, err)
+	packer.Reset()
+	packer.EncodeEnum(0)
+	packer.EncodeInt32(7)
+	keys := atomicStringBatch(t, mp, []string{string(packer.GetBuf())})
+	sqls, err = composite.BuildDeleteSQL(ctx, keys, builderFromTS, builderToTS)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	require.Contains(t, unpaddedSQL(sqls[0]), "WHERE (`e`,`k`) IN ((0,7));")
+}
+
 func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 	t.Run("pk only uses upsert and quotes once", func(t *testing.T) {
 		def := &plan.TableDef{

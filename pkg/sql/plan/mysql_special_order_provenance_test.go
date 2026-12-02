@@ -179,37 +179,11 @@ func TestEnumOrderRecoveryPreservesErrorMember(t *testing.T) {
 	require.Equal(t, storage.Enumvalues, key.Typ.Enumvalues)
 	require.False(t, key.Typ.NotNullable)
 	fn := key.GetF()
-	require.Equal(t, "if", fn.Func.ObjName)
-	require.Len(t, fn.Args, 3)
-	require.Equal(t, "=", fn.Args[0].GetF().Func.ObjName)
-	converted := fn.Args[2]
-	if cast := converted.GetF(); cast != nil && cast.Func.ObjName == "cast" {
-		converted = cast.Args[0]
-	}
-	converter := converted.GetF()
-	require.Equal(t, "cast_value_to_index", converter.Func.ObjName)
+	require.Equal(t, "cast", fn.Func.ObjName)
+	converter := fn.Args[0].GetF()
+	require.Equal(t, "_enum_display_to_index", converter.Func.ObjName)
 	require.Equal(t, storage.Enumvalues, converter.Args[0].GetLit().GetSval())
-	placeholder := converter.Args[1].GetF()
-	require.Equal(t, "if", placeholder.Func.ObjName)
-	label := placeholder.Args[1]
-	for label.GetF() != nil && label.GetF().Func.ObjName == "cast" {
-		label = label.GetF().Args[0]
-	}
-	require.Equal(t, "z", label.GetLit().GetSval())
-	// Numeric coercion of the enum zero is represented as a cast by IF binding.
-	zero := fn.Args[1]
-	if cast := zero.GetF(); cast != nil {
-		zero = cast.Args[0]
-	}
-	require.NotNil(t, zero.GetLit())
-	switch value := zero.GetLit().Value.(type) {
-	case *planpb.Literal_EnumVal:
-		require.Zero(t, value.EnumVal)
-	case *planpb.Literal_U16Val:
-		require.Zero(t, value.U16Val)
-	default:
-		t.Fatalf("unexpected zero literal %T", value)
-	}
+	require.Equal(t, int64(storage.GetEnumEncoding()), converter.Args[2].GetLit().GetI64Val())
 }
 
 func requireSingleSortKeyType(t *testing.T, logicPlan *planpb.Plan, typ types.T) {
@@ -664,7 +638,7 @@ func TestStatisticalAggregateNumericDomains(t *testing.T) {
 					if tc.label == "materialized enum" {
 						// The existing label-to-ordinal recovery retains the ENUM
 						// definition on its numeric expression.
-						require.NotNil(t, findPlanFunctionExpr(p, moEnumCastValueToIndexFun))
+						require.NotNil(t, findPlanFunctionExpr(p, "_enum_display_to_index"))
 					} else {
 						require.Empty(t, fn.GetF().Args[0].Typ.Enumvalues)
 					}

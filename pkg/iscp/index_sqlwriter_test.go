@@ -17,8 +17,6 @@ package iscp
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
@@ -476,8 +473,8 @@ func TestNewIvfflatSqlWriterAffineQuantizationUsesVectorBeforeInclude(t *testing
 					sqlBytes, err := writer.ToSql()
 					require.NoError(t, err)
 					sql := string(sqlBytes)
-					require.Contains(t, sql, "SERIAL_EXTRACT(__mo_index_pri_col, 0 as ENUM('first','second')), ")
-					require.Contains(t, sql, "), src2, SERIAL_EXTRACT(src3, 0 as ENUM('cold','hot')) FROM src")
+					require.Contains(t, sql, "mo_enum_from_serial(__mo_index_pri_col,'first,second',0,0), ")
+					require.Contains(t, sql, "), src2, mo_enum_from_serial(src3,'cold,hot',0,0) FROM src")
 					require.Contains(t, sql, "cast(cast(src1")
 					require.NotContains(t, sql, "src2 *")
 					require.NotContains(t, sql, "src3 *")
@@ -552,21 +549,8 @@ func TestIvfflatSqlWriterEnumReplay(t *testing.T) {
 				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 				require.NoError(t, err)
 				stmt.Free()
-				// Inspect parsed domains from the actual generated tuple decoders.
-				for _, col := range []struct {
-					pattern, members string
-				}{
-					{`(SERIAL_EXTRACT\(__mo_index_pri_col, 0 as ENUM\(.*?\)\))`, tc.pkMembers},
-					{`(SERIAL_EXTRACT\(src2, 0 as ENUM\(.*?\)\))`, tc.includeMembers},
-				} {
-					match := regexp.MustCompile(col.pattern).FindStringSubmatch(sql)
-					require.Len(t, match, 2)
-					parsed, err := mysql.ParseOne(t.Context(), "SELECT "+match[1], 1)
-					require.NoError(t, err)
-					decode := parsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.SerialExtractExpr)
-					require.Equal(t, strings.Split(col.members, ","), decode.ResultType.(*tree.T).InternalType.EnumValues)
-					parsed.Free()
-				}
+				require.Contains(t, sql, vectorindex.EnumFromSerialSQL("__mo_index_pri_col", tc.pkMembers, 0, 0))
+				require.Contains(t, sql, vectorindex.EnumFromSerialSQL("src2", tc.includeMembers, 0, 0))
 			}
 			writer.Reset()
 			require.NoError(t, writer.Delete(t.Context(), []any{types.Enum(1)}))
@@ -630,4 +614,29 @@ func TestHnswSqlWriterCopiesVectors(t *testing.T) {
 	require.Len(t, cdc.Data, 2)
 	require.Equal(t, []float32{1, 2}, cdc.Data[0].Vec)
 	require.Equal(t, []float32{3, 4}, cdc.Data[1].Vec)
+}
+
+func TestIvfflatWriterValidatesEnumSources(t *testing.T) {
+	for _, identity := range []uint32{0, 2, 3, 10, 255} {
+		for _, role := range []string{"pk", "status"} {
+			t.Run(fmt.Sprintf("%s/%d", role, identity), func(t *testing.T) {
+				table := newTestIvfflatTableDef("pk", types.T_enum, "vec", types.T_array_float64, 3, ivfflatIncludeColSpec{name: "status", typ: types.T_enum})
+				for _, name := range []string{"pk", "status"} {
+					col := table.Cols[table.Name2ColIndex[name]]
+					col.Typ.Enumvalues = "a,A"
+					if name == role {
+						col.Typ.EnumCollation = identity
+					}
+				}
+				writer, err := NewIvfflatSqlWriter("ivfflat", newTestJobID(), newTestConsumerInfo(), table, table.Indexes)
+				if identity != 255 {
+					require.NoError(t, err)
+					require.NotNil(t, writer)
+				} else {
+					require.Error(t, err)
+					require.Nil(t, writer)
+				}
+			})
+		}
+	}
 }

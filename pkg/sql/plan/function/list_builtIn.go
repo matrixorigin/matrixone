@@ -4543,6 +4543,9 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	compressionV2Builtin(COMPRESS_V2, CompressV2),
+	compressionV2Builtin(UNCOMPRESS_V2, UncompressV2),
+
 	// uncompress
 	{
 		functionId: UNCOMPRESS,
@@ -16022,6 +16025,10 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: ENUM_GENERAL_CI_KEY, class: plan.Function_STRICT, layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch,
+		Overloads: []overload{{overloadId: 0, args: []types.T{types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() }, newOp: func() executeLogicOfOverload { return enumGeneralCIKey }}},
+	},
 	// function `cast_index_to_value`
 	{
 		functionId: CAST_INDEX_TO_VALUE,
@@ -16033,6 +16040,19 @@ var supportedOthersBuiltIns = []FuncNew{
 			{
 				overloadId:      0,
 				args:            []types.T{types.T_varchar, types.T_enum},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return CastIndexToValue
+				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
 				volatile:        true,
 				executionStable: true,
 				realTimeRelated: true,
@@ -16067,7 +16087,68 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastValueToIndex
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_enum.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return CastValueToIndex
+				},
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return CastValueToIndex },
+			},
+			{
+				overloadId: 3,
+				args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
+					types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castEnumToEnum },
+			},
+			{
+				overloadId: 4,
+				args: []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64,
+					types.T_varchar, types.T_int64, types.T_int64},
+				volatile: true, executionStable: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castRuntimeEnumAssignment },
+			},
 		},
+	},
+
+	// Internal conversion of an ENUM display value to its canonical ordinal.
+	{
+		functionId: ENUM_DISPLAY_TO_INDEX,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType: func(parameters []types.Type) types.Type {
+				return types.T_enum.ToType()
+			},
+			newOp: func() executeLogicOfOverload {
+				return EnumDisplayToIndex
+			},
+		}},
 	},
 
 	// function `cast_index_value_to_index`
@@ -16110,6 +16191,9 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[uint64] },
 			},
+			{overloadId: 3, args: []types.T{types.T_varchar, types.T_uint16, types.T_int64}, volatile: true, executionStable: true, realTimeRelated: true, retType: func([]types.Type) types.Type { return types.T_enum.ToType() }, newOp: func() executeLogicOfOverload { return CastIndexValueToIndex }},
+			{overloadId: 4, args: []types.T{types.T_varchar, types.T_int64, types.T_int64}, volatile: true, executionStable: true, realTimeRelated: true, retType: func([]types.Type) types.Type { return types.T_enum.ToType() }, newOp: func() executeLogicOfOverload { return castIntegerToEnum[int64] }},
+			{overloadId: 5, args: []types.T{types.T_varchar, types.T_uint64, types.T_int64}, volatile: true, executionStable: true, realTimeRelated: true, retType: func([]types.Type) types.Type { return types.T_enum.ToType() }, newOp: func() executeLogicOfOverload { return castIntegerToEnum[uint64] }},
 		},
 	},
 

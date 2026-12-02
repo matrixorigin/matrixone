@@ -754,18 +754,18 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		functionName string
 		definition   string
 	}{
-		{name: "grouped enum", sql: "select e + 0 from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "derived grouped enum", sql: "select d.e + 0 from (select e from enum_order_t group by e) d", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "cte grouped enum", sql: "with c as (select e from enum_order_t group by e) select e + 0 from c", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "having grouped enum", sql: "select e from enum_order_t group by e having e + 0 > 1", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "window over grouped enum", sql: "select e + 0, sum(e + 0) over () from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
+		{name: "grouped enum", sql: "select e + 0 from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "derived grouped enum", sql: "select d.e + 0 from (select e from enum_order_t group by e) d", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "cte grouped enum", sql: "with c as (select e from enum_order_t group by e) select e + 0 from c", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "having grouped enum", sql: "select e from enum_order_t group by e having e + 0 > 1", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "window over grouped enum", sql: "select e + 0, sum(e + 0) over () from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
 		{name: "grouped set", sql: "select s + 0 from enum_order_t group by s", functionName: moSetCastValueToIndexFun, definition: "red,green,blue"},
-		{name: "grouped enum numeric IN", sql: "select e in (1, 2) from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "grouped enum numeric NOT IN", sql: "select e not in (1, 2) from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "grouped enum numeric IN subquery", sql: "select e in (select 1) from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "grouped enum numeric NOT IN subquery", sql: "select e not in (select 1) from enum_order_t group by e", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "numeric NOT IN grouped enum subquery", sql: "select 1 not in (select e from enum_order_t group by e)", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
-		{name: "grouped enum numeric ANY subquery", sql: "select 1 = any (select e from enum_order_t group by e)", functionName: moEnumCastValueToIndexFun, definition: "low,mid,high"},
+		{name: "grouped enum numeric IN", sql: "select e in (1, 2) from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "grouped enum numeric NOT IN", sql: "select e not in (1, 2) from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "grouped enum numeric IN subquery", sql: "select e in (select 1) from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "grouped enum numeric NOT IN subquery", sql: "select e not in (select 1) from enum_order_t group by e", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "numeric NOT IN grouped enum subquery", sql: "select 1 not in (select e from enum_order_t group by e)", functionName: "_enum_display_to_index", definition: "low,mid,high"},
+		{name: "grouped enum numeric ANY subquery", sql: "select 1 = any (select e from enum_order_t group by e)", functionName: "_enum_display_to_index", definition: "low,mid,high"},
 		{name: "grouped set numeric IN", sql: "select s in (1, 3) from enum_order_t group by s", functionName: moSetCastValueToIndexFun, definition: "red,green,blue"},
 	}
 
@@ -776,17 +776,21 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 			require.NoError(t, err)
 
 			conversion := findPlanFunctionExpr(logicPlan, tc.functionName)
-			require.NotNil(t, conversion, "expected guarded conversion in bound plan")
-			require.Len(t, conversion.GetF().Args, 2)
+			if conversion == nil && tc.functionName == "_enum_display_to_index" {
+				// A grouped ordinal can pass directly to the numeric consumer.
+				require.True(t, planHasExpr(logicPlan, func(e *plan.Expr) bool {
+					return e.GetCol() != nil && isEnumPlanType(&e.Typ) && e.Typ.Enumvalues == tc.definition
+				}), "expected the original ordinal to survive grouping")
+				return
+			}
+			require.NotNil(t, conversion, "expected grouped conversion")
 			require.Equal(t, tc.definition, conversion.GetF().Args[0].GetLit().GetSval())
-			_, overloadID := planfunction.DecodeOverloadID(conversion.GetF().Func.Obj)
-			require.Zero(t, overloadID, "grouped expressions must stay on the legacy worker overload")
-			if tc.functionName == moEnumCastValueToIndexFun {
+			if tc.functionName == "_enum_display_to_index" {
+				require.Len(t, conversion.GetF().Args, 3)
 				require.Equal(t, int32(types.T_enum), conversion.Typ.Id)
-				safeDisplay := conversion.GetF().Args[1].GetF()
-				require.NotNil(t, safeDisplay)
-				require.Equal(t, "if", safeDisplay.Func.GetObjName())
+				require.Equal(t, int64(0), conversion.GetF().Args[2].GetLit().GetI64Val())
 			} else {
+				require.Len(t, conversion.GetF().Args, 2)
 				require.Equal(t, int32(types.T_uint64), conversion.Typ.Id)
 				require.Empty(t, conversion.Typ.Enumvalues)
 			}
@@ -797,7 +801,7 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
 			"select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, countPlanFunctionCalls(logicPlan, moEnumCastValueToIndexFun), 2,
+		require.GreaterOrEqual(t, countPlanFunctionCalls(logicPlan, "_enum_display_to_index"), 2,
 			"position 0 must recover the grouped left ENUM and position 1 the grouped subquery ENUM")
 	})
 
@@ -882,7 +886,7 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			expr, err := makeMySQLSpecialNumericValue(context.Background(), tc.display, storageType)
 			require.NoError(t, err)
-			// IF selects the common numeric representation for ENUM branches.
+			// Numeric consumers read the physical ordinal as an unsigned integer.
 			require.Equal(t, int32(types.T_uint16), expr.Typ.Id)
 			require.Equal(t, storageType.Enumvalues, expr.Typ.Enumvalues)
 			require.Equal(t, !tc.wantNull, expr.Typ.NotNullable)
@@ -892,7 +896,7 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 			var restored plan.Expr
 			require.NoError(t, proto.Unmarshal(payload, &restored))
 			require.True(t, proto.Equal(expr, &restored))
-			requireBaseSupportedEnumRecoveryFunctions(t, &restored)
+			requireRegisteredEnumRecoveryFunctions(t, &restored)
 
 			executor, err := colexec.NewExpressionExecutor(proc, &restored)
 			require.NoError(t, err)
@@ -910,21 +914,20 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 	}
 }
 
-func requireBaseSupportedEnumRecoveryFunctions(t *testing.T, expr *plan.Expr) {
+func requireRegisteredEnumRecoveryFunctions(t *testing.T, expr *plan.Expr) {
 	t.Helper()
 	if functionExpr := expr.GetF(); functionExpr != nil {
 		name := functionExpr.Func.GetObjName()
 		_, err := planfunction.GetFunctionById(context.Background(), functionExpr.Func.Obj)
-		require.NoError(t, err, "serialized function ID %d (%s) must exist in the base registry",
+		require.NoError(t, err, "serialized function ID %d (%s) must exist in the registry",
 			functionExpr.Func.Obj, name)
 
-		if name == moEnumCastValueToIndexFun {
-			_, overloadID := planfunction.DecodeOverloadID(functionExpr.Func.Obj)
-			require.Zero(t, overloadID, "recovery must use the legacy two-argument ENUM overload")
-			require.Len(t, functionExpr.Args, 2)
+		if name == "_enum_display_to_index" {
+			require.Equal(t, int64(plan.EnumDisplayToIndexFunctionID)<<32, functionExpr.Func.Obj)
+			require.Len(t, functionExpr.Args, 3)
 		}
 		for _, arg := range functionExpr.Args {
-			requireBaseSupportedEnumRecoveryFunctions(t, arg)
+			requireRegisteredEnumRecoveryFunctions(t, arg)
 		}
 	}
 }

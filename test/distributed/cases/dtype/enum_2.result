@@ -1,4 +1,5 @@
 DROP TABLE IF EXISTS ces0010;
+DROP TABLE IF EXISTS t_enum;
 CREATE TABLE ces0010 (
 `CPBPDIV` varchar(10) NOT NULL DEFAULT '',
 `CPBPCD` varchar(10) NOT NULL DEFAULT '',
@@ -65,4 +66,6 @@ E
 create table t_enum(a int,b enum('1','2','3','4','5'));
 show create table t_enum;
 Table    Create Table
-t_enum    CREATE TABLE `t_enum` (\n  `a` int DEFAULT NULL,\n  `b` enum('1','2','3','4','5') DEFAULT NULL\n)
+t_enum    CREATE TABLE `t_enum` (\n  `a` int DEFAULT NULL,\n  `b` enum('1','2','3','4','5') COLLATE utf8mb4_general_ci DEFAULT NULL\n)
+drop table t_enum;
+drop table ces0010;

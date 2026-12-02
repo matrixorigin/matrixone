@@ -420,8 +420,15 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([
 			buf = append(buf, ',')
 		}
 
+		typ := b.insertColTypes[i]
+		if typ.Oid == types.T_enum {
+			if ordinal, ok := val.(types.Enum); ok && ordinal == 0 {
+				// A strict downstream session cannot assign the error member.
+				return nil, moerr.NewNotSupported(ctx, "CDC replication of ENUM error ordinal 0")
+			}
+		}
 		var err error
-		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
+		buf, err = convertColIntoSql(ctx, val, typ, buf)
 		if err != nil {
 			return nil, err
 		}

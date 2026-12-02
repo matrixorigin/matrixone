@@ -324,6 +324,9 @@ type IgnoreForeignKey struct{}
 // recreate), so the schema-wide duplicate-name scan is skipped.
 type TrustedCheckConstraintNames struct{}
 
+// IndexBackfillSourceID identifies the base relation whose stored ENUM/SET values an internal index build reads.
+type IndexBackfillSourceID struct{}
+
 // TrustedForeignKeyLayout bridges StatementOption.WithTrustedForeignKeyLayout to
 // the planner's CREATE validation: the statement physically reconstructs an
 // existing table unchanged (TRUNCATE's drop-and-recreate, including the

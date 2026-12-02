@@ -62,7 +62,20 @@ func (r *CheckpointReader) BuildLogicalTableViewLimited(
 	maxRows int,
 	maxBytes int64,
 ) (*LogicalTableView, error) {
+	return r.buildLogicalTableViewLimited(ctx, snapshotTS, dataEntries, tombEntries, maxRows, maxBytes, -1)
+}
+
+func (r *CheckpointReader) buildLogicalTableViewLimited(
+	ctx context.Context,
+	snapshotTS types.TS,
+	dataEntries []*ObjectEntryInfo,
+	tombEntries []*ObjectEntryInfo,
+	maxRows int,
+	maxBytes int64,
+	preserveNullSeqNum int,
+) (*LogicalTableView, error) {
 	view := newLogicalTableView()
+	nullColumnIndex := -1
 	stats, err := r.scanLogicalTable(ctx, snapshotTS, dataEntries, tombEntries,
 		func(cols []objecttool.ColInfo) error {
 			if len(view.Headers) != view.MetaWidth() {
@@ -73,12 +86,16 @@ func (r *CheckpointReader) BuildLogicalTableViewLimited(
 				view.ColTypes = append(view.ColTypes, col.Type)
 				view.ColSeqNums = append(view.ColSeqNums, col.SeqNum)
 			}
+			nullColumnIndex = dataIndexForSeqNum(view, preserveNullSeqNum)
 			return nil
 		},
-		func(objShort string, blockIdx int, rowIdx int, values []string, _ []bool) error {
+		func(objShort string, blockIdx int, rowIdx int, values []string, nulls []bool) error {
 			if maxRows > 0 && len(view.Rows) >= maxRows {
 				view.Truncated = true
 				return errLogicalTableViewLimit
+			}
+			if nullColumnIndex >= 0 && nullColumnIndex < len(nulls) && nulls[nullColumnIndex] {
+				values[nullColumnIndex] = "NULL"
 			}
 			rowBytes := int64(len(objShort))
 			for _, value := range values {

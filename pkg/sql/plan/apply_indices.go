@@ -1240,7 +1240,7 @@ func containsVolatileFunction(expr *plan.Expr) bool {
 	return containsVolatileFunctionImpl(expr, false)
 }
 
-func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPolicy bool) bool {
+func containsVolatileFunctionImpl(expr *plan.Expr, allowStableScalarProjection bool) bool {
 	if expr == nil {
 		return true
 	}
@@ -1254,15 +1254,20 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 		}
 		overload, ok := function.GetFunctionByIdWithoutError(exprImpl.F.Func.Obj)
 		stablePolicy := false
-		if ok && allowCandidateAccessIntegerPolicy && isTemporalIntegerPolicyCast(expr) {
+		if ok && allowStableScalarProjection && isTemporalIntegerPolicyCast(expr) {
 			unstable, known := function.GetFunctionValueUnstableByID(exprImpl.F.Func.Obj)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
+		}
+		// A binder display reads one stored ENUM/SET, including when a
+		// correlated scalar projection moves to the outer query.
+		if allowStableScalarProjection && !stablePolicy {
+			_, stablePolicy = binderInjectedMySQLSpecialTypeDisplayInput(expr)
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
 			return true
 		}
 		for _, arg := range exprImpl.F.Args {
-			if containsVolatileFunctionImpl(arg, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionImpl(arg, allowStableScalarProjection) {
 				return true
 			}
 		}
@@ -1271,7 +1276,7 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 			return true
 		}
 		for _, item := range exprImpl.List.List {
-			if containsVolatileFunctionImpl(item, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionImpl(item, allowStableScalarProjection) {
 				return true
 			}
 		}

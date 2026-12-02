@@ -1387,7 +1387,7 @@ func (builder *QueryBuilder) sharedCTEScanOutputCanPrune(scan *plan.Node, pos in
 		return false
 	}
 	typ := sink.ProjectList[pos].Typ
-	if expr.Typ.Id != typ.Id || expr.Typ.Width != typ.Width || expr.Typ.Scale != typ.Scale || expr.Typ.Enumvalues != typ.Enumvalues || expr.Typ.Charset != typ.Charset {
+	if expr.Typ.Id != typ.Id || expr.Typ.Width != typ.Width || expr.Typ.Scale != typ.Scale || expr.Typ.Enumvalues != typ.Enumvalues || expr.Typ.EnumCollation != typ.EnumCollation || expr.Typ.Charset != typ.Charset {
 		return false
 	}
 	col := expr.GetCol()
@@ -7709,7 +7709,7 @@ func uniqueNumericStarOutput(outputs []numericProjectionStarOutput, name string)
 }
 
 func sameNumericProjectionTarget(left, right Type) bool {
-	return left.Id == right.Id && left.Width == right.Width && left.Scale == right.Scale && left.Enumvalues == right.Enumvalues
+	return left.Id == right.Id && left.Width == right.Width && left.Scale == right.Scale && left.Enumvalues == right.Enumvalues && left.EnumCollation == right.EnumCollation && left.GetEnumEncoding() == right.GetEnumEncoding()
 }
 
 func mergeNumericProjectionTargets(left, right Type) (Type, bool) {
@@ -11581,7 +11581,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	var orderKeyExpr *plan.Expr
 	if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
-		if len(fn.Args) != 2 || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
+		if len(fn.Args) < 2 || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
 			return expr, nil
 		}
 		if ctx.isDistinct && !mysqlSpecialOrderTypeReversible(&fn.Args[1].Typ) {
@@ -14156,7 +14156,6 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if err = plan.RequireLegacyCollations(tableDef); err != nil {
 			return 0, "", err
 		}
-
 		// Empty-result rewrites can remove scans, not semantic dependencies.
 		// Capture evidence before optimization, including intermediate Views,
 		// snapshots, and ordinary tables that may later be replaced by Views.

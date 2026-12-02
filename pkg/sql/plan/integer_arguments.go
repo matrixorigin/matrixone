@@ -440,6 +440,9 @@ func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr
 			continue
 		}
 		if raw, direct := storedMySQLSpecialTypeExpr(arg); direct {
+			if name == "hex" {
+				continue
+			}
 			arg = raw
 		}
 		var bound *Expr

@@ -174,6 +174,8 @@ type IndexTableConfig struct {
 	Nprobe             uint     `json:"nprobe"`
 	PKeyType           int32    `json:"pktype"`
 	PKeyEnum           string   `json:"pkenum,omitempty"`
+	PKeyEnumEncoding   uint32   `json:"pkenum_encoding,omitempty"`
+	PKeyEnumCollation  uint32   `json:"pkenum_collation,omitempty"`
 	KeyPartType        int32    `json:"parttype"`
 	KeyPartWidth       int32    `json:"partwidth,omitempty"`
 	KmeansTrainPercent float64  `json:"kmeans_train_percent"`

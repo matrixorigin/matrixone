@@ -39,7 +39,7 @@ after
 	require.NoError(t, patch(path))
 	patched, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Contains(t, string(patched), "return m.validateOwnStringLiteralForm()")
+	require.Contains(t, string(patched), "return m.finishUnmarshal()")
 	require.Contains(t, string(patched), `proto.RegisterFile("plan.proto", fileDescriptor_plan)`)
 	require.NotContains(t, string(patched), `proto.RegisterFile("proto/plan.proto", fileDescriptor_plan)`)
 
@@ -75,6 +75,6 @@ proto.RegisterFile("plan.proto", fileDescriptor_plan)
 	require.NoError(t, patch(path))
 	result, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Contains(t, string(result), "func (m *Expr) Unmarshal(dAtA []byte) error {\n\treturn m.validateOwnStringLiteralForm()")
+	require.Contains(t, string(result), "func (m *Expr) Unmarshal(dAtA []byte) error {\n\treturn m.finishUnmarshal()")
 	require.Contains(t, string(result), "func (m *CorrelationSpec) Unmarshal(dAtA []byte) error {\n\treturn nil")
 }

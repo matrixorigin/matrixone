@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 func ParseIntToEnum(input int64) (Enum, error) {
@@ -154,21 +153,11 @@ func parseEnumNameWithContext(ctx context.Context, elems []string, name string) 
 	}
 	// Raw labels keep precedence so a released definition that stores padded
 	// labels such as ENUM(' ','red','') still resolves '' to its own member.
-	// Trailing spaces are then insignificant: first on the value, matching the
-	// released fallback, and finally on both sides for padded stored labels.
-	for i, n := range elems {
-		if strings.EqualFold(n, name) {
-			return Enum(i + 1), nil
-		}
+	if ordinal := EnumMembers(elems).LegacyLabelOrdinal(name); ordinal != 0 {
+		return ordinal, nil
 	}
+	// Try the both-sides padding fallback after the released label lookup.
 	trimmed := strings.TrimRight(name, " ")
-	if trimmed != name {
-		for i, n := range elems {
-			if strings.EqualFold(n, trimmed) {
-				return Enum(i + 1), nil
-			}
-		}
-	}
 	for i, n := range elems {
 		if strings.EqualFold(strings.TrimRight(n, " "), trimmed) {
 			return Enum(i + 1), nil
@@ -177,16 +166,41 @@ func parseEnumNameWithContext(ctx context.Context, elems []string, name string) 
 	return 0, nil
 }
 
+// LegacyLabelOrdinal finds a declared label before CSV's whitespace
+// normalization. Released lookup prefers the raw label, then strips trailing
+// ASCII spaces from the input. A numeric ordinal is never a label match.
+func (members EnumMembers) LegacyLabelOrdinal(name string) Enum {
+	for {
+		for i, member := range members {
+			if strings.EqualFold(member, name) {
+				return Enum(i + 1)
+			}
+		}
+		trimmed := strings.TrimRight(name, " ")
+		if trimmed == name {
+			return 0
+		}
+		name = trimmed
+	}
+}
+
 // NormalizeEnumValues applies MySQL's CREATE-time ENUM member rules: trailing
 // spaces are removed, and members that are then equal under the same
 // case-insensitive equivalence used for assignment (strings.EqualFold) are
 // rejected as duplicates.
 func NormalizeEnumValues(ctx context.Context, values []string) ([]string, error) {
+	return NormalizeEnumMembers(ctx, values, EnumCollationLegacy)
+}
+
+func NormalizeEnumMembers(ctx context.Context, values []string, identity uint32) ([]string, error) {
 	seen := make(map[string]struct{}, len(values))
 	result := make([]string, 0, len(values))
 	for _, value := range values {
 		trimmed := strings.TrimRight(value, " ")
-		key := util.EqualFoldKey(trimmed)
+		key, err := EnumMemberKey(identity, trimmed)
+		if err != nil {
+			return nil, err
+		}
 		if _, ok := seen[key]; ok {
 			return nil, moerr.NewInvalidInputf(parseErrorContext(ctx), "duplicate enum member %q", value)
 		}
@@ -208,11 +222,22 @@ func ParseEnumValue(enumStr string, number uint16) (Enum, error) {
 
 // ParseEnumIndex return item value with index.
 func ParseEnumIndex(enumStr string, index Enum) (string, error) {
-	elems := strings.Split(enumStr, ",")
-	if index == 0 || index > Enum(len(elems)) {
-		return "", moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", index, len(elems))
+	return EnumLabel(enumStr, EnumEncodingLegacy, index)
+}
+
+func EnumLabel(payload string, encoding uint32, index Enum) (string, error) {
+	members, err := DecodeEnumMembers(payload, encoding)
+	if err != nil {
+		return "", err
 	}
-	return elems[index-1], nil
+	return members.Value(index)
+}
+
+func (members EnumMembers) Value(index Enum) (string, error) {
+	if index == 0 || index > Enum(len(members)) {
+		return "", moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", index, len(members))
+	}
+	return members[index-1], nil
 }
 
 func (e Enum) String() string {

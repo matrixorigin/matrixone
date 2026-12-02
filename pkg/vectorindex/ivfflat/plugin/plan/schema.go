@@ -39,10 +39,13 @@ const maxIvfflatIncludeColumns = 10
 // physical type, however, and omitting it creates an unusable ENUM(0) column.
 func copyIvfflatColumnType(src plan.Type) plan.Type {
 	return plan.Type{
-		Id:         src.Id,
-		Width:      src.Width,
-		Scale:      src.Scale,
-		Enumvalues: src.Enumvalues,
+		Id:               src.Id,
+		Width:            src.Width,
+		Scale:            src.Scale,
+		Enumvalues:       src.Enumvalues,
+		EnumCollation:    src.EnumCollation,
+		Charset:          src.Charset,
+		CollationVersion: src.CollationVersion,
 	}
 }
 

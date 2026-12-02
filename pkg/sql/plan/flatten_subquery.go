@@ -563,15 +563,24 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	subNode := builder.qry.Nodes[subID]
 	var noFromInput *plan.Node
 	if subNode.NodeType == plan.Node_PROJECT && len(subNode.Children) == 1 &&
-		subNode.Limit == nil && subNode.Offset == nil && subNode.RankOption == nil {
+		subNode.Offset == nil && subNode.RankOption == nil {
 		childID := subNode.Children[0]
 		if childID >= 0 && int(childID) < len(builder.qry.Nodes) {
 			noFromInput = builder.qry.Nodes[childID]
 		}
 	}
-	if noFromInput != nil && noFromInput.NodeType == plan.Node_VALUE_SCAN &&
+	singleton := noFromInput != nil && noFromInput.NodeType == plan.Node_VALUE_SCAN &&
 		noFromInput.TableDef == nil && noFromInput.Limit == nil &&
-		noFromInput.Offset == nil && noFromInput.RankOption == nil {
+		noFromInput.Offset == nil && noFromInput.RankOption == nil
+	if singleton && subNode.Limit != nil && subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil {
+		if n, literal := getLiteralUint64(subNode.Limit); literal && n == 0 {
+			// Keep the bound source and SQL scalar cardinality. An empty
+			// singleton cannot be replaced by its projected expression.
+			bound, err := builder.bindDependentSubquery(subquery)
+			return nodeID, bound, err
+		}
+	}
+	if singleton && subNode.Limit == nil {
 		switch subquery.Typ {
 		case plan.SubqueryRef_SCALAR:
 			if subquery.Child != nil {
