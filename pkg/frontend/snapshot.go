@@ -121,6 +121,13 @@ var (
 		catalog.MO_VIEW_DEPENDENCIES: systemCatalogRestoreSkip,
 		catalog.MO_VIEW_REFRESH:      systemCatalogRestoreSkip,
 
+		// Graph definitions and reverse dependencies contain database, relation
+		// and column identities. Grants belong to the same graph incarnation.
+		// preflightHistoricalPropertyGraphs checks the source before any DDL.
+		catalog.MOPropertyGraphs:            systemCatalogRestoreSkip,
+		catalog.MOPropertyGraphDependencies: systemCatalogRestoreSkip,
+		catalog.MOPropertyGraphGrants:       systemCatalogRestoreSkip,
+
 		"mo_user":                       systemCatalogRestoreCopy,
 		"mo_role":                       systemCatalogRestoreCopy,
 		"mo_user_grant":                 systemCatalogRestoreCopy,
@@ -1235,6 +1242,11 @@ func preflightRestoreSnapshotEntry(
 	case tree.RESTORELEVELDATABASE, tree.RESTORELEVELTABLE:
 		if err := preflightIcebergPartialRestore(ctx, bh, snapshot.ts, ses.GetTenantInfo().GetTenantID(), string(stmt.DatabaseName), string(stmt.TableName)); err != nil {
 			return err
+		}
+		if stmt.Level == tree.RESTORELEVELDATABASE {
+			if err := preflightHistoricalPropertyGraphs(ctx, bh, snapshot.ts, ses.GetTenantInfo().GetTenantID(), string(stmt.DatabaseName)); err != nil {
+				return err
+			}
 		}
 		return preflightLogicalRestoreDatabases(
 			ctx,

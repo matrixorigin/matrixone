@@ -3884,6 +3884,28 @@ func registerPitrRecordResultWithStatus(
 	bh.sql2result[sql] = mrs
 }
 
+func TestPitrRestoreChecksHistoricalPropertyGraphsInSourceAccount(t *testing.T) {
+	const account = uint32(7)
+	const discover = "select relname from mo_catalog.mo_tables {MO_TS = 123} where account_id = 7 and reldatabase = 'mo_catalog' and relname = 'mo_property_graphs' limit 1"
+	const graphs = "select graph_name from mo_catalog.mo_property_graphs {MO_TS = 123} limit 1"
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result["show databases {MO_TS = 123}"] = newMrsForSqlForShowDatabases([][]interface{}{{"mo_catalog"}})
+	bh.sql2result[discover] = newMrsForRestoreStringRows([]string{"relname"}, nil)
+	check := func() error {
+		return preflightRestorePitrEntry(t.Context(), "", bh, "tenant_history", 123, tree.RESTORELEVELACCOUNT, "", account)
+	}
+	require.NoError(t, check()) // The source predates the graph catalog.
+	require.NotContains(t, bh.executedSQLs, graphs)
+
+	bh.sql2result[discover] = newMrsForRestoreStringRows([]string{"relname"}, [][]interface{}{{"mo_property_graphs"}})
+	bh.sql2result[graphs] = newMrsForRestoreStringRows([]string{"graph_name"}, [][]interface{}{{"org_graph"}})
+	require.ErrorContains(t, check(), "logical restore cannot rebind property graph org_graph")
+	for _, id := range bh.executionAccountIDs {
+		require.Equal(t, account, id)
+	}
+}
+
 func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion74)
 	ses, bh, ctx := newPitrLifecycleTestSession(t)

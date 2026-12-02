@@ -30,8 +30,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
 
-func (tenant *TenantInfo) ownsOrAdministersGraph(ownerID uint32) bool {
-	return tenant != nil && (tenant.GetUserID() == ownerID || tenant.IsAdminRole())
+func (ti *TenantInfo) ownsOrAdministersGraph(ownerID uint32) bool {
+	return ti != nil && (ti.GetUserID() == ownerID || ti.IsAdminRole())
 }
 
 func (ses *Session) skipGraphPrivilegeCheck() bool {

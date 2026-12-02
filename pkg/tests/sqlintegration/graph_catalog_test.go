@@ -33,7 +33,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPropertyGraphSnapshotRestore(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		ctx := t.Context()
+		const graphDB = "pgq_restore"
+		withOneHopGraph(t, ctx, cluster, graphDB, func(conn *sql.Conn) {
+			execOneHopSQL(t, ctx, conn, "create database pgq_restore_plain")
+			defer execOneHopSQL(t, ctx, conn, "drop database if exists pgq_restore_plain")
+			execOneHopSQL(t, ctx, conn, "create table pgq_restore_plain.t (id int primary key)")
+			execOneHopSQL(t, ctx, conn, "create snapshot pgq_restore_snap for account")
+			defer execOneHopSQL(t, ctx, conn, "drop snapshot pgq_restore_snap")
+			const snapshot = "{snapshot='pgq_restore_snap'}"
+			const restoreEmployee = "restore table pgq_restore.employee" + snapshot
+			_, err := conn.ExecContext(ctx, restoreEmployee)
+			require.ErrorContains(t, err, "property graph org_graph")
+			execOneHopSQL(t, ctx, conn, "drop property graph org_graph")
+			execOneHopSQL(t, ctx, conn, "insert into employee values (1, 'Alice', null)")
+			execOneHopSQL(t, ctx, conn, "insert into pgq_restore_plain.t values (1)")
+
+			for _, target := range []string{"database " + graphDB, "account sys"} {
+				_, err := conn.ExecContext(ctx, "restore "+target+snapshot)
+				require.ErrorContains(t, err, "logical restore cannot rebind property graph org_graph")
+			}
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from employee").Scan(&n))
+			require.Equal(t, 1, n)
+
+			execOneHopSQL(t, ctx, conn, restoreEmployee)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from employee").Scan(&n))
+			require.Zero(t, n)
+			execOneHopSQL(t, ctx, conn, "restore database pgq_restore_plain"+snapshot)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from pgq_restore_plain.t").Scan(&n))
+			require.Zero(t, n)
+		})
+	})
+}
+
 func TestPropertyGraphCatalogLifecycle(t *testing.T) {
+	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })

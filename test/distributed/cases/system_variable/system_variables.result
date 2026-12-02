@@ -193,6 +193,7 @@ key_column_usage  𝄀
 keywords  𝄀
 parameters  𝄀
 partitions  𝄀
+pg_property_graph_privileges  𝄀
 processlist  𝄀
 profiling  𝄀
 referential_constraints  𝄀

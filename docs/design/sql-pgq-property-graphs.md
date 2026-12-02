@@ -115,6 +115,8 @@ Follow the [4.2 shutdown-upgrade procedure](../guides/upgrade-4.2-to-main.md), i
 
 The release check used v4.2.9 (`6c05e42`) to create a composite-key vertex table, a separate edge table with parallel edges, and a reader role. After shutdown the target opened those files, upgraded the catalog from 4.0.6 to 4.0.7, and created and granted a graph over the existing rows. A graph creation and a base-row update in a second transaction rolled back on disconnect. Restoring a full cold copy into a fresh directory reproduced the quoted graph declaration, role grants, privilege-view row, both base dependencies, and two identical two-hop results. Dropping the restored edge table failed. Revoking and regranting graph SELECT changed the reader’s actual query access. [Reproduce the fixture and SQL readbacks](../../test/manual/issue28174/README.md). Automatic logical dump/import is deferred. This procedure covers full-cluster cold recovery; online backups and partial SQL snapshot/PITR restores have separate paths.
 
+A logical database, account, or cluster restore from a snapshot or PITR timestamp rejects a source containing a property graph in the selected scope. These restores assign new database and relation IDs. The graph definition, reverse dependencies and grants must be reconstructed together before this mode can support graphs. A table-only restore follows the existing base-table dependency checks.
+
 ### Concurrent graph creation and base-table DDL
 
 Consider `nodes(id BIGINT PRIMARY KEY, parent BIGINT)`. The graph `chain` uses `parent` as an edge endpoint referencing `id`. Two sessions on different compute nodes can finish their SQL statements in the following order.
