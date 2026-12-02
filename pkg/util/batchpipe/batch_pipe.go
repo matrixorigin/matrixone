@@ -17,7 +17,6 @@ package batchpipe
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -31,7 +30,7 @@ import (
 
 const chanCapConst = 10000
 
-var ErrItemQueueFull = errors.New("collector item queue is full")
+var ErrItemQueueFull = moerr.NewInvalidStateNoCtx("collector item queue is full")
 
 // HasName decides which table the owner will go to
 type HasName interface {

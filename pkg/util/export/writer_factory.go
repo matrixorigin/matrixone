@@ -125,12 +125,12 @@ func (f *metricWriterFactory) DrainMetricUploads(ctx context.Context, account, t
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	writer := metricFileWriter{ctx: ctx, fs: f.fs, publisher: publisher}
+	writer := metricFileWriter{fs: f.fs, publisher: publisher}
 	for len(publisher.pending) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := writer.retryPending(0); err != nil {
+		if err := writer.retryPending(ctx, 0); err != nil {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

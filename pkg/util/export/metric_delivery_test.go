@@ -789,6 +789,61 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 	}
 }
 
+type stalledMetricFileService struct {
+	fileservice.FileService
+	stallFirst bool
+	attempts   int
+}
+
+func (fs *stalledMetricFileService) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if vec.FilePath == "first.csv" {
+		fs.attempts++
+		if fs.attempts == 1 {
+			return errMetricTestWrite
+		}
+		if fs.stallFirst {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return fs.FileService.Write(ctx, vec)
+}
+
+func TestMetricPublicationStalledRetryAllowsLaterKey(t *testing.T) {
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { base.Close(context.Background()) })
+	fs := &stalledMetricFileService{FileService: base, stallFirst: true}
+	publisher := newMetricPublisher(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := &metricFileWriter{ctx: ctx, fs: fs, path: "first.csv", publisher: publisher}
+	later := &metricFileWriter{ctx: ctx, fs: fs, path: "later.csv", publisher: publisher}
+
+	_, err = first.WriteString("first sample")
+	require.ErrorIs(t, err, errMetricTestWrite)
+	_, err = later.WriteString("later sample")
+	require.NoError(t, err)
+	require.Equal(t, 2, fs.attempts)
+	require.Equal(t, []metricPublication{{path: first.path, payload: "first sample", sequence: 1}}, publisher.pending)
+	require.Equal(t, len("first sample"), publisher.pendingBytes)
+
+	fs.stallFirst = false
+	_, err = first.WriteString("first sample")
+	require.NoError(t, err)
+	require.Empty(t, publisher.pending)
+	require.Zero(t, publisher.pendingBytes)
+	require.EqualValues(t, 2, publisher.next)
+	for i, file := range []string{first.path, later.path} {
+		vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+		require.NoError(t, base.Read(ctx, &vec))
+		defer vec.Release()
+		wire := vec.Entries[0].Data
+		require.EqualValues(t, i+1, binary.BigEndian.Uint64(wire[16:24]))
+		require.Equal(t, strings.TrimSuffix(file, ".csv")+" sample", string(wire[metricFileHeaderSize:]))
+	}
+}
+
 type saturatedMetricFileService struct {
 	fileservice.FileService
 	pendingBlocked bool
