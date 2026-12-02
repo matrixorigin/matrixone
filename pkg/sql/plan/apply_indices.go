@@ -2242,16 +2242,17 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	}
 
 	if idxToChoose >= 0 && keySetSize == 0 && len(group) > 1 {
-		winner := builder.preferredPointIndex(node, indexes, group)
+		winner, sampled := builder.preferredPointIndex(node, indexes, group)
 		propagateKeySetControlError(builder.GetContext(), context.Cause(builder.GetContext()))
 		if winner >= 0 && group[winner].index != idxToChoose {
 			access := group[winner]
 			prepared, err := builder.prepareIndexJoin(indexes[access.index], node, EqualIndexCondition, access.filters, scanSnapshot)
 			propagateKeySetControlError(builder.GetContext(), err)
 			if err == nil && prepared != nil {
-				// The override was proven for this snapshot, including its workspace.
-				// Reusing the physical plan would bypass that check on the next query.
-				node.NotCacheable = true
+				// A cache-only sample has no reusable table-content proof.
+				if sampled {
+					node.NotCacheable = true
+				}
 				retID, _ := builder.publishIndexJoin(prepared, node, EqualIndexCondition, access.filters)
 				return retID
 			}

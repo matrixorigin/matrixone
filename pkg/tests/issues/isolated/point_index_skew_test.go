@@ -105,6 +105,28 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 		_, err = writer.ExecContext(ctx, q)
 		require.NoError(t, err, q)
 	}
+	reader, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.ExecContext(ctx, "set save_query_result=on")
+	require.NoError(t, err)
+	// Inspect the tables the ordinary SELECT actually used on this connection.
+	// EXPLAIN builds a separate plan and cannot exercise the session SQL cache.
+	const first = "a=1 and d=1 and c=101"
+	tablesUsed := func(hint string, firstID int) string {
+		t.Helper()
+		q := "/* save_result */ select id from point_correlation.t " + hint + " where " + first + " order by payload,id limit 1"
+		var id int
+		require.NoError(t, reader.QueryRowContext(ctx, q).Scan(&id))
+		require.Equal(t, firstID, id)
+		var tables string
+		require.NoError(t, reader.QueryRowContext(ctx, "select tables from meta_scan(last_query_id()) as m").Scan(&tables))
+		return tables
+	}
+	native := tablesUsed("force index (ix_ad)", 102)
+	narrow := tablesUsed("force index (ix_c)", 102)
+	require.NotEqual(t, native, narrow)
+	require.Equal(t, native, tablesUsed("", 102))
 	rows, err := writer.QueryContext(ctx, "analyze table point_correlation.t")
 	require.NoError(t, err)
 	defer rows.Close()
@@ -118,9 +140,7 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	require.InDelta(t, ndv[1], ndv[3], 1)
 	require.False(t, rows.Next())
 	require.NoError(t, rows.Err())
-	reader, err := db.Conn(ctx)
-	require.NoError(t, err)
-	defer reader.Close()
+	require.Equal(t, narrow, tablesUsed("", 102), "another connection analyzed this cached SELECT")
 	checkPlan := func(conn *sql.Conn, pred, idx string, scanned, matches int) {
 		t.Helper()
 		q := " from point_correlation.t where " + pred
@@ -136,7 +156,6 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 		_, err := writer.ExecContext(ctx, sql)
 		require.NoError(t, err)
 	}
-	const first = "a=1 and d=1 and c=101"
 	const second = "a=11 and d=11 and c=111"
 	checkPlan(reader, "a=1 and b=1 and c=101", "ix_ab", 30, 30)
 	checkPlan(reader, first, "ix_c", 300, 300)
@@ -145,7 +164,10 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	// The writer sees its own new distribution. A concurrent reader still
 	// sees the committed one, including after the writer rolls back.
 	const update = "update point_correlation.t set c=101 where a<10 and c<>101"
+	exec("create table point_correlation.other (id int primary key)")
 	exec("begin")
+	exec("insert into point_correlation.other values (1)")
+	checkPlan(writer, first, "ix_c", 300, 300)
 	exec(update)
 	checkPlan(writer, first, "ix_ad", 3000, 3000)
 	checkPlan(reader, first, "ix_c", 300, 300)
@@ -153,6 +175,7 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	checkPlan(writer, first, "ix_c", 300, 300)
 
 	exec(update)
+	require.Equal(t, native, tablesUsed("", 2), "the measured distribution expired")
 	checkPlan(reader, first, "ix_ad", 3000, 3000)
 
 	// The approximate table count can lag an append. A full ANALYZE still
@@ -161,6 +184,10 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	exec("analyze table point_correlation.t")
 	checkPlan(reader, first, "ix_ad", 3000, 3000)
 	checkPlan(reader, second, "ix_c", 300, 300)
+	exec("update point_correlation.t set c=(id-1)%1000 where a<10")
+	exec("delete from point_correlation.t where id>300000")
+	exec("analyze table point_correlation.t")
+	require.Equal(t, narrow, tablesUsed("", 102), "the same cached SQL follows the restored distribution")
 }
 
 func requireScanInputRows(t *testing.T, explained, scan string, rows int) {

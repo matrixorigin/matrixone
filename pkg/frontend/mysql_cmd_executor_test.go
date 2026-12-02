@@ -1315,7 +1315,7 @@ func TestGetComputationWrapperBypassesCacheForSetExpression(t *testing.T) {
 		isSetExpression: true,
 	}
 	input.genHash()
-	ses.cachePlan(input.getHash(), []tree.Statement{cachedStmt}, []*plan0.Plan{{}})
+	ses.cacheTestPlan(input.getHash(), []tree.Statement{cachedStmt}, []*plan0.Plan{{}})
 
 	ctrl := gomock.NewController(t)
 	execCtx := newTestExecCtx(context.Background(), ctrl)
@@ -1327,7 +1327,7 @@ func TestGetComputationWrapperBypassesCacheForSetExpression(t *testing.T) {
 	require.Len(t, cws, 1)
 	require.Same(t, inputStmt, cws[0].GetAst())
 	require.Nil(t, cws[0].Plan())
-	require.True(t, ses.isCached(input.getHash()), "bypass must not disturb unrelated cache state")
+	require.True(t, ses.planCache.isCached(input.getHash()), "bypass must not disturb unrelated cache state")
 }
 
 func TestGetComputationWrapperKeepsSchedulingSQLPerStatement(t *testing.T) {
@@ -1516,7 +1516,7 @@ func TestGetComputationWrapperRestoresStatementRemapOnPlanCacheHit(t *testing.T)
 	input.genHash()
 	stmts, err := parsers.Parse(ctx, dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	ses.planCache.cache(input.getHash(), stmts, []*plan.Plan{{}, {}})
+	ses.planCache.cache(testPlanCacheEntry(input.getHash(), stmts, []*plan.Plan{{}, {}}))
 	t.Cleanup(ses.planCache.clean)
 
 	execCtx := newTestExecCtx(ctx, ctrl)

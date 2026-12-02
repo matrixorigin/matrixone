@@ -59,26 +59,31 @@ func (e *Engine) SetIndexPrefixStats(ctx context.Context, snapshot timestamp.Tim
 
 // IndexPrefixStats borrows published frequencies for the planning transaction.
 // The subscription owns their lifetime, including across session cache hits.
-func (e *Engine) IndexPrefixStats(ctx context.Context, op client.TxnOperator, table *plan.TableDef) engine.IndexPrefixFrequencies {
+func (e *Engine) IndexPrefixStats(ctx context.Context, op client.TxnOperator, table engine.TableContentDependency, schemaVersion uint32) (engine.IndexPrefixFrequencies, engine.TableContentVersion) {
 	if op == nil || op.IsSnapOp() {
-		return nil
+		return nil, engine.TableContentVersion{}
 	}
 	txn, ok := op.GetWorkspace().(*Transaction)
-	if !ok || txn.engine != e || !txn.ReadOnly() || txn.haveDDL.Load() {
-		return nil
+	if !ok || txn.engine != e || txn.haveDDL.Load() {
+		return nil, engine.TableContentVersion{}
+	}
+	// Bound optional planning work even in large write transactions.
+	const maxWorkspaceEntries = 64
+	if !txn.ReadOnly() && txn.tableMayHaveWrites(table.TableID, maxWorkspaceEntries) {
+		return nil, engine.TableContentVersion{}
 	}
 	snapshot := op.SnapshotTS()
 	c := &e.pClient
 	c.subscribed.rw.RLock()
 	defer c.subscribed.rw.RUnlock()
-	ent := c.subscribed.m[table.TblId]
-	if ent == nil || ent.indexPrefixes == nil || ent.indexPrefixes.schemaVersion != table.Version {
-		return nil
+	ent := c.subscribed.m[table.TableID]
+	if ent == nil || ent.indexPrefixes == nil || ent.indexPrefixes.schemaVersion != schemaVersion {
+		return nil, engine.TableContentVersion{}
 	}
-	if version, ok := c.indexPrefixVersion(ctx, ent, table.DbId, snapshot); ok && version == ent.indexPrefixes.version {
-		return ent.indexPrefixes.frequencies
+	if version, ok := c.indexPrefixVersion(ctx, ent, table.DatabaseID, snapshot); ok && version == ent.indexPrefixes.version {
+		return ent.indexPrefixes.frequencies, version
 	}
-	return nil
+	return nil, engine.TableContentVersion{}
 }
 
 func (c *PushClient) indexPrefixVersion(ctx context.Context, ent *subEntry, db uint64, snapshot timestamp.Timestamp) (engine.TableContentVersion, bool) {

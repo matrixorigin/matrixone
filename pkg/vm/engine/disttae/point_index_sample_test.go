@@ -83,21 +83,31 @@ func TestIndexPrefixStatsRejectLateAnalyze(t *testing.T) {
 	op.EXPECT().SnapshotTS().DoAndReturn(func() timestamp.Timestamp { return snapshot }).AnyTimes()
 	first := engine.IndexPrefixFrequencies{"c": {Rows: 100, Frequent: map[uint64]uint64{1: 100}}}
 	second := engine.IndexPrefixFrequencies{"c": {Rows: 120, Frequent: map[uint64]uint64{1: 120}}}
+	lookup := func(def *plan.TableDef) engine.IndexPrefixFrequencies {
+		freq, _ := e.IndexPrefixStats(ctx, op, engine.TableContentDependency{DatabaseID: def.DbId, TableID: def.TblId}, def.Version)
+		return freq
+	}
 	before := snapshot
 	e.SetIndexPrefixStats(ctx, before, table, first)
-	require.Equal(t, first, e.IndexPrefixStats(ctx, op, table))
+	require.Equal(t, first, lookup(table))
+	workspace.readOnly.Store(false)
+	workspace.writes = make([]Entry, 1024)
+	require.Nil(t, lookup(table), "large writer workspaces skip optional costing")
+	require.False(t, workspace.HasTableWrites(table.TblId), "exact callers still examine the whole workspace")
+	workspace.writes = nil
+	workspace.readOnly.Store(true)
 	snapshot = change(20)
-	require.Nil(t, e.IndexPrefixStats(ctx, op, table))
+	require.Nil(t, lookup(table))
 	e.SetIndexPrefixStats(ctx, snapshot, table, second)
 	e.SetIndexPrefixStats(ctx, before, table, first)
-	require.Equal(t, second, e.IndexPrefixStats(ctx, op, table), "a late scan must not replace the newer distribution")
+	require.Equal(t, second, lookup(table), "a late scan must not replace the newer distribution")
 
 	altered := &plan.TableDef{DbId: table.DbId, TblId: table.TblId, Version: table.Version + 1}
-	require.Nil(t, e.IndexPrefixStats(ctx, op, altered))
+	require.Nil(t, lookup(altered))
 	e.SetIndexPrefixStats(ctx, snapshot, altered, second)
 	e.SetIndexPrefixStats(ctx, snapshot, table, first)
-	require.Equal(t, second, e.IndexPrefixStats(ctx, op, altered))
+	require.Equal(t, second, lookup(altered))
 	c.invalidateReadContinuity()
 	c.receivedLogTailTime.ready.Store(true)
-	require.Nil(t, e.IndexPrefixStats(ctx, op, altered), "reconnect cannot reuse a local observation")
+	require.Nil(t, lookup(altered), "reconnect cannot reuse a local observation")
 }

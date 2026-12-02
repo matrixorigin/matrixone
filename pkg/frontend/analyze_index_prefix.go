@@ -28,7 +28,7 @@ import (
 
 type indexPrefixStatsStore interface {
 	SetIndexPrefixStats(context.Context, timestamp.Timestamp, *plan.TableDef, engine.IndexPrefixFrequencies)
-	IndexPrefixStats(context.Context, client.TxnOperator, *plan.TableDef) engine.IndexPrefixFrequencies
+	IndexPrefixStats(context.Context, client.TxnOperator, engine.TableContentDependency, uint32) (engine.IndexPrefixFrequencies, engine.TableContentVersion)
 }
 
 func indexPrefixStore(th *TxnHandler) indexPrefixStatsStore {
@@ -40,12 +40,43 @@ func indexPrefixStore(th *TxnHandler) indexPrefixStatsStore {
 	return s
 }
 
+// Keep the content proof, including the absence of a usable ANALYZE, beside
+// the local cached plan. The subscription remains the sole owner of the sketch.
+type indexPrefixDependency struct {
+	table   engine.TableContentDependency
+	schema  uint32
+	version engine.TableContentVersion
+}
+
 func (tcc *TxnCompilerContext) IndexPrefixStats(table *plan.TableDef) engine.IndexPrefixFrequencies {
+	dep := indexPrefixDependency{
+		table:  engine.TableContentDependency{DatabaseID: table.DbId, TableID: table.TblId},
+		schema: table.Version,
+	}
+	frequencies, version := tcc.readIndexPrefixStats(dep)
+	if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+		dep.version = version
+		cw.indexStats = append(cw.indexStats, dep)
+	}
+	return frequencies
+}
+
+func (tcc *TxnCompilerContext) readIndexPrefixStats(dep indexPrefixDependency) (engine.IndexPrefixFrequencies, engine.TableContentVersion) {
 	th := tcc.GetTxnHandler()
 	if s := indexPrefixStore(th); s != nil {
-		return s.IndexPrefixStats(tcc.GetContext(), th.GetTxn(), table)
+		return s.IndexPrefixStats(tcc.GetContext(), th.GetTxn(), dep.table, dep.schema)
 	}
-	return nil
+	return nil, engine.TableContentVersion{}
+}
+
+func (tcc *TxnCompilerContext) indexStatsChanged(deps []indexPrefixDependency) bool {
+	for _, dep := range deps {
+		_, version := tcc.readIndexPrefixStats(dep)
+		if version != dep.version {
+			return true
+		}
+	}
+	return false
 }
 
 type analyzeIndexMeasurement struct {

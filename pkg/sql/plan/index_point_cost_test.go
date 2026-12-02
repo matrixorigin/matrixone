@@ -58,7 +58,14 @@ func TestObservePointIndexMatchesRejectsUnsafeComparisons(t *testing.T) {
 	indexes := []*IndexDef{{Parts: []string{"a", "b", "id"}}, {Parts: []string{"c", "id"}}}
 	group := []indexPointAccess{{index: 0, filters: []int32{0, 1}}, {index: 1, filters: []int32{2}}}
 	b := &QueryBuilder{qry: &pb.Query{StmtType: pb.Query_SELECT}}
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "compiler context without a provider")
+	choice := func() int {
+		winner, sampled := b.preferredPointIndex(node, indexes, group)
+		if winner >= 0 {
+			require.True(t, sampled)
+		}
+		return winner
+	}
+	require.Equal(t, -1, choice(), "compiler context without a provider")
 
 	sample := engine.IndexPointSample{Observed: 200, Matches: [engine.MaxPointSampleCandidates]int{150, 0}}
 	available, calls := true, 0
@@ -71,25 +78,25 @@ func TestObservePointIndexMatchesRejectsUnsafeComparisons(t *testing.T) {
 		return sample, available
 	}}
 
-	require.Equal(t, 1, b.preferredPointIndex(node, indexes, group))
+	require.Equal(t, 1, choice())
 	// The same observed skew is no longer enough if the unseen rows could
 	// bring the minority path into the majority path's interval.
 	sample.Observed = 150
 	sample.Matches[0] = 112
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group))
+	require.Equal(t, -1, choice())
 	sample.Matches[0] = sample.Observed + 1
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "counts beyond the observed sample")
+	require.Equal(t, -1, choice(), "counts beyond the observed sample")
 	sample.Observed = 0
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "cold cache")
+	require.Equal(t, -1, choice(), "cold cache")
 	available = false
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "unavailable observation")
+	require.Equal(t, -1, choice(), "unavailable observation")
 	require.Equal(t, 5, calls)
 
 	node.TableDef.Pkey.PkeyColName = "c"
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "a residual primary-key filter changes the backfill work")
+	require.Equal(t, -1, choice(), "a residual primary-key filter changes the backfill work")
 	node.TableDef.Pkey.PkeyColName = "id"
 	indexes[0].Parts = []string{"a", "b", "c", "id"}
-	require.Equal(t, -1, b.preferredPointIndex(node, indexes, group), "a residual filter stored in one candidate changes the backfill work")
+	require.Equal(t, -1, choice(), "a residual filter stored in one candidate changes the backfill work")
 	require.Equal(t, 5, calls, "declined comparisons must never request a sample")
 }
 

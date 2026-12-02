@@ -117,7 +117,7 @@ func comparablePointIndex(idx *IndexDef) bool {
 // Observe compatible ordinary point candidates after native admission. Every
 // residual must stay on the base scan, where it preserves the same predicate
 // and ordering evaluation for every candidate.
-func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*IndexDef, group []indexPointAccess) int {
+func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*IndexDef, group []indexPointAccess) (winner int, sampled bool) {
 	if len(group) < 2 || len(group) > engine.MaxPointSampleCandidates || node == nil || node.TableDef == nil || node.TableDef.Pkey == nil || node.Stats == nil || len(node.FilterList) == 0 ||
 		len(node.FilterList) > engine.MaxPointSampleColumns || len(node.BindingTags) != 1 ||
 		node.ObjRef == nil || node.ObjRef.Obj <= 0 || uint64(node.ObjRef.Obj) != node.TableDef.TblId ||
@@ -129,7 +129,7 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 		catalog.IsSystemTable(node.TableDef.TblId) ||
 		node.Stats.TableCnt <= objectio.BlockMaxRows ||
 		math.Trunc(node.Stats.TableCnt) != node.Stats.TableCnt {
-		return -1
+		return -1, false
 	}
 	var columnPositions [engine.MaxPointSampleColumns]int32
 	var columnNames [engine.MaxPointSampleColumns]string
@@ -138,17 +138,17 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 		if fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 ||
 			fn.Args[0] == nil || fn.Args[1] == nil || !pointFrequencyType(fn.Args[0].Typ) ||
 			!sameIndexComparisonDomain(makeTypeByPlan2Expr(fn.Args[0]), makeTypeByPlan2Expr(fn.Args[1])) {
-			return -1
+			return -1, false
 		}
 		col, lit := fn.Args[0].GetCol(), fn.Args[1].GetLit()
 		if col == nil || col.RelPos != node.BindingTags[0] || lit == nil || lit.Isnull ||
 			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) ||
 			slices.Contains(columnPositions[:i], col.ColPos) {
-			return -1
+			return -1, false
 		}
 		coldef := node.TableDef.Cols[col.ColPos]
 		if coldef == nil || coldef.Typ.Id != fn.Args[0].Typ.Id || coldef.Seqnum >= objectio.SEQNUM_UPPER {
-			return -1
+			return -1, false
 		}
 		columnPositions[i] = col.ColPos
 		columnNames[i] = coldef.Name
@@ -157,11 +157,11 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 		idx := indexes[candidate.index]
 		if !comparablePointIndex(idx) ||
 			len(candidate.filters) == 0 || len(candidate.filters) > len(node.FilterList) {
-			return -1
+			return -1, false
 		}
 		for _, pos := range candidate.filters {
 			if pos < 0 || int(pos) >= len(node.FilterList) {
-				return -1
+				return -1, false
 			}
 		}
 		for j := range node.FilterList {
@@ -171,37 +171,37 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 			name := columnNames[j]
 			pk := node.TableDef.Pkey
 			if name == pk.PkeyColName || slices.Contains(pk.Names, name) {
-				return -1
+				return -1, false
 			}
 			// A residual on any stored index part can move below the
 			// backfill. Leave those paths to the ordinary ranking.
 			for _, part := range idx.Parts {
 				if catalog.ResolveAlias(part) == name {
-					return -1
+					return -1, false
 				}
 			}
 		}
 	}
 	if builder.compCtx == nil {
-		return -1
+		return -1, false
 	}
 	if reader, ok := builder.compCtx.(interface {
 		IndexPrefixStats(table *plan.TableDef) engine.IndexPrefixFrequencies
 	}); ok {
 		if frequencies := reader.IndexPrefixStats(node.TableDef); len(frequencies) != 0 {
 			if winner := builder.analyzedPointWinner(node, group, columnNames, frequencies); winner >= 0 {
-				return winner
+				return winner, false
 			}
 		}
 	}
 	if node.Stats.TableCnt > 32*objectio.BlockMaxRows {
-		return -1
+		return -1, false
 	}
 	provider, ok := builder.compCtx.(interface {
 		SamplePointIndexMatches(db, table uint64, rows int, candidates [][]engine.IndexPointKey) (engine.IndexPointSample, bool)
 	})
 	if !ok {
-		return -1
+		return -1, false
 	}
 	var keyGroups [engine.MaxPointSampleCandidates][engine.MaxPointSampleColumns]engine.IndexPointKey
 	var candidates [engine.MaxPointSampleCandidates][]engine.IndexPointKey
@@ -210,7 +210,7 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 			fn := node.FilterList[pos].GetF()
 			value, ok := fn.Args[1].GetLit().Value.(*plan.Literal_I32Val)
 			if !ok || types.T(fn.Args[0].Typ.Id) != types.T_int32 {
-				return -1
+				return -1, false
 			}
 			keyGroups[i][j] = engine.IndexPointKey{Seqnum: uint16(node.TableDef.Cols[columnPositions[pos]].Seqnum), Value: value.I32Val}
 		}
@@ -218,17 +218,17 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 	}
 	sample, ok := provider.SamplePointIndexMatches(node.TableDef.DbId, node.TableDef.TblId, int(node.Stats.TableCnt), candidates[:len(group)])
 	if !ok || sample.Observed <= 0 || sample.Observed > engine.PointSampleRows {
-		return -1
+		return -1, false
 	}
 	var result [engine.MaxPointSampleCandidates]indexPointInterval
 	for i := range group {
 		matches := sample.Matches[i]
 		if matches < 0 || matches > sample.Observed {
-			return -1
+			return -1, false
 		}
 		result[i] = pointSampleInterval(matches, engine.PointSampleRows-sample.Observed, len(group))
 	}
-	return separatedPointWinner(result[:len(group)])
+	return separatedPointWinner(result[:len(group)]), true
 }
 
 // Rank only a complete set of measurements from the same ANALYZE. Encode

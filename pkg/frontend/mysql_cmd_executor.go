@@ -3045,6 +3045,13 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 ) (*plan2.Plan, error) {
+	// A retry can build a different plan for the same statement.
+	if tcc, ok := ctx.(*TxnCompilerContext); ok && tcc.execCtx != nil {
+		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+			cw.indexStats = nil
+			cw.protocolVersion = currentProtocolVersion(cw.proc)
+		}
+	}
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
 	target := authorizationStatement(stmt)
@@ -3331,21 +3338,23 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		if schedulingErr != nil {
 			return nil, schedulingErr
 		}
-		if len(statementSchedulingSQL) != len(cached.stmts) || len(sources) != len(cached.stmts) {
+		if len(statementSchedulingSQL) != len(cached.statements) || len(sources) != len(cached.statements) {
 			return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of scheduling policies is not equal to cached statements")
 		}
 		statementRemaps, remapErr = extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode)
 		if remapErr != nil {
 			return nil, remapErr
 		}
-		if len(statementRemaps) != len(cached.stmts) {
+		if len(statementRemaps) != len(cached.statements) {
 			return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of remapdb policies is not equal to cached statements")
 		}
 		execCtx.input.setSqlSourceTypes(ses, sources)
-		for i, stmt := range cached.stmts {
-			tcw := InitTxnComputationWrapper(ses, stmt, proc)
+		for i := range cached.statements {
+			stmt := &cached.statements[i]
+			tcw := InitTxnComputationWrapper(ses, stmt.stmt, proc)
+			tcw.indexStats = stmt.indexStats
 			tcw.stmtBorrowed = true
-			tcw.plan = cached.plans[i]
+			tcw.plan = stmt.plan
 			tcw.protocolVersion = cached.protocolVersion
 			tcw.SetRemapDb(statementRemaps[i])
 			tcw.SetSchedulingSQL(statementSchedulingSQL[i])
@@ -4977,16 +4986,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}()
 
 	canCache := !stagedSQLMode && input.canUsePlanCache()
-	Cached := false
 	defer func() {
 		execCtx.stmt = nil
 		execCtx.cw = nil
 		execCtx.cws = nil
 		execCtx.runner = nil
-		if !Cached {
-			for i := 0; i < len(cws); i++ {
-				cws[i].Free()
-			}
+		for _, cw := range cws {
+			cw.Free()
 		}
 	}()
 	var sqlRecord []string
@@ -5187,30 +5193,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 
 	} // end of for
 
-	cacheProtocolVersion := currentProtocolVersion(proc)
-	if canCache && !ses.isCached(input.getHash()) {
-		for _, cw := range cws {
-			tcw, ok := cw.(*TxnComputationWrapper)
-			if !ok || tcw.protocolVersion != cacheProtocolVersion {
-				canCache = false
-				break
-			}
-		}
-	}
-	if canCache && !ses.isCached(input.getHash()) {
-		plans := make([]*plan.Plan, len(cws))
-		stmts := make([]tree.Statement, len(cws))
-		for i, cw := range cws {
-			if checkNodeCanCache(cw.Plan()) {
-				plans[i] = cw.Plan()
-				stmts[i] = cw.GetAst()
-			} else {
-				return nil
-			}
-			cw.Clear()
-		}
-		Cached = true
-		ses.cachePlan(input.getHash(), stmts, plans, cacheProtocolVersion)
+	if canCache {
+		ses.cacheExecutedPlans(input.getHash(), cws, currentProtocolVersion(proc))
 	}
 
 	return nil
@@ -5299,7 +5283,7 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 
 func checkNodeCanCache(p *plan2.Plan) bool {
 	if p == nil {
-		return true
+		return false
 	}
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
 		if q.Query.GetHasForeignKeyAction() {
