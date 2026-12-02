@@ -189,7 +189,9 @@ test('real Make consumer shares selection, keeps full override, and propagates a
       { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', timeout: 60000 });
     return { result, commands: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
   }
-  const first = run({ GOFLAGS: '-trimpath' });
+  const goenv = path.join(dir, 'go.env');
+  fs.writeFileSync(goenv, 'GOFLAGS=-trimpath\n');
+  const first = run({ GOENV: goenv });
   assert.equal(first.result.status, 0, first.result.stderr + first.result.stdout);
   assert.equal(first.commands.length, 2);
   assert.ok(first.commands[0].startsWith('molint -trimpath -p=1 check -mod=readonly '));
