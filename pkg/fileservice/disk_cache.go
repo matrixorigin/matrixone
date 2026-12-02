@@ -1373,14 +1373,15 @@ func (d *DiskCache) beginPathDeletion(path string) *diskCachePathDeletion {
 		d.updatingPaths.m[path] = update
 	}
 	update.deleting = true
-	if download := d.download(path); download != nil {
-		d.finishDownload(path, download)
-	}
+	download := d.download(path)
 	if update.deletion == nil {
 		update.deletion = &diskCachePathDeletion{done: make(chan struct{})}
 	}
 	deletion := update.deletion
 	d.updatingPaths.L.Unlock()
+	if download != nil {
+		d.finishDownload(path, download)
+	}
 	if ownPath {
 		_ = d.finishPathUpdate(path, update)
 	}
