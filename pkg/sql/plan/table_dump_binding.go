@@ -977,12 +977,18 @@ func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
 	return found
 }
 
-func releasedBitCountExpressionIsBounded(kind string, expr tree.Expr) bool {
-	switch kind {
+func releasedBitCountExpressionIsBounded(item tableDumpExpression, expr tree.Expr) bool {
+	switch item.kind {
 	case "generated":
-		return releasedBitCountArithmeticIsBounded(expr)
+		return releasedBitCountArithmeticIsBounded(expr, nil)
 	case "check":
 		return releasedBitCountCheckIsBounded(expr)
+	case "default":
+		typ := item.col.Typ
+		if item.expr.GetLit() == nil || !types.T(typ.Id).ToType().IsNumeric() || isAttributedDecimalPlanType(typ) {
+			return false
+		}
+		return releasedBitCountArithmeticIsBounded(expr, &typ)
 	default:
 		return false
 	}
@@ -1006,11 +1012,11 @@ func releasedBitCountCheckIsBounded(expr tree.Expr) bool {
 		switch e.Op {
 		case tree.EQUAL, tree.NOT_EQUAL, tree.LESS_THAN, tree.LESS_THAN_EQUAL,
 			tree.GREAT_THAN, tree.GREAT_THAN_EQUAL, tree.NULL_SAFE_EQUAL:
-			return releasedBitCountArithmeticIsBounded(e.Left) && releasedBitCountArithmeticIsBounded(e.Right)
+			return releasedBitCountArithmeticIsBounded(e.Left, nil) && releasedBitCountArithmeticIsBounded(e.Right, nil)
 		}
 	case *tree.RangeCond:
-		return releasedBitCountArithmeticIsBounded(e.Left) &&
-			releasedBitCountArithmeticIsBounded(e.From) && releasedBitCountArithmeticIsBounded(e.To)
+		return releasedBitCountArithmeticIsBounded(e.Left, nil) &&
+			releasedBitCountArithmeticIsBounded(e.From, nil) && releasedBitCountArithmeticIsBounded(e.To, nil)
 	}
 	return false
 }
@@ -1019,28 +1025,52 @@ type releasedBitCountBounds struct {
 	min, max uint64
 }
 
-func releasedBitCountArithmeticIsBounded(expr tree.Expr) bool {
-	_, ok := releasedBitCountArithmeticBounds(expr)
+func releasedBitCountArithmeticIsBounded(expr tree.Expr, defaultType *planpb.Type) bool {
+	_, ok := releasedBitCountArithmeticBounds(expr, defaultType)
 	return ok
+}
+
+func releasedBitCountOperandIsBounded(operand tree.Expr, defaultType *planpb.Type) bool {
+	operand = unwrapParenExpr(operand)
+	if cast, ok := operand.(*tree.CastExpr); ok && containsExplicitFloatCast(cast) {
+		operand = unwrapParenExpr(cast.Expr)
+	} else if defaultType != nil {
+		return false
+	}
+	if defaultType != nil {
+		// A released DEFAULT must bind a numeric token under the declared
+		// destination type. A plain decimal token was not a valid
+		// integer-typed DEFAULT input, even inside an explicit CAST.
+		number, ok := operand.(*tree.NumVal)
+		if !ok {
+			return false
+		}
+		switch number.ValType {
+		case tree.P_float64:
+			return true
+		case tree.P_decimal:
+			oid := types.T(defaultType.Id)
+			return oid == types.T_float32 || oid == types.T_float64 || oid.ToType().IsDecimal()
+		default:
+			return false
+		}
+	}
+	col, ok := operand.(*tree.UnresolvedName)
+	return ok && !col.Star
 }
 
 // BIT_COUNT yields an integer in [0, 64] or NULL. The released binders can
 // promote surrounding arithmetic to DOUBLE, so every intermediate value
 // must remain exact with either numeric representation. Subtraction must
 // also stay nonnegative to be independent of unsigned subtraction rules.
-func releasedBitCountArithmeticBounds(expr tree.Expr) (releasedBitCountBounds, bool) {
+func releasedBitCountArithmeticBounds(expr tree.Expr, defaultType *planpb.Type) (releasedBitCountBounds, bool) {
 	const maxExactInteger = 1 << 53
 	switch e := unwrapParenExpr(expr).(type) {
 	case *tree.FuncExpr:
 		if numericAstFunctionName(e) != "bit_count" || len(e.Exprs) != 1 {
 			return releasedBitCountBounds{}, false
 		}
-		operand := unwrapParenExpr(e.Exprs[0])
-		if cast, ok := operand.(*tree.CastExpr); ok && containsExplicitFloatCast(cast) {
-			operand = unwrapParenExpr(cast.Expr)
-		}
-		col, ok := operand.(*tree.UnresolvedName)
-		return releasedBitCountBounds{max: 64}, ok && !col.Star
+		return releasedBitCountBounds{max: 64}, releasedBitCountOperandIsBounded(e.Exprs[0], defaultType)
 	case *tree.NumVal:
 		if e.ValType != tree.P_int64 {
 			return releasedBitCountBounds{}, false
@@ -1054,8 +1084,8 @@ func releasedBitCountArithmeticBounds(expr tree.Expr) (releasedBitCountBounds, b
 		if e.Op != tree.PLUS && e.Op != tree.MINUS && e.Op != tree.MULTI {
 			return releasedBitCountBounds{}, false
 		}
-		left, leftOK := releasedBitCountArithmeticBounds(e.Left)
-		right, rightOK := releasedBitCountArithmeticBounds(e.Right)
+		left, leftOK := releasedBitCountArithmeticBounds(e.Left, defaultType)
+		right, rightOK := releasedBitCountArithmeticBounds(e.Right, defaultType)
 		if !leftOK || !rightOK {
 			return releasedBitCountBounds{}, false
 		}
@@ -1539,7 +1569,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// still round-trip through an ordinary v1 dump.
 			proveBitCount := false
 			if recovery != nil && recovery.verifiedBitCountRelease && visit.hasBitCount && ordinaryParserModes == 1 {
-				proveBitCount = releasedBitCountExpressionIsBounded(item.kind, ast)
+				proveBitCount = releasedBitCountExpressionIsBounded(item, ast)
 			}
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
@@ -1720,7 +1750,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						// proves current-target reachability below and never
 						// supplies the ancient recovered tree.
 						releasedWitness := mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay
-						if err != nil {
+						// For a qualified DEFAULT, accept only the literal produced
+						// by the released default binder's assignment and fold.
+						if err != nil || proveBitCount && item.kind == "default" && candidate.GetLit() == nil {
 							if releasedWitness {
 								proof.ambiguous = true
 							}

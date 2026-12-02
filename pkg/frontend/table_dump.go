@@ -2740,9 +2740,10 @@ func matchReleasedNumericTableDumpSchema(
 	ctx context.Context, def *plan.TableDef, manifest *tableDumpManifest,
 	resolve sqlplan.LegacyTinyTextTableResolver, mode string,
 ) (tableDumpSchemaMatch, error) {
+	hasDate := false
 	for _, col := range def.Cols {
-		// Both release fingerprints omit text collation metadata. Restrict
-		// the attested restore to the numeric layouts they can verify.
+		// Both release fingerprints omit text collation metadata. Admit
+		// only native layouts verified against the release writer.
 		if col == nil {
 			return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("released numeric table dump has an invalid target column")
 		}
@@ -2754,19 +2755,28 @@ func matchReleasedNumericTableDumpSchema(
 			oid == types.T_float32 || oid == types.T_float64 || (col.Hidden && oid == types.T_Rowid)) {
 			continue
 		}
-		// Composite keys pack the declared numeric components into a hidden
-		// VARCHAR in both versions. The release hash checks component order
-		// and types through the visible columns and PRIMARY KEY clause.
+		if !col.Hidden && col.Typ.Enumvalues == "" && oid == types.T_date {
+			hasDate = true
+			continue
+		}
+		// Composite keys pack the declared native components into a hidden
+		// VARCHAR. The fingerprint checks the visible types and key order;
+		// index relations separately verify their physical layout.
 		pk := def.Pkey
 		if col.Hidden && col.Primary && oid == types.T_varchar && col.Name == catalog.CPrimaryKeyColName &&
 			pk != nil && pk.PkeyColName == col.Name && pk.CompPkeyCol != nil && len(pk.Names) > 1 {
 			continue
 		}
-		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires numeric columns")
+		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires numeric columns or native DATE columns")
 	}
-	if def.DefaultCharset == uint32(types.CharsetLegacy) && tableDumpV1CollationIndependent(def) {
+	legacyCharset := def.DefaultCharset == uint32(types.CharsetLegacy)
+	independent := (hasDate || legacyCharset) && tableDumpV1CollationIndependent(def)
+	if hasDate && !independent {
+		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires a collation-independent DATE layout")
+	}
+	if legacyCharset && independent {
 		// The release fingerprint omits the table charset, including for a
-		// numeric target carried across upgrades.
+		// native target carried across upgrades.
 		fingerprintDef := *def
 		fingerprintDef.DefaultCharset = uint32(types.CharsetUTF8)
 		def = &fingerprintDef
