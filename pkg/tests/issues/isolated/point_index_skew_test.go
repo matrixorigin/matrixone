@@ -17,11 +17,9 @@ package isolated
 import (
 	"database/sql"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
@@ -29,17 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPointIndexSelectionAfterAnalyze(t *testing.T) {
-	data := t.TempDir()
-	t.Logf("embedded single-CN cluster pid=%d start=%s config and data=%s", os.Getpid(), time.Now().Format(time.RFC3339), data)
-	cluster, err := embed.NewCluster(embed.WithTesting(), embed.WithDataPath(data), embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-	require.NoError(t, cluster.Start())
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
+func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })

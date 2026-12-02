@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,49 +30,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReplaceCompositeKeyPrunesFlushedObjects(t *testing.T) {
-	started := time.Now()
-	cluster, err := embed.NewCluster(embed.WithTesting(), embed.WithCNCount(1))
-	if cluster != nil {
-		var dataDir string
-		cluster.ForeachServices(func(service embed.ServiceOperator) bool {
-			dataDir = service.GetServiceConfig().DataDir
-			return false
-		})
-		t.Cleanup(func() {
-			if err := cluster.Close(); err != nil {
-				t.Errorf("close owned cluster: %v", err)
-				return
-			}
-			if dataDir != "" {
-				require.NoError(t, os.RemoveAll(dataDir))
-			}
-		})
-	}
-	require.NoError(t, err)
-	require.NoError(t, cluster.Start())
-	t.Logf("cluster startup: %s", time.Since(started))
+func testReplaceCompositeKeyPrunesFlushedObjects(t *testing.T, cn embed.ServiceOperator) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	schema := strings.ToLower(testutils.GetDatabaseName(t))
+	const schema = "replace_pruning"
 	exec := func(statement string) {
 		t.Helper()
 		_, err := db.ExecContext(ctx, statement)
 		require.NoError(t, err, statement)
 	}
 	exec("create database " + schema)
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
-		defer stop()
-		_, err := db.ExecContext(cleanup, "drop database if exists "+schema)
-		require.NoError(t, err)
-	}()
 	target := schema + ".telemetry"
 	exec("create table " + target + "(run_id varchar(64), sequence_id bigint unsigned, payload varchar(64), primary key(run_id,sequence_id))")
 	inspect := func(qctx context.Context, command string) string {
