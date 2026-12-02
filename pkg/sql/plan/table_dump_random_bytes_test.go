@@ -39,15 +39,11 @@ func TestTableDumpRebindsLegacyRandomBytes(t *testing.T) {
 			_, err = BuildPlan(compiler, stmt, false, nil)
 			require.ErrorContains(t, err, "non-deterministic function")
 
-			proc := compiler.GetProcess()
-			originalCtx := proc.Ctx
-			proc.Ctx = WithLegacyTableExpressionReplay(originalCtx)
 			legacy, err := BuildPlan(tableDumpBindContext{
 				CompilerContext: compiler,
 				ctx:             WithLegacyTableExpressionReplay(compiler.GetContext()),
 				increment:       4,
 			}, stmt, false, nil)
-			proc.Ctx = originalCtx
 			require.NoError(t, err)
 			def := legacy.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, def)

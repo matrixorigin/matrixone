@@ -9,3 +9,16 @@ The `indexed/` archive comes from the same release. The producer added
 recovered `create_sql` adds that index declaration. The archived schema
 fingerprints and both objects retain their original content. The BVT
 queries row 1 through the restored index and checks its stored bytes.
+
+The `anonymous/` archive is from the official Linux amd64 v4.2.9 binary
+at the same commit. It saves an unnamed CHECK with a backslash and an
+apostrophe in the table comment under `NO_BACKSLASH_ESCAPES`. Its CREATE
+also carries a quoted CONNECTION option. The BVT restores the archive
+under the default parser mode, checks the stored values, and verifies
+that the renamed CHECK still enforces new writes.
+
+The `bound_anonymous/` archive was produced by a current server from a
+separate table physically upgraded from the same amd64 release. It retains
+the original unnamed CHECK's bound expression and released generated name
+in a v3 manifest. The BVT verifies that it can be loaded under another table
+name and that the live CHECK continues to reject invalid writes.

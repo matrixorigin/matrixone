@@ -59,7 +59,7 @@ select count(*) from index_dst;
 -- and a default authored under a different SQL mode.
 set @dump_sql_mode = @@sql_mode;
 set sql_mode = 'NO_BACKSLASH_ESCAPES';
-create table schema_src (id int primary key, n int, label varchar(8) default 'a\b', check (n > 0));
+create table schema_src (id int primary key, n int, label varchar(8) default 'a\b', check (n > 0)) comment='path\bin''s';
 create index ix_n on schema_src(n);
 set sql_mode = '';
 dump table schema_src to 'stage://table_dump_load_stage/schema' metadata only;
@@ -67,6 +67,10 @@ insert into schema_src(id,n) values (2,0);
 load table schema_dst from 'stage://table_dump_load_stage/schema';
 select column_name from information_schema.statistics
 where table_schema = 'table_dump_load_bvt' and table_name = 'schema_dst' and index_name = 'ix_n';
+select table_name, hex(table_comment) as comment_bytes
+from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name in ('schema_src', 'schema_dst')
+order by table_name;
 insert into schema_dst(id,n) values (1,2);
 select hex(label) as default_bytes from schema_dst;
 insert into schema_dst(id,n) values (2,0);
@@ -214,6 +218,22 @@ load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
 select count(*) as restored_rows from restored_random_bytes;
 load table restored_indexed_random from 'stage://table_dump_legacy_random_stage/indexed';
 select id,hex(fingerprint) from restored_indexed_random force index (ix_legacy_n) where n=4;
+-- This released archive needs NO_BACKSLASH_ESCAPES to reproduce its
+-- fingerprint. The anonymous CHECK must be named for the new owner.
+set @dump_sql_mode = @@sql_mode;
+set sql_mode = '';
+load table restored_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_anon;
+select hex(table_comment) as comment_bytes from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_anon';
+insert into restored_anon values (2,5);
+insert into restored_anon values (-1,4);
+-- A current re-dump of an upgraded table keeps the released name in the
+-- bound expressions. It does not require the historical POWER expression era.
+load table restored_bound_anon from 'stage://table_dump_legacy_random_stage/bound_anonymous';
+select id,n from restored_bound_anon;
+insert into restored_bound_anon values (-1,4);
+set sql_mode = @dump_sql_mode;
 drop stage table_dump_legacy_random_stage;
 
 drop database table_dump_load_bvt;

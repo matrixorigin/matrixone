@@ -40,12 +40,17 @@ historical `RANDOM_BYTES` generated columns and CHECK constraints. Ordinary
 DDL applies the current determinism rules.
 
 New dumps render `create_sql` from the live catalog, including indexes
-added after table creation. They use the default parser spelling. During
-restore, distinct parse candidates for older SQL are compared against the
-archive's schema fingerprint before executing CREATE. Verified anonymous CHECKs
-can receive target-local names. The original generated names participate in
-fingerprint and expression checks, and explicit CHECK names stay part of the
-schema identity.
+added after table creation. For older catalogs that retain CHECK declarations
+only in CREATE SQL, the existing DDL binder recovers them on a private definition
+before rendering and fingerprinting. The archive uses the default parser spelling.
+
+Restore tries the bounded parser modes for the archive and rewrites only the
+CREATE header to select the target name. Planning and execution read the same
+schema text and literal bytes. The proposed and live definitions use the same
+fingerprint checks, including released fingerprints. A verified anonymous CHECK
+can receive a target-local name while its released or current generated name
+still participates in fingerprint and expression checks. Explicit CHECK names
+stay part of the schema identity.
 
 An older archive can contain stale CREATE text that omits index keys or other
 schema details. If the complete source CREATE definition is available, put it

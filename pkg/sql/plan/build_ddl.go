@@ -2899,6 +2899,23 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 	return nil
 }
 
+// RecoverTableDumpChecks returns a definition that includes any CHECKs
+// recoverable from pre-upgrade catalog SQL. It leaves the live definition
+// unchanged so the fingerprint and replay text can use the same snapshot.
+func RecoverTableDumpChecks(ctx CompilerContext, tableDef *plan.TableDef) (*plan.TableDef, error) {
+	if len(tableDef.Checks) != 0 {
+		return tableDef, nil
+	}
+	recovered := *tableDef
+	if err := recoverLegacyChecks(ctx, &recovered); err != nil {
+		return nil, err
+	}
+	if len(recovered.Checks) == 0 {
+		return tableDef, nil
+	}
+	return &recovered, nil
+}
+
 // marshalExternalTableParam publishes the CREATE EXTERNAL TABLE source param
 // into catalog metadata. The serialized payload must never carry a
 // non-reconstructible expression interface: UpdateExpr.Expr (and the load

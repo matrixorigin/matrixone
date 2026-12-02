@@ -127,7 +127,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -137,7 +137,7 @@ func constructCreateTableSQL(
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -146,7 +146,9 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 // default parser mode, with explicit database-independent defaults.
 func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
 	var replay string
-	_, _, err := constructCreateTableSQL(nil, tableDef, nil, false, nil, true, nil, false, "", &replay, nil, nil)
+	_, _, err := constructCreateTableSQLWithCommentFormat(
+		nil, tableDef, nil, false, nil, true, nil, false, false, true, "", &replay, nil, nil,
+	)
 	return replay, err
 }
 
@@ -160,6 +162,7 @@ func constructCreateTableSQLWithCommentFormat(
 	sourceSubscription *SubscriptionMeta,
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
+	omitImplicitNullDefault bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -303,7 +306,7 @@ func constructCreateTableSQLWithCommentFormat(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					if replayOut == nil || col.Default.OriginString != "" {
+					if !omitImplicitNullDefault || col.Default.OriginString != "" {
 						buf.WriteString(" DEFAULT NULL")
 					}
 				}

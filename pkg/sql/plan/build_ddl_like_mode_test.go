@@ -315,6 +315,30 @@ func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T
 	}
 }
 
+func TestRecoverTableDumpChecksPreservesCatalog(t *testing.T) {
+	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	compiler := optimizer.CurrentContext()
+	stmt, err := mysql.ParseOne(t.Context(), "create table source_t(a int)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	query, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	source := query.GetDdl().GetCreateTable().GetTableDef()
+	source.Createsql = "create table source_t(a int, check (a > 0))"
+
+	recovered, err := RecoverTableDumpChecks(compiler, source)
+	require.NoError(t, err)
+	require.Empty(t, source.Checks)
+	require.Len(t, recovered.Checks, 1)
+	require.Equal(t, "`a` > 0", recovered.Checks[0].OriginSql)
+	require.NotNil(t, recovered.Checks[0].Check)
+
+	source.Createsql = "create table source_t(a int, check (missing > 0))"
+	_, err = RecoverTableDumpChecks(compiler, source)
+	require.Error(t, err)
+	require.Empty(t, source.Checks)
+}
+
 func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

@@ -379,7 +379,7 @@ func TestGetTableDumpRelations(t *testing.T) {
 		}},
 	})
 
-	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master)
+	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master, master.GetTableDef(context.Background()))
 	require.NoError(t, err)
 	require.Len(t, refs, 2)
 	require.Equal(t, "main", refs[0].Role)
@@ -432,7 +432,7 @@ func TestGetTableDumpRelationsRecoversLegacyTinyTextHashes(t *testing.T) {
 	master.EXPECT().GetTableName().Return("orders")
 	indexRel.EXPECT().GetTableDef(gomock.Any()).Return(indexDef)
 
-	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master)
+	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master, master.GetTableDef(context.Background()))
 	require.NoError(t, err)
 	require.Len(t, refs, 2)
 
@@ -655,7 +655,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 
 	rel := mock_frontend.NewMockRelation(ctrl)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(nil)
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, rel.GetTableDef(context.Background()))
 	require.Error(t, err)
 
 	def := &plan.TableDef{
@@ -665,7 +665,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 	rel = mock_frontend.NewMockRelation(ctrl)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
 	eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(nil, errors.New("database failed"))
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, rel.GetTableDef(context.Background()))
 	require.Error(t, err)
 
 	def.Indexes = []*plan.IndexDef{{IndexName: "idx", IndexTableName: "__idx"}}
@@ -675,7 +675,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 	db = mock_frontend.NewMockDatabase(ctrl)
 	eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(db, nil)
 	db.EXPECT().Relation(gomock.Any(), "__idx", nil).Return(nil, errors.New("index relation failed"))
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, rel.GetTableDef(context.Background()))
 	require.Error(t, err)
 }
 
@@ -703,7 +703,7 @@ func TestGetTableDumpRelationsRejectsDuplicateMapping(t *testing.T) {
 			{IndexName: "idx", IndexTableName: "__idx", IndexAlgoTableType: "regular"},
 		},
 	})
-	_, err := getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err := getTableDumpRelations(context.Background(), ses, "tpch", rel, rel.GetTableDef(context.Background()))
 	require.Error(t, err)
 }
 
@@ -1919,7 +1919,7 @@ func TestTableDumpV1PowerSchemaFingerprint(t *testing.T) {
 			normal, err := tableSchemaHash(def)
 			require.NoError(t, err)
 			require.NotEqual(t, tc.hash, normal)
-			hash, err := tableDumpReleasedSchemaHash(t.Context(), def, manifest, nil)
+			hash, err := tableDumpReleasedSchemaHash(t.Context(), def, manifest, nil, "")
 			require.NoError(t, err)
 			require.Equal(t, tc.hash, hash)
 			require.Equal(t, tc.checkName, def.Checks[0].Name)
@@ -1950,7 +1950,7 @@ func TestTableDumpV1PowerSchemaFingerprint(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					changed := proto.Clone(def).(*plan.TableDef)
 					change(changed)
-					hash, err := tableDumpReleasedSchemaHash(t.Context(), changed, manifest, nil)
+					hash, err := tableDumpReleasedSchemaHash(t.Context(), changed, manifest, nil, "")
 					require.NoError(t, err)
 					require.NotEqual(t, tc.hash, hash)
 				})
@@ -1981,7 +1981,7 @@ func TestTableDumpReleasedPowerBoundMainFingerprint(t *testing.T) {
 	normal, err := tableSchemaHash(def)
 	require.NoError(t, err)
 	require.NotEqual(t, releasedHash, normal)
-	candidate, err := tableDumpReleasedMainHash(t.Context(), def, &manifest, nil)
+	candidate, err := tableDumpReleasedMainHash(t.Context(), def, &manifest, nil, "")
 	require.NoError(t, err)
 	require.Equal(t, releasedHash, candidate)
 	for _, tc := range []struct {
@@ -2002,7 +2002,7 @@ func TestTableDumpReleasedPowerBoundMainFingerprint(t *testing.T) {
 			m.Relations = append([]tableDumpRelation(nil), manifest.Relations...)
 			d := proto.Clone(def).(*plan.TableDef)
 			tc.edit(&m, d)
-			candidate, err := tableDumpReleasedMainHash(t.Context(), d, &m, nil)
+			candidate, err := tableDumpReleasedMainHash(t.Context(), d, &m, nil, "")
 			require.NoError(t, err)
 			require.Empty(t, candidate)
 		})
@@ -2070,12 +2070,12 @@ func TestTableDumpV1CollationIndependentExpression(t *testing.T) {
 					GeneratedCol: &plan.GeneratedCol{Expr: power, OriginString: "pow(b, 0.5)", IsStored: true}},
 			},
 		}
-		hash, err := tableDumpReleasedSchemaHash(t.Context(), target, manifest, nil)
+		hash, err := tableDumpReleasedSchemaHash(t.Context(), target, manifest, nil, "")
 		require.NoError(t, err)
 		require.Equal(t, want, hash, "a numeric table with only a generated POW owner can match the released hash")
 		require.Equal(t, uint32(types.CharsetUTF8), target.DefaultCharset)
 		target.Cols[2].GeneratedCol.IsStored = false
-		hash, err = tableDumpReleasedSchemaHash(t.Context(), target, manifest, nil)
+		hash, err = tableDumpReleasedSchemaHash(t.Context(), target, manifest, nil, "")
 		require.NoError(t, err)
 		require.NotEqual(t, want, hash, "changing STORED to VIRTUAL changes the fingerprint")
 	})
@@ -2106,7 +2106,7 @@ func TestTableDumpRestoreReleasedAnonymousPowerCheck(t *testing.T) {
 		Relations: []tableDumpRelation{{Role: "main", SourceTable: "ac", SchemaHash: expectedHash, LogicalSchemaHash: expectedHash}},
 	}
 	aliases := make(map[string]string)
-	hash, err := tableDumpReleasedMainHash(t.Context(), target, &manifest, aliases)
+	hash, err := tableDumpReleasedMainHash(t.Context(), target, &manifest, aliases, "")
 	require.NoError(t, err)
 	require.Equal(t, expectedHash, hash)
 	require.Equal(t, map[string]string{"ac_chk_1": "__mo_chk_1"}, aliases)
@@ -2144,7 +2144,7 @@ func TestTableDumpRestoreReleasedAnonymousPowerCheck(t *testing.T) {
 				dst.Createsql = explicit
 			}
 			aliases := make(map[string]string)
-			hash, err := tableDumpReleasedMainHash(t.Context(), dst, &edited, aliases)
+			hash, err := tableDumpReleasedMainHash(t.Context(), dst, &edited, aliases, "")
 			require.NoError(t, err)
 			require.Empty(t, hash)
 			require.Empty(t, aliases)
@@ -2181,12 +2181,12 @@ func TestTableDumpReleasedPowerNonTextAndCopyFingerprints(t *testing.T) {
 					Version: version, SourceTable: tc.table, SourceDatabase: "r33147", CreateSQL: tc.sourceSQL, SchemaHash: tc.hash,
 					Relations: []tableDumpRelation{{Role: "main", SourceTable: tc.table, SchemaHash: tc.hash, LogicalSchemaHash: tc.hash}},
 				}
-				hash, err := tableDumpReleasedMainHash(t.Context(), def, manifest, nil)
+				hash, err := tableDumpReleasedMainHash(t.Context(), def, manifest, nil, "")
 				require.NoError(t, err)
 				require.Equal(t, tc.hash, hash)
 				changed := proto.Clone(def).(*plan.TableDef)
 				changed.Cols[2].Typ = plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8)}
-				hash, err = tableDumpReleasedMainHash(t.Context(), changed, manifest, nil)
+				hash, err = tableDumpReleasedMainHash(t.Context(), changed, manifest, nil, "")
 				require.NoError(t, err)
 				require.Empty(t, hash)
 			}
@@ -2229,13 +2229,13 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 				}
 				manifest := &tableDumpManifest{Version: version, SourceTable: tc.name, SourceDatabase: "case6",
 					CreateSQL: tc.source, SchemaHash: tc.hash, Relations: []tableDumpRelation{main}}
-				hash, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+				hash, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 				require.NoError(t, err)
 				require.Equal(t, tc.hash, hash)
 
 				changed := proto.Clone(target).(*plan.TableDef)
 				changed.Checks[0].OriginSql = "pow(`b`, 0.5) >= 0"
-				hash, err = tableDumpReleasedMainHash(t.Context(), changed, manifest, nil)
+				hash, err = tableDumpReleasedMainHash(t.Context(), changed, manifest, nil, "")
 				require.NoError(t, err)
 				require.Empty(t, hash)
 				if tc.column == nil {
@@ -2245,22 +2245,22 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 						strings.Replace(tc.source, "b double", "b float", 1),
 					} {
 						manifest.CreateSQL = wrong
-						hash, err = tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+						hash, err = tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 						require.NoError(t, err)
 						require.Empty(t, hash, "invalid renamed source declaration %s", wrong)
 					}
 					manifest.CreateSQL = strings.Replace(tc.source, "orig_case6", "sales_copy_log", 1)
-					hash, err = tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+					hash, err = tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 					require.NoError(t, err)
 					require.Equal(t, tc.hash, hash)
 					manifest.CreateSQL = tc.source
 					show := proto.Clone(target).(*plan.TableDef)
 					show.Createsql = "CREATE TABLE `ren` (`id` int NOT NULL, `b` double DEFAULT NULL, PRIMARY KEY (`id`), CONSTRAINT `ck_ren` CHECK (pow(`b`, 0.5) > 0))"
-					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil)
+					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil, "")
 					require.NoError(t, err)
 					require.Equal(t, tc.hash, hash)
 					manifest.CreateSQL = strings.Replace(tc.source, "pow(b,", "pow('b',", 1)
-					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil)
+					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil, "")
 					require.NoError(t, err)
 					require.Empty(t, hash, "a string argument is not the bound column")
 				} else {
@@ -2273,7 +2273,7 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 					column := show.Cols[2]
 					column.Default = &plan.Default{NullAbility: true, OriginString: "NULL",
 						Expr: &plan.Expr{Typ: column.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}}
-					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil)
+					hash, err = tableDumpReleasedMainHash(t.Context(), show, manifest, nil, "")
 					require.NoError(t, err)
 					require.Equal(t, tc.hash, hash, "an explicit native NULL has no sorting dependency")
 
@@ -2446,7 +2446,7 @@ func TestTableDumpReleasedRenamedAnonymousShow(t *testing.T) {
 		}
 		manifest := &tableDumpManifest{Version: version, CreateSQL: source, SourceTable: target.Name, SourceDatabase: "s_anix",
 			SchemaHash: hash, Relations: []tableDumpRelation{main}}
-		matched, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+		matched, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 		require.NoError(t, err)
 		require.Equal(t, hash, matched)
 		if version == tableDumpBoundFormatVersion {
@@ -2468,7 +2468,7 @@ func TestTableDumpReleasedRenamedAnonymousShow(t *testing.T) {
 			dst := proto.Clone(target).(*plan.TableDef)
 			edited := *manifest
 			dst.Createsql, dst.Checks[0].Name, edited.CreateSQL = wrong.target, wrong.catalogName, wrong.source
-			match, err := tableDumpReleasedMainHash(t.Context(), dst, &edited, nil)
+			match, err := tableDumpReleasedMainHash(t.Context(), dst, &edited, nil, "")
 			require.NoError(t, err)
 			require.Empty(t, match, wrong.name)
 		}
@@ -2500,7 +2500,7 @@ func TestTableDumpReleasedColumnCheckAndCompositeShow(t *testing.T) {
 			manifest := &tableDumpManifest{Version: tableDumpFormatVersion, SourceDatabase: tc.database, SourceTable: tc.name,
 				CreateSQL: tc.original, SchemaHash: tc.hash,
 				Relations: []tableDumpRelation{{Role: "main", SourceTable: tc.name, SchemaHash: tc.hash}}}
-			hash, err := tableDumpReleasedMainHash(t.Context(), &target, manifest, nil)
+			hash, err := tableDumpReleasedMainHash(t.Context(), &target, manifest, nil, "")
 			require.NoError(t, err)
 			require.Equal(t, tc.hash, hash)
 			for _, negative := range []struct {
@@ -2533,13 +2533,13 @@ func TestTableDumpReleasedColumnCheckAndCompositeShow(t *testing.T) {
 				dst := proto.Clone(&target).(*plan.TableDef)
 				negative.alter(dst, &edit)
 				require.False(t, edit.CreateSQL == manifest.CreateSQL && proto.Equal(dst, &target), negative.name)
-				hash, err = tableDumpReleasedMainHash(t.Context(), dst, &edit, nil)
+				hash, err = tableDumpReleasedMainHash(t.Context(), dst, &edit, nil, "")
 				require.NoError(t, err)
 				require.Empty(t, hash, negative.name)
 			}
 			if !tc.composite {
 				manifest.CreateSQL = strings.ReplaceAll(tc.original, "primary key,b double", "key,b double null")
-				hash, err = tableDumpReleasedMainHash(t.Context(), &target, manifest, nil)
+				hash, err = tableDumpReleasedMainHash(t.Context(), &target, manifest, nil, "")
 				require.NoError(t, err)
 				require.Equal(t, tc.hash, hash, "inline KEY and written NULL retain the same declaration")
 			}
@@ -2661,7 +2661,7 @@ func TestTableDumpReleasedCompositeShowAnonymousTarget(t *testing.T) {
 	manifest := &tableDumpManifest{Version: tableDumpBoundFormatVersion, CreateSQL: show, SourceTable: "ancp", SourceDatabase: "s_ancp",
 		SchemaHash: hash, Relations: []tableDumpRelation{main}}
 	aliases := make(map[string]string)
-	matched, err := tableDumpReleasedMainHash(t.Context(), target, manifest, aliases)
+	matched, err := tableDumpReleasedMainHash(t.Context(), target, manifest, aliases, "")
 	require.NoError(t, err)
 	require.Equal(t, hash, matched)
 	require.Equal(t, map[string]string{"ancp_chk_1": "__mo_chk_1"}, aliases)
@@ -2677,7 +2677,7 @@ func TestTableDumpReleasedCompositeShowAnonymousTarget(t *testing.T) {
 		strings.ReplaceAll(show, "utf8mb4_bin", "utf8mb4_general_ci"),
 	} {
 		manifest.CreateSQL = altered
-		match, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+		match, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 		require.NoError(t, err)
 		require.Empty(t, match)
 	}
@@ -2717,16 +2717,16 @@ func TestTableDumpReleasedCompositeShowDeclaration(t *testing.T) {
 		}
 		manifest := &tableDumpManifest{Version: tc.version, SourceTable: "ixcp", SourceDatabase: "case6", CreateSQL: tc.sql,
 			SchemaHash: tc.hash, Relations: []tableDumpRelation{main}}
-		hash, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil)
+		hash, err := tableDumpReleasedMainHash(t.Context(), target, manifest, nil, "")
 		require.NoError(t, err)
 		require.Equal(t, tc.hash, hash)
 	}
 
-	ddl := parseTableDumpCreateDeclaration(t.Context(), show)
+	ddl := parseTableDumpCreateDeclaration(t.Context(), show, "")
 	require.NotNil(t, ddl)
 	defer ddl.Free()
 	require.True(t, tableDumpMatchesReleasedCompositeShow(t.Context(), target, ddl))
-	changed := parseTableDumpCreateDeclaration(t.Context(), strings.Replace(show, "utf8mb4_bin", "utf8mb4_general_ci", 1))
+	changed := parseTableDumpCreateDeclaration(t.Context(), strings.Replace(show, "utf8mb4_bin", "utf8mb4_general_ci", 1), "")
 	require.NotNil(t, changed)
 	defer changed.Free()
 	require.False(t, tableDumpMatchesReleasedCompositeShow(t.Context(), target, changed))
@@ -2790,7 +2790,7 @@ func TestTableDumpV1CheckDeclarations(t *testing.T) {
 }
 
 func testTableDumpCheckDeclarations(ctx context.Context, sql, database, name string) ([]string, bool, bool) {
-	create := parseTableDumpCreateDeclaration(ctx, sql)
+	create := parseTableDumpCreateDeclaration(ctx, sql, "")
 	if create == nil {
 		return nil, false, false
 	}
@@ -2933,6 +2933,37 @@ func TestTableDumpManifestCreateSQLRebuildsAlteredLegacyText(t *testing.T) {
 
 	_, err = tableDumpManifestCreateSQL(t.Context(), nil, nil)
 	require.Error(t, err)
+}
+
+func TestTableDumpManifestCreateSQLKeepsCheckNamingIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name, declaration, storedName, replayName string
+	}{
+		{"current anonymous", "check (id > 0)", "source_chk_1", ""},
+		{"released anonymous", "check (id > 0)", "__mo_chk_1", ""},
+		{"explicit release-like name", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := &plan.TableDef{
+				Name:      "source",
+				TableType: catalog.SystemOrdinaryRel,
+				Createsql: "create table source (id int, " + tc.declaration + ")",
+				Cols: []*plan.ColDef{{
+					Name: "id", Typ: plan.Type{Id: int32(types.T_int32)},
+					Default: &plan.Default{NullAbility: true},
+				}},
+				Checks: []*plan.CheckDef{{Name: tc.storedName, OriginSql: "`id` > 0"}},
+			}
+			sql, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
+			require.NoError(t, err)
+			create := parseTableDumpCreateDeclaration(t.Context(), sql, "")
+			require.NotNil(t, create)
+			defer create.Free()
+			names, _ := collectTableDumpCheckDeclarations(create)
+			require.Equal(t, []string{tc.replayName}, names)
+			require.Equal(t, tc.storedName, def.Checks[0].Name)
+		})
+	}
 }
 
 func TestTableDumpManifestCreateSQLPreservesLegacyUnboundedBlob(t *testing.T) {

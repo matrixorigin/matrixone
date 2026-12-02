@@ -252,8 +252,8 @@ func getTableDumpRelations(
 	ses *Session,
 	dbName string,
 	master engine.Relation,
+	def *plan.TableDef,
 ) ([]tableDumpRelationRef, error) {
-	def := master.GetTableDef(ctx)
 	if def == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
@@ -508,7 +508,8 @@ func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) {
 	def.Checks = slices.Clone(def.Checks)
 	for i, name := range names {
 		check := def.Checks[i]
-		if name == "" && check != nil && check.Name == sqlplan.AutoCheckConstraintName(def.Name, i+1) {
+		if name == "" && check != nil &&
+			(check.Name == sqlplan.AutoCheckConstraintName(def.Name, i+1) || check.Name == fmt.Sprintf("__mo_chk_%d", i+1)) {
 			copy := *check
 			copy.Name = ""
 			def.Checks[i] = &copy
@@ -1302,7 +1303,12 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	if err = validateTableDumpSchema(def); err != nil {
 		return err
 	}
-	refs, err := getTableDumpRelations(ctx, ses, dbName, rel)
+	compileCtx := ses.GetTxnCompileCtx()
+	def, err = sqlplan.RecoverTableDumpChecks(compileCtx, def)
+	if err != nil {
+		return err
+	}
+	refs, err := getTableDumpRelations(ctx, ses, dbName, rel, def)
 	if err != nil {
 		return err
 	}
@@ -1323,7 +1329,7 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	}
 	if tableDumpHasBoundExpressions(def) {
 		var sensitive bool
-		sensitive, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), def, def)
+		sensitive, err = sqlplan.AnalyzeTableDumpBindings(compileCtx, def, def)
 		if err != nil {
 			return err
 		}
@@ -1721,16 +1727,18 @@ var lockTableDumpLoadTargets = func(
 // tableDumpReleasedSchemaHash reconstructs the released fingerprint
 // for v1 LOAD or for a bound re-dump of a released table. The original DDL
 // must confirm the implicit table collation or automatic CHECK name.
-func tableDumpReleasedSchemaHash(ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string) (string, error) {
+func tableDumpReleasedSchemaHash(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string, sqlMode string,
+) (string, error) {
 	if !canReconstructTableSchema(target) {
 		return "", nil
 	}
-	sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL)
+	sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, sqlMode)
 	if sourceDDL == nil {
 		return "", nil
 	}
 	defer sourceDDL.Free()
-	targetDDL := parseTableDumpCreateDeclaration(ctx, target.Createsql)
+	targetDDL := parseTableDumpCreateDeclaration(ctx, target.Createsql, sqlMode)
 	if targetDDL == nil {
 		return "", nil
 	}
@@ -1821,8 +1829,10 @@ func tableDumpReleasedSchemaHash(ctx context.Context, target *plan.TableDef, man
 
 // A compatibility match requires the same full fingerprint in the header
 // and in the main relation. Index relations keep their normal checks.
-func tableDumpReleasedMainHash(ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string) (string, error) {
-	hash, err := tableDumpReleasedSchemaHash(ctx, target, manifest, checkAliases)
+func tableDumpReleasedMainHash(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string, sqlMode string,
+) (string, error) {
+	hash, err := tableDumpReleasedSchemaHash(ctx, target, manifest, checkAliases, sqlMode)
 	if hash == "" || hash != manifest.SchemaHash || err != nil {
 		return "", err
 	}
@@ -2231,7 +2241,7 @@ func tableDumpMatchesReleasedCompositeShow(ctx context.Context, target *plan.Tab
 	if err != nil {
 		return false
 	}
-	ddl := parseTableDumpCreateDeclaration(ctx, sql)
+	ddl := parseTableDumpCreateDeclaration(ctx, sql, "")
 	if ddl == nil {
 		return false
 	}
@@ -2322,9 +2332,9 @@ func tableDumpV1UndecoratedPackedHash(def *plan.TableDef) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func parseTableDumpCreateDeclaration(ctx context.Context, sql string) *tree.CreateTable {
+func parseTableDumpCreateDeclaration(ctx context.Context, sql, mode string) *tree.CreateTable {
 	// Keep the original identifier spelling for the internal UUID check.
-	stmt, err := mysql.ParseOne(ctx, sql, 0)
+	stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
 	if err != nil {
 		return nil
 	}
@@ -2655,21 +2665,42 @@ func isTableDumpTargetDefinition(create *tree.CreateTable) bool {
 		create.SubscriptionOption != nil)
 }
 
-func formatTableDumpTarget(create *tree.CreateTable, mode string) string {
-	format := []tree.FmtCtxOption{tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithPreserveBinaryHexLiterals()}
-	if mysql.ParseSQLModeFlags(mode).Has(mysql.SQLModeNoBackslashEscapes) {
-		format = append(format, tree.WithNoBackslashEscape())
+// The parser has already verified a self-contained CREATE TABLE. Rewrite
+// only its header so the original definitions, literals and options are read
+// under the same SQL mode during planning and execution.
+func tableDumpTargetSQL(sql, mode, database, table string) string {
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+	defer mysql.PutScanner(scanner)
+	if tok, _ := scanner.Scan(); tok != mysql.CREATE {
+		return ""
 	}
-	return tree.StringWithOpts(create, dialect.MYSQL, format...)
+	if tok, _ := scanner.Scan(); tok != mysql.TABLE {
+		return ""
+	}
+	for scanner.Pos < len(sql) {
+		token, _ := scanner.Scan()
+		switch token {
+		case '(':
+			if !scanner.CommentFlag {
+				return "CREATE TABLE " + sqlquote.QualifiedIdent(database, table) + " " + sql[scanner.Pos-1:]
+			}
+			return ""
+		case 0, ';', mysql.LEX_ERROR:
+			return ""
+		}
+	}
+	return ""
 }
 
 type tableDumpDDLPlanContext struct {
 	sqlplan.CompilerContext
 	ctx  context.Context
 	mode string
+	sql  string
 }
 
 func (c tableDumpDDLPlanContext) GetContext() context.Context { return c.ctx }
+func (c tableDumpDDLPlanContext) GetRootSql() string          { return c.sql }
 
 func (c tableDumpDDLPlanContext) ResolveVariable(name string, system, global bool) (any, error) {
 	if system && !global && strings.EqualFold(name, "sql_mode") {
@@ -2678,83 +2709,98 @@ func (c tableDumpDDLPlanContext) ResolveVariable(name string, system, global boo
 	return c.CompilerContext.ResolveVariable(name, system, global)
 }
 
-func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string) error {
-	type candidate struct {
-		create *tree.CreateTable
-		mode   string
-		names  []string
+type tableDumpSchemaMatch struct {
+	hash         string
+	checkAliases map[string]string
+	released     bool
+}
+
+// Use the same fingerprint proofs for a proposed CREATE and the live target.
+// Compatibility still requires the matching fingerprint on the main relation.
+func matchTableDumpMainSchema(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, hash, mode string,
+) (tableDumpSchemaMatch, error) {
+	if hash == manifest.SchemaHash && tableDumpMainRelationHasHash(manifest, hash) {
+		return tableDumpSchemaMatch{hash: hash}, nil
 	}
+	if len(target.Checks) != 0 && target.Name != manifest.SourceTable {
+		names := tableDumpDeclaredCheckNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
+		renamed, aliases, err := tableDumpRenamedCheckHash(ctx, target, manifest, names)
+		if err != nil || renamed != "" {
+			return tableDumpSchemaMatch{hash: renamed, checkAliases: aliases}, err
+		}
+	}
+	if manifest.Version == tableDumpFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
+		aliases := make(map[string]string)
+		released, err := tableDumpReleasedMainHash(ctx, target, manifest, aliases, mode)
+		if err != nil || released != "" {
+			return tableDumpSchemaMatch{hash: released, checkAliases: aliases, released: true}, err
+		}
+	}
+	return tableDumpSchemaMatch{}, nil
+}
+
+func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string) (string, error) {
 	ctx = sqlplan.WithLegacyTableExpressionReplay(ctx)
-	var candidates []candidate
 	lower := parserLowerCaseTableNames(ses)
 	for _, mode := range sqlplan.TableDumpParserModesForOrigin(manifest.CreateSQL) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 		node, err := mysql.ParseOneWithSQLMode(ctx, manifest.CreateSQL, lower, mode)
 		if err != nil {
 			continue
 		}
-		defer node.Free()
 		create, ok := node.(*tree.CreateTable)
-		if !ok || !isTableDumpTargetDefinition(create) {
-			return moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
+		valid := ok && isTableDumpTargetDefinition(create)
+		node.Free()
+		if !valid {
+			return "", moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
 		}
-		names, _ := collectTableDumpCheckDeclarations(create)
-		create.Table = *tree.NewTableName(tree.Identifier(tableName), tree.ObjectNamePrefix{
-			SchemaName: tree.Identifier(dbName), ExplicitSchema: true,
-		}, nil)
-		create.IfNotExists = false
-		if !slices.ContainsFunc(candidates, func(previous candidate) bool {
-			return reflect.DeepEqual(previous.create, create)
-		}) {
-			candidates = append(candidates, candidate{create, mode, names})
+		sql := tableDumpTargetSQL(manifest.CreateSQL, mode, dbName, tableName)
+		if sql == "" {
+			continue
 		}
-	}
-	if len(candidates) == 0 {
-		return moerr.NewInvalidInput(ctx, "table dump requires a valid CREATE TABLE definition to create the target")
-	}
-	mode := candidates[0].mode
-	var sql string
-	if len(candidates) > 1 {
-		for _, option := range candidates {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			replay := formatTableDumpTarget(option.create, option.mode)
-			planned, err := sqlplan.BuildPlan(tableDumpDDLPlanContext{ses.GetTxnCompileCtx(), ctx, option.mode}, option.create, false, nil)
-			if err != nil {
-				continue
-			}
-			def := planned.GetDdl().GetCreateTable().GetTableDef()
-			if !canReconstructTableSchema(def) {
-				continue
-			}
-			hash, err := tableSchemaHashWithResolver(ctx, def, nil)
-			if err != nil {
-				return err
-			}
-			if hash != manifest.SchemaHash || !tableDumpMainRelationHasHash(manifest, hash) {
-				hash, _, err = tableDumpRenamedCheckHash(ctx, def, manifest, option.names)
+		candidate, err := mysql.ParseOneWithSQLMode(ctx, sql, lower, mode)
+		if err != nil {
+			continue
+		}
+		compiler := tableDumpDDLPlanContext{ses.GetTxnCompileCtx(), ctx, mode, sql}
+		planned, err := sqlplan.BuildPlan(compiler, candidate, false, nil)
+		candidate.Free()
+		if err != nil {
+			continue
+		}
+		def := planned.GetDdl().GetCreateTable().GetTableDef()
+		if !canReconstructTableSchema(def) {
+			continue
+		}
+		def.DbName = dbName
+		def.Createsql = sql
+		hash, err := tableSchemaHashWithResolver(ctx, def, nil)
+		if err != nil {
+			return "", err
+		}
+		match, err := matchTableDumpMainSchema(ctx, def, manifest, hash, mode)
+		if err != nil {
+			return "", err
+		}
+		if match.hash == "" && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
+			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(compiler, def)
+			if recoverErr == nil {
+				match.hash, err = tableDumpRecoveredBindingMainHash(ctx, recovered, manifest)
 				if err != nil {
-					return err
+					return "", err
 				}
 			}
-			if hash == manifest.SchemaHash {
-				sql = replay
-				mode = option.mode
-				break
-			}
 		}
-		if sql == "" {
-			return moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+		if match.hash != "" {
+			exec := ses.GetShareTxnBackgroundExec(ctx, false)
+			defer exec.Close()
+			return mode, exec.ExecWithSQLMode(ctx, sql, mode)
 		}
-	} else {
-		sql = formatTableDumpTarget(candidates[0].create, mode)
 	}
-	exec := ses.GetShareTxnBackgroundExec(ctx, false)
-	defer exec.Close()
-	return exec.ExecWithSQLMode(ctx, sql, mode)
+	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
 }
 
 func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (err error) {
@@ -2781,8 +2827,9 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 			return moerr.NewInvalidInputNoCtx("table dump is incomplete: READY marker is missing")
 		}
 	}
+	var ddlMode string
 	if rel == nil {
-		if err = createTableDumpTarget(ctx, ses, manifest, dbName, tableName); err != nil {
+		if ddlMode, err = createTableDumpTarget(ctx, ses, manifest, dbName, tableName); err != nil {
 			return err
 		}
 		_, _, rel, err = getTableForDump(ctx, ses, stmt.Table)
@@ -2791,83 +2838,64 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 		}
 	}
 	targetDef := rel.GetTableDef(ctx)
-	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel)
+	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, targetDef)
 	if err != nil {
 		return err
 	}
 	if err = validateTableDumpRelations(ctx, targetRefs); err != nil {
 		return err
 	}
+	match, err := matchTableDumpMainSchema(ctx, targetDef, manifest, targetRefs[0].SchemaHash, ddlMode)
+	if err != nil {
+		return err
+	}
 	var restoredDef *plan.TableDef
 	var restoreExpressions bool
-	var releasedHash string
 	var releasedPower bool
-	var checkAliases map[string]string
-	if targetRefs[0].SchemaHash != manifest.SchemaHash && len(targetDef.Checks) != 0 && targetDef.Name != manifest.SourceTable {
-		names := tableDumpDeclaredCheckNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
-		hash, aliases, err := tableDumpRenamedCheckHash(ctx, targetDef, manifest, names)
+	if manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(targetDef) {
+		restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1Bindings(ses.GetTxnCompileCtx(), targetDef)
 		if err != nil {
 			return err
 		}
-		if hash != "" {
-			targetRefs[0].SchemaHash = hash
-			targetRefs[0].LogicalSchemaHash = hash
-			checkAliases = aliases
-		}
-	}
-	if manifest.Version == tableDumpFormatVersion {
-		if tableDumpHasBoundExpressions(targetDef) {
-			restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1Bindings(ses.GetTxnCompileCtx(), targetDef)
+		restoreExpressions = restoredDef != nil
+		if match.hash == "" && restoreExpressions {
+			match.hash, err = tableDumpRecoveredBindingMainHash(ctx, restoredDef, manifest)
 			if err != nil {
 				return err
 			}
-			restoreExpressions = restoredDef != nil
-		}
-		if targetRefs[0].SchemaHash != manifest.SchemaHash {
-			releasedHash, err = tableDumpReleasedMainHash(ctx, targetDef, manifest, nil)
-			if err != nil {
-				return err
-			}
-			// Recovered bindings must still reproduce the released fingerprint.
-			if releasedHash == "" && restoreExpressions {
-				releasedHash, err = tableDumpRecoveredBindingMainHash(ctx, restoredDef, manifest)
-				if err != nil {
-					return err
-				}
-			}
 		}
 	}
-	if manifest.Version == tableDumpBoundFormatVersion && targetRefs[0].SchemaHash != manifest.SchemaHash {
-		checkAliases = make(map[string]string)
-		releasedHash, err = tableDumpReleasedMainHash(ctx, targetDef, manifest, checkAliases)
-		if err != nil {
-			return err
-		}
-	}
-	if targetRefs[0].SchemaHash != manifest.SchemaHash && releasedHash == "" {
+	if match.hash == "" {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
 	}
+	targetRefs[0].SchemaHash = match.hash
+	targetRefs[0].LogicalSchemaHash = match.hash
 	if manifest.Version == tableDumpLegacyBoundFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
-		releasedBindings := manifest.Version == tableDumpBoundFormatVersion && releasedHash != ""
 		restoredDef, restoreExpressions, err = tableDumpRestoredExpressionsWithCheckAliases(
-			targetDef, manifest.BoundExpressions, manifest.ExpressionHash, checkAliases, releasedBindings)
-		if err != nil && !releasedBindings && manifest.Version == tableDumpBoundFormatVersion &&
-			tableDumpNativeCompositePK(targetDef) && tableDumpMainRelationHasHash(manifest, targetRefs[0].SchemaHash) {
-			sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL)
-			if sourceDDL != nil {
-				releasedBindings = tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
-					tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
-				sourceDDL.Free()
+			targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, false)
+		releasedBindings := false
+		if err != nil && manifest.Version == tableDumpBoundFormatVersion {
+			// A released schema fingerprint can reflect only an old CHECK name
+			// or collation. Use the ordinary expression proof whenever it fits.
+			releasedBindings = match.released
+			if !releasedBindings && tableDumpNativeCompositePK(targetDef) &&
+				tableDumpMainRelationHasHash(manifest, match.hash) {
+				sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, ddlMode)
+				if sourceDDL != nil {
+					releasedBindings = tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
+						tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
+					sourceDDL.Free()
+				}
 			}
 			if releasedBindings {
 				restoredDef, restoreExpressions, err = tableDumpRestoredExpressionsWithCheckAliases(
-					targetDef, manifest.BoundExpressions, manifest.ExpressionHash, checkAliases, true)
+					targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, true)
 			}
 		}
 		if err != nil {
 			return err
 		}
-		if releasedBindings || manifest.Version == tableDumpBoundFormatVersion && len(targetDef.Indexes) != 0 {
+		if manifest.Version == tableDumpBoundFormatVersion && (match.released || releasedBindings || len(targetDef.Indexes) != 0) {
 			releasedPower, err = sqlplan.ProveTableDumpReleasedPower(ses.GetTxnCompileCtx(), targetDef, restoredDef)
 			if err != nil {
 				return err
@@ -2878,10 +2906,6 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 		} else if _, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), targetDef, restoredDef); err != nil {
 			return err
 		}
-	}
-	if releasedHash != "" {
-		targetRefs[0].SchemaHash = releasedHash
-		targetRefs[0].LogicalSchemaHash = releasedHash
 	}
 	if len(targetRefs) != len(manifest.Relations) {
 		return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")

@@ -87,7 +87,7 @@ select count(*) from index_dst;
 0
 set @dump_sql_mode = @@sql_mode;
 set sql_mode = 'NO_BACKSLASH_ESCAPES';
-create table schema_src (id int primary key, n int, label varchar(8) default 'a\b', check (n > 0));
+create table schema_src (id int primary key, n int, label varchar(8) default 'a\b', check (n > 0)) comment='path\bin''s';
 create index ix_n on schema_src(n);
 set sql_mode = '';
 dump table schema_src to 'stage://table_dump_load_stage/schema' metadata only;
@@ -98,6 +98,13 @@ select column_name from information_schema.statistics
 where table_schema = 'table_dump_load_bvt' and table_name = 'schema_dst' and index_name = 'ix_n';
 column_name
 n
+select table_name, hex(table_comment) as comment_bytes
+from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name in ('schema_src', 'schema_dst')
+order by table_name;
+table_name    comment_bytes
+schema_dst    706174685C62696E272773
+schema_src    706174685C62696E272773
 insert into schema_dst(id,n) values (1,2);
 select hex(label) as default_bytes from schema_dst;
 default_bytes
@@ -331,6 +338,26 @@ load table restored_indexed_random from 'stage://table_dump_legacy_random_stage/
 select id,hex(fingerprint) from restored_indexed_random force index (ix_legacy_n) where n=4;
 id    hex(fingerprint)
 1    416D3EE7
+set @dump_sql_mode = @@sql_mode;
+set sql_mode = '';
+load table restored_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_anon;
+id    n
+1    4
+select hex(table_comment) as comment_bytes from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_anon';
+comment_bytes
+615C62272763
+insert into restored_anon values (2,5);
+insert into restored_anon values (-1,4);
+constraint violation: Check constraint 'restored_anon_chk_1' is violated
+load table restored_bound_anon from 'stage://table_dump_legacy_random_stage/bound_anonymous';
+select id,n from restored_bound_anon;
+id    n
+1    4
+insert into restored_bound_anon values (-1,4);
+constraint violation: Check constraint 'restored_bound_anon_chk_1' is violated
+set sql_mode = @dump_sql_mode;
 drop stage table_dump_legacy_random_stage;
 
 drop database table_dump_load_bvt;
