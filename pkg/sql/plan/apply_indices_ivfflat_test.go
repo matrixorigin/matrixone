@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2077,4 +2078,68 @@ func TestColRefsWithin_NestedFunction(t *testing.T) {
 	}
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
+}
+
+func TestCoveredIvfL2Domain(t *testing.T) {
+	const tag, vec = 11, 1
+	probe := "[0,0]"
+	testCase := func() *ivfIndexContext {
+		bound := makeDistFnFilter("<=", "l2_distance", tag, vec, probe, f32Lit(2.5))
+		scalar := makeStringEqFilterExpr(tag, 0, "wiki")
+		distance := bound.GetF().Args[0].GetF()
+		return &ivfIndexContext{
+			vecCtx: &vectorSortContext{
+				scanNode: &plan.Node{
+					BindingTags: []int32{tag},
+					FilterList:  []*plan.Expr{bound, scalar},
+					TableDef: &plan.TableDef{
+						Cols:    []*plan.ColDef{{Name: "file_id"}, {Name: "embedding"}},
+						Indexes: []*plan.IndexDef{{TableExist: true, Parts: []string{"file_id"}}},
+					},
+				},
+				sortNode:   &plan.Node{OrderBy: []*plan.OrderBySpec{{}}},
+				rankOption: &plan.RankOption{Mode: "pre"},
+				distFnExpr: distance,
+			},
+			vecLitArg:    distance.Args[1],
+			origFuncName: metric.DistFn_L2Distance,
+			partPos:      vec, partType: plan.Type{Id: int32(types.T_array_float32)},
+			pkType: plan.Type{Id: int32(types.T_int64)},
+			params: `{"quantization":"float32"}`,
+		}
+	}
+	applies := func(ivf *ivfIndexContext, async bool) bool {
+		scan := ivf.vecCtx.scanNode
+		var b *QueryBuilder
+		rest, bounds := b.getDistRangeFromFilters(append([]*plan.Expr(nil), scan.FilterList...), ivf.partPos, ivf.origFuncName, ivf.vecLitArg)
+		return coveredIvfL2Domain(ivf, rest, bounds, async)
+	}
+	require.Equal(t, !gpumode.GpuMode, applies(testCase(), false))
+	require.False(t, applies(testCase(), true))
+	for _, tc := range []struct {
+		name   string
+		change func(*ivfIndexContext)
+	}{
+		{"lossy entries", func(i *ivfIndexContext) { i.params = `{"quantization":"int8"}` }},
+		{"runtime probe", func(i *ivfIndexContext) { i.vecCtx.vecArgExpr = &plan.Expr{} }},
+		{"membership subquery", func(i *ivfIndexContext) { i.vecCtx.hasMembership = true }},
+		{"noninteger PK", func(i *ivfIndexContext) { i.pkType.Id = int32(types.T_varchar) }},
+		{"second sort key", func(i *ivfIndexContext) {
+			i.vecCtx.sortNode.OrderBy = append(i.vecCtx.sortNode.OrderBy, &plan.OrderBySpec{})
+		}},
+		{"uncovered scalar", func(i *ivfIndexContext) { i.vecCtx.scanNode.TableDef.Indexes[0].Parts[0] = "other" }},
+		{"lower bound", func(i *ivfIndexContext) { i.vecCtx.scanNode.FilterList[0].GetF().Func.ObjName = ">=" }},
+		{"another relation", func(i *ivfIndexContext) {
+			i.vecCtx.scanNode.FilterList[0].GetF().Args[0].GetF().Args[0].GetCol().RelPos++
+		}},
+		{"another probe", func(i *ivfIndexContext) {
+			i.vecLitArg = makeDistFnFilter("<", "l2_distance", tag, vec, "[1,0]", f32Lit(1)).GetF().Args[0].GetF().Args[1]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ivf := testCase()
+			tc.change(ivf)
+			require.False(t, applies(ivf, false))
+		})
+	}
 }

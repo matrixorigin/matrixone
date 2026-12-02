@@ -1,0 +1,15 @@
+drop database if exists ivf_pre_l2_bound;
+create database ivf_pre_l2_bound;
+use ivf_pre_l2_bound;
+create table docs(id bigint primary key, file_id int, v vecf32(2), key idx_file(file_id));
+insert into docs select result, 1, cast(concat('[',result,',0]') as vecf32(2)) from generate_series(1,180) g;
+insert into docs values (181,1,null),(182,2,'[1,1]'),(183,3,'[0,0]');
+create index idx_v using ivfflat on docs(v) lists=1 op_type 'vector_l2_ops' quantization 'float32';
+select id from docs where file_id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[0,0]') limit 5 by rank with option 'mode=pre';
+select id from docs where file_id=1 and l2_distance(v,'[0,0]')<3 order by l2_distance(v,'[0,0]') limit 4 offset 1 by rank with option 'mode=pre';
+select id from docs where file_id=1 and l2_distance(v,'[0,0]')<=101 order by l2_distance(v,'[0,0]') limit 3 offset 98 by rank with option 'mode=pre';
+select id from docs where file_id=2 and l2_distance(v,'[0,0]')<=1.41421355 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+select id from docs where file_id=2 and l2_distance(v,'[0,0]')<1.4142135 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+select id from docs where file_id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[10,0]') limit 2 by rank with option 'mode=pre';
+select id from docs where file_id=1 order by l2_distance(v,'[180,0]') limit 1 by rank with option 'mode=pre';
+drop database ivf_pre_l2_bound;

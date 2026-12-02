@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
@@ -1293,6 +1294,62 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	}, nil
 }
 
+// coveredIvfL2Domain recognizes a secondary-index equality that can supply
+// the entire scalar PK domain without fetching the vector column. The entries
+// search will apply the same L2 bound before ranking. The outer fetch still
+// retains the original predicates.
+func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.DistRange, async bool) bool {
+	ctx := ivf.vecCtx
+	scan := ctx.scanNode
+	// A GPU build can change the distance reduction based on the batch size.
+	if bounds == nil || bounds.UpperBoundType == plan.BoundType_UNBOUNDED ||
+		bounds.LowerBoundType != plan.BoundType_UNBOUNDED || async || gpumode.GpuMode ||
+		ctx.rankOption.GetMode() != "pre" || ctx.hasMembership || ctx.vecArgExpr != nil ||
+		ivf.origFuncName != metric.DistFn_L2Distance || !types.T(ivf.pkType.Id).IsInteger() ||
+		types.T(ivf.partType.Id) != types.T_array_float32 || len(ctx.sortNode.OrderBy) != 1 ||
+		len(scan.FilterList) != 2 || len(scalar) != 1 {
+		return false
+	}
+	// Scalar bounds and both probes must be fixed for the lifetime of the plan.
+	upper, ok := plan.GetLiteralFloat64(bounds.UpperBound)
+	if !ok || math.IsNaN(upper) || math.IsInf(upper, 0) ||
+		slices.ContainsFunc(ctx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) ||
+		bounds.UpperBound.GetLit().GetSrc() != nil || ivf.vecLitArg.GetLit().GetSrc() != nil {
+		return false
+	}
+	for _, pred := range scan.FilterList {
+		if pred == scalar[0] {
+			continue
+		}
+		// getDistRangeFromFilters already matched the function, vector literal
+		// and column position. Also require the same scan binding and a fixed RHS.
+		distance := pred.GetF().Args[0].GetF()
+		if !exprIsCol(distance.Args[0], scan.BindingTags[0], ivf.partPos) || distance.Args[1].GetLit().GetSrc() != nil {
+			return false
+		}
+	}
+	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
+		name, err := q.String()
+		if err != nil || !strings.EqualFold(name, "float32") {
+			return false
+		}
+	}
+	eq := scalar[0].GetF()
+	if eq.GetFunc().GetObjName() != "=" || len(eq.Args) != 2 {
+		return false
+	}
+	col, lit := eq.Args[0].GetCol(), eq.Args[1].GetLit()
+	if col == nil || col.RelPos != scan.BindingTags[0] || lit == nil || lit.Isnull ||
+		col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) {
+		return false
+	}
+	name := scan.TableDef.Cols[col.ColPos].Name
+	return slices.ContainsFunc(scan.TableDef.Indexes, func(idx *plan.IndexDef) bool {
+		return idx.GetTableExist() && catalog.IsRegularIndexAlgo(idx.IndexAlgo) && !catalog.IsRTreeIndexAlgo(idx.IndexAlgo) &&
+			len(idx.Parts) > 0 && idx.Parts[0] == name
+	})
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1341,12 +1398,20 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
 	}
 	newFilterList, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-	if keepRangePredicate && distRange != nil {
-		newFilterList = scanNode.FilterList
+	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
+	if err != nil {
+		return nodeID, err
 	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 	if err != nil {
 		return 0, err
+	}
+	var coveredDomain []*plan.Expr
+	if len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, newFilterList, distRange, asyncIndex) {
+		coveredDomain = newFilterList
+	}
+	if keepRangePredicate && distRange != nil {
+		newFilterList = scanNode.FilterList
 	}
 	includeAwareColumns := includeColumns
 	if vecCtx.rankOption != nil {
@@ -1416,6 +1481,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		IncludeColumns:     includeColumns,
 		IncludeColumnTypes: includeColumnTypes,
 	}
+	if coveredDomain != nil {
+		tblCfg.UpperBoundType = int8(distRange.UpperBoundType)
+		tblCfg.UpperBound, _ = plan.GetLiteralFloat64(distRange.UpperBound)
+		// The entries SQL applies the original distance at its source precision.
+		// A squared storage bound can disagree at a float32 rounding boundary.
+		distRange = nil
+	}
 	tblCfgBytes, err := json.Marshal(tblCfg)
 	if err != nil {
 		return nodeID, err
@@ -1438,10 +1510,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		if bucketExpandStep == 0 {
 			bucketExpandStep = 1
 		}
-	}
-	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
-	if err != nil {
-		return nodeID, err
 	}
 	if !asyncIndex && !usePreFilter {
 		// Async entries may lag the base row, so they still require this
@@ -1561,7 +1629,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = tableFuncNodeID
 	} else if pushdownEnabled {
 		// secondScanNode: copy original scanNode for JOIN(ivf, table)
-		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, remainingFilters)
+		producerFilters := remainingFilters
+		if coveredDomain != nil {
+			producerFilters = coveredDomain
+		}
+		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, producerFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
 		oldTag := scanNode.BindingTags[0]
 		newTag := secondScanNode.BindingTags[0]
