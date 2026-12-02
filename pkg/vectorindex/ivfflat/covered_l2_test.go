@@ -17,6 +17,7 @@ package ivfflat
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -35,8 +36,12 @@ import (
 )
 
 func TestCoveredL2SearchCrossover(t *testing.T) {
-	old := runIvfIntegerSetSearch
-	t.Cleanup(func() { runIvfIntegerSetSearch = old })
+	old, oldNative := runIvfIntegerSetSearch, runIvfCandidateSearch
+	t.Cleanup(func() { runIvfIntegerSetSearch, runIvfCandidateSearch = old, oldNative })
+	// An unverified native result must route all cases through strict SQL.
+	runIvfCandidateSearch = func(_ *sqlexec.SqlProcess, _ string, _ []byte) (executor.Result, error) {
+		return executor.Result{Batches: []*batch.Batch{batch.NewWithSize(0)}}, nil
+	}
 	for _, tc := range []struct {
 		name                                 string
 		domain, lists, probeRows, globalRows int
@@ -137,6 +142,52 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 				require.ErrorIs(t, err, sentinel)
 				require.Nil(t, dist)
 			}
+		})
+	}
+}
+
+func TestCoveredL2CandidateCertificate(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	keys := integerSearchKeys(t, mp, 2, 6, 10)
+	set, err := docfilter.BuildKeysWithMemoryAdmission(t.Context(), keys, nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name           string
+		pk, ver, list  int64
+		squared, bound float64
+		typ            plan.BoundType
+		want           int
+		valid          bool
+	}{
+		{"source rounds sqrt to f32", 2, 5, 3, 2, 1.41421355, plan.BoundType_EXCLUSIVE, 1, true},
+		{"excluded scalar", 3, 5, 3, 2, 2.5, plan.BoundType_INCLUSIVE, 0, false},
+		{"excluded list", 2, 5, 4, 2, 2.5, plan.BoundType_INCLUSIVE, 0, false},
+		{"old version", 2, 4, 3, 2, 2.5, plan.BoundType_INCLUSIVE, 0, false},
+		{"inclusive", 2, 5, 3, 4, 2, plan.BoundType_INCLUSIVE, 1, true},
+		{"exclusive", 2, 5, 3, 4, 2, plan.BoundType_EXCLUSIVE, 0, true},
+		{"NaN", 2, 5, 3, math.NaN(), 2, plan.BoundType_INCLUSIVE, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bat := batch.NewWithSize(5)
+			for i := range bat.Vecs {
+				bat.Vecs[i] = vector.NewVec(types.T_int64.ToType())
+			}
+			bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
+			defer bat.Clean(mp)
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], tc.pk, false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[1], tc.squared, false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[2], tc.ver, false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[3], tc.list, false, mp))
+			require.NoError(t, vector.AppendFixed(bat.Vecs[4], int64(0), false, mp))
+			bat.SetRowCount(1)
+			n, valid, err := certifyCoveredL2([]*batch.Batch{bat}, set, sqlproc, types.T_int64, 5, []int64{3},
+				vectorindex.RuntimeConfig{L2UpperBound: tc.bound, L2UpperBoundType: tc.typ})
+			require.NoError(t, err)
+			require.Equal(t, tc.valid, valid)
+			require.Equal(t, tc.want, n)
 		})
 	}
 }

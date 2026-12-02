@@ -970,3 +970,30 @@ func TestPushdownTopThroughLeftJoinSkipsOverflowingCandidateLimit(t *testing.T) 
 	require.Equal(t, []int32{0, 1}, join.Children)
 	require.Len(t, builder.qry.Nodes, 4)
 }
+
+func TestIvfCandidateTopKeepsOnlyConservativeBlockPruning(t *testing.T) {
+	for _, tc := range []struct {
+		function   string
+		column     string
+		wantNative bool
+	}{
+		{"prefix_in", catalog.CPrimaryKeyColName, true},
+		{"prefix_eq", catalog.CPrimaryKeyColName, true},
+		{"prefix_in", "other", false},
+		{"=", catalog.CPrimaryKeyColName, false},
+	} {
+		builder, scan, _ := makeVectorTopPushdownBuilder(101)
+		proc := testutil.NewProcess(t)
+		proc.Ctx = context.WithValue(proc.Ctx, defines.IvfCandidateSearch{}, true)
+		builder.compCtx = &fixedProcessCompilerContext{MockCompilerContext: NewMockCompilerContext(true), proc: proc}
+		scan.TableDef.Cols = []*plan.ColDef{{Name: tc.column}}
+		prefix := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: tc.function},
+			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}}}}}}
+		scan.FilterList = []*plan.Expr{prefix}
+		scan.BlockFilterList = []*plan.Expr{prefix}
+		builder.pushdownVectorIndexTopToTableScan(2)
+		require.Equal(t, tc.wantNative, scan.IndexReaderParam != nil)
+		require.Equal(t, tc.wantNative, len(scan.FilterList) == 0)
+		require.Equal(t, []*plan.Expr{prefix}, scan.BlockFilterList)
+	}
+}
