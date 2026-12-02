@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
@@ -2123,6 +2124,9 @@ func TestCoveredIvfL2Domain(t *testing.T) {
 		{"lossy entries", func(i *ivfIndexContext) { i.params = `{"quantization":"int8"}` }},
 		{"runtime probe", func(i *ivfIndexContext) { i.vecCtx.vecArgExpr = &plan.Expr{} }},
 		{"membership subquery", func(i *ivfIndexContext) { i.vecCtx.hasMembership = true }},
+		{"explicit scan snapshot", func(i *ivfIndexContext) {
+			i.vecCtx.scanNode.ScanSnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+		}},
 		{"noninteger PK", func(i *ivfIndexContext) { i.pkType.Id = int32(types.T_varchar) }},
 		{"second sort key", func(i *ivfIndexContext) {
 			i.vecCtx.sortNode.OrderBy = append(i.vecCtx.sortNode.OrderBy, &plan.OrderBySpec{})

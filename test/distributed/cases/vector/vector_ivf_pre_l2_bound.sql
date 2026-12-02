@@ -12,4 +12,15 @@ select id from docs where file_id=2 and l2_distance(v,'[0,0]')<=1.41421355 order
 select id from docs where file_id=2 and l2_distance(v,'[0,0]')<1.4142135 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
 select id from docs where file_id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[10,0]') limit 2 by rank with option 'mode=pre';
 select id from docs where file_id=1 order by l2_distance(v,'[180,0]') limit 1 by rank with option 'mode=pre';
+create index idx_pk_file on docs(id,file_id);
+select id from docs where id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[0,0]') limit 5 by rank with option 'mode=pre';
+create table history_docs(id bigint primary key, file_id int, v vecf32(2), key idx_file(file_id));
+insert into history_docs values (1,7,'[1,0]'),(2,7,'[9,0]');
+create index idx_v using ivfflat on history_docs(v) lists=1 op_type 'vector_l2_ops' quantization 'float32';
+drop snapshot if exists ivf_pre_l2_history_snap;
+create snapshot ivf_pre_l2_history_snap for database ivf_pre_l2_bound;
+update history_docs set v='[0,0]' where id=2;
+select id from history_docs {snapshot='ivf_pre_l2_history_snap'} where file_id=7 and l2_distance(v,'[0,0]')<=2 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+select id from history_docs where file_id=7 and l2_distance(v,'[0,0]')<=2 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+drop snapshot ivf_pre_l2_history_snap;
 drop database ivf_pre_l2_bound;

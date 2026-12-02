@@ -1301,6 +1301,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.DistRange, async bool) bool {
 	ctx := ivf.vecCtx
 	scan := ctx.scanNode
+	// Entries SQL uses the statement transaction. A source scan with its own
+	// snapshot must qualify the PKs at that snapshot before ranking.
+	if IsSnapshotValid(scan.ScanSnapshot) {
+		return false
+	}
 	// A GPU build can change the distance reduction based on the batch size.
 	if bounds == nil || bounds.UpperBoundType == plan.BoundType_UNBOUNDED ||
 		bounds.LowerBoundType != plan.BoundType_UNBOUNDED || async || gpumode.GpuMode ||
@@ -1397,7 +1402,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if keepRangePredicate {
 		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
 	}
-	newFilterList, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
+	filtersWithoutRange, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
 	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
 	if err != nil {
 		return nodeID, err
@@ -1406,10 +1411,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if err != nil {
 		return 0, err
 	}
-	var coveredDomain []*plan.Expr
-	if len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, newFilterList, distRange, asyncIndex) {
-		coveredDomain = newFilterList
-	}
+	newFilterList := filtersWithoutRange
 	if keepRangePredicate && distRange != nil {
 		newFilterList = scanNode.FilterList
 	}
@@ -1430,6 +1432,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	pushdownFilterSQL, serializedPushdownFilters, remainingFilters, err := serializeFiltersToSQL(newFilterList, scanNode, includeAwareColumns, ivfCtx.partPos, timeZone)
 	if err != nil {
 		return nodeID, err
+	}
+	// Covered L2 takes scalar keys from the producer. A filter already
+	// serialized for entries (e.g. a PK equality) uses the regular PRE path.
+	var coveredDomain []*plan.Expr
+	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
+		coveredDomain = filtersWithoutRange
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
 	// observed every filter. Keep residual predicates on the exact membership

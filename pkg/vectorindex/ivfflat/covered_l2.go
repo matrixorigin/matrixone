@@ -42,8 +42,8 @@ var runIvfIntegerSetSearch = sqlexec.RunIvfIntegerSetSearch
 // searchCoveredL2 receives the complete scalar PK domain from a covering
 // index. The legacy PRE crossover counts keys after the distance predicate:
 // up to 100 qualifying keys are searched globally, otherwise only nprobe
-// lists are searched. At most two bounded Top-K queries establish which
-// case applies without materializing all qualifying vectors or PKs.
+// lists are searched. If probing finds at most 100 matches, the global
+// witness query returns at most 101 rows but may scan all visible entries.
 func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
 	query []T, rt vectorindex.RuntimeConfig, required bool,
