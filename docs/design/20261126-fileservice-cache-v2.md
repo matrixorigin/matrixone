@@ -319,6 +319,12 @@ on its own streams: it has at most one.
 
 ## Decisions and known limits
 
+- **A small late extent of a TP locking read reads only its range on a miss (from main,
+  #33615).** A read the caller marks with `WithSmallExtentReads` (TP locking SELECTs), of
+  one entry of at most 256 KiB at offset 8 MiB or later, with the default policy and both
+  caches configured, starts no whole-object fill and joins no merged read: it joins a fill
+  that already holds its bytes, or reads its own range, and a 416 for that range is a
+  short object. It caches no disk range.
 - **Room is not a multiple of the CPU count.** The requests in flight needed are about
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
   defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
