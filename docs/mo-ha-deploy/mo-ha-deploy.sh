@@ -68,8 +68,9 @@ PULL_IMAGE="${PULL_IMAGE:-1}"
 MO_START_TIMEOUT="${MO_START_TIMEOUT:-600}"
 # check 阶段：等待资源稳态、以及等待 MO 可用的上限（秒）
 CHECK_SETTLE_SEC="${CHECK_SETTLE_SEC:-180}"; CHECK_MO_WAIT="${CHECK_MO_WAIT:-300}"
-# DRBD 仍在同步时，按这个间隔重复读取进度，直到同步结束才继续判定检查结果。
+# DRBD 同步期间按间隔读取进度，超过停滞时限则检查失败。
 DRBD_SYNC_INTERVAL="${DRBD_SYNC_INTERVAL:-5}"
+DRBD_SYNC_STALL_TIMEOUT="${DRBD_SYNC_STALL_TIMEOUT:-300}"
 DRBD9_QUORUM="${DRBD9_QUORUM:-0}"; FORMAT_DRBD="${FORMAT_DRBD:-0}"
 BOOTSTRAP="${BOOTSTRAP:-0}"; DRY_RUN="${DRY_RUN:-0}"; ASSUME_YES="${ASSUME_YES:-0}"
 HACLUSTER_PW="${HACLUSTER_PW:-}"; OPEN_PORTS="${OPEN_PORTS:-1}"
@@ -1259,7 +1260,7 @@ check_failed_resource_actions(){
 # 只有连接已建立且双方都能核对为 UpToDate，才是双副本一致。
 # “没看到正在同步”包含对端 Connecting、状态缺失和查询失败，那些都不是一致。
 drbd_is_syncing(){
-  printf '%s\n' "$1" | grep -qE 'replication:Sync(Source|Target)|replication:(StartingSync|PausedSync|WFBitMap)|peer-disk:Inconsistent|out-of-sync:[[:space:]]*[1-9]|oos:[[:space:]]*[1-9]'
+  grep -qE 'replication:Sync(Source|Target)|replication:(StartingSync|PausedSync|WFBitMap|WFSyncUUID)|peer-disk:Inconsistent|out-of-sync:[[:space:]]*[1-9]|oos:[[:space:]]*[1-9]' <<< "$1"
 }
 drbd_sync_progress(){
   local stat="$1" pct="" oos="" msg=""
@@ -1270,29 +1271,41 @@ drbd_sync_progress(){
   printf '%s' "$msg"
 }
 check_drbd_consistency(){
-  local step="$DRBD_SYNC_INTERVAL" shown=0
-  case "$step" in ''|*[!0-9]*|0) step=5 ;; esac
+  local step="$DRBD_SYNC_INTERVAL" stall="$DRBD_SYNC_STALL_TIMEOUT"
+  local shown=0 stalled_since=$SECONDS last_progress="" progress="" remaining
+  [[ "$step" =~ ^[1-9][0-9]{0,8}$ ]] || step=5
+  [[ "$stall" =~ ^[1-9][0-9]{0,8}$ ]] || stall=300
   while true; do
-    local _dstat="" _drc=0
+    local _dstat="" _drc=0 down=0
     _dstat="$(drbdadm status "$DRBD_RESOURCE" 2>/dev/null)" || _drc=$?
     if [ "$_drc" != 0 ] || [ -z "$_dstat" ]; then
       bad "DRBD 状态未知（drbdadm status 退出码 ${_drc}），不能确认双端一致；此时不具备双副本保护"
       return
     fi
-    if drbd_is_syncing "$_dstat"; then
+    if grep -qE 'connection:(Connecting|StandAlone|Disconnecting|Unconnected|Timeout|BrokenPipe|NetworkFailure|ProtocolError|TearDown|WFConnection|WFReportParams)' <<< "$_dstat"; then
+      down=1
+    fi
+    if [ "$down" = 0 ] && drbd_is_syncing "$_dstat"; then
       if [ "$shown" = 0 ]; then printf '%s\n' "$_dstat" | sed 's/^/    /'; shown=1; fi
-      printf "  ${Y}[SYNC]${N} %s\n" "$(drbd_sync_progress "$_dstat")"
-      sleep "$step"
+      progress="$(drbd_sync_progress "$_dstat")"
+      if [ "$progress" != "$last_progress" ]; then
+        last_progress="$progress"
+        stalled_since=$SECONDS
+      fi
+      remaining=$((stall - (SECONDS - stalled_since)))
+      if [ "$remaining" -le 0 ]; then
+        bad "DRBD 同步超过 $stall 秒没有进展，不能确认双端一致"
+        return
+      fi
+      printf "  ${Y}[SYNC]${N} %s\n" "$progress"
+      if [ "$step" -lt "$remaining" ]; then sleep "$step"; else sleep "$remaining"; fi
       continue
     fi
     if [ "$shown" = 0 ]; then printf '%s\n' "$_dstat" | sed 's/^/    /'; fi
-    local local_ok=0 peer_ok=0 established=0 down=0
+    local local_ok=0 peer_ok=0 established=0
     if printf '%s\n' "$_dstat" | grep -qE '(^|[[:space:]])disk:UpToDate'; then local_ok=1; fi
     if printf '%s\n' "$_dstat" | grep -q 'peer-disk:UpToDate'; then peer_ok=1; fi
     if printf '%s\n' "$_dstat" | grep -q 'replication:Established'; then established=1; fi
-    if printf '%s\n' "$_dstat" | grep -qE 'connection:(Connecting|StandAlone|Disconnecting|Unconnected|Timeout|BrokenPipe|NetworkFailure|ProtocolError|TearDown|WFConnection|WFReportParams)'; then
-      down=1
-    fi
     if [ "$local_ok" = 1 ] && [ "$peer_ok" = 1 ] && [ "$established" = 1 ] && [ "$down" = 0 ]; then
       ok "DRBD 两侧数据已一致（连接 Established，双方 disk UpToDate）"
       return
@@ -1301,15 +1314,67 @@ check_drbd_consistency(){
     return
   done
 }
-# wait_for <secs> <shell-cmd>：轮询命令直到成功或超时
+# wait_for <secs> <command> [args...]：轮询命令直到成功或超时
 wait_for(){
-  local t="$1"; shift; local i=0
-  while [ "$i" -lt "$t" ]; do
-    if eval "$*" >/dev/null 2>&1; then return 0; fi
-    sleep 5; i=$((i+5))
+  local timeout="$1" remaining
+  [[ "$timeout" =~ ^[0-9]{1,9}$ ]] || return 1
+  local deadline=$((SECONDS + 10#$timeout))
+  shift
+  while ! "$@" >/dev/null 2>&1; do
+    remaining=$((deadline - SECONDS))
+    if [ "$remaining" -le 0 ]; then return 1; fi
+    if [ "$remaining" -gt 5 ]; then remaining=5; fi
+    sleep "$remaining"
   done
-  eval "$*" >/dev/null 2>&1
 }
+
+# 按目标查询 Pacemaker，并仅接受处于 Started 的候选设备。
+fencing_target_ready(){
+  local devices status
+  devices="$(LC_ALL=C stonith_admin --list="$1" --quiet --timeout=10 2>/dev/null)" || return 1
+  [ -n "$devices" ] || return 1
+  status="$(LC_ALL=C pcs stonith status 2>/dev/null)" || return 1
+  awk -v devices="$devices" '
+    BEGIN {
+      count = split(devices, ids, /[[:space:]]+/)
+      for (i = 1; i <= count; i++) eligible[ids[i]] = 1
+    }
+    {
+      sub(/^[[:space:]]*[*]?[[:space:]]*/, "")
+      if (($1 in eligible) && $2 ~ /^\(stonith:[^()]+\):$/ && $3 == "Started") ready = 1
+    }
+    END { exit !ready }
+  ' <<< "$status"
+}
+
+pcs_resource_ready(){
+  local status
+  status="$(LC_ALL=C pcs status 2>/dev/null)" || return 1
+  awk -v resource="$1" '
+    {
+      match($0, /^[[:space:]]*/)
+      indent = RLENGTH
+      sub(/^[[:space:]]*[*]?[[:space:]]*/, "")
+      if (resource != "p_drbd-clone") {
+        if ($1 == resource && $2 ~ /^\([^()]+\):$/ && $3 == "Started") ready = 1
+        next
+      }
+      if (in_clone && NF && indent <= clone_indent) in_clone = 0
+      if ($1 == "Clone" && $2 == "Set:" && $3 == resource) {
+        in_clone = 1
+        clone_indent = indent
+      } else if (in_clone && ($1 == "Promoted:" || $1 == "Masters:") && $0 ~ /\[[^]]*\][[:space:]]*$/) {
+        sub(/^[^[]*\[[[:space:]]*/, "")
+        sub(/[[:space:]]*\][[:space:]]*$/, "")
+        if (NF != 0) promoted += NF
+      }
+    }
+    END { exit !(ready || promoted == 1) }
+  ' <<< "$status"
+}
+
+tcp_port_open(){ (exec 3<>"/dev/tcp/$1/$2"); }
+
 stage_check(){
   hdr "阶段 check: 部署后检查"
   CHECK_RC=0
@@ -1339,38 +1404,32 @@ stage_check(){
   local nq; nq="$(get_crm_prop no-quorum-policy)"; case "$nq" in ""|"(null)"|"unset") nq=stop;; esac
   [ "$nq" = "stop" ] && ok "no-quorum-policy=stop" || wrn "no-quorum-policy=$nq"
 
-  wait_for 120 "pcs stonith status 2>&1 | grep -q 'Started'" \
-    && ok "fencing 设备已 Started" || bad "fencing 设备未 Started"
-  # 节点覆盖：只解析 pcmk_host_list / pcmk_host_map 的值。
-  # 不能用全文 grep 节点名——资源名本身叫 fence_<node>，会让检查恒为真。
-  local cov
-  cov="$(pcs stonith config 2>/dev/null | awk '
-    {
-      while (match($0, /(pcmk_host_list|pcmk_host_map)=[^[:space:]]+/)) {
-        s = substr($0, RSTART, RLENGTH); sub(/^[^=]*=/, "", s)
-        n = split(s, a, /[;:,]/)
-        for (i = 1; i <= n; i++) { gsub(/"/, "", a[i]); if (a[i] != "") print a[i] }
-        $0 = substr($0, RSTART + RLENGTH)
-      }
-    }' | sort -u)"
+  local n
   for n in "$SELF" "$PEER"; do
-    if printf '%s\n' "$cov" | grep -qxF "$n"; then ok "节点 $n 已被 fencing 覆盖"; else bad "节点 $n 未被 fencing 覆盖"; fi
+    wait_for 120 fencing_target_ready "$n" \
+      && ok "节点 $n 已被 fencing 覆盖" || bad "节点 $n 没有可用的 fencing 设备"
   done
   check_failed_resource_actions
 
-  wait_for 180 "pcs status 2>&1 | grep -qE 'Promoted: \[ *[^] ]'" \
-    && ok "DRBD 已提升为 Primary(Promoted)" || wrn "DRBD 未 Promoted（初始化/同步中属正常，稍后复查）"
-  wait_for 180 "pcs status 2>&1 | grep -qE 'p_fs.*Started'" \
-    && ok "p_fs Started" || wrn "p_fs 未 Started"
+  if [ -b "$DRBD_VOLUME" ]; then
+    check_drbd_consistency
+  else
+    bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
+  fi
+
+  wait_for 180 pcs_resource_ready p_drbd-clone \
+    && ok "DRBD 已提升为 Primary(Promoted)" || bad "DRBD 未确认唯一 Promoted 节点"
+  wait_for 180 pcs_resource_ready p_fs \
+    && ok "p_fs Started" || bad "p_fs 未 Started"
   if [ "$NO_MO" != 1 ]; then
     local mow="${CHECK_MO_WAIT:-300}"
-    wait_for "$mow" "pcs status 2>&1 | grep -qE 'p_mo.*Started'" \
-      && ok "p_mo Started" || wrn "p_mo 未 Started（首次拉镜像较慢时属正常；确认 $MO_DIR/docker-compose.yaml 已下发）"
+    wait_for "$mow" pcs_resource_ready p_mo \
+      && ok "p_mo Started" || bad "p_mo 未 Started，请确认 $MO_DIR/docker-compose.yaml 已下发"
     # 数据面：docker-compose RA 的 monitor 只看 State.Running，容器 Started
     # 不等于 SQL 已可连接（MO 可能仍在 bootstrap/迁移），单独探一次端口与登录。
     local maddr=127.0.0.1
     [ -n "$MO_BIND_IP" ] && [ "$MO_BIND_IP" != "0.0.0.0" ] && maddr="$MO_BIND_IP"
-    if wait_for 120 "(exec 3<>/dev/tcp/$maddr/$MO_PORT)" || wait_for 60 "(exec 3<>/dev/tcp/127.0.0.1/$MO_PORT)"; then
+    if wait_for 120 tcp_port_open "$maddr" "$MO_PORT" || wait_for 60 tcp_port_open 127.0.0.1 "$MO_PORT"; then
       ok "MO 客户端端口 $maddr:$MO_PORT 已监听"
       local mcli="" mdocker=0
       command -v mysql >/dev/null 2>&1 && mcli=mysql
@@ -1409,7 +1468,7 @@ stage_check(){
   # 若同时把 --mo-bind-ip 指到 VIP，外部会在"检查全绿"的情况下连不上。
   if [ -n "$VIP" ]; then
     local _va="${VIP%%/*}"
-    if wait_for 60 "pcs status 2>&1 | grep -qE 'p_vip.*Started'"; then
+    if wait_for 60 pcs_resource_ready p_vip; then
       ok "VIP 资源 p_vip Started (${_va})"
       if command -v ip >/dev/null 2>&1; then
         if ip -o addr show 2>/dev/null | grep -q "[[:space:]]${_va}/"; then
@@ -1421,14 +1480,8 @@ stage_check(){
         info "未找到 ip 命令，跳过 VIP 地址确认（可手工 ip addr show 核对 ${_va}）"
       fi
     else
-      wrn "VIP 资源 p_vip 未 Started，外部入口 ${_va} 不可用"
+      bad "VIP 资源 p_vip 未 Started，外部入口 ${_va} 不可用"
     fi
-  fi
-
-  if [ -b "$DRBD_VOLUME" ]; then
-    check_drbd_consistency
-  else
-    bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
   fi
 
   printf "\n${C}== 检查汇总 ==${N}\n  PASS=%d WARN=%d FAIL=%d\n" "$PASS" "$WARN" "$FAIL"
