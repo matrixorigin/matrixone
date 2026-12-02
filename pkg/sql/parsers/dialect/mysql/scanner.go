@@ -53,6 +53,8 @@ type Scanner struct {
 	Line                 int
 	Col                  int
 	PrePos               int
+	TokenStart           int
+	TokenInComment       bool
 	buf                  string
 	executableCommentEnd int
 
@@ -74,6 +76,8 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.Line = 0
 	s.Col = 0
 	s.PrePos = 0
+	s.TokenStart = 0
+	s.TokenInComment = false
 	s.executableCommentEnd = 0
 	s.sqlMode = 0
 	s.parseControl = nil
@@ -166,12 +170,14 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		msc := s.MysqlSpecialComment
 		tok, val := msc.scan(comments)
 		if tok != 0 {
+			s.TokenStart, s.TokenInComment = -1, true
 			return tok, val
 		}
 		s.MysqlSpecialComment = nil
 	}
 	s.PrePos = s.Pos
 	s.skipBlank()
+	s.TokenStart, s.TokenInComment = s.Pos, s.CommentFlag
 	if size := supplementaryUTF8SequenceSizeAt(s.buf, s.Pos); size != 0 {
 		start := s.Pos
 		s.incN(size)

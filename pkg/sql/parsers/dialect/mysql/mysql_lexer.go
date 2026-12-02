@@ -202,8 +202,65 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 	return ParseWithSQLMode(ctx, sql, lower, "")
 }
 
-func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) (statements []tree.Statement, err error) {
+func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, error) {
+	return parseStatements(ctx, sql, lower, sqlMode, nil)
+}
+
+// DBSourceSpan is an identifier's half-open byte interval in the original SQL.
+type DBSourceSpan struct {
+	Start, End int
+}
+
+type dbSourceToken struct {
+	span      DBSourceSpan
+	name      string
+	inComment bool
+}
+
+// DBSourceSpans associates parsed identifiers and database-bearing AST fields
+// with their authored tokens. It is valid for the statements from the same parse.
+type DBSourceSpans struct {
+	sources   map[any]dbSourceToken
+	databases map[dbSourceToken]struct{}
+}
+
+// DatabaseToken returns the lexical spelling even for executable comments.
+// An empty interval means the token cannot be edited in the outer SQL string.
+func (s *DBSourceSpans) DatabaseToken(node any) (DBSourceSpan, string, bool) {
+	token, ok := s.sources[node]
+	if token.inComment {
+		return DBSourceSpan{}, token.name, ok
+	}
+	return token.span, token.name, ok
+}
+
+// VisitDatabaseTokens allows consumers to detect database references that
+// their AST traversal did not visit. Unclassified identifier tokens are excluded.
+func (s *DBSourceSpans) VisitDatabaseTokens(visit func(DBSourceSpan, string)) {
+	for token := range s.databases {
+		if token.inComment {
+			visit(DBSourceSpan{}, token.name)
+		} else {
+			visit(token.span, token.name)
+		}
+	}
+}
+
+func ParseWithDBSpans(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, *DBSourceSpans, error) {
+	spans := &DBSourceSpans{sources: make(map[any]dbSourceToken), databases: make(map[dbSourceToken]struct{})}
+	statements, err := parseStatements(ctx, sql, lower, sqlMode, spans)
+	if err != nil {
+		return nil, nil, err
+	}
+	return statements, spans, nil
+}
+
+func parseStatements(ctx context.Context, sql string, lower int64, sqlMode string, spans *DBSourceSpans) (statements []tree.Statement, err error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
+	if spans != nil {
+		lexer.dbSources = spans
+		lexer.dbTokens = make(map[int]dbSourceToken)
+	}
 	defer PutScanner(lexer.scanner)
 	if limits, ok := ctx.Value(parseLimitsKey{}).(ParseLimits); ok {
 		if cause := context.Cause(ctx); cause != nil {
@@ -366,6 +423,9 @@ type Lexer struct {
 	whereInComment        map[int]bool
 	beforeLookahead       int
 	beforeInComment       bool
+	dbSources             *DBSourceSpans
+	dbTokens              map[int]dbSourceToken
+	tableLockSources      []*tree.TableName
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -481,6 +541,12 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		typ, str = l.scanner.Scan()
 	}
 	lval.pos = l.scanner.Pos
+	if l.dbSources != nil && typ != 0 && str != "" {
+		l.dbTokens[lval.pos] = dbSourceToken{
+			span: DBSourceSpan{l.scanner.TokenStart, lval.pos},
+			name: str, inComment: l.scanner.TokenInComment,
+		}
+	}
 	if l.whereSources != nil && typ == WHERE && l.scanner.CommentFlag {
 		if l.whereInComment == nil {
 			l.whereInComment = make(map[int]bool)
@@ -759,6 +825,68 @@ func (l *Lexer) GetDbOrTblName(origin string) string {
 
 func (l *Lexer) GetDbOrTblNameCStr(origin string) *tree.CStr {
 	return tree.NewCStr(origin, l.lower)
+}
+
+// identSource uses the token's own end from the yacc value stack. The scanner
+// may already have advanced through the dot or another lookahead token.
+func (l *Lexer) identSource(name string, end int) *tree.CStr {
+	ident := tree.NewCStr(name, 1)
+	if l.dbSources != nil {
+		if token, ok := l.dbTokens[end]; ok {
+			l.dbSources.sources[ident] = token
+		}
+	}
+	return ident
+}
+
+func (l *Lexer) dbOrTableIdent(ident *tree.CStr) *tree.CStr {
+	name := l.GetDbOrTblNameCStr(ident.Origin())
+	l.copyDBSource(name, ident)
+	return name
+}
+
+func (l *Lexer) copyDBSource(dst, src any) {
+	if l.dbSources != nil {
+		if token, ok := l.dbSources.sources[src]; ok {
+			l.dbSources.sources[dst] = token
+		}
+	}
+}
+
+func (l *Lexer) bindDBSource(node, ident any) {
+	if l.dbSources != nil {
+		if token, ok := l.dbSources.sources[ident]; ok {
+			l.dbSources.sources[node] = token
+			l.dbSources.databases[token] = struct{}{}
+		}
+	}
+}
+
+func (l *Lexer) bindDBToken(node any, end int) {
+	if l.dbSources != nil {
+		if token, ok := l.dbTokens[end]; ok {
+			l.dbSources.sources[node] = token
+			l.dbSources.databases[token] = struct{}{}
+		}
+	}
+}
+
+func (l *Lexer) copyTableName(dst, src *tree.TableName) {
+	*dst = *src
+	l.copyDBSource(dst, src)
+}
+
+func (l *Lexer) recordTableLockSource(src *tree.TableName) {
+	if l.dbSources != nil {
+		l.tableLockSources = append(l.tableLockSources, src)
+	}
+}
+
+func (l *Lexer) bindTableLockSources(locks []tree.TableLock) {
+	for i, src := range l.tableLockSources {
+		l.copyDBSource(&locks[i].Table, src)
+	}
+	l.tableLockSources = l.tableLockSources[:0]
 }
 
 var CaseInsensitiveDbs = []string{"information_schema", "mysql"}

@@ -2261,14 +2261,15 @@ normal_ident:
     }
 |   ident '.' ident
     {
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
         $$ = tree.NewUnresolvedName(tblNameCStr, $3)
     }
 |   ident '.' ident '.' ident
     {
-        dbNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
+        dbNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($3)
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
+        yylex.(*Lexer).bindDBSource(dbNameCStr, $1)
     }
 
 columns_or_variable_list_opt:
@@ -3541,6 +3542,7 @@ use_stmt:
     USE db_name_ident
     {
         name := $2
+        yylex.(*Lexer).bindDBSource(name, name)
         secondaryRole := false
         var secondaryRoleType tree.SecondaryRoleType = 0
         var role *tree.Role
@@ -3691,6 +3693,7 @@ lock_stmt:
 lock_table_stmt:
     LOCK TABLES table_lock_list
     {
+        yylex.(*Lexer).bindTableLockSources($3)
         $$ = &tree.LockTableStmt{TableLocks:$3}
     }
 
@@ -3708,6 +3711,7 @@ table_lock_elem:
     table_name table_lock_type
     {
         $$ = tree.TableLock{Table: *$1, LockType: $2}
+        yylex.(*Lexer).recordTableLockSource($1)
     }
 
 table_lock_type:
@@ -5609,6 +5613,7 @@ show_table_status_stmt:
     SHOW TABLE STATUS from_or_in_opt db_name_opt like_opt where_expression_opt
     {
         $$ = &tree.ShowTableStatus{DbName: $5, Like: $6, Where: $7}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTableStatus).DbName, $<pos>5)
     }
 
 from_or_in_opt:
@@ -5616,7 +5621,7 @@ from_or_in_opt:
 |    from_or_in
 
 db_name_opt:
-    {}
+    { $<pos>$ = 0 }
 |    db_name
 
 show_function_status_stmt:
@@ -5663,24 +5668,28 @@ show_table_num_stmt:
     SHOW TABLE_NUMBER from_or_in_opt db_name_opt
     {
       $$ = &tree.ShowTableNumber{DbName: $4}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTableNumber).DbName, $<pos>4)
     }
 
 show_column_num_stmt:
     SHOW COLUMN_NUMBER table_column_name database_name_opt
     {
        $$ = &tree.ShowColumnNumber{Table: $3, DbName: $4}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowColumnNumber).DbName, $<pos>4)
     }
 
 show_table_values_stmt:
     SHOW TABLE_VALUES table_column_name database_name_opt
     {
        $$ = &tree.ShowTableValues{Table: $3, DbName: $4}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTableValues).DbName, $<pos>4)
     }
 
 show_table_size_stmt:
     SHOW TABLE_SIZE table_column_name database_name_opt
     {
        $$ = &tree.ShowTableSize{Table: $3, DbName: $4}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTableSize).DbName, $<pos>4)
     }
 
 show_target_filter_stmt:
@@ -5708,10 +5717,12 @@ show_target:
 |    TRIGGERS from_or_in_opt db_name_opt
     {
         $$ = &tree.ShowTarget{DbName: $3, Type: tree.ShowTriggers}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTarget).DbName, $<pos>3)
     }
 |    EVENTS from_or_in_opt db_name_opt
     {
         $$ = &tree.ShowTarget{DbName: $3, Type: tree.ShowEvents}
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTarget).DbName, $<pos>3)
     }
 |    PLUGINS
     {
@@ -5734,6 +5745,7 @@ show_index_stmt:
             DbName: $5,
             Where: $6,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowIndex).DbName, $<pos>5)
     }
 
 show_index_ignored_stmt:
@@ -5830,6 +5842,7 @@ show_sequences_stmt:
            DBName: $3,
            Where: $4,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowSequences).DBName, $<pos>3)
     }
 
 show_tables_stmt:
@@ -5843,6 +5856,7 @@ show_tables_stmt:
             Where: $6,
             AtTsExpr: $7,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTables).DBName, $<pos>4)
     }
 |   SHOW OPEN full_opt TABLES database_name_opt like_opt where_expression_opt
     {
@@ -5853,6 +5867,7 @@ show_tables_stmt:
             Like: $6,
             Where: $7,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowTables).DBName, $<pos>5)
     }
 
 show_databases_stmt:
@@ -5881,6 +5896,7 @@ show_columns_stmt:
             Like: $6,
             Where: $7,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowColumns).DBName, $<pos>5)
     }
 |   SHOW EXTENDED full_opt fields_or_columns table_column_name database_name_opt like_opt where_expression_opt
     {
@@ -5893,6 +5909,7 @@ show_columns_stmt:
             Like: $7,
             Where: $8,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowColumns).DBName, $<pos>6)
     }
 
 show_accounts_stmt:
@@ -5955,10 +5972,12 @@ like_opt:
 database_name_opt:
     {
         $$ = ""
+        $<pos>$ = 0
     }
 |   from_or_in ident
     {
         $$ = $2.Compare()
+        $<pos>$ = $<pos>2
     }
 
 table_column_name:
@@ -6007,6 +6026,7 @@ show_create_stmt:
             Name: $5,
             AtTsExpr: $6,
         }
+        yylex.(*Lexer).bindDBToken(&$$.(*tree.ShowCreateDatabase).Name, $<pos>5)
     }
 |   SHOW CREATE PUBLICATION db_name
     {
@@ -6030,6 +6050,7 @@ table_name_unresolved:
         dbName := yylex.(*Lexer).GetDbOrTblName($1.Origin())
         tblName := yylex.(*Lexer).GetDbOrTblName($3.Origin())
         $$ = tree.NewUnresolvedObjectName(dbName, tblName)
+        yylex.(*Lexer).bindDBSource($$, $1)
     }
 
 db_name:
@@ -6049,10 +6070,12 @@ unresolved_object_name:
         dbName := yylex.(*Lexer).GetDbOrTblName($1.Origin())
         tblName := yylex.(*Lexer).GetDbOrTblName($3.Origin())
         $$ = tree.NewUnresolvedObjectName(dbName, tblName)
+        yylex.(*Lexer).bindDBSource($$, $1)
     }
 |   ident '.' ident '.' ident
     {
         $$ = tree.NewUnresolvedObjectName($1.Compare(), $3.Compare(), $5.Compare())
+        yylex.(*Lexer).bindDBSource($$, $3)
     }
 
 truncate_table_stmt:
@@ -6354,6 +6377,7 @@ table_name_opt_wild:
         tblName := yylex.(*Lexer).GetDbOrTblName($3.Origin())
         prefix := tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}
         $$ = tree.NewTableName(tree.Identifier(tblName), prefix, nil)
+        yylex.(*Lexer).bindDBSource($$, $1)
     }
 
 wild_opt:
@@ -6915,18 +6939,19 @@ insert_column_list:
 insert_target_column:
     ident
     {
-        $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()))
+        $$ = tree.NewUnresolvedName(yylex.(*Lexer).dbOrTableIdent($1))
     }
 |   ident '.' ident
     {
-        tblName := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
+        tblName := yylex.(*Lexer).dbOrTableIdent($1)
         $$ = tree.NewUnresolvedName(tblName, $3)
     }
 |   ident '.' ident '.' ident
     {
-        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
-        tblName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
+        dbName := yylex.(*Lexer).dbOrTableIdent($1)
+        tblName := yylex.(*Lexer).dbOrTableIdent($3)
         $$ = tree.NewUnresolvedName(dbName, tblName, $5)
+        yylex.(*Lexer).bindDBSource(dbName, $1)
     }
 
 merge_insert_column_list:
@@ -8253,6 +8278,7 @@ select_expression:
 |   ident '.' ident '.' '*' %prec '*'
     {
         $$ = tree.SelectExpr{Expr: tree.NewUnresolvedNameWithStar($1, $3)}
+        yylex.(*Lexer).bindDBSource($1, $1)
     }
 
 from_opt:
@@ -9019,6 +9045,7 @@ proc_name:
         dbName := yylex.(*Lexer).GetDbOrTblName($1.Origin())
         prefix := tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}
         $$ = tree.NewProcedureName(tree.Identifier($3.Compare()), prefix)
+        yylex.(*Lexer).bindDBSource($$, $1)
     }
 
 proc_args_list_opt:
@@ -11070,7 +11097,7 @@ create_table_stmt:
         t := tree.NewCreateTable()
         t.Temporary = $2
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.Options = $9
         t.PartitionOption =$10
@@ -11081,7 +11108,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.Param = $9
         $$ = t
@@ -11090,7 +11117,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.IcebergParam = $9
         $$ = t
@@ -11099,7 +11126,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.MongoDBParam = $9
         $$ = t
@@ -11108,7 +11135,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.DataStreamParam = $9
         $$ = t
@@ -11117,7 +11144,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.ForeignParam = $9
         $$ = t
@@ -11126,7 +11153,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.KafkaParam = $9
         $$ = t
@@ -11135,7 +11162,7 @@ create_table_stmt:
     {
         t := tree.NewCreateTable()
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.IcebergParam = $6
         $$ = t
     }
@@ -11144,7 +11171,7 @@ create_table_stmt:
         t := tree.NewCreateTable()
         t.IsClusterTable = true
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.Options = $9
         t.PartitionOption = $10
@@ -11161,7 +11188,7 @@ create_table_stmt:
         t.IsAsSelect = true
         t.Temporary = $2
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.AsSource = $6
         $$ = t
     }
@@ -11175,7 +11202,7 @@ create_table_stmt:
         t.IsAsSelect = true
         t.Temporary = $2
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.Defs = $7
         t.AsSource = $9
         $$ = t
@@ -11183,22 +11210,22 @@ create_table_stmt:
 |   CREATE temporary_opt TABLE not_exists_opt table_name ctas_conflict_required ctas_select_stmt
     {
         if intoErr := tree.ValidateSelectIntoNotAllowed($7); intoErr != "" { yylex.Error(intoErr); goto ret1 }
-        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.CTASConflict = $6; t.AsSource = $7; $$ = t
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; yylex.(*Lexer).copyTableName(&t.Table, $5); t.CTASConflict = $6; t.AsSource = $7; $$ = t
     }
 |   CREATE temporary_opt TABLE not_exists_opt table_name '(' table_elem_list_opt ')' ctas_conflict_required ctas_select_stmt
     {
         if intoErr := tree.ValidateSelectIntoNotAllowed($10); intoErr != "" { yylex.Error(intoErr); goto ret1 }
-        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Defs = $7; t.CTASConflict = $9; t.AsSource = $10; $$ = t
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; yylex.(*Lexer).copyTableName(&t.Table, $5); t.Defs = $7; t.CTASConflict = $9; t.AsSource = $10; $$ = t
     }
 |   CREATE temporary_opt TABLE not_exists_opt table_name ctas_conflict_opt AS ctas_select_stmt
     {
         if intoErr := tree.ValidateSelectIntoNotAllowed($8); intoErr != "" { yylex.Error(intoErr); goto ret1 }
-        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.CTASConflict = $6; t.AsSource = $8; $$ = t
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; yylex.(*Lexer).copyTableName(&t.Table, $5); t.CTASConflict = $6; t.AsSource = $8; $$ = t
     }
 |   CREATE temporary_opt TABLE not_exists_opt table_name '(' table_elem_list_opt ')' ctas_conflict_opt AS ctas_select_stmt
     {
         if intoErr := tree.ValidateSelectIntoNotAllowed($11); intoErr != "" { yylex.Error(intoErr); goto ret1 }
-        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Defs = $7; t.CTASConflict = $9; t.AsSource = $11; $$ = t
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; yylex.(*Lexer).copyTableName(&t.Table, $5); t.Defs = $7; t.CTASConflict = $9; t.AsSource = $11; $$ = t
     }
 |   CREATE temporary_opt TABLE not_exists_opt table_name LIKE table_name
     {
@@ -11206,8 +11233,8 @@ create_table_stmt:
         t.IsAsLike = true
         t.Temporary = $2
         t.IfNotExists = $4
-        t.Table = *$5
-        t.LikeTableName = *$7
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
+        yylex.(*Lexer).copyTableName(&t.LikeTableName, $7)
         $$ = t
     }
 |   CREATE temporary_opt TABLE not_exists_opt table_name subscription_opt
@@ -11215,7 +11242,7 @@ create_table_stmt:
         t := tree.NewCreateTable()
         t.Temporary = $2
         t.IfNotExists = $4
-        t.Table = *$5
+        yylex.(*Lexer).copyTableName(&t.Table, $5)
         t.SubscriptionOption = $6
         $$ = t
     }
@@ -12429,6 +12456,7 @@ table_name:
         tblName := yylex.(*Lexer).GetDbOrTblName($3.Origin())
         prefix := tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}
         $$ = tree.NewTableName(tree.Identifier(tblName), prefix, $4)
+        yylex.(*Lexer).bindDBSource($$, $1)
         $$.IcebergRef = $5
     }
 
@@ -12893,38 +12921,39 @@ column_name_unresolved:
     }
 |   ident '.' ident
     {
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
         $$ = tree.NewUnresolvedName(tblNameCStr, $3)
     }
 |   ident '.' ident '.' ident
     {
-        dbNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
+        dbNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($3)
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
+        yylex.(*Lexer).bindDBSource(dbNameCStr, $1)
     }
 
 ident:
     ID
     {
-		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).identSource($1, $<pos>1)
     }
 |	QUOTE_ID
 	{
-    	$$ = tree.NewCStr($1, 1)
+        $$ = yylex.(*Lexer).identSource($1, $<pos>1)
     }
 |   not_keyword
 	{
-		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).identSource($1, $<pos>1)
     }
 |   non_reserved_keyword
 	{
-		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).identSource($1, $<pos>1)
     }
 
 db_name_ident:
     ident
     {
-    	$$ = yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
+        $$ = yylex.(*Lexer).dbOrTableIdent($1)
     }
 
 column_name:
@@ -12934,14 +12963,15 @@ column_name:
     }
 |   ident '.' ident
     {
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
         $$ = tree.NewUnresolvedName(tblNameCStr, $3)
     }
 |   ident '.' ident '.' ident
     {
-        dbNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
-        tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
+        dbNameCStr := yylex.(*Lexer).dbOrTableIdent($1)
+        tblNameCStr := yylex.(*Lexer).dbOrTableIdent($3)
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
+        yylex.(*Lexer).bindDBSource(dbNameCStr, $1)
     }
 
 column_attribute_list_opt:

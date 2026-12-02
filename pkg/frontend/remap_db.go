@@ -17,18 +17,24 @@ package frontend
 import (
 	"context"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 type remapDbContext struct {
-	ctx                 context.Context
-	databases           map[string]string
-	lowerCaseTableNames int64
-	remapUseDatabase    bool
-	unsupported         *bool
+	ctx                  context.Context
+	databases            map[string]string
+	lowerCaseTableNames  int64
+	remapUseDatabase     bool
+	unsupported          *bool
+	cloneSQL             *cloneSQLSpanRewrite
+	showHeading          bool
+	showHeadingAmbiguous bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
 	// bodies that execute USE. The default database is then path-dependent for
 	// control-flow branches, and assigning one database to every unqualified
@@ -69,6 +75,128 @@ func lookupRemappedDatabase(databases map[string]string, database string, lowerC
 
 func (remap remapDbContext) lookup(database string) (string, bool) {
 	return lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
+}
+
+// lookupDatabase lets the AST walk retain its ordinary in-memory remapping.
+// Clone persistence records source edits and leaves the parsed fields intact.
+func (remap remapDbContext) lookupDatabase(node any, database string) (string, bool) {
+	if remap.cloneSQL == nil {
+		return remap.lookup(database)
+	}
+	remap.cloneSQL.remapDatabase(remap, node, database)
+	return "", false
+}
+
+type cloneSQLSpanRewrite struct {
+	sql, source, target string
+	lower               int64
+	isFunction          bool
+	verifying           bool
+	spans               *mysql.DBSourceSpans
+	edits               map[mysql.DBSourceSpan]string
+	implicitShows       []*tree.ShowTables
+	defaultDatabase     cloneSQLDefaultDatabase
+}
+
+// cloneSQLDefaultDatabase records why an implicit SHOW heading depends on the
+// routine's initial database. Starlark shares this state across its SQL calls.
+type cloneSQLDefaultDatabase struct {
+	otherUse        bool
+	implicitHeading bool
+}
+
+func (r *cloneSQLSpanRewrite) matches(database string) bool {
+	if r.source == "" || r.source == r.target || database == "" {
+		return false
+	}
+	if r.lower == 1 {
+		database = tree.NewCStr(database, 1).Compare()
+	}
+	return database == r.source
+}
+
+func (r *cloneSQLSpanRewrite) token(node any) (mysql.DBSourceSpan, string, bool) {
+	span, name, found := r.spans.DatabaseToken(node)
+	if !found || span.Start < 0 || span.Start >= span.End || span.End > len(r.sql) {
+		return mysql.DBSourceSpan{}, name, found
+	}
+	raw := r.sql[span.Start:span.End]
+	if quote := raw[0]; (quote == '`' || quote == '"') && len(raw) > 1 && raw[len(raw)-1] == quote {
+		delim := string(quote)
+		raw = strings.ReplaceAll(raw[1:len(raw)-1], delim+delim, delim)
+	}
+	if raw != name {
+		return mysql.DBSourceSpan{}, name, true
+	}
+	return span, raw, true
+}
+
+// SQL UDF binding substitutes bare positional arguments later. A quoted
+// database name with the same spelling still denotes a catalog identifier.
+func (r *cloneSQLSpanRewrite) isArgument(span mysql.DBSourceSpan, name string) bool {
+	if !r.isFunction || len(name) < 2 || name[0] != '$' ||
+		span.Start < 0 || span.Start >= span.End || span.End > len(r.sql) || r.sql[span.Start:span.End] != name {
+		return false
+	}
+	ordinal, err := strconv.Atoi(name[1:])
+	return err == nil && ordinal > 0
+}
+
+// USE and several SHOW forms execute with the parser's comparison name.
+// Reject a relevant mismatch when that name loses a catalog spelling.
+func (r *cloneSQLSpanRewrite) auditDatabaseSpelling(remap remapDbContext, node any, effectiveName string) {
+	if r.lower == 1 || !r.matches(r.source) {
+		return
+	}
+	if _, authored, found := r.token(node); found && authored != effectiveName &&
+		(r.matches(authored) || r.matches(effectiveName) || (r.verifying && authored == r.target)) {
+		remap.fail(moerr.NewNotSupported(remap.ctx, "cloned SQL database spelling is ambiguous under the current case mode"))
+	}
+}
+
+func (r *cloneSQLSpanRewrite) remapDatabase(remap remapDbContext, node any, database string) {
+	if database == "" {
+		return
+	}
+	span, name, found := r.token(node)
+	if !found {
+		// Some AST fields discard the lexical case. A folded match without
+		// provenance is ambiguous even in a case-sensitive clone.
+		if r.matches(database) || (r.source != r.target && strings.EqualFold(database, r.source)) {
+			remap.fail(moerr.NewNotSupported(remap.ctx, "source database reference has no SQL token span"))
+		}
+		return
+	}
+	if r.matches(name) && !r.isArgument(span, name) {
+		r.record(remap, span, r.target)
+	}
+}
+
+func (r *cloneSQLSpanRewrite) record(remap remapDbContext, span mysql.DBSourceSpan, identifier string) {
+	if span == (mysql.DBSourceSpan{}) {
+		remap.fail(moerr.NewNotSupported(remap.ctx, "database reference has no editable SQL token span"))
+		return
+	}
+	replacement := quoteIdentifierForSQL(identifier)
+	if other, exists := r.edits[span]; exists && other != replacement {
+		remap.fail(moerr.NewNotSupported(remap.ctx, "conflicting replacements for a cloned SQL token"))
+		return
+	}
+	r.edits[span] = replacement
+}
+
+func (r *cloneSQLSpanRewrite) remapShowHeading(remap remapDbContext, name *tree.UnresolvedName) {
+	if name == nil || name.Star || name.NumParts < 1 || name.NumParts > 2 ||
+		!strings.EqualFold(name.ColName(), "Tables_in_"+r.source) ||
+		strings.EqualFold(r.source, r.target) {
+		return
+	}
+	if remap.showHeadingAmbiguous || (name.NumParts == 2 && !strings.EqualFold(name.TblName(), "tbl")) {
+		remap.fail(moerr.NewNotSupported(remap.ctx, "ambiguous SHOW TABLES heading in cloned SQL predicate"))
+		return
+	}
+	span, _, _ := r.token(name.CStrParts[0])
+	r.record(remap, span, "Tables_in_"+r.target)
 }
 
 func (remap remapDbContext) fail(err error) {
@@ -158,16 +286,39 @@ func remapCloneRoutineStatements(
 	stmts []tree.Statement,
 	remap map[string]string,
 	lowerCaseTableNames int64,
+	cloneSQL *cloneSQLSpanRewrite,
 ) error {
 	normalized, err := parsers.NormalizeAndValidateRemapDb(ctx, remap, lowerCaseTableNames)
 	if err != nil {
 		return err
 	}
+	var walkErr error
 	unsupported := false
-	if !remapDbInStatements(stmts, remapDbContext{
+	walk := remapDbContext{
 		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames,
-		remapUseDatabase: true, unsupported: &unsupported,
-	}) || unsupported {
+		remapUseDatabase: true, unsupported: &unsupported, err: &walkErr, cloneSQL: cloneSQL,
+	}
+	audited := remapDbInStatements(stmts, walk)
+	if cloneSQL != nil && walkErr == nil && audited && !unsupported {
+		walk.showHeading = true
+		walk.showHeadingAmbiguous = cloneSQL.defaultDatabase.otherUse
+		previous := len(cloneSQL.edits)
+		for _, stmt := range cloneSQL.implicitShows {
+			remapDbInWhere(stmt.Where, walk)
+		}
+		cloneSQL.defaultDatabase.implicitHeading = len(cloneSQL.edits) > previous
+		cloneSQL.spans.VisitDatabaseTokens(func(span mysql.DBSourceSpan, name string) {
+			if cloneSQL.matches(name) && !cloneSQL.isArgument(span, name) {
+				if _, covered := cloneSQL.edits[span]; !covered {
+					walk.fail(moerr.NewNotSupported(ctx, "source database reference has no audited SQL token replacement"))
+				}
+			}
+		})
+	}
+	if walkErr != nil {
+		return walkErr
+	}
+	if !audited || unsupported {
 		return moerr.NewNotSupported(ctx,
 			"cloned SQL routine contains a statement whose database references cannot be safely remapped",
 		)
@@ -257,6 +408,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		targetScope.cteNames = nil
 		remapDbInTableExpr(s.Table, targetScope)
 		remapInsertTarget(s.ColumnNames, &s.TargetDatabaseName, targetScope)
+		for _, p := range s.PartitionValues {
+			remapDbInExpr(p.Expr, targetScope)
+		}
 		if s.Rows != nil {
 			remapDbInSelect(s.Rows, scoped)
 		}
@@ -431,7 +585,15 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.ShowTables:
 		remapDatabaseName(&s.DBName, remap)
 		remapDbInOptionalComparisonExpr(s.Like, remap)
-		remapDbInWhere(s.Where, remap)
+		whereRemap := remap
+		if r := remap.cloneSQL; r != nil && s.Where != nil && r.matches(r.source) {
+			if s.DBName == "" {
+				r.implicitShows = append(r.implicitShows, s)
+			} else if _, name, ok := r.token(&s.DBName); ok && r.matches(name) {
+				whereRemap.showHeading = true
+			}
+		}
+		remapDbInWhere(s.Where, whereRemap)
 		if s.AtTsExpr != nil {
 			remapDbInExpr(s.AtTsExpr.Expr, remap)
 		}
@@ -495,6 +657,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		}
 	case *tree.CreateIndex:
 		remapTableName(s.Table, remap)
+		remapDbInKeyParts(s.KeyParts, remap)
 	case *tree.AlterTable:
 		remappable = remapDbInAlterTable(s, remap)
 	case *tree.AlterView:
@@ -986,8 +1149,12 @@ func remapDbInExpr(expr tree.Expr, remap remapDbContext) {
 	case nil:
 		return
 	case *tree.UnresolvedName:
+		if remap.showHeading {
+			remap.cloneSQL.remapShowHeading(remap, e)
+		}
 		remapColumnName(e, remap)
 	case *tree.Subquery:
+		remap.showHeadingAmbiguous = remap.showHeading
 		remapDbInSelectStatement(e.Select, remap)
 	case *tree.ExprList:
 		remapDbInExprs(e.Exprs, remap)
@@ -1119,7 +1286,7 @@ func remapTableName(tn *tree.TableName, remap remapDbContext) {
 		remap.collectTableName(tn)
 	}
 	if tn.ExplicitSchema {
-		if target, ok := remap.lookup(string(tn.SchemaName)); ok {
+		if target, ok := remap.lookupDatabase(tn, string(tn.SchemaName)); ok {
 			tn.SchemaName = tree.Identifier(target)
 		}
 	}
@@ -1138,7 +1305,7 @@ func remapProcedureName(name *tree.ProcedureName, remap remapDbContext) {
 	if !name.Name.ExplicitSchema {
 		return
 	}
-	if target, ok := remap.lookup(string(name.Name.SchemaName)); ok {
+	if target, ok := remap.lookupDatabase(name, string(name.Name.SchemaName)); ok {
 		name.Name.SchemaName = tree.Identifier(target)
 	}
 }
@@ -1147,11 +1314,19 @@ func remapProcedureName(name *tree.ProcedureName, remap remapDbContext) {
 // column name. Two-part names are table/alias.column and must remain unchanged:
 // the first part can be a derived-table or CTE alias rather than a database.
 func remapColumnName(name *tree.UnresolvedName, remap remapDbContext) {
-	if name == nil || name.NumParts < 3 {
+	if name == nil {
 		return
 	}
-	if target, ok := remap.lookup(name.DbName()); ok {
-		name.CStrParts[2] = tree.NewCStr(target, remap.lowerCaseTableNames)
+	part := 2
+	if name.Star {
+		part = 1
+	}
+	if name.NumParts <= part || name.CStrParts[part] == nil {
+		return
+	}
+	database := name.CStrParts[part]
+	if target, ok := remap.lookupDatabase(database, database.Compare()); ok {
+		name.CStrParts[part] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }
 
@@ -1169,7 +1344,7 @@ func remapFunctionName(name *tree.UnresolvedName, remap remapDbContext) {
 		part = 2
 		database = name.DbName()
 	}
-	if target, ok := remap.lookup(database); ok {
+	if target, ok := remap.lookupDatabase(name.CStrParts[part], database); ok {
 		name.CStrParts[part] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }
@@ -1178,7 +1353,8 @@ func remapFunctionName(name *tree.UnresolvedName, remap remapDbContext) {
 // with the execution table rewritten by remapDbInTableExpr. TargetTableName is
 // unchanged because remapdb substitutes databases only.
 func remapInsertTarget(columnNames []*tree.UnresolvedName, databaseName *tree.Identifier, remap remapDbContext) {
-	if databaseName != nil {
+	// The clone span for this derived field belongs to the execution table.
+	if databaseName != nil && remap.cloneSQL == nil {
 		if target, ok := remap.lookup(string(*databaseName)); ok {
 			*databaseName = tree.Identifier(target)
 		}
@@ -1195,7 +1371,7 @@ func remapObjectName(on *tree.UnresolvedObjectName, remap remapDbContext) {
 	if on == nil || on.NumParts < 2 {
 		return
 	}
-	if target, ok := remap.lookup(on.Parts[1]); ok {
+	if target, ok := remap.lookupDatabase(on, on.Parts[1]); ok {
 		on.Parts[1] = target
 	}
 }
@@ -1204,7 +1380,10 @@ func remapDatabaseName(name *string, remap remapDbContext) {
 	if name == nil {
 		return
 	}
-	if target, ok := remap.lookup(*name); ok {
+	if r := remap.cloneSQL; r != nil {
+		r.auditDatabaseSpelling(remap, name, *name)
+	}
+	if target, ok := remap.lookupDatabase(name, *name); ok {
 		*name = target
 	}
 }
@@ -1213,7 +1392,14 @@ func remapUseDatabase(stmt *tree.Use, remap remapDbContext) {
 	if stmt == nil || stmt.IsUseRole() || stmt.Name == nil {
 		return
 	}
-	if target, ok := remap.lookup(stmt.Name.Compare()); ok {
+	if r := remap.cloneSQL; r != nil {
+		r.auditDatabaseSpelling(remap, stmt.Name, stmt.Name.Compare())
+		_, name, found := r.token(stmt.Name)
+		if !found || !r.matches(name) {
+			r.defaultDatabase.otherUse = true
+		}
+	}
+	if target, ok := remap.lookupDatabase(stmt.Name, stmt.Name.Compare()); ok {
 		stmt.Name = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }

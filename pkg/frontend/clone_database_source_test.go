@@ -657,9 +657,9 @@ func TestRewriteCloneStoredProcedureBodies(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
-	require.Contains(t, rewritten[0].body, "from `target_db`.`control_t`")
-	require.Contains(t, rewritten[0].body, "call target_db.p_inner()")
-	require.Contains(t, rewritten[0].body, "from `other_db`.`control_t`")
+	require.Contains(t, rewritten[0].body, "from `target_db`.control_t")
+	require.Contains(t, rewritten[0].body, "call `target_db`.p_inner()")
+	require.Contains(t, rewritten[0].body, "from other_db.control_t")
 	require.Contains(t, rewritten[0].body, "'source_db'")
 	require.NotContains(t, rewritten[0].body, "source_db.control_t")
 	require.Equal(t, procedures[0].body, "begin if exists (select 1 from source_db.control_t) then select id from source_db.control_t; else select 'source_db' as marker from other_db.control_t; end if; call SOURCE_DB.p_inner(); end")
@@ -692,10 +692,10 @@ func TestRewriteCloneStoredProcedureBodiesRewritesNestedControlFlow(t *testing.T
 	for _, table := range []string{
 		"if_table", "then_table", "elif_table", "else_table", "case_table", "case_else_table",
 	} {
-		require.Contains(t, rewritten[0].body, "`target_db`.`"+table+"`")
+		require.Contains(t, rewritten[0].body, "`target_db`."+table)
 		require.NotContains(t, rewritten[0].body, "source_db."+table)
 	}
-	require.Contains(t, rewritten[0].body, "call target_db.p_inner()")
+	require.Contains(t, rewritten[0].body, "call `target_db`.p_inner()")
 	require.Equal(t, procedures[0].body, `begin
 			if exists (select 1 from source_db.if_table) then
 				select id from source_db.then_table;
@@ -739,19 +739,19 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
 	for _, table := range []string{"explain_table", "analyze_table", "lock_table", "check_table"} {
-		require.Contains(t, rewritten[0].body, "`target_db`.`"+table+"`")
+		require.Contains(t, rewritten[0].body, "`target_db`."+table)
 	}
 	for _, show := range []string{
-		"show table status from target_db",
-		"show sequences from target_db",
-		"show tables from target_db",
-		"show triggers from target_db",
-		"show create database target_db",
-		"show table_number from target_db",
+		"show table status from `target_db`",
+		"show sequences from `target_db`",
+		"show tables from `target_db`",
+		"show triggers from `target_db`",
+		"show create database `target_db`",
+		"show table_number from `target_db`",
 		"show databases",
 		"show variables",
 		"show status",
-		"use target_db",
+		"use `target_db`",
 	} {
 		require.Contains(t, rewritten[0].body, show)
 	}
@@ -828,7 +828,7 @@ out_o = run()
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
 	require.Contains(t, rewritten[0].body, "# Preserve this comment when rewriting the loop body.")
-	require.Contains(t, rewritten[0].body, "`target_db`.`clone_probe`")
+	require.Contains(t, rewritten[0].body, "`target_db`.clone_probe")
 	require.Contains(t, rewritten[0].body, "'source_db'")
 	require.Contains(t, rewritten[0].body, `    other, err = mo.sql("select v from other_db.control_t")`)
 	require.NotContains(t, rewritten[0].body, "source_db.clone_probe")
@@ -852,7 +852,7 @@ func TestRewriteCloneStarlarkProcedureBodiesParenthesizedLiteralWithCR(t *testin
 		rewritten, err := rewriteCloneStarlarkProcedureBody(context.Background(), body, "source_db", "target_db", 1)
 		require.NoError(t, err)
 		require.Equal(t, `marker = "α"`+newline+
-			"rows, err = mo.sql(((\"select `v` from `target_db`.`clone_probe`\")))"+newline, rewritten)
+			"rows, err = mo.sql(((\"select v from `target_db`.clone_probe\")))"+newline, rewritten)
 	}
 }
 
@@ -899,7 +899,7 @@ out_o = run()
 		1,
 	)
 	require.NoError(t, err)
-	require.Contains(t, rewritten[0].body, "`target_db`.`clone_probe`")
+	require.Contains(t, rewritten[0].body, "`target_db`.clone_probe")
 	require.NotContains(t, rewritten[0].body, "source_db.clone_probe")
 
 	_, err = rewriteCloneStoredProcedureBodies(
@@ -925,7 +925,7 @@ func TestRewriteCloneStarlarkProcedureBodiesCoversForTargets(t *testing.T) {
 		{
 			name:     "literal SQL in indexed loop target",
 			body:     "values = {}\nfor values[mo.sql(\"update source_db.clone_probe set v = 'changed'\")[1]] in [1]: pass\n",
-			expected: "`target_db`.`clone_probe`",
+			expected: "`target_db`.clone_probe",
 		},
 		{
 			name:      "dynamic SQL in indexed loop target",
@@ -1082,7 +1082,7 @@ out_o = helper(1)
 	)
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
-	require.Contains(t, rewritten[0].body, "`target_db`.`control_t`")
+	require.Contains(t, rewritten[0].body, "`target_db`.control_t")
 	require.NotContains(t, rewritten[0].body, "from source_db.control_t")
 }
 
@@ -1120,7 +1120,7 @@ func TestRewriteCloneUserDefinedFunctionBodies(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, rewritten, 5)
-	require.Contains(t, rewritten[0].body, "from `target_db`.`control_t`")
+	require.Contains(t, rewritten[0].body, "from `target_db`.control_t")
 	require.Contains(t, rewritten[0].body, "$1")
 	require.Equal(t, "$1 + 1", rewritten[1].body)
 	require.Equal(t, functions[2].body, rewritten[2].body)
@@ -1641,7 +1641,7 @@ func TestCloneSQLUdfPreservesPowerDefinition(t *testing.T) {
 			require.NoError(t, err)
 			text, current := function.DecodeSQLUdfBody(clone)
 			require.Equal(t, modern, current)
-			require.Contains(t, text, "`tpch`.`nation`")
+			require.Contains(t, text, "`tpch`.nation")
 
 			compiler := &clonedPowerUdfCompiler{
 				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
@@ -1713,7 +1713,7 @@ func TestCloneScalarSQLUdfRemapsPowerSubquery(t *testing.T) {
 			require.NoError(t, err)
 			defer freeStatements(statements)
 			require.False(t, queryBody)
-			require.Contains(t, text, "from `tpch`.`nation`")
+			require.Contains(t, text, "from `tpch`.\"nation\"")
 			require.Contains(t, text, "= $1")
 
 			mode := sqlMode
@@ -1782,8 +1782,8 @@ func TestCloneSQLUdfRemapsParenthesizedQuery(t *testing.T) {
 			require.NoError(t, err)
 			text, legacy := function.DecodeUdfCatalogBody("sql", clone)
 			require.Equal(t, tc.legacy, legacy)
-			require.Contains(t, text, "from `tpch`.`nation`")
-			require.Contains(t, text, "from `tpch`.`region`")
+			require.Contains(t, text, "from `tpch`.\"nation\"")
+			require.Contains(t, text, "from `tpch`.\"region\"")
 			require.Equal(t, 2, strings.Count(text, "= $1"))
 			statements, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), text, 1, sqlMode)
 			require.NoError(t, err)
@@ -1806,8 +1806,7 @@ func TestCloneSQLUdfRemapsTableQueryTerm(t *testing.T) {
 
 	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, sqlMode, "source_db", "target_db", 1)
 	require.NoError(t, err)
-	require.Contains(t, rewritten, "from `target_db`.`control_t`")
-	require.Contains(t, rewritten, "values row($1)")
+	require.Equal(t, "TABLE `target_db`.\"control_t\" UNION ALL VALUES ROW($1) LIMIT 1", rewritten)
 	stmts, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), rewritten, 1, sqlMode)
 	require.NoError(t, err)
 	defer freeStatements(stmts)
@@ -1833,7 +1832,7 @@ func TestCloneSQLUdfRemapsPerformQuery(t *testing.T) {
 	require.NoError(t, err)
 	text, legacy := function.DecodeUdfCatalogBody("sql", rewritten)
 	require.False(t, legacy)
-	require.Contains(t, text, "from `tpch`.`nation`")
+	require.Contains(t, text, "from `tpch`.\"nation\"")
 	require.Contains(t, text, "= $1")
 	stmts, scalar, query, err := function.ParseSQLUdfBody(t.Context(), text, 1, sqlMode)
 	require.NoError(t, err)
@@ -1857,11 +1856,11 @@ func TestCloneSQLUdfPreservesLiteralSemantics(t *testing.T) {
 	for _, sqlMode := range []string{"ANSI_QUOTES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
 		t.Run(sqlMode, func(t *testing.T) {
 			for _, prefix := range []string{"", "select "} {
-				// The routine formatter is shared by scalar and query bodies.
+				// The token rewrite is shared by scalar and query bodies.
 				text := prefix + expr
 				rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), text, sqlMode, "source_db", "tpch", 1)
 				require.NoError(t, err)
-				require.Contains(t, rewritten, "from `tpch`.`nation`")
+				require.Contains(t, rewritten, "from `tpch`.\"nation\"")
 				require.Contains(t, rewritten, "= $1")
 				statements, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), rewritten, 1, sqlMode)
 				require.NoError(t, err)
@@ -1920,13 +1919,112 @@ func TestCloneSQLUdfRetainsQuotedIdentifiersAndParameters(t *testing.T) {
 	const body = "select $1, `$1`, '`__mo_clone_udf_arg_1`', $2 from source_db.nation"
 	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", "tpch", 1)
 	require.NoError(t, err)
-	require.Equal(t, "select $1, `$1`, '`__mo_clone_udf_arg_1`', $2 from `tpch`.`nation`", rewritten)
+	require.Equal(t, "select $1, `$1`, '`__mo_clone_udf_arg_1`', $2 from `tpch`.nation", rewritten)
 }
 
 func TestCloneSQLUdfArgumentMarkerDoesNotCaptureTargetDatabase(t *testing.T) {
-	const body = "select /*! $1 */, $2 from source_db.nation"
+	const body = "select /*! $01 */, $2 from source_db.nation"
 	const target = "__mo_clone_udf_arg_1"
 	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", target, 1)
 	require.NoError(t, err)
-	require.Equal(t, "select $1, $2 from `"+target+"`.`nation`", rewritten)
+	require.Equal(t, "select /*! $01 */, $2 from `"+target+"`.nation", rewritten)
+}
+
+func TestCloneSQLTokenSpansPreserveAuthoredSQL(t *testing.T) {
+	// The placeholder denotes exactly one database identifier token in every
+	// input. The oracle therefore includes every untouched byte, not formatter output.
+	for _, tc := range []struct {
+		name, sql, mode, sourceToken string
+	}{
+		{"casts", "SELECT CAST(v AS UNSIGNED INTEGER), CAST(v AS GEOMETRY32), CAST(v AS FLOAT(25, 0)), CONVERT(v, TIME(0)) FROM @db@ . t", "", "src"},
+		{"hex", "select X'', _binary X'FF', _utf8mb4 X'ff5c' from @db@.t", "", "src"},
+		{"sample", "SELECT SAMPLE(v, 0.04 PERCENT) FROM @db@.t", "", "src"},
+		{"listagg", "select LISTAGG(v, '-' ORDER BY @db@.t.id DESC) from @db@.t", "", "src"},
+		{"natural join", "select * from @db@.t NATURAL JOIN (@db@.t2 NATURAL JOIN @db@.t3)", "", "src"},
+		{"replace set", "REPLACE INTO @db@.t SET id=1, v=v+1", "", "src"},
+		{"cluster and comment", "CREATE TABLE @db@.c (extra int default 7, id int primary key) COMMENT 'a\\nb' CLUSTER BY(id)", "", "src"},
+		{"ctas definitions", "CREATE TABLE @db@.c (extra int default 7, id int primary key) AS SELECT id FROM @db@.t", "", "src"},
+		{"inline load", "load data inline format='csv', data='O''Brien' into table @db@.t fields terminated by ','", "", "src"},
+		{"outfile", "SELECT * FROM @db@.t INTO OUTFILE 'out.csv' FIELDS TERMINATED BY '|' ENCLOSED BY '' HEADER 'false'", "", "src"},
+		{"index identity", "CREATE INDEX `ix using btree` ON @db@.t(id)", "", "src"},
+		{"star", "SELECT @db@.t.* FROM @db@.t", "", "src"},
+		{"comments and quotes", "/* src.t */ SELECT 'src.t', @db@ /* keep */ . `t` . id FROM @db@.t AS t;  -- src.t\n", "", "`src`"},
+		{"ansi quotes and mode", "SELECT @db@.t.id, 'O''Brien\\name' FROM @db@ . t", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", `"src"`},
+		{"distinct case", "USE @db@; SELECT @db@.t.* FROM @db@.t CROSS JOIN SRC.t; SHOW TABLE STATUS FROM SRC", "", "src"},
+		{"ordinary comment after exec comment", "SELECT /*!50000 1 + */ 2 FROM @db@.t /* src.t */", "", "src"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.ReplaceAll(tc.sql, "@db@", tc.sourceToken)
+			want := strings.ReplaceAll(tc.sql, "@db@", "`rev-dst`")
+			got, err := rewriteCloneSQLRoutineBody(t.Context(), body, tc.mode, "src", "rev-dst", 2, cloneSQLProcedureBody)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCloneSQLTokenSpansShowTables(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"SHOW TABLES FROM src WHERE Tables_in_src = 'src.t'", "SHOW TABLES FROM `rev-dst` WHERE `Tables_in_rev-dst` = 'src.t'"},
+		{"SHOW FULL TABLES WHERE tbl.`Tables_in_src` = 't'", "SHOW FULL TABLES WHERE tbl.`Tables_in_rev-dst` = 't'"},
+		{"SHOW TABLES FROM other_db WHERE Tables_in_other_db = 't'", "SHOW TABLES FROM other_db WHERE Tables_in_other_db = 't'"},
+		{"SHOW TABLES FROM src WHERE Table_type IN (SELECT marker FROM src.t)", "SHOW TABLES FROM `rev-dst` WHERE Table_type IN (SELECT marker FROM `rev-dst`.t)"},
+	} {
+		got, err := rewriteCloneSQLRoutineBody(t.Context(), tc.input, "", "src", "rev-dst", 2, cloneSQLProcedureBody)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+	for _, input := range []string{
+		"SHOW TABLES FROM src WHERE EXISTS (SELECT Tables_in_src FROM src.t)",
+		"USE other_db; SHOW TABLES WHERE Tables_in_src = 't'",
+	} {
+		_, err := rewriteCloneSQLRoutineBody(t.Context(), input, "", "src", "rev-dst", 2, cloneSQLProcedureBody)
+		require.ErrorContains(t, err, "ambiguous SHOW TABLES heading")
+	}
+}
+
+func TestCloneSQLTokenSpansFailClosed(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT * /*!50000 FROM src.t */",
+		"SELECT /*!50000 src.t.* */ FROM src.t",
+		"SHOW TABLES FROM /*!50000 src */",
+	} {
+		_, err := rewriteCloneSQLRoutineBody(t.Context(), sql, "", "src", "rev-dst", 2, cloneSQLProcedureBody)
+		require.ErrorContains(t, err, "no editable SQL token span")
+	}
+	const untouched = "/* src.t */ SELECT 'src.t' FROM SRC.t"
+	got, err := rewriteCloneSQLRoutineBody(t.Context(), untouched, "", "src", "rev-dst", 2, cloneSQLProcedureBody)
+	require.NoError(t, err)
+	require.Equal(t, untouched, got)
+}
+
+func TestCloneStarlarkTokenSpansShowTablesAcrossCalls(t *testing.T) {
+	body := "mo.sql(\"USE other_db\")\nmo.sql(\"SHOW TABLES WHERE Tables_in_src = 't'\")"
+	_, err := rewriteCloneStarlarkProcedureBody(t.Context(), body, "src", "rev-dst", 2)
+	require.ErrorContains(t, err, "ambiguous SHOW TABLES heading across mo.sql calls")
+
+	body = strings.Replace(body, "USE other_db", "USE src", 1)
+	got, err := rewriteCloneStarlarkProcedureBody(t.Context(), body, "src", "rev-dst", 2)
+	require.NoError(t, err)
+	require.Equal(t, "mo.sql(\"USE `rev-dst`\")\nmo.sql(\"SHOW TABLES WHERE `Tables_in_rev-dst` = 't'\")", got)
+}
+
+func TestCloneSQLUdfDistinguishesBareArgumentFromQuotedDatabase(t *testing.T) {
+	const input = "SELECT $1.t.id FROM `$1`.t"
+	const want = "SELECT $1.t.id FROM `rev-dst`.t"
+	got, err := rewriteCloneSQLFunctionBody(t.Context(), input, "", "$1", "rev-dst", 2)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestCloneSQLTokenSpansRejectCaseFoldedDatabaseLookups(t *testing.T) {
+	for _, tc := range []struct{ input, target string }{
+		{"USE SRC", "rev-dst"},
+		{"SHOW TABLES FROM SRC", "rev-dst"},
+		{"USE src", "SRC"},
+		{"SHOW TABLES FROM src", "Rev-Dst"},
+	} {
+		_, err := rewriteCloneSQLRoutineBody(t.Context(), tc.input, "", "src", tc.target, 2, cloneSQLProcedureBody)
+		require.ErrorContains(t, err, "database spelling is ambiguous")
+	}
 }

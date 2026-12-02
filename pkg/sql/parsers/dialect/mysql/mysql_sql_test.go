@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -7793,6 +7794,55 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 			stmt, err := ParseOne(context.Background(), sql, 1)
 			require.NoError(t, err, sql)
 			stmt.Free()
+		})
+	}
+}
+
+func TestParseWithDBSpans(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, mode string
+		tokens          []string
+	}{
+		{"lookahead", "SELECT src.t.*, src . t.c FROM  src /* keep */ . `t`", "", []string{"src", "src", "src"}},
+		{"identifier quotes", "SELECT \"SRC\".t.c FROM `s``rc`.t JOIN \"S\"\"RC\" . q", "ANSI_QUOTES", []string{`"SRC"`, "`s``rc`", `"S""RC"`}},
+		{"keyword", "USE  STATUS ; SHOW TABLES  FROM  DATA WHERE Tables_in_DATA = 't'", "", []string{"STATUS", "DATA"}},
+		{"multiple", "USE /* comment */ `Src`; CALL src.p(); SHOW TABLES FROM SRC WHERE Tables_in_SRC = 'p'", "", []string{"`Src`", "src", "SRC"}},
+		{"show fields", "SHOW CREATE DATABASE src; SHOW COLUMNS FROM catalog.src.t FROM SRC; SHOW INDEX FROM src.t FROM src; SHOW TABLE STATUS IN src; SHOW TRIGGERS FROM src", "", []string{"src", "src", "SRC", "src", "src", "src", "src"}},
+		{"value copies", "LOCK TABLES src.t READ, SRC.t WRITE, src.t2 READ; CREATE TABLE src.c LIKE SRC.t", "", []string{"src", "SRC", "src", "src", "SRC"}},
+		{"executable comments", "SELECT * /*!50000 FROM src.t */; SELECT * FROM src.t", "", []string{"", "src"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statements, spans, err := ParseWithDBSpans(t.Context(), tc.sql, 2, tc.mode)
+			require.NoError(t, err)
+			defer func() {
+				for _, stmt := range statements {
+					stmt.Free()
+				}
+			}()
+			var sources []DBSourceSpan
+			spans.VisitDatabaseTokens(func(span DBSourceSpan, _ string) {
+				sources = append(sources, span)
+			})
+			sort.Slice(sources, func(i, j int) bool { return sources[i].Start < sources[j].Start })
+			var tokens []string
+			for _, span := range sources {
+				tokens = append(tokens, tc.sql[span.Start:span.End])
+			}
+			require.Equal(t, tc.tokens, tokens)
+
+			switch stmt := statements[0].(type) {
+			case *tree.Use:
+				span, name, found := spans.DatabaseToken(stmt.Name)
+				require.True(t, found)
+				require.Equal(t, stmt.Name.Origin(), name)
+				require.Equal(t, tc.tokens[0], tc.sql[span.Start:span.End])
+			case *tree.LockTableStmt:
+				for i := range stmt.TableLocks {
+					span, _, found := spans.DatabaseToken(&stmt.TableLocks[i].Table)
+					require.True(t, found)
+					require.Equal(t, tc.tokens[i], tc.sql[span.Start:span.End])
+				}
+			}
 		})
 	}
 }

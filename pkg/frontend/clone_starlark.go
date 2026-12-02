@@ -38,6 +38,7 @@ type cloneStarlarkBodyRewriter struct {
 	dstDBName           string
 	lowerCaseTableNames int64
 	edits               []cloneStarlarkEdit
+	defaultDatabase     cloneSQLDefaultDatabase
 }
 
 func rewriteCloneStarlarkProcedureBody(
@@ -69,6 +70,9 @@ func rewriteCloneStarlarkProcedureBody(
 	}
 	if err := rewriter.walkStmts(file.Stmts); err != nil {
 		return "", err
+	}
+	if rewriter.defaultDatabase.otherUse && rewriter.defaultDatabase.implicitHeading {
+		return "", moerr.NewNotSupported(ctx, "ambiguous SHOW TABLES heading across mo.sql calls that can change the default database")
 	}
 	if len(rewriter.edits) == 0 {
 		return body, nil
@@ -306,7 +310,7 @@ func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) erro
 	}
 	// BackgroundExec.Exec always parses with the default SQL mode.
 	rewritten, err := rewriteCloneSQLRoutineBody(
-		r.ctx, query, "", r.srcDBName, r.dstDBName, r.lowerCaseTableNames, cloneStarlarkSQLLiteral,
+		r.ctx, query, "", r.srcDBName, r.dstDBName, r.lowerCaseTableNames, cloneStarlarkSQLLiteral, &r.defaultDatabase,
 	)
 	if err != nil {
 		return r.sqlRewriteError(literal, err)
