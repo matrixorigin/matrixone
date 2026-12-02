@@ -44,6 +44,10 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 		{"unpadded member", "a ,a", "a", EnumCollationUTF8Bin, 2, false},
 		{"trimmed input", "a ,a", "a  ", EnumCollationUTF8Bin, 2, false},
 		{"numeric", "a,b", "2", EnumCollationUTF8Bin, 2, false},
+		{"decimal with leading zero", "a,b,c,d,e,f,g,h,i,j", "010", EnumCollationUTF8Bin, 10, false},
+		{"hex is not an ordinal", "a,b", "0x2", EnumCollationGeneralCI, 0, true},
+		{"numeric fallback length limit", "a,b", "000002", EnumCollationUTF8MB4UnicodeCI, 0, true},
+		{"numeric spelling is a declared label", "0x2,b", "0x2", EnumCollationUTF8Bin, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, truncated, err := ParseEnumCollatedAssignment(tc.definition, tc.input, tc.identity)
@@ -54,8 +58,8 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 			require.NoError(t, err)
 			indexed, indexedTruncated, err := index.Parse(tc.input)
 			require.NoError(t, err)
-			require.Equal(t, got, indexed)
-			require.Equal(t, truncated, indexedTruncated)
+			require.Equal(t, tc.ordinal, indexed)
+			require.Equal(t, tc.truncated, indexedTruncated)
 		})
 	}
 }

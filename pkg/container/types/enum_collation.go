@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -161,7 +160,7 @@ func (index *EnumCollatedIndex) Parse(name string) (Enum, bool, error) {
 	if value := index.all[key]; value != 0 {
 		return value, false, nil
 	}
-	return parseCollatedEnumOrdinal(trimmed, len(index.members))
+	return ParseEnumNumericText(trimmed, len(index.members))
 }
 
 func ParseEnumCollatedAssignment(definition, name string, id uint32) (Enum, bool, error) {
@@ -225,19 +224,7 @@ func (members EnumMembers) Assign(name string, id uint32) (Enum, bool, error) {
 	if err != nil || v != 0 {
 		return v, false, err
 	}
-	return parseCollatedEnumOrdinal(trimmed, len(members))
-}
-
-func parseCollatedEnumOrdinal(input string, count int) (Enum, bool, error) {
-	if len(input) > 1 && input[0] == '0' {
-		if n, err := strconv.ParseUint(input, 0, 64); err == nil {
-			if n > uint64(count) {
-				return 0, true, nil
-			}
-			return Enum(n), false, nil
-		}
-	}
-	return ParseEnumNumericText(input, count)
+	return ParseEnumNumericText(trimmed, len(members))
 }
 
 func (members EnumMembers) ParseStrict(ctx context.Context, value string, identity uint32) (Enum, error) {

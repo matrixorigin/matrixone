@@ -410,7 +410,8 @@ func (b *CDCStatementBuilder) buildDeletePrefix(fromTs, toTs types.TS) []byte {
 	return append(prefix, b.deleteStem...)
 }
 
-// formatInsertRow formats a row for INSERT statement: (val1,val2,...)
+// formatInsertRow formats a row for INSERT statement: (val1,val2,...).
+// Preserve stored ENUM ordinals as numbers. The receiving session applies its SQL mode.
 func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([]byte, error) {
 	buf := make([]byte, 0, 256) // Estimated row size
 	buf = append(buf, '(')
@@ -420,15 +421,8 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([
 			buf = append(buf, ',')
 		}
 
-		typ := b.insertColTypes[i]
-		if typ.Oid == types.T_enum {
-			if ordinal, ok := val.(types.Enum); ok && ordinal == 0 {
-				// A strict downstream session cannot assign the error member.
-				return nil, moerr.NewNotSupported(ctx, "CDC replication of ENUM error ordinal 0")
-			}
-		}
 		var err error
-		buf, err = convertColIntoSql(ctx, val, typ, buf)
+		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
 		if err != nil {
 			return nil, err
 		}

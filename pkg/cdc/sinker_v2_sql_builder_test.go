@@ -108,12 +108,7 @@ func TestCDCStatementBuilderEnumOrdinalInsertAndDelete(t *testing.T) {
 	}
 	builder, err := NewCDCStatementBuilder("dst", "t", def, 1<<20, true)
 	require.NoError(t, err)
-	row, err := builder.formatInsertRow(ctx, []any{types.Enum(2)})
-	require.NoError(t, err)
-	require.Equal(t, "(2)", string(row))
-	_, err = builder.formatInsertRow(ctx, []any{types.Enum(0)})
-	require.ErrorContains(t, err, "ENUM error ordinal 0")
-	row, err = builder.formatInsertRow(ctx, []any{nil})
+	row, err := builder.formatInsertRow(ctx, []any{nil})
 	require.NoError(t, err)
 	require.Equal(t, "(NULL)", string(row))
 
@@ -129,12 +124,22 @@ func TestCDCStatementBuilderEnumOrdinalInsertAndDelete(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], builderFromTS, false, mp))
 	}
 	bat.SetRowCount(2)
+	insertSQL, err := builder.BuildInsertSQL(ctx, bat, builderFromTS, builderToTS)
+	require.NoError(t, err)
+	require.Len(t, insertSQL, 1)
+	require.Contains(t, unpaddedSQL(insertSQL[0]), "VALUES (0),(2) ON DUPLICATE KEY UPDATE")
+
 	packer := types.NewPacker()
 	defer packer.Close()
 	single := NewAtomicBatch(mp)
 	defer single.Close()
 	single.Append(packer, bat, 1, 0)
 	bat = nil // the atomic batch owns the vectors
+	insertSQL, err = builder.buildAtomicInsertSQL(ctx, single, builderFromTS, builderToTS)
+	require.NoError(t, err)
+	require.Len(t, insertSQL, 1)
+	require.Contains(t, unpaddedSQL(insertSQL[0]), "VALUES (0),(2) ON DUPLICATE KEY UPDATE")
+
 	sqls, err := builder.BuildDeleteSQL(ctx, single, builderFromTS, builderToTS)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
