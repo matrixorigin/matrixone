@@ -93,13 +93,19 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 				if !tc.wantProbe {
 					fetch = 4
 				}
-				require.Contains(t, sql, fmt.Sprintf("ORDER BY vec_dist LIMIT %d", fetch))
+				require.Contains(t, sql, fmt.Sprintf(" LIMIT %d", fetch))
+				witness := !probed && tc.wantProbe
+				require.Equal(t, !witness, strings.Contains(sql, " ORDER BY vec_dist"))
 				bat := batch.NewWithSize(2)
 				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 				bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
 				for i := 0; i < min(rows, fetch); i++ {
-					require.NoError(t, vector.AppendFixed(bat.Vecs[0], first+int64(i), false, mp))
-					require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(i)+1.5625, false, mp))
+					row := i
+					if witness {
+						row = min(rows, fetch) - 1 - i
+					}
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], first+int64(row), false, mp))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(row)+1.5625, false, mp))
 				}
 				bat.SetRowCount(bat.Vecs[0].Length())
 				return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil

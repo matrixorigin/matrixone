@@ -80,7 +80,7 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	// Squaring the upper bound changes membership at float32 rounding edges.
 	bound := strconv.FormatFloat(rt.L2UpperBound, 'g', -1, 64)
 	limit := exactResultLimit(sqlproc, rt.Limit)
-	read := func(centroids []int64, fetch uint) ([]any, []float64, error) {
+	read := func(centroids []int64, fetch uint, ordered bool) ([]any, []float64, error) {
 		condition := ""
 		if centroids != nil {
 			values := make([]string, len(centroids))
@@ -89,8 +89,12 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 			}
 			condition = fmt.Sprintf(" AND %s IN (%s)", sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(values, ","))
 		}
-		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist FROM %s%s AND %s %s CAST('%s' AS DOUBLE) ORDER BY vec_dist LIMIT %d",
-			pk, score, from, condition, distance, op, bound, fetch)
+		orderBy := ""
+		if ordered {
+			orderBy = " ORDER BY vec_dist"
+		}
+		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist FROM %s%s AND %s %s CAST('%s' AS DOUBLE)%s LIMIT %d",
+			pk, score, from, condition, distance, op, bound, orderBy, fetch)
 		res, err := runIvfIntegerSetSearch(sqlproc, sql, set)
 		if err != nil {
 			return nil, nil, err
@@ -101,31 +105,33 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 		return ids, distances, nil
 	}
 	if keys.Rows() <= keycodec.SmallMembershipKeyRows {
-		return read(nil, limit)
+		return read(nil, limit, true)
 	}
 	centroids, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
 	if err != nil {
 		return nil, nil, err
 	}
 	if uint(len(centroids)) >= max(1, idxcfg.Ivfflat.Lists) {
-		return read(nil, limit)
+		return read(nil, limit, true)
 	}
 	witness := max(limit, keycodec.SmallMembershipKeyRows+1)
 	var ids []any
 	var distances []float64
 	if len(centroids) != 0 {
-		ids, distances, err = read(centroids, witness)
+		ids, distances, err = read(centroids, witness, true)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 	if len(ids) <= keycodec.SmallMembershipKeyRows {
-		globalIDs, globalDistances, err := read(nil, keycodec.SmallMembershipKeyRows+1)
+		// The 101st qualifying row proves the domain is large. No global
+		// order is needed to find this witness, and the scan can stop early.
+		globalIDs, globalDistances, err := read(nil, keycodec.SmallMembershipKeyRows+1, false)
 		if err != nil {
 			return nil, nil, err
 		}
 		if len(globalIDs) <= keycodec.SmallMembershipKeyRows {
-			ids, distances = globalIDs, globalDistances
+			ids, distances, _, _ = sortAndLimitExactResults(globalIDs, globalDistances, nil, nil, nil, limit)
 		}
 	}
 	count := min(limit, uint(len(ids)))
