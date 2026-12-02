@@ -170,6 +170,31 @@ func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	return false
 }
 
+// TableDefWithIndexVisibility returns a definition with index visibility from
+// the same transaction snapshot. Only the index definitions and options need
+// to be copied for reconciliation; all other metadata remains read-only.
+func TableDefWithIndexVisibility(ctx CompilerContext, tableID uint64, def *TableDef) (*TableDef, error) {
+	if def == nil || len(def.Indexes) == 0 {
+		return def, nil
+	}
+	copy := *def
+	copy.Indexes = make([]*IndexDef, len(def.Indexes))
+	for i, index := range def.Indexes {
+		if index != nil {
+			copiedIndex := *index
+			if index.Option != nil {
+				option := *index.Option
+				copiedIndex.Option = &option
+			}
+			copy.Indexes[i] = &copiedIndex
+		}
+	}
+	if err := reconcileIndexVisibility(ctx, tableID, &copy, nil); err != nil {
+		return nil, err
+	}
+	return &copy, nil
+}
+
 func reconcileIndexVisibility(
 	ctx CompilerContext,
 	tableID uint64,
@@ -260,21 +285,12 @@ func autoIncrementValueToOffset(value uint64) uint64 {
 	return 0
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	// 1. get origin table name and Schema name
 	schemaName, tableName := string(stmt.Table.Schema()), string(stmt.Table.Name())
 	if schemaName == "" {
 		schemaName = cctx.DefaultDatabase()
-	}
-
-	var snapshot *Snapshot
-	_, tableDef, err := cctx.Resolve(schemaName, tableName, snapshot, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
 
 	if tableDef.IsTemporary {
@@ -654,7 +670,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 		return nil, err
 	}
 	for _, check := range pendingChecks {
-		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1); err != nil {
+		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1, check.GeneratedNameOrdinal); err != nil {
 			return nil, err
 		}
 	}
@@ -665,7 +681,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 
 	var createTmpDdl string
 	createDisplaySql, _, err := constructCreateTableSQL(
-		cctx, copyTableDef, snapshot, true, nil, true, nil,
+		cctx, copyTableDef, nil, true, nil, true, nil,
 		false, "", // Internal SQL is parsed in ordinary mode.
 		&createTmpDdl, nil, nil,
 	)
@@ -1560,6 +1576,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
 	}
+	// Recover generated names before DROP can change their position and COPY
+	// can replace the original anonymous declaration with an explicit name.
+	tableDef = RecoverGeneratedCheckOrdinals(ctx.GetContext(), tableDef)
 	pureAddColumns := pureAlterAddColumns(stmt.Options)
 	bindings := analyzeAlterColumnBindings(tableDef, stmt.Options)
 	options, err := resolveAlterConstraintOptions(ctx, tableDef, stmt.Options, bindings)
@@ -1588,7 +1607,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 
 	// MODIFY/CHANGE inherit the statement's final default, just as COPY and
@@ -1608,9 +1627,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
-		return buildAlterTableCopy(stmt, ctx, bindings, pureAddColumns)
+		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
 	} else {
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 }
 

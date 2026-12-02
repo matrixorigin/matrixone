@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "source33552",
+  "source_table": "historical",
+  "create_sql": "create table `historical` (`id` int primary key, `n` int not null, `fingerprint` varbinary(16) generated always as (random_bytes(`n`)) stored, constraint historical_valid check (`id` \u003e 0 and length(random_bytes(`n`)) = `n`) enforced)",
+  "schema_hash": "7820b6d1cfb98328c64549c1e1113b506820c87c4d1cda480d318e702b8327a4",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "historical",
+      "schema_hash": "7820b6d1cfb98328c64549c1e1113b506820c87c4d1cda480d318e702b8327a4",
+      "objects": [
+        {
+          "name": "01a23048-d737-7321-af91-9b37b2b40d43_00000",
+          "stats": "AaIwSNc3cyGvkZs3srQNQwAAMDFhMjMwNDgtZDczNy03MzIxLWFmOTEtOWIzN2IyYjQwZDQzXzAwMDAwAeUBAAB5AQAALwYAAAIAAAABAAAAAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAABAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/Fp4DAAADCQAAAg==",
+          "tombstone": false,
+          "size": 926,
+          "sha256": "b0db2e8bdfcf7a7d16f727241787ab4deacb9711fc5a0838acd2f428d0256b2e",
+          "fixture_path": "objects/01a23048-d737-7321-af91-9b37b2b40d43_00000"
+        }
+      ]
+    }
+  ]
+}
