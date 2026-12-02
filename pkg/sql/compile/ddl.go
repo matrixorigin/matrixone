@@ -671,63 +671,6 @@ func (s *Scope) removeFkeysRelationships(c *Compile, dbName string) error {
 	return nil
 }
 
-// checkConstraintNamesAvailable reports ER_CHECK_CONSTRAINT_DUP_NAME (3822)
-// when any CHECK of the new table reuses a name already declared by another
-// table in the same database.
-func checkConstraintNamesAvailable(ctx context.Context, dbSource engine.Database, newTable string, checks []*plan.CheckDef) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	wanted := make(map[string]struct{}, len(checks))
-	for _, check := range checks {
-		if check != nil {
-			wanted[strings.ToLower(check.GetName())] = struct{}{}
-		}
-	}
-	if len(wanted) == 0 {
-		return nil
-	}
-	relNames, err := dbSource.Relations(ctx)
-	if err != nil {
-		return err
-	}
-	for _, relName := range relNames {
-		if relName == newTable {
-			continue
-		}
-		rel, err := dbSource.Relation(ctx, relName, nil)
-		if err != nil {
-			// A sibling may vanish between Relations and Relation when an
-			// internal recreate (e.g. TRUNCATE) drops it in the same
-			// transaction, or when a concurrent DROP commits. Nothing remains
-			// to collide with.
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-				continue
-			}
-			return err
-		}
-		def := rel.GetTableDef(ctx)
-		// Physical partitions and index tables borrow their logical owner's
-		// identities. Only logical tables participate in the schema namespace.
-		if def == nil || features.IsPartition(def.FeatureFlag) || features.IsIndexTable(def.FeatureFlag) {
-			continue
-		}
-		checks, err := checkConstraintIdentities(ctx, def)
-		if err != nil {
-			return err
-		}
-		for _, check := range checks {
-			if check == nil {
-				continue
-			}
-			if _, dup := wanted[strings.ToLower(check.GetName())]; dup {
-				return moerr.NewDuplicateCheckConstraintName(ctx, check.GetName())
-			}
-		}
-	}
-	return nil
-}
-
 // validateRenamedCheckConstraintNames rejects a table rename whose CHECK
 // names would collide once generated <table>_chk_<n> names move with the
 // table. An intra-table duplicate (a rewritten generated name landing on an
@@ -2116,7 +2059,16 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 	// unrelated sibling.
 	trustedChecks, _ := c.proc.Ctx.Value(defines.TrustedCheckConstraintNames{}).(bool)
 	if !qry.GetTemporary() && !trustedChecks {
-		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, qry.GetTableDef().GetChecks()); err != nil {
+		checks := qry.GetTableDef().GetChecks()
+		if _, replay := plan2.TableDumpSchemaReplay(c.proc.Ctx); replay {
+			checks, err = allocateTableDumpCheckNames(c.proc.Ctx, dbSource, tblName, checks)
+			if err != nil {
+				return err
+			}
+			// Publish the CHECK identities selected for this catalog snapshot.
+			extra.Checks = checks
+		}
+		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, checks); err != nil {
 			return err
 		}
 	}

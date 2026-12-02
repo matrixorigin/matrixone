@@ -4490,21 +4490,16 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	ordinals, replayChecks := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+	ordinals, replayChecks := TableDumpSchemaReplay(ctx.GetContext())
 	checkTableName := createTable.TableDef.Name
-	var usedCheckNames map[string]bool
-	var preferredCheckOrdinals map[uint32]bool
-	nextCheckOrdinal := uint32(1)
+	var checkNames *tableDumpCheckNameAllocator
 	if replayChecks && len(pendingChecks) != 0 {
-		// Reserve explicit symbols regardless of declaration order. A fallback
-		// must leave every other generated CHECK's preferred suffix free.
-		usedCheckNames = make(map[string]bool, len(pendingChecks))
-		preferredCheckOrdinals = make(map[uint32]bool, len(pendingChecks))
+		checkNames = newTableDumpCheckNameAllocator(checkTableName, nil)
 		for i, check := range pendingChecks {
 			if check.name == "" || ordinals.IsLegacyGenerated(i, check.name) {
-				preferredCheckOrdinals[ordinals.ForCheck(i)] = true
+				checkNames.reserve("", ordinals.ForCheck(i))
 			} else {
-				usedCheckNames[strings.ToLower(check.name)] = true
+				checkNames.reserve(check.name, 0)
 			}
 		}
 	}
@@ -4537,16 +4532,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
 			generatedOrdinal = ordinals.ForCheck(position)
-			checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
-			if replayChecks {
-				for usedCheckNames[strings.ToLower(checkName)] {
-					if !preferredCheckOrdinals[nextCheckOrdinal] {
-						generatedOrdinal = nextCheckOrdinal
-						checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
-					}
-					nextCheckOrdinal++
-				}
-				usedCheckNames[strings.ToLower(checkName)] = true
+			if checkNames == nil {
+				checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
+			} else {
+				checkName, generatedOrdinal = checkNames.allocate(generatedOrdinal)
 			}
 		}
 		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {

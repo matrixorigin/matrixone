@@ -118,6 +118,75 @@ func ValidateCheckConstraintNames(ctx context.Context, checks []*plan.CheckDef) 
 	return nil
 }
 
+// Archive replay preserves explicit names and keeps each generated CHECK's
+// preferred suffix available until that CHECK is assigned.
+type tableDumpCheckNameAllocator struct {
+	table     string
+	used      map[string]bool
+	preferred map[uint32]bool
+	next      uint32
+}
+
+func newTableDumpCheckNameAllocator(table string, used map[string]bool) *tableDumpCheckNameAllocator {
+	if used == nil {
+		used = make(map[string]bool)
+	}
+	return &tableDumpCheckNameAllocator{table: table, used: used, preferred: make(map[uint32]bool), next: 1}
+}
+
+func (a *tableDumpCheckNameAllocator) reserve(name string, ordinal uint32) {
+	if ordinal == 0 {
+		a.used[strings.ToLower(name)] = true
+	} else {
+		a.preferred[ordinal] = true
+	}
+}
+
+func (a *tableDumpCheckNameAllocator) allocate(ordinal uint32) (string, uint32) {
+	name := AutoCheckConstraintName(a.table, int(ordinal))
+	for a.used[strings.ToLower(name)] {
+		next := a.next
+		a.next++
+		if !a.preferred[next] {
+			ordinal = next
+			name = AutoCheckConstraintName(a.table, int(ordinal))
+		}
+	}
+	a.used[strings.ToLower(name)] = true
+	return name, ordinal
+}
+
+// AllocateTableDumpCheckNames chooses catalog identities for generated CHECKs
+// in archive replay. occupied is a scratch set of lowercase sibling names.
+func AllocateTableDumpCheckNames(table string, checks []*plan.CheckDef, occupied map[string]bool) []*plan.CheckDef {
+	allocator := newTableDumpCheckNameAllocator(table, occupied)
+	for _, check := range checks {
+		if check != nil {
+			allocator.reserve(check.Name, check.GeneratedNameOrdinal)
+		}
+	}
+	var resolved []*plan.CheckDef
+	for i, check := range checks {
+		if check.GetGeneratedNameOrdinal() == 0 {
+			continue
+		}
+		name, ordinal := allocator.allocate(check.GeneratedNameOrdinal)
+		if name == check.Name {
+			continue
+		}
+		if resolved == nil {
+			resolved = slices.Clone(checks)
+		}
+		copy := *check
+		copy.Name, copy.GeneratedNameOrdinal = name, ordinal
+		resolved[i] = &copy
+	}
+	if resolved != nil {
+		return resolved
+	}
+	return checks
+}
+
 // RenameGeneratedCheckConstraintNames renames every generated CHECK constraint
 // name of the form <oldTable>_chk_<n> to <newTable>_chk_<n>, keeping the
 // ordinal digits. Explicitly named CHECKs are returned unchanged.

@@ -331,7 +331,7 @@ func prepareTableDumpRestoredExpressions(target *plan.TableDef, payload []byte, 
 		}
 		key := strings.ToLower(dest.Name)
 		if alias := checkAliases[key]; alias != "" {
-			key = alias
+			key = strings.ToLower(alias)
 		}
 		source := sourceChecks[key]
 		if source == nil || source.OriginSql != dest.OriginSql {

@@ -1319,9 +1319,11 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	if err = validateTableDumpSchema(def); err != nil {
 		return err
 	}
-	def, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), def)
-	if err != nil {
-		return err
+	if len(def.GetIndexes()) != 0 {
+		def, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), def)
+		if err != nil {
+			return err
+		}
 	}
 	// Old catalogs can retain CHECK syntax they never enforced. Both the
 	// archive and an existing target must describe the live constraints.
@@ -1769,33 +1771,55 @@ func tableDumpReleasedSchemaHashWithCollationProof(
 	defer targetDDL.Free()
 	sourceMatches := sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable)
 	targetMatches := sqlplan.MatchesCatalogTableName(&targetDDL.Table, target.DbName, target.Name)
+	if (!sourceMatches && !tableDumpOrdinaryRenameDeclaration(&sourceDDL.Table, manifest.SourceDatabase)) ||
+		(!targetMatches && !tableDumpOrdinaryRenameDeclaration(&targetDDL.Table, target.DbName)) {
+		return "", nil
+	}
 	sourceNames, sourceImplicit := sqlplan.TableDumpCheckDeclarations(sourceDDL)
 	targetNames, targetImplicit := sqlplan.TableDumpCheckDeclarations(targetDDL)
-	if len(sourceNames) != len(target.Checks) || len(targetNames) != len(target.Checks) {
+	// LIKE can persist the CREATE skeleton without CHECK text while copying
+	// each bound CHECK and its generated ordinal into the live catalog.
+	checksOmitted := len(targetNames) == 0 && len(target.Checks) != 0
+	if len(sourceNames) != len(target.Checks) || (!checksOmitted && len(targetNames) != len(target.Checks)) {
 		return "", nil
 	}
 	legacy := *target
 	legacy.Checks = make([]*plan.CheckDef, len(target.Checks))
 	var renderedTargetNames map[int]bool
-	var sourceCompositeShow bool
-	renamed := false
+	legacyShowProof, durableTargetName := false, false
+	sourceCompositeShow, renamed := false, false
+	targetOwner := string(targetDDL.Table.ObjectName)
 	for i, check := range target.Checks {
 		if check == nil {
 			return "", nil
 		}
 		releasedName := sqlplan.LegacyGeneratedCheckName(uint32(i + 1))
+		sourceLegacyGenerated := manifest.CheckOrdinals.IsLegacyGenerated(i, sourceNames[i])
 		generatedForTarget := tableDumpHasGeneratedCheckName(target.Name, check, i+1)
-		if !strings.EqualFold(sourceNames[i], targetNames[i]) {
+		var targetName string
+		if checksOmitted {
+			if check.GeneratedNameOrdinal == 0 || !generatedForTarget {
+				return "", nil
+			}
+		} else {
+			targetName = targetNames[i]
+		}
+		renderedGenerated := check.GeneratedNameOrdinal != 0 && generatedForTarget &&
+			(strings.EqualFold(targetName, check.Name) || !targetMatches &&
+				strings.EqualFold(targetName, sqlplan.AutoCheckConstraintName(targetOwner, int(check.GeneratedNameOrdinal))))
+		targetAnonymous := targetName == "" || renderedGenerated
+		if !strings.EqualFold(sourceNames[i], targetName) {
 			switch {
-			case sourceNames[i] == "" && targetNames[i] == releasedName && check.Name == releasedName:
-				// The release's SHOW CREATE explicitly spelled the anonymous
-				// name. Verify the entire declaration after removing this label.
-				if renderedTargetNames == nil {
-					renderedTargetNames = make(map[int]bool)
-				}
-				renderedTargetNames[i] = true
+			case sourceNames[i] == "" && renderedGenerated,
+				sourceLegacyGenerated && targetAnonymous && generatedForTarget:
+				// TRUNCATE and LIKE can retain a SHOW CREATE spelling for a
+				// generated name. The live ordinal proves its origin.
+			case sourceNames[i] == "" && targetName == releasedName && check.Name == releasedName:
+				// Older SHOW CREATE has no durable marker. Prove the entire
+				// declaration after removing the rendered label.
+				legacyShowProof = true
 			case manifest.Version == tableDumpBoundFormatVersion && !sourceImplicit &&
-				sourceNames[i] == releasedName && targetNames[i] == "" &&
+				sourceNames[i] == releasedName && targetAnonymous &&
 				(generatedForTarget || check.Name == releasedName):
 				// A v3 replayable SHOW CREATE for a packed composite key
 				// must be proved below against the complete old declaration.
@@ -1803,35 +1827,52 @@ func tableDumpReleasedSchemaHashWithCollationProof(
 			default:
 				return "", nil
 			}
+			durableTargetName = durableTargetName || renderedGenerated
+			if renderedGenerated || targetName == releasedName {
+				if renderedTargetNames == nil {
+					renderedTargetNames = make(map[int]bool)
+				}
+				renderedTargetNames[i] = true
+			}
 		}
 		copy := *check
-		if targetNames[i] == "" && generatedForTarget && (sourceNames[i] == "" || sourceCompositeShow && sourceNames[i] == releasedName) {
+		key := strings.ToLower(check.Name)
+		if alias := checkAliases[key]; alias != "" {
+			// Rename matching has already proved the source identity. Change
+			// only the fingerprint copy, keeping the live name for DDL proof.
+			copy.Name = alias
+		} else if targetAnonymous && generatedForTarget &&
+			(sourceNames[i] == "" || sourceLegacyGenerated || sourceCompositeShow && sourceNames[i] == releasedName) {
 			copy.Name = releasedName
+			if sourceLegacyGenerated {
+				copy.Name = sourceNames[i]
+			}
 			if checkAliases != nil {
-				checkAliases[strings.ToLower(check.Name)] = copy.Name
+				checkAliases[key] = copy.Name
 			}
 			renamed = true
 		}
 		legacy.Checks[i] = &copy
 	}
-	if !sourceMatches || !targetMatches || len(renderedTargetNames) != 0 {
-		// Older RENAME retained the original CREATE name. Compare complete
-		// declarations, allowing only separately witnessed identity changes.
-		if (!sourceMatches && !tableDumpOrdinaryRenameDeclaration(&sourceDDL.Table, manifest.SourceDatabase)) ||
-			(!targetMatches && !tableDumpOrdinaryRenameDeclaration(&targetDDL.Table, target.DbName)) ||
-			!sameTableDumpRenameDeclaration(sourceDDL, targetDDL, target, renderedTargetNames) {
-			return "", nil
-		}
+	// A retained target SHOW name can attest its old table owner after
+	// RENAME. A stale source header or markerless SHOW still needs full DDL
+	// equivalence. The catalog fingerprints verify the live target below.
+	if (!sourceMatches || !targetMatches && !durableTargetName && !checksOmitted || legacyShowProof) &&
+		!sameTableDumpRenameDeclaration(sourceDDL, targetDDL, target, renderedTargetNames) {
+		return "", nil
 	}
 	if sourceCompositeShow && !tableDumpMatchesReleasedCompositeShow(ctx, &legacy, sourceDDL) {
 		return "", nil
 	}
-	if !sourceImplicit && targetImplicit && manifest.Version == tableDumpBoundFormatVersion {
+	// The CHECK-free LIKE skeleton can also spell the table default explicitly.
+	targetCanUseReleasedCollation := targetImplicit || checksOmitted
+	if !sourceImplicit && targetCanUseReleasedCollation && manifest.Version == tableDumpBoundFormatVersion {
 		// Some v3 writers rendered SHOW CREATE for the legacy packed
 		// carrier. Accept only that complete, independently reproduced DDL.
 		sourceImplicit = sourceCompositeShow || tableDumpMatchesReleasedCompositeShow(ctx, target, sourceDDL)
 	}
-	if sourceImplicit && targetImplicit && tableDumpV1CollationIndependent(target) {
+	// Only a collation-independent live definition can use the released hash.
+	if sourceImplicit && targetCanUseReleasedCollation && tableDumpV1CollationIndependent(target) {
 		if legacyCollation != nil {
 			*legacyCollation = true
 		}
@@ -1915,7 +1956,7 @@ func matchTableDumpRenamedChecks(
 		copy := *check
 		copy.Name = sourceName
 		verification.Checks[i] = &copy
-		aliases[strings.ToLower(check.Name)] = strings.ToLower(copy.Name)
+		aliases[strings.ToLower(check.Name)] = copy.Name
 	}
 	if aliases == nil {
 		return tableDumpSchemaMatch{}, nil
@@ -1931,7 +1972,7 @@ func matchTableDumpRenamedChecks(
 	}
 	// A re-dump can carry both the source CHECK names and a released
 	// collation. Verify that complete source schema against the same hashes.
-	return matchTableDumpReleasedSchema(ctx, &verification, manifest, aliases, mode)
+	return matchTableDumpReleasedSchema(ctx, target, manifest, aliases, mode)
 }
 
 // tableDumpReleasedV1Fingerprint deterministically reproduces the released v1
@@ -2735,7 +2776,7 @@ func matchTableDumpMainSchema(
 		}
 		return match, nil
 	}
-	if len(target.Checks) != 0 && (target.Name != manifest.SourceTable || len(manifest.CheckOrdinals) != 0) {
+	if len(target.Checks) != 0 {
 		names := sqlplan.TableCheckDeclarationNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
 		match, err := matchTableDumpRenamedChecks(ctx, target, manifest, names, mode)
 		if err != nil || match.hash != "" {
@@ -2889,9 +2930,12 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 		}
 	}
 	storedTarget := rel.GetTableDef(ctx)
-	targetDef, err := sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), storedTarget)
-	if err != nil {
-		return err
+	targetDef := storedTarget
+	if len(storedTarget.GetIndexes()) != 0 {
+		targetDef, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), storedTarget)
+		if err != nil {
+			return err
+		}
 	}
 	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, targetDef)
 	if err != nil {

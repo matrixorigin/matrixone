@@ -59,6 +59,12 @@ func WithTableDumpSchemaReplay(ctx context.Context, ordinals TableDumpCheckOrdin
 	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, ordinals)
 }
 
+// TableDumpSchemaReplay identifies archive CREATE and returns its CHECK ordinals.
+func TableDumpSchemaReplay(ctx context.Context) (TableDumpCheckOrdinals, bool) {
+	ordinals, ok := ctx.Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+	return ordinals, ok
+}
+
 // persistedDDLReplay carries the already-bound expressions of an existing
 // table through SQL reconstruction. New declarations and physical type changes
 // still bind from SQL; character-only changes adapt affected typed nodes without

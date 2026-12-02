@@ -2142,6 +2142,45 @@ func TestTableDumpRestoreReleasedAnonymousPowerCheck(t *testing.T) {
 	require.True(t, changed)
 	require.True(t, proto.Equal(column.Default, restored.Cols[1].Default))
 
+	t.Run("rendered generated target name", func(t *testing.T) {
+		dst := proto.Clone(target).(*plan.TableDef)
+		dst.Checks[0].Name = "ac_chk_3"
+		dst.Createsql = strings.Replace(sql, "check (", "constraint ac_chk_3 check (", 1)
+		hash, err := tableDumpReleasedMainHash(t.Context(), dst, &manifest, nil, "")
+		require.NoError(t, err)
+		require.Empty(t, hash, "an explicit generated-looking symbol cannot stand in for an anonymous CHECK")
+
+		dst.Checks[0].GeneratedNameOrdinal = 3
+		aliases := make(map[string]string)
+		hash, err = tableDumpReleasedMainHash(t.Context(), dst, &manifest, aliases, "")
+		require.NoError(t, err)
+		require.Equal(t, expectedHash, hash)
+		require.Equal(t, map[string]string{"ac_chk_3": "__mo_chk_1"}, aliases)
+		restored, _, err := tableDumpRestoredExpressionsWithCheckAliases(dst, payload, digest, aliases, false)
+		require.NoError(t, err)
+		require.Equal(t, uint32(3), restored.Checks[0].GeneratedNameOrdinal)
+		require.Equal(t, "ac_chk_3", restored.Checks[0].Name)
+	})
+
+	t.Run("LIKE skeleton without CHECK text", func(t *testing.T) {
+		dst := proto.Clone(target).(*plan.TableDef)
+		dst.Createsql = "create table ac(id int primary key,b double) collate=utf8mb4_general_ci"
+		hash, err := tableDumpReleasedMainHash(t.Context(), dst, &manifest, nil, "")
+		require.NoError(t, err)
+		require.Empty(t, hash)
+
+		dst.Checks[0].GeneratedNameOrdinal = 1
+		hash, err = tableDumpReleasedMainHash(t.Context(), dst, &manifest, nil, "")
+		require.NoError(t, err)
+		require.Equal(t, expectedHash, hash)
+
+		dst.Name = "renamed"
+		dst.Checks[0].Name = "renamed_chk_1"
+		hash, err = tableDumpReleasedMainHash(t.Context(), dst, &manifest, nil, "")
+		require.NoError(t, err)
+		require.Equal(t, expectedHash, hash)
+	})
+
 	for _, owner := range []string{"source", "target"} {
 		t.Run("explicit "+owner+" name", func(t *testing.T) {
 			explicit := strings.Replace(sql, "check (", "constraint __mo_chk_1 check (", 1)
@@ -2468,6 +2507,13 @@ func TestTableDumpRenamedCheckWithReleasedCollation(t *testing.T) {
 	require.True(t, got.released)
 	require.Equal(t, "copy_chk_1", def.Checks[0].Name)
 
+	rendered := proto.Clone(def).(*plan.TableDef)
+	rendered.Createsql = strings.Replace(def.Createsql, "__mo_chk_1", "copy_chk_1", 1)
+	got = match(rendered, &manifest)
+	require.Equal(t, fingerprint, got.hash)
+	require.Equal(t, "__mo_chk_1", got.checkAliases["copy_chk_1"])
+	require.True(t, got.released)
+
 	explicit := manifest
 	explicit.CheckOrdinals = nil
 	require.Empty(t, match(def, &explicit).hash)
@@ -2727,6 +2773,28 @@ func TestTableDumpReleasedCompositeShowAnonymousTarget(t *testing.T) {
 	require.True(t, changed)
 	require.Equal(t, "ancp_chk_1", restored.Checks[0].Name)
 	require.True(t, proto.Equal(archived.Checks[0].Check, restored.Checks[0].Check))
+
+	t.Run("rendered generated target name", func(t *testing.T) {
+		dst := proto.Clone(target).(*plan.TableDef)
+		dst.Createsql = strings.Replace(dst.Createsql, "check(", "constraint ancp_chk_1 check(", 1)
+		dst.Checks[0].GeneratedNameOrdinal = 1
+		aliases := make(map[string]string)
+		matched, err := tableDumpReleasedMainHash(t.Context(), dst, manifest, aliases, "")
+		require.NoError(t, err)
+		require.Equal(t, hash, matched)
+		require.Equal(t, map[string]string{"ancp_chk_1": "__mo_chk_1"}, aliases)
+	})
+
+	t.Run("LIKE skeleton without CHECK text", func(t *testing.T) {
+		dst := proto.Clone(target).(*plan.TableDef)
+		dst.Createsql = "create table ancp(id int,j int,b double,primary key(id,j),key k_b(b)) collate=utf8mb4_general_ci"
+		dst.Checks[0].GeneratedNameOrdinal = 1
+		aliases := make(map[string]string)
+		matched, err := tableDumpReleasedMainHash(t.Context(), dst, manifest, aliases, "")
+		require.NoError(t, err)
+		require.Equal(t, hash, matched)
+		require.Equal(t, map[string]string{"ancp_chk_1": "__mo_chk_1"}, aliases)
+	})
 
 	for _, altered := range []string{
 		strings.ReplaceAll(show, "__mo_chk_1", "__mo_chk_2"),
