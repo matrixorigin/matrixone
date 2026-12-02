@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -2165,6 +2166,7 @@ func TestCoveredIvfScalar(t *testing.T) {
 		{"int", types.T_int32, makePlan2Int32ConstExprWithType(-7), "-7", true},
 		{"max unsigned", types.T_uint64, makePlan2Uint64ConstExprWithType(^uint64(0)), "18446744073709551615", true},
 		{"text bytes", types.T_char, makePlan2StringConstExprWithType("a\x00'\\b"), "a\x00'\\b", true},
+		{"oversized scalar", types.T_varchar, makePlan2StringConstExprWithType(strings.Repeat("x", types.MaxStringSize+1)), "", false},
 		{"binary literal", types.T_varchar, makePlan2StringConstExprWithType("a", true), "", false},
 		{"invalid UTF-8", types.T_varchar, makePlan2StringConstExprWithType("\xff"), "", false},
 		{"different integer type", types.T_int32, makePlan2Uint64ConstExprWithType(^uint64(0)), "", false},

@@ -210,3 +210,55 @@ func TestCoveredL2CandidateBoundsBeforeEncoding(t *testing.T) {
 	// native serialization and proceed straight to the relational fallback.
 	require.False(t, boundedCandidateSet(268435453))
 }
+
+func TestCoveredL2LargeDomainUsesSourceForGlobalWitness(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	// Reuse immutable valid frames to exercise the real search with a cardinality
+	// above a 2 GiB Sorted64 parameter without materializing that much test data.
+	frame := vector.NewVec(types.T_int64.ToType())
+	defer frame.Free(mp)
+	require.NoError(t, vector.AppendFixedList(frame, make([]int64, keycodec.KeyChunkRows), nil, mp))
+	data, err := frame.MarshalBinary()
+	require.NoError(t, err)
+	const firstOversized = 268435453
+	chunks := make([][]byte, (firstOversized+keycodec.KeyChunkRows-1)/keycodec.KeyChunkRows)
+	for i := range chunks {
+		chunks[i] = data
+	}
+	keys, err := keycodec.NewTrustedKeyPayload(t.Context(), chunks, 0, nil)
+	require.NoError(t, err)
+	defer keys.Release()
+	require.GreaterOrEqual(t, keys.Rows(), uint64(firstOversized))
+
+	native, strict := runIvfCandidateSearch, runIvfScalarSearch
+	t.Cleanup(func() { runIvfCandidateSearch, runIvfScalarSearch = native, strict })
+	runIvfCandidateSearch = func(*sqlexec.SqlProcess, string, []byte) (executor.Result, error) {
+		t.Fatal("large scalar domain sent to native readers")
+		return executor.Result{}, nil
+	}
+	var statements []string
+	runIvfScalarSearch = func(_ *sqlexec.SqlProcess, sql, value string) (executor.Result, error) {
+		require.Equal(t, "g", value)
+		statements = append(statements, sql)
+		return executor.Result{}, nil
+	}
+	tbl := vectorindex.IndexTableConfig{DbName: "db", SrcTable: "src", PKey: "id", PKeyType: int32(types.T_int64), EntriesTable: "entries",
+		UpperBoundType: int8(plan.BoundType_INCLUSIVE), UpperBound: 2.5, CoveredScalar: &vectorindex.CoveredScalar{Column: "g", Type: int32(types.T_varchar), Value: "g"}}
+	rt := vectorindex.RuntimeConfig{OrigFuncName: metric.DistFn_L2Distance, Limit: 10, Probe: 1, RuntimeFilterData: keys, CoveredL2Table: &tbl}
+	var cfg vectorindex.IndexConfig
+	cfg.Ivfflat.Lists = 2
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	idx := &IvfflatSearchIndex[float32]{Version: 1}
+	ids, _, err := idx.searchCoveredL2(sqlproc, cfg, tbl, []float32{0, 0}, rt, true)
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Len(t, statements, 2)
+	require.Contains(t, statements[0], " IN (1)")
+	require.Contains(t, statements[0], " ORDER BY vec_dist LIMIT 101")
+	require.NotContains(t, statements[1], " IN (1)")
+	require.NotContains(t, statements[1], "ORDER BY")
+	require.Contains(t, statements[1], " LIMIT 101")
+}

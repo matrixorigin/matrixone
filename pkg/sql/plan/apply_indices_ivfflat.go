@@ -1384,7 +1384,7 @@ func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.Covered
 		}
 	case string:
 		if (colType != types.T_char && colType != types.T_varchar) ||
-			(rhsType != types.T_char && rhsType != types.T_varchar) || !utf8.ValidString(value) {
+			(rhsType != types.T_char && rhsType != types.T_varchar) || len(value) > types.MaxStringSize || !utf8.ValidString(value) {
 			return nil
 		}
 	default:

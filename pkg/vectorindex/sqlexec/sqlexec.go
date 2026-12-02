@@ -177,7 +177,6 @@ func RunIvfScalarSearch(sqlproc *SqlProcess, sql, value string) (executor.Result
 	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, []byte(nil))
 	scoped := *sqlproc
 	scoped.IvfMembershipFilter = nil
-	scoped.IndexReaderParam = nil
 	return runSQL(ctx, &scoped, sql, sqlproc.StatementOption().WithParams([]string{value}))
 }
 
