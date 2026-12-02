@@ -9377,6 +9377,20 @@ func newMrsForLockedGrantRelation(id int64, kind, extra string) *MysqlResultSet 
 	return mrs
 }
 
+func TestGraphGrantLocksDistinctPrincipals(t *testing.T) {
+	const query = "select role_id from mo_catalog.mo_role where role_id in (2,7) order by role_id for share"
+	grantees := []*verifiedRole{{id: 7}, {id: 2}, {id: 7}}
+	bh := &backgroundExecTest{sql2result: map[string]ExecResult{
+		query: newMrsForRoleIdOfRole([][]interface{}{{int64(2)}, {int64(7)}}),
+	}}
+	require.NoError(t, lockGraphGrantRoles(t.Context(), bh, 2, grantees))
+	require.Equal(t, []string{query}, bh.executedSQLs)
+	for _, remaining := range []int64{2, 7} {
+		bh.sql2result[query] = newMrsForRoleIdOfRole([][]interface{}{{remaining}})
+		require.ErrorContains(t, lockGraphGrantRoles(t.Context(), bh, 2, grantees), "role no longer exists")
+	}
+}
+
 func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newSes(nil, ctrl)

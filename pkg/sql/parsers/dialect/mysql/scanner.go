@@ -490,7 +490,7 @@ func (s *Scanner) stepBackOneChar(ch uint16, comments bool) (int, string) {
 	switch ch {
 	case eofChar:
 		return 0, ""
-	case '=', ',', '(', ')', '+', '*', '%', '^', '~', '{', '}':
+	case '=', ',', '(', ')', '[', ']', '+', '*', '%', '^', '~', '{', '}':
 		return int(ch), ""
 	case '&':
 		if s.cur() == '&' {

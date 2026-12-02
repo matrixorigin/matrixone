@@ -2169,6 +2169,25 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 	}
 
+	if !isTemp {
+		source := originRel.GetTableDef(c.proc.Ctx)
+		deps, err := c.graphDependents(source)
+		if err != nil {
+			return err
+		}
+		if len(deps) > 0 {
+			if qry.ChangeTblColIdMap == nil {
+				return moerr.NewInvalidInputf(c.proc.Ctx, "property graph %s depends on table %s: missing copied column identities", deps[0].name, tblName)
+			}
+			if err = c.transferGraphDependencies(deps, source, newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap); err != nil {
+				return err
+			}
+			if err = c.detachGraphDependencies(source); err != nil {
+				return err
+			}
+		}
+	}
+
 	//6. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	// Internal SQL must quote identifiers: a legal db/table name may

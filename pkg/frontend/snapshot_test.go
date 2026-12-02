@@ -1198,6 +1198,8 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 		[][]interface{}{{"1", "source", "admin", ""}},
 	)
 	icebergTablesSQL := "select relname from mo_catalog.mo_tables {MO_TS = 100} where account_id = 1 and reldatabase = 'mo_catalog' and relname in ('mo_iceberg_catalogs','mo_iceberg_principal_map','mo_iceberg_residency_policy','mo_iceberg_tables','mo_iceberg_refs','mo_iceberg_publish_jobs','mo_iceberg_orphan_files','mo_iceberg_maintenance_jobs')"
+	graphCatalogSQL := "select relname from mo_catalog.mo_tables {MO_TS = 100} where account_id = 1 and reldatabase = 'mo_catalog' and relname = 'mo_property_graphs' limit 1"
+	bh.sql2result[graphCatalogSQL] = newMrsForRestoreStringRows([]string{"relname"}, nil)
 	bh.sql2result[icebergTablesSQL] = newMrsForRestoreStringRows([]string{"relname"}, nil)
 	targetIcebergQueries := make([]string, 0, 8)
 	for _, table := range []string{"mo_iceberg_catalogs", "mo_iceberg_principal_map", "mo_iceberg_residency_policy", "mo_iceberg_tables", "mo_iceberg_refs", "mo_iceberg_publish_jobs", "mo_iceberg_orphan_files", "mo_iceberg_maintenance_jobs"} {
@@ -1219,8 +1221,8 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "requires MORPC protocol version 75")
 	require.Empty(t, retiredAccountIDs)
-	expected := make([]string, 0, 5+len(targetIcebergQueries))
-	expected = append(expected, currentAccountsSQL, pastAccountsSQL, icebergTablesSQL)
+	expected := make([]string, 0, 6+len(targetIcebergQueries))
+	expected = append(expected, currentAccountsSQL, pastAccountsSQL, graphCatalogSQL, icebergTablesSQL)
 	expected = append(expected, targetIcebergQueries...)
 	expected = append(expected, showDatabasesSQL, createDatabaseSQL)
 	require.Equal(t, expected, bh.executedSQLs)

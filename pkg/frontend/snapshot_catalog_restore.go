@@ -67,7 +67,37 @@ func preflightRestoreAccountMetadata(ctx context.Context, bh BackgroundExec, ts 
 	if err := preflightHistoricalCDCAccountRestore(ctx, bh, ts, sourceAccount); err != nil {
 		return err
 	}
+	if err := preflightHistoricalPropertyGraphs(ctx, bh, ts, sourceAccount, ""); err != nil {
+		return err
+	}
 	return preflightIcebergAccountRestore(ctx, bh, ts, sourceAccount, targetAccount, targetExists)
+}
+
+// Logical account and database restores recreate physical object identities.
+// Until graph declarations can be rebound, reject historical graphs in scope
+// before dropping anything. A table-only restore goes through the ordinary
+// DROP TABLE dependency check, which protects a live graph's source.
+func preflightHistoricalPropertyGraphs(ctx context.Context, bh BackgroundExec, ts int64, account uint32, database string) error {
+	ctx = defines.AttachAccountId(ctx, account)
+	at := fmt.Sprintf(" {MO_TS = %d}", ts)
+	// Snapshots taken before the graph catalog was installed are restorable.
+	exists := fmt.Sprintf("select relname from mo_catalog.mo_tables%s where account_id = %d and reldatabase = 'mo_catalog' and relname = '%s' limit 1", at, account, catalog.MOPropertyGraphs)
+	rows, err := getStringColsList(ctx, bh, exists, 0)
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+	query := "select graph_name from mo_catalog.mo_property_graphs" + at
+	if database != "" {
+		query += fmt.Sprintf(" where database_id in (select dat_id from mo_catalog.mo_database%s where account_id = %d and datname = %s)", at, account, quoteSQLStringLiteral(database))
+	}
+	rows, err = getStringColsList(ctx, bh, query+" limit 1", 0)
+	if err != nil {
+		return err
+	}
+	if len(rows) > 0 {
+		return moerr.NewNotSupportedf(ctx, "logical restore cannot rebind property graph %s", rows[0][0])
+	}
+	return nil
 }
 
 // Whole-account restore recreates object identities, while Iceberg metadata is

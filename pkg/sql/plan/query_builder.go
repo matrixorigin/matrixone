@@ -196,6 +196,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	}
 
 	return &QueryBuilder{
+		graphBudget: graphPlanBudget{extensions: 4096, branches: 256, nodes: 8192},
 		qry: &Query{
 			StmtType: queryType,
 			MaxDop:   int64(maxDop),
@@ -13874,6 +13875,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 	}
 	defer leaveBinding()
 	switch tbl := stmt.(type) {
+	case *tree.GraphTable:
+		nodeID, err = builder.bindGraphTable(tbl, ctx)
+		return
 	case *tree.Select:
 		subCtx := NewBindContext(builder, ctx)
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets

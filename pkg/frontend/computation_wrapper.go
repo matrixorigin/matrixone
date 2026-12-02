@@ -2279,6 +2279,9 @@ func validateCapturedPrepareSchemas(
 				return true, true, nil
 			}
 		}
+		if plan2.IsPropertyGraphDependency(obj) {
+			return true, true, nil
+		}
 		if plan2.IsDatabaseDefaultDependency(obj) {
 			// The SHOW CREATE render's table-level charset spelling read
 			// this database's defaults row. Couple reuse to that exact

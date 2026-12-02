@@ -165,6 +165,9 @@ mo_mysql_compatibility_mode
 mo_partition_metadata
 mo_partition_tables
 mo_pitr
+mo_property_graphs
+mo_property_graph_dependencies
+mo_property_graph_grants
 mo_pubs
 mo_role
 mo_role_grant
@@ -237,6 +240,9 @@ mo_mysql_compatibility_mode
 mo_partition_metadata
 mo_partition_tables
 mo_pitr
+mo_property_graphs
+mo_property_graph_dependencies
+mo_property_graph_grants
 mo_pubs
 mo_role
 mo_role_grant

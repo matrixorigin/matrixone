@@ -15,6 +15,8 @@
 package frontend
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -29,6 +31,12 @@ const (
 
 type planReuseDecision struct {
 	valid, reusable bool
+}
+
+// A graph declaration is a catalog row. Dropping or recreating it need not
+// change any base-table version, so all three layers require a fresh binding.
+func planDependsOnPropertyGraph(q *plan.Query) bool {
+	return slices.ContainsFunc(q.GetCatalogDependencies(), plan2.IsPropertyGraphDependency)
 }
 
 // planReuse is the cache owner's policy for its three distinct reuse layers.
@@ -47,7 +55,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			if query == nil || query.Query == nil {
 				return planReuseDecision{}
 			}
-			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess}
+			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess && !planDependsOnPropertyGraph(query.Query)}
 		}
 		return allow
 	case preparedLogicalPlan:
@@ -69,7 +77,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 			}
 		}
 		query := p.GetQuery()
-		if query != nil && (query.GetHasForeignKeyAction() ||
+		if query != nil && (planDependsOnPropertyGraph(query) || query.GetHasForeignKeyAction() ||
 			query.GetViewMetadataDependsOnUdf() || plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
 			plan2.PreparedPlanDependsOnIndexCoverage(p)) {
 			return deny
@@ -95,7 +103,7 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 				return deny
 			}
 		}
-		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction()}
+		return planReuseDecision{valid: true, reusable: !query.GetHasForeignKeyAction() && !planDependsOnPropertyGraph(query)}
 	default:
 		return planReuseDecision{}
 	}

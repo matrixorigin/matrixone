@@ -1331,7 +1331,7 @@ func preflightRestorePitrEntry(
 	default:
 		return nil
 	}
-	return preflightLogicalRestoreDatabases(
+	if err := preflightLogicalRestoreDatabases(
 		sourceCtx,
 		databaseNames,
 		currentProtocolVersionForService(bh.Service()),
@@ -1340,7 +1340,13 @@ func preflightRestorePitrEntry(
 				sourceCtx, sid, bh, pitrName, sourceDBName, sourceAccount, ts,
 			)
 		},
-	)
+	); err != nil {
+		return err
+	}
+	if level == tree.RESTORELEVELTABLE {
+		return nil
+	}
+	return preflightHistoricalPropertyGraphs(ctx, bh, ts, sourceAccount, dbName)
 }
 
 func restoreToAccountWithPitr(

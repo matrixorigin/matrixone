@@ -166,6 +166,7 @@ func TestUnqualifiedProtectedDatabaseWritesUseCurrentDatabase(t *testing.T) {
 	testCases := []string{
 		"create table t (a int)",
 		"drop table t",
+		"drop property graph if exists g",
 		"create table t as select 1",
 	}
 

@@ -284,7 +284,8 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	}
 
 	// handle sub
-	if db.IsSubscription(c.proc.Ctx) {
+	isSubscription := db.IsSubscription(c.proc.Ctx)
+	if isSubscription {
 		if err = dropSubscription(c.proc.Ctx, c, dbName); err != nil {
 			return err
 		}
@@ -311,6 +312,17 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	if !needSkipDbs[dbName] {
 		droppedDatabaseID, err = strconv.ParseUint(database.GetDatabaseId(c.proc.Ctx), 10, 64)
 		if err != nil {
+			return err
+		}
+	}
+	if dbName != catalog.MO_CATALOG && !isSubscription {
+		if droppedDatabaseID == 0 {
+			droppedDatabaseID, err = strconv.ParseUint(db.GetDatabaseId(c.proc.Ctx), 10, 64)
+			if err != nil {
+				return err
+			}
+		}
+		if err = c.removeDatabaseGraphs(droppedDatabaseID); err != nil {
 			return err
 		}
 	}
@@ -1224,6 +1236,11 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	if !isTemp {
+		if err = c.checkInplaceGraphDDL(qry, rel); err != nil {
+			return err
+		}
+	}
 	initialForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
 
 	var hasUpdateConstraints bool
@@ -4393,6 +4410,20 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 		replacementAdmission.foreignKeyCatalog = preserved
 	}
+	var graphDeps []graphDependency
+	var graphSource *plan.TableDef
+	if !isTemp {
+		graphSource = rel.GetTableDef(c.proc.Ctx)
+		graphDeps, err = c.graphDependents(graphSource)
+		if err != nil {
+			return err
+		}
+		if len(graphDeps) > 0 {
+			if err = c.detachGraphDependencies(graphSource); err != nil {
+				return err
+			}
+		}
+	}
 	// A single synchronous owner preserves logical declarations across both
 	// physical operations, including declarations for an absent parent.
 	replace := func() error {
@@ -4427,6 +4458,12 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return err
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
+	if len(graphDeps) > 0 {
+		if err = c.transferGraphDependencies(graphDeps, graphSource, rel.GetTableDef(c.proc.Ctx), nil); err != nil {
+			return err
+		}
+	}
+
 	if lineagePlan.enabled {
 		lineagePlan.clearsRows = true
 		if err = c.preserveAlterDataBranchLineage(
@@ -4988,6 +5025,12 @@ func (s *Scope) dropTableSingleResolved(
 			if err = lockDroppedRelation(c, dbName, tblName, rel, !isView && !isSource); err != nil {
 				return err
 			}
+		}
+	}
+
+	if !isTemp && !databaseOwnsIndexCatalogCleanup {
+		if err = c.checkGraphDrop(droppedTableDef); err != nil {
+			return err
 		}
 	}
 

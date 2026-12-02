@@ -792,6 +792,7 @@ information_schema  ¦  key_column_usage  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  keywords  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  parameters  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  partitions  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_property_graph_privileges  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  processlist  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  profiling  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  referential_constraints  ¦  v  ¦  accountadmin  𝄀
@@ -828,6 +829,9 @@ mo_catalog  ¦  mo_mongodb_tables  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_mysql_compatibility_mode  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_partition_metadata  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_partition_tables  ¦  r  ¦  accountadmin  𝄀
+mo_catalog  ¦  mo_property_graphs  ¦  r  ¦  accountadmin  𝄀
+mo_catalog  ¦  mo_property_graph_dependencies  ¦  r  ¦  accountadmin  𝄀
+mo_catalog  ¦  mo_property_graph_grants  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_role  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_role_grant  ¦  r  ¦  accountadmin  𝄀
 mo_catalog  ¦  mo_role_privs  ¦  r  ¦  accountadmin  𝄀
@@ -870,6 +874,7 @@ collation_character_set_applicability  ¦  accountadmin  𝄀
 columns  ¦  accountadmin  𝄀
 key_column_usage  ¦  accountadmin  𝄀
 partitions  ¦  accountadmin  𝄀
+pg_property_graph_privileges  ¦  accountadmin  𝄀
 processlist  ¦  accountadmin  𝄀
 referential_constraints  ¦  accountadmin  𝄀
 schemata  ¦  accountadmin  𝄀

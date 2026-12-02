@@ -199,6 +199,19 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 }
 
 %union {
+    graphLabels []tree.GraphLabelDeclaration
+    graphLabel tree.GraphLabelDeclaration
+    graphLabelNames []*tree.CStr
+    graphDecl tree.GraphTableDeclaration
+    graphVertices []tree.GraphTableDeclaration
+    graphEdge tree.GraphEdgeDeclaration
+    graphEdges []tree.GraphEdgeDeclaration
+    graphEndpoint tree.GraphEndpointDeclaration
+    graphProperty tree.GraphProperty
+    graphProperties []tree.GraphProperty
+    graphHop tree.GraphHop
+    graphHops []tree.GraphHop
+    graphElement tree.GraphElement
     renameUserPairs []tree.RenameUserPair
 
     statement tree.Statement
@@ -605,7 +618,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %token <str> PUBLICATION SUBSCRIPTION SUBSCRIPTIONS PUBLICATIONS SYNC_INTERVAL SYNC COVERAGE CCPR
 
 // MO table option
-%token <str> PROPERTIES
+%token <str> PROPERTIES PROPERTY GRAPH VERTEX EDGE LABEL SOURCE DESTINATION
 
 // Secondary Index
 %token <str> PARSER VISIBLE INVISIBLE BTREE HASH RTREE BSI IVFFLAT MASTER HNSW CAGRA IVFPQ BM25
@@ -850,6 +863,21 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 %type <select> select_stmt ctas_select_stmt select_no_parens perform_select table_stmt
 %type <selectStatement> simple_select select_with_parens simple_select_clause table_query_subquery table_query_expr table_query_term table_query_primary values_query_subquery values_query_expr values_query_term values_query_primary
+%type <statement> create_property_graph_stmt
+%type <graphDecl> graph_decl graph_vertex_decl
+%type <graphVertices> graph_vertex_decls
+%type <graphEdge> graph_edge_decl
+%type <graphEdges> graph_edge_decls graph_edge_tables_opt
+%type <graphEndpoint> graph_endpoint_decl
+%type <graphProperty> graph_property
+%type <graphProperties> graph_properties graph_property_list
+%type <graphHop> graph_hop
+%type <graphHops> graph_hops graph_hops_opt
+%type <graphLabel> graph_label_decl
+%type <graphLabels> graph_label_decls
+%type <graphLabelNames> graph_label_names
+%type <graphElement> graph_element graph_vertex
+%type <tableExpr> graph_table
 %type <selectExprs> select_expression_list returning_clause_opt
 %type <selectExpr> select_expression
 %type <selectOptions> select_options_opt select_option_list
@@ -2770,6 +2798,10 @@ object_type:
 |   VIEW
     {
         $$ = tree.OBJECT_TYPE_VIEW
+    }
+|   PROPERTY GRAPH
+    {
+        $$ = tree.OBJECT_TYPE_PROPERTY_GRAPH
     }
 |   ACCOUNT
     {
@@ -6008,6 +6040,8 @@ show_create_stmt:
             AtTsExpr: $6,
         }
     }
+|   SHOW CREATE PROPERTY GRAPH db_name_ident
+    { $$ = &tree.ShowCreatePropertyGraph{Name: tree.Identifier($5.Compare())} }
 |   SHOW CREATE PUBLICATION db_name
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
@@ -6069,7 +6103,9 @@ drop_stmt:
     drop_ddl_stmt
 
 drop_ddl_stmt:
-    drop_database_stmt
+    DROP PROPERTY GRAPH exists_opt db_name_ident
+    { $$ = &tree.DropPropertyGraph{IfExists: $4, Name: tree.Identifier($5.Compare())} }
+|   drop_database_stmt
 |   drop_prepare_stmt
 |   drop_table_stmt
 |   drop_view_stmt
@@ -8582,8 +8618,56 @@ column_list:
         $$ = append($1, tree.Identifier($3.Compare()))
     }
 
+graph_label_names:
+    ident { $$ = []*tree.CStr{$1} }
+|   graph_label_names '|' ident { $$ = append($1, $3) }
+
+graph_element:
+    db_name_ident IS graph_label_names where_expression_opt
+    { $$ = tree.GraphElement{Variable: $1, Labels: $3, Where: $4} }
+|   IS graph_label_names where_expression_opt
+    { $$ = tree.GraphElement{Labels: $2, Where: $3} }
+
+graph_vertex:
+    graph_element
+|   db_name_ident where_expression_opt
+    { $$ = tree.GraphElement{Variable: $1, Where: $2} }
+
+graph_hop:
+    '-' '[' graph_element ']' ARROW '(' graph_vertex ')'
+    { $$ = tree.GraphHop{Edge: $3, Destination: $7, Direction: tree.GraphOutgoing} }
+|   '<' '-' '[' graph_element ']' '-' '(' graph_vertex ')'
+    { $$ = tree.GraphHop{Edge: $4, Destination: $8, Direction: tree.GraphIncoming} }
+|   '-' '[' graph_element ']' '-' '(' graph_vertex ')'
+    { $$ = tree.GraphHop{Edge: $3, Destination: $7, Direction: tree.GraphEither} }
+
+graph_hops_opt:
+    /* empty */ { $$ = nil }
+|   graph_hops
+
+graph_hops:
+    graph_hop { $$ = []tree.GraphHop{$1} }
+|   graph_hops graph_hop { $$ = append($1, $2) }
+
+graph_table:
+    ident '(' ident MATCH '(' graph_vertex ')' graph_hops_opt where_expression_opt COLUMNS '(' select_expression_list ')' ')'
+    {
+        // Keep GRAPH_TABLE usable as an ordinary identifier and function name.
+        if $1.Compare() != "graph_table" {
+            yylex.Error("expected GRAPH_TABLE before graph pattern")
+            goto ret1
+        }
+        $$ = &tree.GraphTable{
+            Graph: $3, Source: $6, Hops: $8, Where: $9, Columns: $12,
+        }
+    }
+
 table_factor:
-    aliased_table_name
+    graph_table as_opt_id
+    {
+        $$ = tree.NewAliasedTableExpr($1, $2, nil)
+    }
+|   aliased_table_name
     {
         $$ = $1
     }
@@ -8862,7 +8946,8 @@ create_stmt:
 |   create_sql_task_stmt
 
 create_ddl_stmt:
-    create_table_stmt
+    create_property_graph_stmt
+|   create_table_stmt
 |   create_database_stmt
 |   create_index_stmt
 |   create_view_stmt
@@ -8875,6 +8960,64 @@ create_ddl_stmt:
 |   pause_daemon_task_stmt
 |   cancel_daemon_task_stmt
 |   resume_daemon_task_stmt
+
+create_property_graph_stmt:
+    CREATE PROPERTY GRAPH db_name_ident VERTEX TABLES '(' graph_vertex_decls ')' graph_edge_tables_opt
+    { $$ = &tree.CreatePropertyGraph{Name: tree.Identifier($4.Compare()), Vertices: $8, Edges: $10} }
+
+graph_edge_tables_opt:
+    /* empty */ { $$ = nil }
+|   EDGE TABLES '(' graph_edge_decls ')' { $$ = $4 }
+
+graph_decl:
+    db_name_ident AS ident KEY '(' column_list ')'
+    { $$ = tree.GraphTableDeclaration{Table: tree.Identifier($1.Compare()), Alias: tree.Identifier($3.Compare()), Key: $6} }
+
+graph_vertex_decls:
+    graph_vertex_decl { $$ = []tree.GraphTableDeclaration{$1} }
+|   graph_vertex_decls ',' graph_vertex_decl { $$ = append($1, $3) }
+
+graph_vertex_decl:
+    graph_decl graph_label_decls
+    {
+        $$ = $1
+        $$.Labels = $2
+    }
+
+graph_edge_decls:
+    graph_edge_decl { $$ = []tree.GraphEdgeDeclaration{$1} }
+|   graph_edge_decls ',' graph_edge_decl { $$ = append($1, $3) }
+
+graph_edge_decl:
+    graph_decl SOURCE graph_endpoint_decl DESTINATION graph_endpoint_decl graph_label_decls
+    {
+        $$ = tree.GraphEdgeDeclaration{GraphTableDeclaration: $1, Source: $3, Destination: $5}
+        $$.Labels = $6
+    }
+
+graph_endpoint_decl:
+    KEY '(' column_list ')' REFERENCES ident '(' column_list ')'
+    { $$ = tree.GraphEndpointDeclaration{Columns: $3, Vertex: tree.Identifier($6.Compare()), ReferencedKey: $8} }
+
+graph_label_decls:
+    graph_label_decl { $$ = []tree.GraphLabelDeclaration{$1} }
+|   graph_label_decls graph_label_decl { $$ = append($1, $2) }
+
+graph_label_decl:
+    LABEL ident graph_properties
+    { $$ = tree.GraphLabelDeclaration{Name: tree.Identifier($2.Compare()), Properties: $3} }
+
+graph_properties:
+    NO PROPERTIES { $$ = nil }
+|   PROPERTIES '(' graph_property_list ')' { $$ = $3 }
+
+graph_property_list:
+    graph_property { $$ = []tree.GraphProperty{$1} }
+|   graph_property_list ',' graph_property { $$ = append($1, $3) }
+
+graph_property:
+    ident { $$ = tree.GraphProperty{Column: tree.Identifier($1.Compare())} }
+|   ident AS ident { $$ = tree.GraphProperty{Column: tree.Identifier($1.Compare()), Alias: tree.Identifier($3.Compare())} }
 
 create_iceberg_catalog_stmt:
     CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
@@ -17128,7 +17271,14 @@ equal_opt:
 //|   MYSQL_COMPATIBILITY_MODE
 
 non_reserved_keyword:
-    FLUSH
+    PROPERTY
+|   GRAPH
+|   VERTEX
+|   EDGE
+|   LABEL
+|   SOURCE
+|   DESTINATION
+|   FLUSH
 |   ACCOUNT
 |   JSON_TABLE_PATH
 |   JSON_TABLE_NESTED
