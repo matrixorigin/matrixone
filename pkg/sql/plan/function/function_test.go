@@ -1481,7 +1481,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		MO_SHOW_VISIBLE_BIN: true, MO_SHOW_VISIBLE_BIN_ENUM: true, MO_SHOW_COL_UNIQUE: true,
 		MO_LOG_DATE: true, MO_WIN_TRUNCATE: true, MO_WIN_DIVISOR: true, MO_EXPLAIN_PHY: true,
 		DATABASE: true, USER: true, FOUND_ROWS: true, ROW_COUNT: true, LAST_INSERT_ID: true, LAST_QUERY_ID: true,
-		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true, FK_IGNORE_CHECK: true,
+		CHECK_CONSTRAINT_ASSERT: true, NOT_NULL_ASSERT: true, LOAD_FK_IGNORE_CHECK: true, FK_IGNORE_CHECK: true,
 		// Admission entries mirror cast_assign/cast_ignore: volatile so
 		// sql_mode resolves at execution, execution-stable within one
 		// statement.

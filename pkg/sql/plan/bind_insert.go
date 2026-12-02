@@ -3514,9 +3514,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// insert maintenance. ON DUPLICATE KEY UPDATE (onDupAction == UPDATE) is
 	// handled later from the final merged image, after the dedup-update join,
 	// where old entries are also dropped.
-	// Plain INSERT requires a parent witness. IGNORE and LOAD can reject an
-	// offered row. ODKU resolves the action before checking its resulting FK.
+	// CHECK applies to the offered row before duplicate arbitration. An ODKU
+	// foreign key is checked against the row selected by the resulting action.
 	filterCheckRows := builder.isInsertIgnore || onDupAction == plan.Node_IGNORE || loadConstraintIgnore
+	checkOfferedRows := len(tableDef.Checks) > 0 && (filterCheckRows || onDupAction == plan.Node_UPDATE)
 	fkEnabled := false
 	if onDupAction == plan.Node_FAIL || onDupAction == plan.Node_IGNORE {
 		fkEnabled, err = builder.modernInsertFkCheckEnabled(tableDef)
@@ -3528,7 +3529,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// Every CHECK/FK fresh-tag projection must carry physical unique-lock
 	// vectors, including ordinary FK LOAD and FK-only composite unique keys.
 	lockKeysMaterializedBeforeConstraints := false
-	if (filterCheckRows && len(tableDef.Checks) > 0) || fkEnabled {
+	if checkOfferedRows || fkEnabled {
 		needsLockKeyProjection, err := hasMaterializedInsertUniqueLockKey(tableDef, skipUniqueIdx)
 		if err != nil {
 			return 0, err
@@ -3538,10 +3539,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				bindCtx,
 				lastNodeID,
 			)
-			// The barrier FILTER below consumes this project's computed lock-key
+			// The constraint boundary consumes this project's computed lock-key
 			// columns positionally and the restored row image exports them as
 			// columns; keep the materialization physical instead of inlining
-			// the key expressions past the FILTER.
+			// the key expressions past the boundary.
 			builder.preserveDMLProject(lastNodeID)
 			if err = builder.materializeInsertUniqueLockKeys(tableDef, skipUniqueIdx, colName2Idx, selectNode); err != nil {
 				return 0, err
@@ -3560,8 +3561,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
-	} else if filterCheckRows {
-		checkInputID := lastNodeID
+	} else if checkOfferedRows {
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
 			bindCtx,
@@ -3569,24 +3569,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			lastNodeID,
 			selectTag,
 			colName2Idx,
-			true,
+			filterCheckRows,
 		)
 		if err != nil {
 			return 0, err
 		}
-		if lastNodeID != checkInputID {
-			// CHECK's untagged FILTER carries a physical pass-through projection,
-			// not an executable row image. Restore the complete tagged image for
-			// downstream consumers, including previously computed lock columns.
-			selectTag = builder.genNewBindTag()
-			lastNodeID = builder.appendNode(&plan.Node{
-				NodeType:    plan.Node_PROJECT,
-				Children:    []int32{lastNodeID},
-				ProjectList: getProjectionByLastNodeWithTag(builder, selectNode.NodeId, selectTag),
-				BindingTags: []int32{selectTag},
-			}, bindCtx)
-			selectNode = builder.qry.Nodes[lastNodeID]
-		}
+		// Restore the complete tagged row image, including computed lock keys,
+		// after the untagged CHECK boundary.
+		selectTag = builder.genNewBindTag()
+		lastNodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeID},
+			ProjectList: getProjectionByLastNodeWithTag(builder, selectNode.NodeId, selectTag),
+			BindingTags: []int32{selectTag},
+		}, bindCtx)
+		selectNode = builder.qry.Nodes[lastNodeID]
 	}
 
 	if fkEnabled && !keepGeneratedCandidates {
@@ -3640,15 +3637,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	actionFinalInputPos := int32(-1)
 	var odkuFkEligibilityInputPos []int32
 	var odkuActionFkEligibilityInputPos []int32
-	odkuCheckInsertEligibilityInputPos := int32(-1)
 	odkuNeedFkCheck := false
-	var ignoreUpdateChecks []*plan.Expr
+	var updateChecks []*plan.Expr
 	var replayFKs []*plan.ForeignKeyDef
 	odkuActionConstraintDef := tableDef
 	odkuAllForeignKeyDef := tableDef
-	odkuFinalOnlyCheckDef := *tableDef
-	odkuFinalOnlyCheckDef.Checks = nil
-	odkuFinalOnlyCheckDef.Fkeys = nil
 	odkuNotNullColIdxList := odkuUpdatedNotNullColumns(
 		tableDef, updateColIdxList, updateColExprList)
 	if onDupAction == plan.Node_UPDATE {
@@ -3667,27 +3660,16 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 		odkuNeedFkCheck = len(odkuAllForeignKeyDef.Fkeys) > 0
+		// A duplicate may produce a different row from the admitted input.
+		// Check its changed image before the next action can read it.
+		updateChecks, err = bindRowCheckPredicates(builder, odkuActionConstraintDef, 0,
+			func(name string) (int32, bool) { pos, ok := tableDef.Name2ColIndex[name]; return pos, ok }, nil)
+		if err != nil {
+			return 0, err
+		}
 		if builder.isInsertIgnore {
-			// The offered image already passed CHECK. A duplicate proposes a new
-			// image on each assignment replay, before the next action can read it.
-			ignoreUpdateChecks, err = bindRowCheckPredicates(builder, odkuActionConstraintDef, 0,
-				func(name string) (int32, bool) { pos, ok := tableDef.Name2ColIndex[name]; return pos, ok }, nil)
-			if err != nil {
-				return 0, err
-			}
-			odkuActionConstraintDef.Checks = nil
 			replayFKs = odkuActionConstraintDef.Fkeys
 			odkuActionConstraintDef.Fkeys = nil
-		} else {
-			affectedChecks := make(map[*plan.CheckDef]struct{}, len(odkuActionConstraintDef.Checks))
-			for _, check := range odkuActionConstraintDef.Checks {
-				affectedChecks[check] = struct{}{}
-			}
-			for _, check := range tableDef.Checks {
-				if _, affected := affectedChecks[check]; !affected {
-					odkuFinalOnlyCheckDef.Checks = append(odkuFinalOnlyCheckDef.Checks, check)
-				}
-			}
 		}
 	}
 	hasDependentUpdate := false
@@ -3698,28 +3680,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		})
 	}
 	emitODKUActionRows := onDupAction == plan.Node_UPDATE &&
-		(hasDependentUpdate || len(odkuActionConstraintDef.Checks) > 0 || len(odkuActionConstraintDef.Fkeys) > 0 || len(odkuNotNullColIdxList) > 0)
-	appendODKUFinalOnlyChecks := func(nodeID, inputTag int32) (int32, error) {
-		if len(odkuFinalOnlyCheckDef.Checks) == 0 {
-			return nodeID, nil
-		}
-		if odkuCheckInsertEligibilityInputPos < 0 {
-			return 0, moerr.NewInternalError(builder.GetContext(),
-				"ON DUPLICATE KEY UPDATE CHECK eligibility column is missing")
-		}
-		eligible := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: inputTag, ColPos: odkuCheckInsertEligibilityInputPos,
-			}},
-		}
-		return appendCheckConstraintPlanWithColLookupAndEligibility(
-			builder, bindCtx, &odkuFinalOnlyCheckDef, nodeID, inputTag,
-			func(colName string) (int32, bool) {
-				pos, ok := colName2Idx[tableDef.Name+"."+colName]
-				return pos, ok
-			}, false, eligible)
-	}
+		(hasDependentUpdate || len(odkuActionConstraintDef.Fkeys) > 0 || len(odkuNotNullColIdxList) > 0)
 	odkuActionValidationApplied := false
 	if onDupAction == plan.Node_UPDATE {
 		// DEDUP overwrites these columns with its affected-row metadata.
@@ -3747,10 +3708,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				}
 				selectNode.ProjectList = append(selectNode.ProjectList, MakePlan2BoolConstExprWithType(true))
 			}
-		}
-		if len(odkuFinalOnlyCheckDef.Checks) > 0 {
-			odkuCheckInsertEligibilityInputPos = int32(len(selectNode.ProjectList))
-			selectNode.ProjectList = append(selectNode.ProjectList, MakePlan2BoolConstExprWithType(true))
 		}
 	}
 	useTargetPk := onDupAction == plan.Node_UPDATE && firstUniqueIdxPos >= 0 && !builder.canSkipDedup(tableDef)
@@ -4254,7 +4211,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					AffectedRowsCol:        &plan.ColRef{RelPos: selectTag, ColPos: affectedRowsInputPos},
 					PhysicalChangedRowsCol: &plan.ColRef{RelPos: selectTag, ColPos: physicalChangedRowsInputPos},
 					UpdateCheckColIdxList:  updateCheckColIdxList,
-					UpdateRowChecks:        ignoreUpdateChecks,
+					UpdateRowChecks:        updateChecks,
 					CheckInsertFk:          checkInsertFK,
 					CountFoundRows:         countFoundRows,
 					EmitActionRows:         emitODKUActionRows,
@@ -4320,23 +4277,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 							dedupJoinNode.DedupJoinCtx.ForeignKeyChecks, check)
 					}
 				}
-				if odkuCheckInsertEligibilityInputPos >= 0 {
-					pkPos, ok := tableDef.Name2ColIndex[pkName]
-					if !ok || pkPos < 0 || int(pkPos) >= len(tableDef.Cols) {
-						return 0, moerr.NewInternalError(builder.GetContext(),
-							"ON DUPLICATE KEY UPDATE cannot locate primary-key eligibility column")
-					}
-					// Reuse the existing tuple-eligibility transport for the one
-					// statement-level bit needed by unaffected CHECKs. The primary
-					// key cannot be updated by ODKU, so it is eligible exactly for a
-					// newly inserted group and false for an existing target.
-					dedupJoinNode.DedupJoinCtx.ForeignKeyChecks = append(
-						dedupJoinNode.DedupJoinCtx.ForeignKeyChecks, plan.ODKUForeignKeyCheck{
-							ColIdxList: []int32{pkPos}, EligibilityCol: &plan.ColRef{
-								RelPos: selectTag, ColPos: odkuCheckInsertEligibilityInputPos,
-							},
-						})
-				}
 			}
 
 			lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
@@ -4360,13 +4300,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				selectNode = builder.qry.Nodes[lastNodeID]
 			}
 			if emitODKUActionRows {
-				if len(odkuActionConstraintDef.Checks) > 0 {
-					lastNodeID, err = appendCheckConstraintPlan(
-						builder, bindCtx, odkuActionConstraintDef, lastNodeID, selectTag, colName2Idx, false)
-					if err != nil {
-						return 0, err
-					}
-				}
 				lastNodeID, err = builder.appendODKUActionNotNullAssertions(
 					bindCtx, tableDef, lastNodeID, selectTag, odkuNotNullColIdxList)
 				if err != nil {
@@ -4417,21 +4350,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					}},
 					FilterIsBarrier: true,
 				}, bindCtx)
-				lastNodeID, err = appendODKUFinalOnlyChecks(lastNodeID, selectTag)
-				if err != nil {
-					return 0, err
-				}
 				odkuActionValidationApplied = true
 			}
 		}
 		if emitODKUActionRows && !odkuActionValidationApplied {
-			if len(odkuActionConstraintDef.Checks) > 0 {
-				lastNodeID, err = appendCheckConstraintPlan(
-					builder, bindCtx, odkuActionConstraintDef, lastNodeID, selectTag, colName2Idx, false)
-				if err != nil {
-					return 0, err
-				}
-			}
 			lastNodeID, err = builder.appendODKUActionNotNullAssertions(
 				bindCtx, tableDef, lastNodeID, selectTag, odkuNotNullColIdxList)
 			if err != nil {
@@ -4457,16 +4379,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				}},
 				FilterIsBarrier: true,
 			}, bindCtx)
-			lastNodeID, err = appendODKUFinalOnlyChecks(lastNodeID, selectTag)
-			if err != nil {
-				return 0, err
-			}
-		}
-		if onDupAction == plan.Node_UPDATE && !emitODKUActionRows {
-			lastNodeID, err = appendODKUFinalOnlyChecks(lastNodeID, selectTag)
-			if err != nil {
-				return 0, err
-			}
 		}
 
 		// dedup#2:handle unique key dedup
@@ -6063,7 +5975,7 @@ func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, igno
 func (builder *QueryBuilder) insertIgnoreSuppliedColumnMayYieldNull(sourceNodeID int32, supplied *plan.Expr) bool {
 	for supplied != nil {
 		if colRef := supplied.GetCol(); colRef != nil {
-			return builder.insertIgnoreSourceSlotMayYieldNull(sourceNodeID, colRef.ColPos)
+			return builder.insertSourceSlotMayYieldNull(sourceNodeID, colRef.ColPos)
 		}
 		fn := supplied.GetF()
 		if fn == nil || len(fn.Args) != 1 {
@@ -6076,13 +5988,11 @@ func (builder *QueryBuilder) insertIgnoreSuppliedColumnMayYieldNull(sourceNodeID
 	return true
 }
 
-// insertIgnoreSourceSlotMayYieldNull follows one source slot through plain
-// re-projection projects down to the row data producing it. Only a VALUE_SCAN
-// rowset binding a non-NULL literal for every row proves the slot non-nullable;
-// derived projections, parameters and every other source shape (external scan,
-// select pipeline) are runtime data and stay nullable.
-func (builder *QueryBuilder) insertIgnoreSourceSlotMayYieldNull(nodeID int32, slot int32) bool {
-	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+// insertSourceSlotMayYieldNull proves non-nullability only from literals.
+// The destination type on a VALUES slot may be NOT NULL even when its
+// actual expressions produce NULL (for example, a prepared parameter).
+func (builder *QueryBuilder) insertSourceSlotMayYieldNull(nodeID int32, slot int32) bool {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || slot < 0 {
 		return true
 	}
 	node := builder.qry.Nodes[nodeID]
@@ -6095,8 +6005,14 @@ func (builder *QueryBuilder) insertIgnoreSourceSlotMayYieldNull(nodeID int32, sl
 		if entry == nil {
 			return true
 		}
+		if lit := entry.GetLit(); lit != nil {
+			return lit.Isnull
+		}
 		if colRef := entry.GetCol(); colRef != nil {
-			return builder.insertIgnoreSourceSlotMayYieldNull(node.Children[0], colRef.ColPos)
+			child := builder.qry.Nodes[node.Children[0]]
+			if slices.Contains(child.BindingTags, colRef.RelPos) {
+				return builder.insertSourceSlotMayYieldNull(child.NodeId, colRef.ColPos)
+			}
 		}
 		return true
 	case plan.Node_VALUE_SCAN:
@@ -6115,6 +6031,41 @@ func (builder *QueryBuilder) insertIgnoreSourceSlotMayYieldNull(nodeID int32, sl
 	default:
 		return true
 	}
+}
+
+func (builder *QueryBuilder) appendODKUInputNotNullAssertions(
+	bindCtx *BindContext,
+	tableDef *plan.TableDef,
+	inputID int32,
+	colIdxToProjPos map[int32]int32,
+) (int32, error) {
+	ctx := builder.GetContext()
+	input := builder.qry.Nodes[inputID]
+	var assertions []*plan.Expr
+	for i, col := range tableDef.Cols {
+		pos, available := colIdxToProjPos[int32(i)]
+		if !available || !insertColForbidsNull(col) || col.Hidden || col.Typ.AutoIncr ||
+			!builder.insertSourceSlotMayYieldNull(inputID, pos) {
+			continue
+		}
+		colExpr := GetColExpr(input.ProjectList[pos].Typ, input.BindingTags[0], pos)
+		assertion, err := BindFuncExprImplByPlanExpr(ctx, "_not_null_assert", []*plan.Expr{
+			colExpr,
+			makePlan2StringConstExprWithType(col.Name),
+		})
+		if err != nil {
+			return 0, err
+		}
+		assertions = append(assertions, assertion)
+	}
+	if len(assertions) == 0 {
+		return inputID, nil
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:   plan.Node_ASSERT,
+		Children:   []int32{inputID},
+		FilterList: assertions,
+	}, bindCtx), nil
 }
 
 // coalesceGeneratedColIgnoreFillRefs rewrites a dependent row expression
@@ -6432,6 +6383,15 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 	for _, expr := range projList2 {
 		replaceColRefTag(expr, projTag1, materializedTag)
 	}
+	if builder.isODKU && !assignmentIgnore {
+		// Validate the assigned input before PRE_INSERT can build composite
+		// keys and before dedup can discard input columns. AUTO_INCREMENT
+		// still consumes its NULL sentinel in PRE_INSERT.
+		lastNodeID, err = builder.appendODKUInputNotNullAssertions(tmpCtx, tableDef, lastNodeID, colIdxToProjPos)
+		if err != nil {
+			return 0, nil, nil, -1, err
+		}
+	}
 
 	// Skip irregular (vector / fulltext) indexes here; they are maintained
 	// asynchronously by cron, the same way REPLACE handles them. This lets
@@ -6475,11 +6435,9 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 	// node whenever a column that forbids NULL can still receive one: a
 	// supplied value that can yield NULL (a VALUES rowset whose every row binds
 	// a non-NULL literal cannot, so those statements keep the allocator-free
-	// shape), a generated column's per-row computation (a NOT NULL generated
-	// column can derive NULL, and the CHECK filter coalesces a NULL predicate
-	// to true, so such a row would slip through every consumer and land in the
-	// write-side backstop fill), or a derived default that can evaluate to NULL
-	// (a NULL-constant or expression default).
+	// shape), a generated column's per-row computation (CHECK accepts UNKNOWN
+	// and a NOT NULL generated column can still derive NULL), or a derived
+	// default that can evaluate to NULL.
 	forceIgnoreFill := false
 	if assignmentIgnore {
 		for _, col := range tableDef.Cols {
