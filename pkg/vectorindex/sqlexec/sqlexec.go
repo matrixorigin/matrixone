@@ -169,16 +169,16 @@ func RunIvfExactSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.R
 	return runSQL(ctx, &scoped, sql, stmt)
 }
 
-// RunIvfIntegerSetSearch supplies the same complete set to the entries reader
-// for pruning and to its SQL predicate for exact qualification before LIMIT.
-func RunIvfIntegerSetSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
+// RunIvfScalarSearch executes the entries/source semijoin in the calling
+// statement's transaction. Only its scalar equality is a parameter.
+func RunIvfScalarSearch(sqlproc *SqlProcess, sql, value string) (executor.Result, error) {
 	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfExactSearch{}, true)
-	ctx = context.WithValue(ctx, defines.IvfIntegerSetSearch{}, true)
-	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, keys)
-	stmt := sqlproc.StatementOption().WithParams([]string{string(keys)})
+	// A reader hint belongs to the native candidates, not the source relation.
+	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, []byte(nil))
 	scoped := *sqlproc
-	scoped.IvfMembershipFilter = keys
-	return runSQL(ctx, &scoped, sql, stmt)
+	scoped.IvfMembershipFilter = nil
+	scoped.IndexReaderParam = nil
+	return runSQL(ctx, &scoped, sql, sqlproc.StatementOption().WithParams([]string{value}))
 }
 
 // RunIvfCandidateSearch uses the entries bitmap for reader pruning and allows

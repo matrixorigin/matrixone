@@ -15,7 +15,6 @@
 package docfilter
 
 import (
-	"bytes"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -132,20 +131,6 @@ func NewWithMemoryAdmission(
 	data []byte,
 	admission MemoryAdmission,
 ) (MembershipFilter, error) {
-	return newWithMemoryAdmission(data, admission, false)
-}
-
-// NewOwnedIntegerSet reconstructs an exact integer set from a borrowed SQL
-// parameter. Sparse filters retain their bytes, so take an admitted copy
-// before the parameter vector can be recycled.
-func NewOwnedIntegerSet(data []byte, admission MemoryAdmission) (MembershipFilter, error) {
-	if len(data) == 0 || (data[0] != TagCbitmap && data[0] != TagSorted64) {
-		return nil, moerr.NewInvalidInputNoCtx("IVF membership requires an exact integer set")
-	}
-	return newWithMemoryAdmission(data, admission, true)
-}
-
-func newWithMemoryAdmission(data []byte, admission MemoryAdmission, own bool) (MembershipFilter, error) {
 	if len(data) <= 1 {
 		return nil, moerr.NewInternalErrorNoCtx("docfilter: empty filter payload")
 	}
@@ -155,11 +140,11 @@ func newWithMemoryAdmission(data []byte, admission MemoryAdmission, own bool) (M
 	default:
 		return nil, moerr.NewInternalErrorNoCtx("docfilter: unknown filter tag")
 	}
-	size, ok := reconstructAllocationBytes(tag, payload)
+	bytes, ok := reconstructAllocationBytes(tag, payload)
 	if !ok {
 		return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid filter allocation size")
 	}
-	release, err := acquireMemory(admission, size)
+	release, err := acquireMemory(admission, bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -187,9 +172,6 @@ func newWithMemoryAdmission(data []byte, admission MemoryAdmission, own bool) (M
 		owned = true
 		return f, nil
 	case TagSorted64:
-		if own {
-			payload = bytes.Clone(payload)
-		}
 		f, err := NewSorted64Filter(payload)
 		if err != nil {
 			return nil, err

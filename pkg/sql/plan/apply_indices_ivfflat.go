@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -1357,6 +1358,41 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// coveredIvfScalar describes a source equality that the entries query can
+// repeat in the statement transaction without changing its comparison.
+func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
+	ref := scan.ObjRef
+	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
+		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+		return nil
+	}
+	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
+	column := scan.TableDef.Cols[args[0].GetCol().ColPos]
+	lit := args[1].GetLit()
+	if lit.Src != nil || lit.IsBin {
+		return nil
+	}
+	colType, rhsType := types.T(column.Typ.Id), types.T(args[1].Typ.Id)
+	value, ok := filterLiteralToJSONValue(lit, true)
+	if !ok {
+		return nil
+	}
+	switch value := value.(type) {
+	case int64, uint64:
+		if !colType.IsInteger() || colType != rhsType {
+			return nil
+		}
+	case string:
+		if (colType != types.T_char && colType != types.T_varchar) ||
+			(rhsType != types.T_char && rhsType != types.T_varchar) || !utf8.ValidString(value) {
+			return nil
+		}
+	default:
+		return nil
+	}
+	return &vectorindex.CoveredScalar{Column: column.Name, Type: column.Typ.Id, Value: fmt.Sprint(value)}
+}
+
 // coveredIvfL2Producer can eliminate a vector backfill from a regular-index
 // access selected for the complete source predicate. A single source scan
 // already qualifies its rows without constructing a separate scalar PK set.
@@ -1478,8 +1514,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// Covered L2 takes scalar keys from the producer. A filter already
 	// serialized for entries (e.g. a PK equality) uses the regular PRE path.
 	var coveredBounds *plan.DistRange
+	var coveredScalar *vectorindex.CoveredScalar
 	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
 		coveredBounds = distRange
+		coveredScalar = coveredIvfScalar(scanNode, filtersWithoutRange[0])
 		// The source or the covered entries search evaluates the original L2.
 		// A squared storage bound can reject a qualifying float32 distance.
 		distRange = nil
@@ -1752,9 +1790,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			optimizedSecondScanID := builder.applyIndicesForFilters(
 				secondScanNodeID, secondScanNode, secondColRefCnt, secondIdxColMap)
 			secondScanNodeID = optimizedSecondScanID
-			if coveredBounds != nil {
+			if coveredScalar != nil {
 				if id := builder.coveredIvfL2Producer(optimizedSecondScanID, secondScanNode, filtersWithoutRange[0], ivfCtx); id >= 0 {
 					secondScanNodeID = id
+					tblCfg.CoveredScalar = coveredScalar
 					tblCfg.UpperBoundType = int8(coveredBounds.UpperBoundType)
 					tblCfg.UpperBound, _ = plan.GetLiteralFloat64(coveredBounds.UpperBound)
 				}

@@ -368,12 +368,13 @@ func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 	var native bool
 	capture := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
 		calls++
-		require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
 		if native {
+			require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
 			require.Equal(t, true, ctx.Value(defines.IvfCandidateSearch{}))
 			require.Nil(t, ctx.Value(defines.IvfExactSearch{}))
 			require.False(t, opts.StatementOption().HasParams())
 		} else {
+			require.Empty(t, ctx.Value(defines.IvfMembershipFilter{}))
 			require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
 			require.Nil(t, ctx.Value(defines.IvfCandidateSearch{}))
 			params, err := opts.StatementOption().Params(mp)
@@ -395,7 +396,7 @@ func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 	for _, caller := range []*SqlProcess{NewSqlProcess(proc), NewSqlProcessWithContext(NewSqlContext(parent, proc.GetService(), nil, 7, nil))} {
 		caller.IvfMembershipFilter = []byte("outer")
 		native = false
-		_, err := RunIvfIntegerSetSearch(caller, "SELECT ?", keys)
+		_, err := RunIvfScalarSearch(caller, "SELECT ?", string(keys))
 		require.NoError(t, err)
 		native = true
 		_, err = RunIvfCandidateSearch(caller, "SELECT 1", keys)

@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -37,7 +36,7 @@ import (
 )
 
 var runIvfCandidateSearch = sqlexec.RunIvfCandidateSearch
-var runIvfIntegerSetSearch = sqlexec.RunIvfIntegerSetSearch
+var runIvfScalarSearch = sqlexec.RunIvfScalarSearch
 
 // searchCoveredL2 receives the complete scalar PK domain from a covering
 // index. The legacy PRE crossover counts keys after the distance predicate:
@@ -55,11 +54,11 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 		(metric.MetricType(idxcfg.Ivfflat.Metric) != metric.Metric_L2sqDistance && metric.MetricType(idxcfg.Ivfflat.Metric) != metric.Metric_L2Distance) ||
 		rt.OrigFuncName != metric.DistFn_L2Distance || rt.Limit == 0 || rt.SearchCursor != nil ||
 		rt.IncludeResult != nil || len(rt.RequestedIncludeColumns) != 0 || rt.PushdownFilterSQL != "" || rt.SearchRoundLimit != 0 ||
-		math.IsNaN(rt.L2UpperBound) || math.IsInf(rt.L2UpperBound, 0) {
+		math.IsNaN(tblcfg.UpperBound) || math.IsInf(tblcfg.UpperBound, 0) {
 		return nil, nil, moerr.NewInvalidInputNoCtx("IVF covered L2 search requires a complete integer domain and an unquantized L2 query")
 	}
 	op := "<="
-	switch rt.L2UpperBoundType {
+	switch plan.BoundType(tblcfg.UpperBoundType) {
 	case plan.BoundType_INCLUSIVE:
 	case plan.BoundType_EXCLUSIVE:
 		op = "<"
@@ -70,20 +69,35 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	if err != nil {
 		return nil, nil, err
 	}
-	set, err := docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.GetService()))
-	if err != nil {
-		return nil, nil, err
+	scalar := tblcfg.CoveredScalar
+	if scalar == nil || scalar.Column == "" || tblcfg.SrcTable == "" || tblcfg.PKey == "" {
+		return nil, nil, moerr.NewInvalidInputNoCtx("IVF covered L2 search requires a bound source equality")
+	}
+	param := "?"
+	switch types.T(scalar.Type) {
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
+		param = "CAST(? AS SIGNED)"
+	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
+		param = "CAST(? AS UNSIGNED)"
+	case types.T_char, types.T_varchar:
+	default:
+		return nil, nil, moerr.NewInvalidInputNoCtx("unsupported IVF covered scalar type")
 	}
 	pk := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk)
 	entry := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
 	distance := fmt.Sprintf("%s(%s, %s)", metric.DistFn_L2Distance, entry, probeExpr)
 	score := fmt.Sprintf("%s(%s, %s)", metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)], entry, probeExpr)
-	from := fmt.Sprintf("%s WHERE %s = %d AND %s(%s, ?, %d)", sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version), idx.Version, defines.IvfExactPkInName, pk, keys.Type().Oid)
+	// The scalar-only subquery can use its regular index in the same statement
+	// snapshot, including transaction-local inserts/deletes. Semi-join before
+	// LIMIT keeps membership exact even if an entries reader bypasses its hint.
+	from := fmt.Sprintf("%s WHERE %s = %d AND %s IN (SELECT %s FROM %s WHERE %s = %s)",
+		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable), sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version), idx.Version, pk,
+		sqlquote.Ident(tblcfg.PKey), sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.SrcTable), sqlquote.Ident(scalar.Column), param)
 	// SQL must evaluate the same source L2 function as the original WHERE.
 	// Squaring the upper bound changes membership at float32 rounding edges.
-	bound := strconv.FormatFloat(rt.L2UpperBound, 'g', -1, 64)
+	bound := strconv.FormatFloat(tblcfg.UpperBound, 'g', -1, 64)
 	limit := exactResultLimit(sqlproc, rt.Limit)
+	var set []byte
 	read := func(centroids []int64, fetch uint, ordered bool) ([]any, []float64, error) {
 		condition := ""
 		if centroids != nil {
@@ -95,7 +109,13 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 		}
 		if ordered && fetch <= keycodec.KeyChunkRows && sqlproc.IndexReaderParam.GetDistRange() == nil &&
 			sqlproc.IndexReaderParam.GetPartitionCnCnt() <= 1 && metric.MetricType(idxcfg.Ivfflat.Metric) == metric.Metric_L2sqDistance &&
-			!gpumode.EffectiveGpuMode(sqlproc.GetResolveVariableFunc()) && keys.Rows() > keycodec.SmallMembershipKeyRows {
+			!gpumode.EffectiveGpuMode(sqlproc.GetResolveVariableFunc()) && boundedCandidateSet(keys.Rows()) {
+			if set == nil {
+				set, err = docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.GetService()))
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 			version := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version)
 			list := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id)
 			sql := fmt.Sprintf("SELECT %s, %s AS vec_dist, %s, %s, %s FROM %s WHERE %s = %d%s ORDER BY vec_dist LIMIT %d",
@@ -104,7 +124,7 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 			if err != nil {
 				return nil, nil, err
 			}
-			count, ok, err := certifyCoveredL2(res.Batches, set, sqlproc, keys.Type().Oid, idx.Version, centroids, rt)
+			count, ok, err := certifyCoveredL2(res.Batches, set, sqlproc, keys.Type().Oid, idx.Version, centroids, plan.BoundType(tblcfg.UpperBoundType), tblcfg.UpperBound)
 			if err != nil || !ok {
 				res.Close()
 				if err != nil {
@@ -121,7 +141,7 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 		}
 		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist FROM %s%s AND %s %s CAST('%s' AS DOUBLE)%s LIMIT %d",
 			pk, score, from, condition, distance, op, bound, orderBy, fetch)
-		res, err := runIvfIntegerSetSearch(sqlproc, sql, set)
+		res, err := runIvfScalarSearch(sqlproc, sql, scalar.Value)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -164,13 +184,22 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	return ids[:count], distances[:count], nil
 }
 
+// A tagged Sorted64 set has one tag byte, one uint64 count and at most one
+// uint64 per input row. The bitmap builder selects dense only if it is no
+// larger. Bound the original construction and each distributed reader hint
+// by one existing membership frame, regardless of actual key distribution.
+func boundedCandidateSet(rows uint64) bool {
+	const maxRows = (keycodec.MembershipKeyChunkBytes - 1 - 8) / 8
+	return rows > keycodec.SmallMembershipKeyRows && rows <= maxRows
+}
+
 // certifyCoveredL2 accepts a prefix only when the native Top-K is also a
 // Top-K of the requested domain. Nonnegative squared scores are monotone in
 // source L2, so the first score outside the bound ends the qualifying prefix.
 // The float32 CPU L2 kernel rounds the square root back to float32; ranking
 // and displayed distance still use the original squared score and sqrt64.
 func certifyCoveredL2(batches []*batch.Batch, set []byte, proc *sqlexec.SqlProcess, pkType types.T,
-	version int64, centroids []int64, rt vectorindex.RuntimeConfig) (int, bool, error) {
+	version int64, centroids []int64, boundType plan.BoundType, bound float64) (int, bool, error) {
 	filter, err := docfilter.NewWithMemoryAdmission(set, docfilter.AdmissionForService(proc.GetService()))
 	if err != nil {
 		return 0, false, err
@@ -197,7 +226,7 @@ func certifyCoveredL2(batches []*batch.Batch, set []byte, proc *sqlexec.SqlProce
 				return 0, false, nil
 			}
 			source := float64(float32(math.Sqrt(squared)))
-			if source > rt.L2UpperBound || source == rt.L2UpperBound && rt.L2UpperBoundType == plan.BoundType_EXCLUSIVE {
+			if source > bound || source == bound && boundType == plan.BoundType_EXCLUSIVE {
 				return count, true, nil
 			}
 			if hit == 0 || bat.Vecs[0].IsNull(row) || bat.Vecs[2].IsNull(row) || bat.Vecs[3].IsNull(row) ||

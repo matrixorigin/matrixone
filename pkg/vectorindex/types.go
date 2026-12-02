@@ -98,6 +98,14 @@ func ValidDistributionMode(val string) bool {
 	return false
 }
 
+// CoveredScalar is the bound equality shared by the covering index and
+// the exact fallback semijoin. Value is supplied as a single SQL parameter.
+type CoveredScalar struct {
+	Column string `json:"column"`
+	Type   int32  `json:"type"`
+	Value  string `json:"value"`
+}
+
 // HNSW have two secondary index tables, metadata and index storage.  For new vector index algorithm that share the same secondary tables,
 // can use the same IndexTableConfig struct
 type IndexTableConfig struct {
@@ -126,6 +134,8 @@ type IndexTableConfig struct {
 	UpperBound         float64  `json:"upper_bound"`
 	IncludeColumns     []string `json:"include_columns,omitempty"`
 	IncludeColumnTypes []int32  `json:"include_column_types,omitempty"`
+
+	CoveredScalar *CoveredScalar `json:"covered_scalar,omitempty"`
 
 	// GPU related
 	BatchWindow int64 `json:"batch_window"`
@@ -302,8 +312,7 @@ type RuntimeConfig struct {
 	// IncludeResult and SearchCursor can be mutated by Search and observed by
 	// the caller. Value fields such as SearchRoundLimit and BucketExpandStep are
 	// copied into Search and do not propagate caller-visible mutations back out.
-	L2UpperBoundType        plan.BoundType
-	L2UpperBound            float64
+	CoveredL2Table          *IndexTableConfig
 	RequestedIncludeColumns []string
 	PushdownFilterSQL       string
 	IncludeResult           *IvfIncludeResult

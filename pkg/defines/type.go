@@ -306,10 +306,6 @@ type IvfReaderParam struct{}
 // predicate. The planner must keep Top-K above that predicate.
 type IvfExactSearch struct{}
 
-// IvfIntegerSetSearch marks an inner IVF query using the integer-set overload.
-// Older CNs cannot execute that overload during a rolling upgrade.
-type IvfIntegerSetSearch struct{}
-
 // IvfCandidateSearch marks a private entries Top-K whose candidates are
 // checked against their version, lists, exact key set and source L2 bound.
 type IvfCandidateSearch struct{}

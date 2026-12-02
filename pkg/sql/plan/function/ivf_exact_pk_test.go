@@ -18,7 +18,6 @@ import (
 	"math"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -91,43 +90,4 @@ func TestIvfExactPKRejectsMalformedOrWrongDomain(t *testing.T) {
 	require.ErrorContains(t, err, "incompatible type or shape")
 	_, err = ivfKeyMatcher(bytes, types.New(types.T_decimal128, 38, 4))
 	require.ErrorContains(t, err, "incompatible type or shape")
-}
-
-func TestIvfIntegerSetIn(t *testing.T) {
-	mp := mpool.MustNewZero()
-	proc := testutil.NewProcessWithMPool(t, "", mp)
-	defer proc.Free()
-	eval, reset, free, _ := newIvfIntegerSetIn()
-	defer func() { require.NoError(t, free()) }()
-	typ := types.T_int64.ToType()
-	keyType, err := vector.NewConstFixed(typ, int64(typ.Oid), 4, mp)
-	require.NoError(t, err)
-	defer keyType.Free(mp)
-	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
-	defer result.Free()
-	for _, domain := range [][]int64{{2, 3, 4}, {-1, 7, 1 << 48}} {
-		keys, probe := vector.NewVec(typ), vector.NewVec(typ)
-		require.NoError(t, vector.AppendFixedList(keys, domain, nil, mp))
-		data, err := docfilter.Build(keys)
-		require.NoError(t, err)
-		keys.Free(mp)
-		param, err := vector.NewConstBytes(types.T_text.ToType(), data, 4, mp)
-		require.NoError(t, err)
-		require.NoError(t, vector.AppendFixedList(probe, []int64{domain[0], 0, domain[2], domain[1]}, []bool{false, false, true, false}, mp))
-		args := []*vector.Vector{probe, param, keyType}
-		require.NoError(t, result.PreExtendAndReset(4))
-		require.NoError(t, eval(args, result, proc, 4, nil))
-		require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()))
-		// The parameter vector can be recycled while the executor retains the
-		// decoded set for the next batch. In particular Sorted64 borrows bytes.
-		clear(param.GetBytesAt(0))
-		require.NoError(t, result.PreExtendAndReset(4))
-		require.NoError(t, eval(args, result, proc, 4, nil))
-		require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()))
-		require.NoError(t, reset())
-		require.NoError(t, result.PreExtendAndReset(4))
-		require.ErrorContains(t, eval(args, result, proc, 4, nil), "exact integer set")
-		probe.Free(mp)
-		param.Free(mp)
-	}
 }

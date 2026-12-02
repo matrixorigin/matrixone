@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -36,8 +37,8 @@ import (
 )
 
 func TestCoveredL2SearchCrossover(t *testing.T) {
-	old, oldNative := runIvfIntegerSetSearch, runIvfCandidateSearch
-	t.Cleanup(func() { runIvfIntegerSetSearch, runIvfCandidateSearch = old, oldNative })
+	old, oldNative := runIvfScalarSearch, runIvfCandidateSearch
+	t.Cleanup(func() { runIvfScalarSearch, runIvfCandidateSearch = old, oldNative })
 	// An unverified native result must route all cases through strict SQL.
 	runIvfCandidateSearch = func(_ *sqlexec.SqlProcess, _ string, _ []byte) (executor.Result, error) {
 		return executor.Result{Batches: []*batch.Batch{batch.NewWithSize(0)}}, nil
@@ -66,22 +67,29 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 				domain[i] = int64(i + 1)
 			}
 			rt := vectorindex.RuntimeConfig{OrigFuncName: metric.DistFn_L2Distance, Limit: 4, Probe: 1,
-				RuntimeFilterData: integerSearchKeys(t, mp, domain...), L2UpperBoundType: plan.BoundType_EXCLUSIVE, L2UpperBound: 2.5}
+				RuntimeFilterData: integerSearchKeys(t, mp, domain...)}
 			idx := &IvfflatSearchIndex[float32]{Version: 9}
 			var cfg vectorindex.IndexConfig
 			cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
 			cfg.Ivfflat.Lists = uint(tc.lists)
-			tbl := vectorindex.IndexTableConfig{DbName: "db", EntriesTable: "entries", PKeyType: int32(types.T_int64)}
+			scalar := vectorindex.CoveredScalar{Column: "fi`le", Type: int32(types.T_int64), Value: "-7"}
+			comparison := "CAST(? AS SIGNED)"
+			switch tc.name {
+			case "small scalar domain":
+				scalar.Type, scalar.Value, comparison = int32(types.T_varchar), "a'\x00\\?", "?"
+			case "all lists":
+				scalar.Type, scalar.Value, comparison = int32(types.T_uint64), "18446744073709551615", "CAST(? AS UNSIGNED)"
+			}
+			rt.CoveredL2Table = &vectorindex.IndexTableConfig{DbName: "db", SrcTable: "new`name", PKey: "id", EntriesTable: "entries", PKeyType: int32(types.T_int64), UpperBoundType: int8(plan.BoundType_EXCLUSIVE), UpperBound: 2.5, CoveredScalar: &scalar}
+			// The cached index may come from a different statement.
+			tbl := vectorindex.IndexTableConfig{SrcTable: "old_name"}
 			var sawProbe, sawGlobal bool
-			runIvfIntegerSetSearch = func(_ *sqlexec.SqlProcess, sql string, data []byte) (executor.Result, error) {
-				require.Contains(t, sql, "_ivf_exact_pk_in(`__mo_index_pri_col`, ?,")
+			runIvfScalarSearch = func(_ *sqlexec.SqlProcess, sql, value string) (executor.Result, error) {
+				require.Contains(t, sql, "`__mo_index_pri_col` IN (SELECT `id` FROM `db`.`new``name` WHERE `fi``le` = "+comparison+")")
+				require.Equal(t, scalar.Value, value)
+				require.NotContains(t, sql, value)
 				require.Contains(t, sql, " < CAST('2.5' AS DOUBLE)")
 				require.Contains(t, sql, metric.MetricTypeToDistFuncName[metric.Metric_L2sqDistance]+"(")
-				filter, err := docfilter.New(data)
-				require.NoError(t, err)
-				defer filter.Free()
-				require.True(t, filter.Exact())
-				require.True(t, filter.Test(types.EncodeInt64(&domain[tc.domain-1])))
 				probed := strings.Contains(sql, " IN (1)")
 				rows := tc.globalRows
 				var first int64 = 1
@@ -130,11 +138,11 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 			}
 			if tc.wantProbe && tc.wantGlobal {
 				sentinel := errors.New("cancelled while checking the global domain")
-				run := runIvfIntegerSetSearch
+				run := runIvfScalarSearch
 				sawProbe = false
-				runIvfIntegerSetSearch = func(proc *sqlexec.SqlProcess, sql string, data []byte) (executor.Result, error) {
+				runIvfScalarSearch = func(proc *sqlexec.SqlProcess, sql, value string) (executor.Result, error) {
 					if strings.Contains(sql, " IN (1)") {
-						return run(proc, sql, data)
+						return run(proc, sql, value)
 					}
 					return executor.Result{}, sentinel
 				}
@@ -184,10 +192,21 @@ func TestCoveredL2CandidateCertificate(t *testing.T) {
 			require.NoError(t, vector.AppendFixed(bat.Vecs[4], int64(0), false, mp))
 			bat.SetRowCount(1)
 			n, valid, err := certifyCoveredL2([]*batch.Batch{bat}, set, sqlproc, types.T_int64, 5, []int64{3},
-				vectorindex.RuntimeConfig{L2UpperBound: tc.bound, L2UpperBoundType: tc.typ})
+				tc.typ, tc.bound)
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 			require.Equal(t, tc.want, n)
 		})
 	}
+}
+
+func TestCoveredL2CandidateBoundsBeforeEncoding(t *testing.T) {
+	const maxRows = (keycodec.MembershipKeyChunkBytes - 9) / 8
+	require.False(t, boundedCandidateSet(keycodec.SmallMembershipKeyRows))
+	require.True(t, boundedCandidateSet(keycodec.SmallMembershipKeyRows+1))
+	require.True(t, boundedCandidateSet(maxRows))
+	require.False(t, boundedCandidateSet(maxRows+1))
+	// The first Sorted64 set larger than a SQL parameter must also bypass
+	// native serialization and proceed straight to the relational fallback.
+	require.False(t, boundedCandidateSet(268435453))
 }

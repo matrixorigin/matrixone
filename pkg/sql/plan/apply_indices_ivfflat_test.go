@@ -2148,6 +2148,53 @@ func TestCoveredIvfL2Domain(t *testing.T) {
 	}
 }
 
+func TestCoveredIvfScalar(t *testing.T) {
+	scan := &plan.Node{
+		ObjRef: &plan.ObjectRef{SchemaName: "db"},
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{
+			{Name: "g"},
+		}},
+	}
+	for _, tc := range []struct {
+		name    string
+		column  types.T
+		literal *plan.Expr
+		want    string
+		applies bool
+	}{
+		{"int", types.T_int32, makePlan2Int32ConstExprWithType(-7), "-7", true},
+		{"max unsigned", types.T_uint64, makePlan2Uint64ConstExprWithType(^uint64(0)), "18446744073709551615", true},
+		{"text bytes", types.T_char, makePlan2StringConstExprWithType("a\x00'\\b"), "a\x00'\\b", true},
+		{"binary literal", types.T_varchar, makePlan2StringConstExprWithType("a", true), "", false},
+		{"invalid UTF-8", types.T_varchar, makePlan2StringConstExprWithType("\xff"), "", false},
+		{"different integer type", types.T_int32, makePlan2Uint64ConstExprWithType(^uint64(0)), "", false},
+		{"floating point", types.T_float32, makePlan2Float32ConstExprWithType(2.5), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan.TableDef.Cols[0].Typ.Id = int32(tc.column)
+			eq := makeStringEqFilterExpr(1, 0, "")
+			eq.GetF().Args[1] = tc.literal
+			scalar := coveredIvfScalar(scan, eq)
+			if !tc.applies {
+				require.Nil(t, scalar)
+				return
+			}
+			require.NotNil(t, scalar)
+			require.Equal(t, "g", scalar.Column)
+			require.Equal(t, int32(tc.column), scalar.Type)
+			require.Equal(t, tc.want, scalar.Value)
+		})
+	}
+
+	eq := makeStringEqFilterExpr(1, 0, "wiki")
+	scan.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)
+	eq.GetF().Args[1].GetLit().Src = &plan.Expr{}
+	require.Nil(t, coveredIvfScalar(scan, eq))
+	eq.GetF().Args[1].GetLit().Src = nil
+	scan.ObjRef.SubscriptionName = "subscriber"
+	require.Nil(t, coveredIvfScalar(scan, eq))
+}
+
 func TestWorthIvfL2Backfill(t *testing.T) {
 	// Estimates are for keys from a selected secondary-index join, before L2.
 	for _, tc := range []struct {

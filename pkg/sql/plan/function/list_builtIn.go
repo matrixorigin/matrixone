@@ -13047,13 +13047,6 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 				newOpWithFree: newIvfExactPKIn,
 			},
-			{
-				overloadId: 1,
-				retType: func([]types.Type) types.Type {
-					return types.T_bool.ToType()
-				},
-				newOpWithFree: newIvfIntegerSetIn,
-			},
 		},
 	},
 
