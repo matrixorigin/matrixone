@@ -32,7 +32,6 @@ import (
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
 
@@ -1815,63 +1814,14 @@ func restoreViewsWithPitr(
 	accountName string,
 	curAccount uint32) error {
 	getLogger(ses.GetService()).Info(fmt.Sprintf("[%s] start to restore views", pitrName))
-	var (
-		err         error
-		sortedViews []string
-		snapshot    *pbplan.Snapshot
-		oldSnapshot *pbplan.Snapshot
-	)
-	snapshot = &pbplan.Snapshot{
+	snapshot := &pbplan.Snapshot{
 		TS: &timestamp.Timestamp{PhysicalTime: ts},
 		Tenant: &pbplan.SnapshotTenant{
 			TenantName: accountName,
 			TenantID:   curAccount,
 		},
 	}
-
-	compCtx := ses.GetTxnCompileCtx()
-	oldSnapshot = compCtx.GetSnapshot()
-	compCtx.SetSnapshot(snapshot)
-	defer func() {
-		compCtx.SetSnapshot(oldSnapshot)
-	}()
-
-	g := toposort{next: make(map[string][]string)}
-	for key, viewEntry := range viewMap {
-		getLogger(ses.GetService()).Info(fmt.Sprintf("[%s] start to restore view: %v", pitrName, viewEntry.tblName))
-		stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, 1)
-		if err != nil {
-			return err
-		}
-
-		compCtx.SetDatabase(viewEntry.dbName)
-		// build create sql to find dependent views
-		_, err = plan.BuildPlan(compCtx, stmts[0], false)
-		freeStatements(stmts)
-		if err != nil {
-			stmts, err = parseViewCreateSQLForRestore(ctx, viewEntry, 0)
-			if err != nil {
-				return err
-			}
-			_, err = plan.BuildPlan(compCtx, stmts[0], false)
-			freeStatements(stmts)
-			if err != nil {
-				return err
-			}
-		}
-
-		g.addVertex(key)
-		for _, depView := range compCtx.GetViews() {
-			depView, err = normalizeViewDependencyKey(depView)
-			if err != nil {
-				return err
-			}
-			g.addEdge(depView, key)
-		}
-	}
-
-	// topsort
-	sortedViews, err = g.sort()
+	sortedViews, err := sortRestoreViewDependencies(ctx, ses, snapshot, viewMap)
 	if err != nil {
 		return err
 	}

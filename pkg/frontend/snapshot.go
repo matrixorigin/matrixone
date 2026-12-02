@@ -1568,76 +1568,75 @@ func sortedViewInfos(
 	toAccountId uint32,
 ) ([]string, error) {
 
-	var (
-		err         error
-		snapshot    *plan.Snapshot
-		sortedViews []string
-		oldSnapshot *plan.Snapshot
-	)
-
-	if inputSnapshot != nil {
-		snapshot = inputSnapshot
-	} else if len(snapshotName) != 0 {
+	snapshot := inputSnapshot
+	if snapshot == nil && snapshotName != "" {
+		var err error
 		snapshot, err = getSnapshotPlanWithSharedBh(ctx, bh, fromAccountId, snapshotName)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return sortRestoreViewDependencies(ctx, ses, snapshot, viewMap)
+}
 
+func sortRestoreViewDependencies(
+	ctx context.Context,
+	ses *Session,
+	snapshot *plan.Snapshot,
+	viewMap map[string]*tableInfo,
+) ([]string, error) {
 	if len(viewMap) == 0 {
 		return nil, nil
 	}
 	compCtx := ses.GetTxnCompileCtx()
+	oldDatabase := compCtx.GetDatabase()
+	defer compCtx.SetDatabase(oldDatabase)
 	if snapshot != nil {
-		oldSnapshot = compCtx.GetSnapshot()
+		oldSnapshot := compCtx.GetSnapshot()
 		compCtx.SetSnapshot(snapshot)
-		defer func() {
-			compCtx.SetSnapshot(oldSnapshot)
-		}()
+		defer compCtx.SetSnapshot(oldSnapshot)
 	}
 
 	g := toposort{next: make(map[string][]string)}
 	for key, viewEntry := range viewMap {
-		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore view: %v", snapshotName, viewEntry.tblName))
-		stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, 1)
-		if err != nil {
-			return nil, err
-		}
-
 		compCtx.SetDatabase(viewEntry.dbName)
-		// build create sql to find dependent views
-		_, err = plan.BuildPlan(compCtx, stmts[0], false)
-		freeStatements(stmts)
+		deps, err := collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 1)
 		if err != nil {
-			getLogger(ses.GetService()).Debug(fmt.Sprintf("try to build view %v failed, try to build it again", viewEntry.tblName))
-			stmts, err = parseViewCreateSQLForRestore(ctx, viewEntry, 0)
-			if err != nil {
-				return nil, err
-			}
-			_, err = plan.BuildPlan(compCtx, stmts[0], false)
-			freeStatements(stmts)
+			deps, err = collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 0)
 			if err != nil {
 				return nil, err
 			}
 		}
-
 		g.addVertex(key)
-		for _, depView := range compCtx.GetViews() {
-			depView, err = normalizeViewDependencyKey(depView)
+		for _, depView := range deps {
+			depKey, err := normalizeViewDependencyKey(depView)
 			if err != nil {
 				return nil, err
 			}
-			g.addEdge(depView, key)
+			g.addEdge(depKey, key)
 		}
 	}
+	return g.sort()
+}
 
-	// toposort
-	sortedViews, err = g.sort()
+func collectRestoreViewDependencies(
+	ctx context.Context,
+	compCtx *TxnCompilerContext,
+	snapshot *plan.Snapshot,
+	viewEntry *tableInfo,
+	lowerCaseTableNames int64,
+) ([]string, error) {
+	stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, lowerCaseTableNames)
 	if err != nil {
 		return nil, err
 	}
-
-	return sortedViews, nil
+	defer freeStatements(stmts)
+	if len(stmts) == 1 {
+		if stmt, ok := stmts[0].(*tree.CreateView); ok {
+			return plan.CollectRestoreViewDependencies(compCtx, stmt, snapshot)
+		}
+	}
+	return nil, moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
 }
 
 func recreateTable(

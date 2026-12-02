@@ -276,6 +276,7 @@ type ViewData struct {
 }
 
 type QueryBuilder struct {
+	viewDependencySnapshot           *Snapshot
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn

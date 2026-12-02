@@ -901,6 +901,26 @@ func (b *queryPublicationBinding) recordColumn(tag, position int32, ctx Compiler
 	return nil
 }
 
+// bindQueryPublicationDependency exposes the export schema to the dependency
+// binder without opening a publisher relation or rebinding its stored SELECT.
+func (builder *QueryBuilder) bindQueryPublicationDependency(meta *SubscriptionMeta, ctx *BindContext, name string) (int32, error) {
+	d, err := pubsub.DecodeQueryPublication(meta.QueryDefinition)
+	if err != nil {
+		return 0, moerr.NewInvalidInputf(builder.GetContext(), "query publication result %s is unavailable", name)
+	}
+	cols := make([]*ColDef, len(d.Columns))
+	for i, col := range d.Columns {
+		cols[i] = &ColDef{Name: col.Name, Typ: col.MetadataType()}
+	}
+	return builder.appendNode(&Node{
+		NodeType:    pb.Node_VALUE_SCAN,
+		TableDef:    &TableDef{Name: name, DbName: meta.SubName, Cols: cols},
+		BindingTags: []int32{builder.genNewBindTag()},
+		// A locking SELECT above a nested view still detects this source.
+		QueryPublicationBarrier: true,
+	}, ctx), nil
+}
+
 func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer *BindContext, snapshot *Snapshot, name string) (int32, error) {
 	fail := func() error {
 		return moerr.NewInvalidInputf(builder.GetContext(), "query publication result %s is unavailable", name)

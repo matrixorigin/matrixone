@@ -38,21 +38,22 @@ type queryPublicationMetadataCursor struct {
 	account         uint32
 	protocol        int64
 	start           uint64
+	lookup          pubsub.QueryPublicationMetadataLookup
 }
 
 func (tcc *TxnCompilerContext) CanReadQueryPublicationMetadata() bool {
 	return upstreamUserSession(tcc.GetSession()) != nil && !defines.IsInternalExecutor(tcc.GetContext())
 }
 
-func (ses *Session) OpenQueryPublicationMetadata(ctx context.Context) (pubsub.QueryPublicationMetadataCursor, error) {
-	return openQueryPublicationMetadata(ctx, ses)
+func (ses *Session) OpenQueryPublicationMetadata(ctx context.Context, lookup pubsub.QueryPublicationMetadataLookup) (pubsub.QueryPublicationMetadataCursor, error) {
+	return openQueryPublicationMetadata(ctx, ses, lookup)
 }
 
-func (backSes *backSession) OpenQueryPublicationMetadata(ctx context.Context) (pubsub.QueryPublicationMetadataCursor, error) {
-	return openQueryPublicationMetadata(ctx, backSes)
+func (backSes *backSession) OpenQueryPublicationMetadata(ctx context.Context, lookup pubsub.QueryPublicationMetadataLookup) (pubsub.QueryPublicationMetadataCursor, error) {
+	return openQueryPublicationMetadata(ctx, backSes, lookup)
 }
 
-func openQueryPublicationMetadata(ctx context.Context, ses FeSession) (pubsub.QueryPublicationMetadataCursor, error) {
+func openQueryPublicationMetadata(ctx context.Context, ses FeSession, lookup pubsub.QueryPublicationMetadataLookup) (pubsub.QueryPublicationMetadataCursor, error) {
 	owner := upstreamUserSession(ses)
 	if owner == nil || !owner.GetFromRealUser() || defines.IsInternalExecutor(ctx) {
 		return nil, nil
@@ -78,7 +79,7 @@ func openQueryPublicationMetadata(ctx context.Context, ses FeSession) (pubsub.Qu
 		return nil, err
 	}
 	data := ses.GetShareTxnBackgroundExec(ctx, false)
-	return &queryPublicationMetadataCursor{authority: auth, data: data, account: account, protocol: currentProtocolVersion(owner.GetProc())}, nil
+	return &queryPublicationMetadataCursor{authority: auth, data: data, account: account, protocol: currentProtocolVersion(owner.GetProc()), lookup: lookup}, nil
 }
 
 func (c *queryPublicationMetadataCursor) Close() {
@@ -97,7 +98,7 @@ func (c *queryPublicationMetadataCursor) Next(ctx context.Context) ([]pubsub.Que
 		return nil, nil
 	}
 	for {
-		batch, err := readQueryPublicationMetadata(ctx, c.authority, c.account, c.start, nil)
+		batch, err := readQueryPublicationMetadata(ctx, c.authority, c.account, c.start, nil, c.lookup)
 		if err != nil || len(batch) == 0 {
 			return nil, err
 		}
@@ -115,7 +116,7 @@ func (c *queryPublicationMetadataCursor) Next(ctx context.Context) ([]pubsub.Que
 		if len(visible) == 0 {
 			continue
 		}
-		dataRows, err := readQueryPublicationMetadata(ctx, c.data, c.account, 0, ids)
+		dataRows, err := readQueryPublicationMetadata(ctx, c.data, c.account, 0, ids, c.lookup)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +164,7 @@ func queryPublicationMetadataVisibility(ctx context.Context, bh BackgroundExec, 
 	return allowed, nil
 }
 
-func readQueryPublicationMetadata(ctx context.Context, bh BackgroundExec, account uint32, start uint64, ids []string) ([]queryPublicationMetadataRow, error) {
+func readQueryPublicationMetadata(ctx context.Context, bh BackgroundExec, account uint32, start uint64, ids []string, lookup pubsub.QueryPublicationMetadataLookup) ([]queryPublicationMetadataRow, error) {
 	sql := fmt.Sprintf(`select d.datname,p.pub_name,p.query_definition,d.dat_id,p.database_id,p.account_id
  from mo_catalog.mo_subs s
  join mo_catalog.mo_pubs p on p.account_id=s.pub_account_id and p.account_name=s.pub_account_name and p.pub_name=s.pub_name
@@ -176,6 +177,13 @@ func readQueryPublicationMetadata(ctx context.Context, bh BackgroundExec, accoun
  and p.all_table=false and p.table_list='' and p.query_definition is not null
  and (lower(p.account_list)='all' or find_in_set(sa.account_name,p.account_list)>0)
 `, account, start, pubsub.SubStatusNormal, tree.AccountStatusSuspend.String(), pubsub.PublicationScopeQuery)
+	if lookup.Database != nil {
+		quoted := sqlquote.String(*lookup.Database)
+		sql += " and d.datname=" + quoted + " and s.sub_name=" + quoted
+	}
+	if lookup.Name != nil {
+		sql += " and p.pub_name=" + sqlquote.String(*lookup.Name)
+	}
 	if len(ids) > 0 {
 		sql += " and d.dat_id in (" + strings.Join(ids, ",") + ")"
 	} else {

@@ -16,6 +16,8 @@ package table_function
 
 import (
 	"context"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
@@ -28,7 +30,7 @@ import (
 )
 
 type queryPublicationMetadataSession interface {
-	OpenQueryPublicationMetadata(context.Context) (pubsub.QueryPublicationMetadataCursor, error)
+	OpenQueryPublicationMetadata(context.Context, pubsub.QueryPublicationMetadataLookup) (pubsub.QueryPublicationMetadataCursor, error)
 }
 
 type queryPublicationMetadataState struct {
@@ -40,15 +42,31 @@ type queryPublicationMetadataState struct {
 
 // The function runs as a coordinator-only scalar-input scope. The session
 // opens both catalog readers at the statement's authorization/data boundaries.
-func (s *queryPublicationMetadataState) start(_ *TableFunction, proc *process.Process, _ int, _ process.Analyzer) error {
+func (s *queryPublicationMetadataState) start(tf *TableFunction, proc *process.Process, nthRow int, _ process.Analyzer) error {
 	if session, ok := proc.GetSession().(queryPublicationMetadataSession); ok {
-		cursor, err := session.OpenQueryPublicationMetadata(proc.Ctx)
+		var lookup pubsub.QueryPublicationMetadataLookup
+		if len(tf.ctr.argVecs) == 2 {
+			lookup.Database = queryPublicationMetadataLookupKey(tf.ctr.argVecs[0], nthRow)
+			lookup.Name = queryPublicationMetadataLookupKey(tf.ctr.argVecs[1], nthRow)
+		}
+		cursor, err := session.OpenQueryPublicationMetadata(proc.Ctx, lookup)
 		if err != nil {
 			return err
 		}
 		s.cursor = cursor
 	}
 	return nil
+}
+
+func queryPublicationMetadataLookupKey(arg *vector.Vector, row int) *string {
+	if arg.IsNull(uint64(row)) || arg.GetIsBin() {
+		return nil
+	}
+	value := arg.GetStringAt(row)
+	if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+		return nil
+	}
+	return &value
 }
 
 func (s *queryPublicationMetadataState) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {

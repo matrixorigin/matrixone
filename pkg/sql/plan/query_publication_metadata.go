@@ -25,6 +25,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 const (
@@ -138,4 +139,164 @@ func (builder *QueryBuilder) buildQueryPublicationMetadataFunction(name string, 
 		TableDef:    &TableDef{TableType: "func_table", TblFunc: &planpb.TableFunction{Name: name}, Cols: cols},
 		BindingTags: []int32{builder.genNewBindTag()},
 	}, ctx), nil
+}
+
+// Keep the public predicate above the UNION. Only a text equality on one of
+// its two catalog keys is also applied inside the independent branches.
+func (builder *QueryBuilder) pushQueryPublicationMetadataKeys(barrier *Node, filters []*Expr, separateNonEquiConds bool) {
+	if len(filters) == 0 || len(barrier.Children) != 1 || barrier.Limit != nil || barrier.Offset != nil {
+		return
+	}
+	view := builder.qry.Nodes[barrier.Children[0]]
+	if !queryPublicationMetadataProject(view) {
+		return
+	}
+	set := builder.qry.Nodes[view.Children[0]]
+	if set.NodeType != planpb.Node_UNION_ALL || len(set.Children) != 2 || len(set.BindingTags) != 1 ||
+		set.Limit != nil || set.Offset != nil {
+		return
+	}
+	ordinary := builder.qry.Nodes[set.Children[0]]
+	publication := builder.qry.Nodes[set.Children[1]]
+	if !queryPublicationMetadataProject(ordinary) || !queryPublicationMetadataProject(publication) {
+		return
+	}
+	scan := builder.qry.Nodes[publication.Children[0]]
+	name := scan.GetTableDef().GetTblFunc().GetName()
+	if scan.NodeType != planpb.Node_FUNCTION_SCAN || len(scan.Children) != 0 || len(scan.BindingTags) != 1 ||
+		(name != QueryPublicationTablesFunction && name != QueryPublicationColumnsFunction) {
+		return
+	}
+
+	headings := builder.ctxByNode[barrier.NodeId].headings
+	var ordinaryFilters []*Expr
+	for _, filter := range filters {
+		column, value := queryPublicationMetadataEquality(filter)
+		if column == nil || column.RelPos != view.BindingTags[0] || column.ColPos < 0 ||
+			int(column.ColPos) >= len(headings) || int(column.ColPos) >= len(view.ProjectList) {
+			continue
+		}
+		position := view.ProjectList[column.ColPos].GetCol()
+		if position == nil || position.RelPos != set.BindingTags[0] || position.ColPos < 0 ||
+			int(position.ColPos) >= len(ordinary.ProjectList) || int(position.ColPos) >= len(publication.ProjectList) {
+			continue
+		}
+		var key int32
+		switch strings.ToLower(headings[column.ColPos]) {
+		case "table_schema":
+			key = 0
+		case "table_name":
+			key = 1
+		default:
+			continue
+		}
+		projection := queryPublicationMetadataStringSource(publication.ProjectList[position.ColPos])
+		if col := projection.GetCol(); col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos != key {
+			continue
+		}
+		if len(scan.TblFuncExprList) == 0 {
+			scan.TblFuncExprList = []*Expr{MakePlan2NullTextConstExprWithType(""), MakePlan2NullTextConstExprWithType("")}
+		}
+		if !isNullLiteralExpr(scan.TblFuncExprList[key]) {
+			continue
+		}
+		scan.TblFuncExprList[key] = DeepCopyExpr(value)
+
+		// Bind against the ordinary arm's own input column. A VARCHAR
+		// widening from UNION binding can be stripped for byte equality.
+		projection = queryPublicationMetadataStringSource(ordinary.ProjectList[position.ColPos])
+		if projection.GetCol() == nil {
+			continue
+		}
+		rebound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{DeepCopyExpr(projection), DeepCopyExpr(value)})
+		if err == nil {
+			ordinaryFilters = append(ordinaryFilters, rebound)
+		}
+	}
+	if len(ordinaryFilters) > 0 {
+		child, residual := builder.pushdownFilters(ordinary.Children[0], ordinaryFilters, separateNonEquiConds)
+		if len(residual) > 0 {
+			child = builder.appendNode(&Node{NodeType: planpb.Node_FILTER, Children: []int32{child}, FilterList: residual}, nil)
+		}
+		ordinary.Children[0] = child
+	}
+}
+
+func queryPublicationMetadataProject(node *Node) bool {
+	return node.NodeType == planpb.Node_PROJECT && len(node.Children) == 1 && len(node.BindingTags) == 1 &&
+		node.Limit == nil && node.Offset == nil
+}
+
+func queryPublicationMetadataEquality(expr *Expr) (*planpb.ColRef, *Expr) {
+	fn := expr.GetF()
+	if !hasNonNilFunctionArgs(fn, 2) {
+		return nil, nil
+	}
+	id, overload := function.DecodeOverloadID(fn.Func.Obj)
+	if id != function.EQUAL || overload != 0 {
+		return nil, nil
+	}
+	left, right := fn.Args[0], fn.Args[1]
+	column := queryPublicationMetadataStringSource(left).GetCol()
+	if column == nil {
+		column = queryPublicationMetadataStringSource(right).GetCol()
+		right = left
+	}
+	if column == nil {
+		return nil, nil
+	}
+	if queryPublicationMetadataStringSource(right).GetP() != nil {
+		return column, right
+	}
+	// Preserve the comparison binder's implicit TEXT-to-VARCHAR conversion
+	// for prepared values. A bounded VARCHAR can change the supplied bytes.
+	arg := queryPublicationMetadataImplicitStringCastInput(right)
+	if arg.GetP() != nil && types.T(arg.Typ.Id) == types.T_text && types.T(right.Typ.Id) == types.T_varchar {
+		return column, right
+	}
+	right = queryPublicationMetadataStringSource(right)
+	if lit := right.GetLit(); lit != nil && !lit.Isnull && !lit.IsBin && lit.Src == nil {
+		if _, ok := lit.Value.(*planpb.Literal_Sval); ok {
+			return column, right
+		}
+	}
+	return nil, nil
+}
+
+// The admitted types use byte equality. Follow only widening implicit casts
+// that preserve the bytes of a VARCHAR (or a text literal/parameter).
+func queryPublicationMetadataStringSource(expr *Expr) *Expr {
+	if expr == nil {
+		return nil
+	}
+	switch types.T(expr.Typ.Id) {
+	case types.T_char, types.T_varchar, types.T_text:
+	default:
+		return nil
+	}
+	if expr.GetF() == nil {
+		return expr
+	}
+	source := queryPublicationMetadataImplicitStringCastInput(expr)
+	if source == nil {
+		return nil
+	}
+	from, to := types.T(source.Typ.Id), types.T(expr.Typ.Id)
+	if (from == types.T_varchar || from == types.T_char && source.GetLit() != nil) &&
+		(to == types.T_text || (to == types.T_varchar && expr.Typ.Width >= source.Typ.Width)) {
+		return queryPublicationMetadataStringSource(source)
+	}
+	return nil
+}
+
+func queryPublicationMetadataImplicitStringCastInput(expr *Expr) *Expr {
+	fn := expr.GetF()
+	if !hasNonNilFunctionArgs(fn, 2) || fn.Args[1].GetT() == nil {
+		return nil
+	}
+	id, overload := function.DecodeOverloadID(fn.Func.Obj)
+	if id != function.CAST || overload != 0 || !makeTypeByPlan2Expr(expr).Eq(makeTypeByPlan2Expr(fn.Args[1])) {
+		return nil
+	}
+	return fn.Args[0]
 }

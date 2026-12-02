@@ -9529,6 +9529,12 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if tree.NewCStr(subMeta.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
 				return 0, moerr.NewNoSuchTable(builder.GetContext(), schema, table)
 			}
+			// Only the inherited restore snapshot can use the schema-only
+			// binding. A qualifier on a containing view supplies its own snapshot.
+			if snapshot != nil && snapshot == builder.viewDependencySnapshot &&
+				tbl.AtTsExpr == nil && tbl.IcebergRef == nil && !builder.isForUpdate {
+				return builder.bindQueryPublicationDependency(subMeta, ctx, table)
+			}
 			return builder.bindQueryPublication(subMeta, ctx, snapshot, table)
 		}
 		if err == nil && builder.isSkipResolveTableDef && snapshot == nil && subMeta == nil {

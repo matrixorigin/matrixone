@@ -190,6 +190,11 @@ type QueryPublicationMetadata struct {
 	Columns        []QueryPublicationColumn
 }
 
+// QueryPublicationMetadataLookup restricts either catalog key when present.
+type QueryPublicationMetadataLookup struct {
+	Database, Name *string
+}
+
 type QueryPublicationMetadataCursor interface {
 	Next(context.Context) ([]QueryPublicationMetadata, error)
 	Close()

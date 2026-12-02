@@ -180,12 +180,34 @@ select * from query_sub.paid_orders for update;
 create database query_local;
 create table query_local.related(id int primary key);
 insert into query_local.related values (3), (900);
+select table_schema, table_name from information_schema.tables
+    where table_schema = 'query_local' and table_name = 'related';
+select table_schema, table_name from information_schema.tables
+    where 'paid_orders' = table_name and table_schema = 'query_sub';
+select count(*) from information_schema.columns
+    where table_schema = 'query_sub' and table_name = 'related';
+prepare targeted_columns from "select column_name from information_schema.columns where table_schema=? and table_name=? order by ordinal_position";
+set @metadata_db = 'query_sub', @metadata_table = 'paid_orders';
+execute targeted_columns using @metadata_db, @metadata_table;
+set @metadata_db = 'query_local', @metadata_table = 'related';
+execute targeted_columns using @metadata_db, @metadata_table;
+deallocate prepare targeted_columns;
 select p.order_id from query_sub.paid_orders p join query_local.related l on p.order_id = l.id;
 create view query_local.proxy as select order_id from query_sub.paid_orders;
 select order_id from query_local.proxy order by order_id;
 select order_id from query_local.proxy for update;
 select order_id from (select order_id from query_sub.paid_orders) published_source for update;
 select id from query_local.related order by id for update;
+create view query_local.proxy_chain as
+    select p.order_id from query_local.proxy p join query_local.related l on l.id = p.order_id;
+create snapshot query_local_restore for database query_local;
+drop view query_local.proxy_chain;
+drop view query_local.proxy;
+delete from query_local.related where id = 3;
+restore database query_local{snapshot='query_local_restore'};
+select order_id from query_local.proxy_chain order by order_id;
+select order_id from query_local.proxy_chain{snapshot='query_local_restore'} order by order_id;
+drop snapshot query_local_restore;
 create table query_local.exported as select * from query_sub.paid_orders;
 select order_id from query_local.exported order by order_id;
 create table query_local.physical_like like query_sub.paid_orders;

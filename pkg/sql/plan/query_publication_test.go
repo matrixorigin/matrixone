@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -523,6 +524,84 @@ func (ctx queryPublicationOptimizerContext) GetSubscriptionMeta(dbName string, _
 		return ctx.meta, nil
 	}
 	return nil, nil
+}
+
+type queryPublicationRestoreContext struct {
+	queryPublicationOptimizerContext
+	snapshot     *Snapshot
+	explicit     *Snapshot
+	publisherUse int
+}
+
+func (ctx *queryPublicationRestoreContext) GetSnapshot() *Snapshot {
+	return ctx.snapshot
+}
+
+func (ctx *queryPublicationRestoreContext) SetSnapshot(snapshot *Snapshot) {
+	ctx.snapshot = snapshot
+}
+
+func (ctx *queryPublicationRestoreContext) ResolveSnapshotWithSnapshotName(string) (*Snapshot, error) {
+	return ctx.explicit, nil
+}
+
+func (ctx *queryPublicationRestoreContext) ResolveQueryPublicationSource(meta *SubscriptionMeta, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	ctx.publisherUse++
+	return ctx.queryPublicationOptimizerContext.ResolveQueryPublicationSource(meta, name, snapshot)
+}
+
+func TestCollectRestoreViewDependenciesTreatsQueryPublicationAsLeaf(t *testing.T) {
+	ctx := &queryPublicationRestoreContext{
+		queryPublicationOptimizerContext: newQueryPublicationOptimizerContext(t, "select id as exposed_id from terms"),
+		snapshot:                         &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 123}, Tenant: &SnapshotTenant{TenantID: 42}},
+	}
+	ctx.explicit = &Snapshot{TS: ctx.snapshot.TS, Tenant: ctx.snapshot.Tenant}
+	ctx.dbs["local_db"] = true
+	for name, source := range map[string]string{"proxy": "sub.export", "proxy_mid": "local_db.proxy"} {
+		view, err := json.Marshal(ViewData{
+			DefaultDatabase: "local_db",
+			Stmt:            "create view " + name + " as select exposed_id from " + source,
+		})
+		require.NoError(t, err)
+		ctx.tables[name] = &TableDef{Name: name, TableType: catalog.SystemViewRel, ViewSql: &planpb.ViewDef{View: string(view)}}
+		ctx.objects[name] = &ObjectRef{ObjName: name, SchemaName: "local_db"}
+	}
+
+	parse := func(sql string) tree.Statement {
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		return stmt
+	}
+	collect := func(sql string) ([]string, error) {
+		return CollectRestoreViewDependencies(ctx, parse(sql).(*tree.CreateView), ctx.snapshot)
+	}
+	dependencies, err := collect("create view local_db.restored as (select exposed_id + 1 from local_db.proxy_mid)")
+	require.NoError(t, err)
+	views := make([]string, 0, len(dependencies))
+	for _, dependency := range dependencies {
+		db, view, snapshot, err := ParseViewDependencyKey(dependency)
+		require.NoError(t, err)
+		require.Equal(t, "local_db", db)
+		require.Equal(t, ctx.snapshot, snapshot)
+		views = append(views, view)
+	}
+	require.ElementsMatch(t, []string{"proxy_mid", "proxy"}, views)
+
+	_, err = collect("create view local_db.restored as select amount from sub.export")
+	require.ErrorContains(t, err, "amount")
+	_, err = collect("create view local_db.restored as select * from local_db.proxy{snapshot='snap'}")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	_, err = collect("create view local_db.restored as select * from local_db.proxy for update")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+
+	ctx.snapshot = nil
+	_, err = BuildPlan(ctx, parse("select * from local_db.proxy{snapshot='snap'}"), false)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	require.Zero(t, ctx.publisherUse)
+	_, err = BuildPlan(ctx, parse("select * from local_db.proxy"), false)
+	require.NoError(t, err)
+	require.Positive(t, ctx.publisherUse)
 }
 
 func planQueryPublicationForTest(t *testing.T, ctx CompilerContext, sql string) *Plan {

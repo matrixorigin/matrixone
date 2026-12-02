@@ -22,8 +22,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,4 +109,104 @@ func TestQueryPublicationMetadataErrorClosesCursor(t *testing.T) {
 	require.Equal(t, 1, cursor.closes)
 	state.free(tf, proc, true, err)
 	require.Equal(t, 1, cursor.closes)
+}
+
+func TestQueryPublicationMetadataLookupKey(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name, value            string
+		isNull, isBin, wantKey bool
+	}{
+		{name: "exact bytes", value: "Test_db", wantKey: true},
+		{name: "empty name", wantKey: true},
+		{name: "null means unconstrained", isNull: true},
+		{name: "binary binding", value: "Test_db", isBin: true},
+		{name: "invalid UTF-8", value: string([]byte{255})},
+		{name: "embedded NUL", value: string([]byte{'a', 0})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arg := vector.NewVec(types.T_text.ToType())
+			defer arg.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(arg, []byte(tc.value), tc.isNull, proc.Mp()))
+			arg.SetIsBin(tc.isBin)
+			key := queryPublicationMetadataLookupKey(arg, 0)
+			if tc.wantKey {
+				require.NotNil(t, key)
+				require.Equal(t, tc.value, *key)
+			} else {
+				require.Nil(t, key)
+			}
+		})
+	}
+}
+
+type testQueryPublicationMetadataSession struct {
+	process.Session
+	lookups []pubsub.QueryPublicationMetadataLookup
+}
+
+func (s *testQueryPublicationMetadataSession) OpenQueryPublicationMetadata(_ context.Context, lookup pubsub.QueryPublicationMetadataLookup) (pubsub.QueryPublicationMetadataCursor, error) {
+	s.lookups = append(s.lookups, lookup)
+	return &testQueryPublicationMetadataCursor{}, nil
+}
+
+func TestQueryPublicationMetadataCallBindsLookup(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	session := &testQueryPublicationMetadataSession{}
+	proc.Session = session
+	textType := plan.Type{Id: int32(types.T_text)}
+	literal := func(value string) *plan.Expr {
+		return &plan.Expr{Typ: textType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}}}
+	}
+	tf := &TableFunction{
+		FuncName: plan2.QueryPublicationTablesFunction,
+		Attrs:    []string{"sub_db"},
+		Rets:     []*plan.ColDef{{Name: "sub_db", Typ: textType}},
+		Args:     []*plan.Expr{literal("db"), literal("export")},
+	}
+	defer tf.Free(proc, false, nil)
+	require.NoError(t, tf.Prepare(proc))
+	_, err := tf.Call(proc)
+	require.NoError(t, err)
+	require.Len(t, session.lookups, 1)
+	db, name := "db", "export"
+	require.Equal(t, pubsub.QueryPublicationMetadataLookup{Database: &db, Name: &name}, session.lookups[0])
+
+	tf.Reset(proc, false, nil)
+	for i := range tf.Args {
+		tf.Args[i] = &plan.Expr{Typ: textType, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: int32(i)}}}
+	}
+	require.NoError(t, tf.Prepare(proc))
+	for _, values := range [][2]string{{"first_db", "first_export"}, {"second_db", "second_export"}} {
+		func() {
+			params := testutil.NewVector(2, types.T_text.ToType(), proc.Mp(), false, values[:])
+			proc.SetPrepareParams(params)
+			defer func() {
+				tf.Reset(proc, false, nil)
+				proc.SetPrepareParams(nil)
+				params.Free(proc.Mp())
+			}()
+			_, err := tf.Call(proc)
+			require.NoError(t, err)
+			require.Equal(t, pubsub.QueryPublicationMetadataLookup{Database: &values[0], Name: &values[1]}, session.lookups[len(session.lookups)-1])
+		}()
+	}
+	require.Len(t, session.lookups, 3)
+}
+
+func TestQueryPublicationMetadataPartialPrepareReleasesArgs(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	tf := &TableFunction{FuncName: plan2.QueryPublicationTablesFunction}
+	defer tf.Free(proc, true, nil)
+	textType := plan.Type{Id: int32(types.T_text)}
+	tf.Args = []*plan.Expr{
+		{Typ: textType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "subscription"}}}},
+		{Typ: textType, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: -1}}}},
+	}
+	memory := proc.Mp().CurrNB()
+	require.Error(t, tf.Prepare(proc))
+	require.Nil(t, tf.ctr.state)
+	require.Empty(t, tf.ctr.executorsForArgs)
+	require.Empty(t, tf.ctr.argVecs)
+	require.Equal(t, memory, proc.Mp().CurrNB())
 }

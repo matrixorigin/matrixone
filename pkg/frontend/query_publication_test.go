@@ -329,13 +329,13 @@ func TestBackSessionOpenQueryPublicationMetadata(t *testing.T) {
 	backSes.upstream = owner
 
 	ctx := t.Context()
-	cursor, err := backSes.OpenQueryPublicationMetadata(ctx)
+	cursor, err := backSes.OpenQueryPublicationMetadata(ctx, pubsub.QueryPublicationMetadataLookup{})
 	require.ErrorContains(t, err, "no account id in context")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "%v", err)
 	require.Nil(t, cursor)
 
 	internalCtx := context.WithValue(ctx, defines.InternalExecutorKey{}, true)
-	cursor, err = backSes.OpenQueryPublicationMetadata(internalCtx)
+	cursor, err = backSes.OpenQueryPublicationMetadata(internalCtx, pubsub.QueryPublicationMetadataLookup{})
 	require.NoError(t, err)
 	require.Nil(t, cursor)
 }
@@ -399,6 +399,65 @@ func TestQueryPublicationMetadataCursorSkipsInvisibleAndInvalidRows(t *testing.T
 	c.Close()
 	require.Equal(t, 1, auth.closes)
 	require.Equal(t, 1, data.closes)
+}
+
+func TestQueryPublicationMetadataCursorAppliesCatalogKeys(t *testing.T) {
+	db, name := "subs'\\db", ""
+	for _, tc := range []struct {
+		name   string
+		lookup pubsub.QueryPublicationMetadataLookup
+	}{
+		{"database", pubsub.QueryPublicationMetadataLookup{Database: &db}},
+		{"name", pubsub.QueryPublicationMetadataLookup{Name: &name}},
+		{"both", pubsub.QueryPublicationMetadataLookup{Database: &db, Name: &name}},
+		{"unconstrained", pubsub.QueryPublicationMetadataLookup{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(query string) {
+				if tc.lookup.Database != nil {
+					require.Contains(t, query, `and d.datname='subs''\\db' and s.sub_name='subs''\\db'`)
+				} else {
+					// Match literal comparisons; the catalog joins also
+					// compare names between their two input relations.
+					require.NotContains(t, query, "and d.datname='")
+					require.NotContains(t, query, "and s.sub_name='")
+				}
+				if tc.lookup.Name != nil {
+					require.Contains(t, query, "and p.pub_name=''")
+				} else {
+					require.NotContains(t, query, "and p.pub_name='")
+				}
+			}
+			row := &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{{db, name, "ignored invalid definition", uint64(2), uint64(5), uint64(11)}}}
+			auth := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+				switch {
+				case strings.Contains(query, "d.dat_id>0"):
+					check(query)
+					require.Contains(t, query, "order by d.dat_id limit 128")
+					return row, nil
+				case strings.Contains(query, "d.dat_id>2"):
+					check(query)
+					return &MysqlResultSet{}, nil
+				default:
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{db}}}, nil
+				}
+			}}
+			data := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+				check(query)
+				require.Contains(t, query, "d.dat_id in (2)")
+				return row, nil
+			}}
+			auth.init()
+			data.init()
+			c := &queryPublicationMetadataCursor{authority: auth, data: data, account: 4, lookup: tc.lookup}
+			defer c.Close()
+			page, err := c.Next(defines.AttachAccountId(t.Context(), 4))
+			require.NoError(t, err)
+			require.Empty(t, page)
+			require.Len(t, auth.executedSQLs, 3)
+			require.Len(t, data.executedSQLs, 1)
+		})
+	}
 }
 
 func TestQueryPublicationMetadataCursorRejectsMalformedColumns(t *testing.T) {

@@ -3238,6 +3238,7 @@ func Test_restoreViewsWithPitr(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
 
 		//no result set
 		bh.sql2result["begin;"] = nil
@@ -3259,16 +3260,18 @@ func Test_restoreViewsWithPitr(t *testing.T) {
 		err = restoreViewsWithPitr(ctx, ses, bh, "sp01", 0, viewMap, "sys", 0)
 		assert.Error(t, err)
 
-		viewMap = map[string]*tableInfo{
-			"view01": {
-				dbName:    "db01",
-				tblName:   "tbl01",
-				typ:       "VIEW",
-				createSql: "create database db02",
-			},
-		}
-		err = restoreViewsWithPitr(ctx, ses, bh, "sp01", 0, viewMap, "sys", 0)
-		assert.NoError(t, err)
+		const viewSQL = "create view db01.view01 as select 1 as id"
+		info := &tableInfo{dbName: "db01", tblName: "view01", typ: "VIEW", createSql: viewSQL}
+		viewMap = map[string]*tableInfo{genKey(info.dbName, info.tblName): info}
+		err = restoreViewsWithPitr(ctx, ses, bh, "sp01", 42, viewMap, "sys", 0)
+		require.NoError(t, err)
+		require.Equal(t, []string{"use `db01`", "drop view if exists `view01`", viewSQL}, bh.executedSQLs)
+
+		bh.executedSQLs = nil
+		info.createSql = "create database db02"
+		err = restoreViewsWithPitr(ctx, ses, bh, "sp01", 42, viewMap, "sys", 0)
+		require.ErrorContains(t, err, "expected a stored CREATE VIEW statement")
+		require.Empty(t, bh.executedSQLs)
 	})
 }
 
