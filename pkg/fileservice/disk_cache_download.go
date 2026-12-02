@@ -54,7 +54,7 @@ func newObjectDownload(tempPath string) *objectDownload {
 func (o *objectDownload) acquire() (*os.File, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.file == nil {
+	if o.file == nil || o.retired {
 		return nil, false
 	}
 	o.readers++
@@ -83,12 +83,6 @@ func (o *objectDownload) closeIfUnusedLocked() {
 	}
 }
 
-func (o *objectDownload) isComplete() bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.complete
-}
-
 func (o *objectDownload) notifyLocked() {
 	close(o.changed)
 	o.changed = make(chan struct{})
@@ -110,6 +104,15 @@ func (o *objectDownload) end(complete bool) {
 			downloadRates.observe(o.written, time.Since(o.started))
 		}
 	}
+	o.mu.Unlock()
+}
+
+// abandon invalidates the staged prefix before staging truncates the file.
+// A concurrent short read falls back to the authoritative object.
+func (o *objectDownload) abandon() {
+	o.mu.Lock()
+	o.written, o.ended, o.complete = 0, true, false
+	o.notifyLocked()
 	o.mu.Unlock()
 }
 
@@ -174,6 +177,11 @@ type diskCacheDownloads struct {
 }
 
 func (d *DiskCache) startDownload(diskPath, tempPath string) *objectDownload {
+	d.updatingPaths.L.Lock()
+	defer d.updatingPaths.L.Unlock()
+	if update := d.updatingPaths.m[diskPath]; update == nil || update.deleting {
+		return nil
+	}
 	o := newObjectDownload(tempPath)
 	d.downloads.mu.Lock()
 	if d.downloads.m == nil {
@@ -204,19 +212,24 @@ func (d *DiskCache) download(diskPath string) *objectDownload {
 // are written, or will be no more than the max extra wait later than a range read could
 // fetch them, or are more than an eighth of what the download writes before them. It reports whether
 // a download covers the object, and whether it filled entry.
-func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, beforeRead func(context.Context, *IOEntry, string) error) (downloading, filled bool, err error) {
+func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, beforeRead func(context.Context, *IOEntry, string) error) (downloading, filled bool, diskErr, prepareErr error) {
 	o := d.download(diskPath)
 	if o == nil {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	if entry.Size <= 0 || entry.Offset < 0 || entry.Offset > math.MaxInt64-entry.Size {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	end := entry.Offset + entry.Size
 	written, wait := o.estimate(end)
 	if wait == 0 {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
+		if beforeRead != nil {
+			// A coordinated fill can join the indexed file once the
+			// existing path wait ends. Keep that wait's shared budget.
+			return false, false, nil, nil
+		}
 		budget := rangeReadCosts.cost(entry.Size) + d.downloadMaxExtraWait
 		if wait > budget {
 			// A range read fetches these bytes again; it pays only when they are a small
@@ -224,30 +237,30 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry
 			if entry.Size*downloadDuplicateRatio <= end-written {
 				metric.FSDiskCacheDownloadReadDeclinedCounter.Inc()
 				metric.FSDiskCacheDownloadDeclinedBytesCounter.Add(float64(entry.Size))
-				return true, false, nil
+				return true, false, nil, nil
 			}
 			budget += wait
 		}
 		if _, ok := o.waitFor(ctx, end, budget); !ok {
 			metric.FSDiskCacheDownloadReadTimedOutCounter.Inc()
-			return true, false, nil
+			return true, false, nil, nil
 		}
 		metric.FSDiskCacheDownloadReadWaitedCounter.Inc()
 	}
 	f, ok := o.acquire()
 	if !ok {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	defer o.release()
 	if beforeRead != nil {
 		if err := beforeRead(ctx, entry, diskPath); err != nil || entry.done {
-			return true, false, err
+			return true, false, nil, err
 		}
 	}
 	if err := entry.readFrom(ctx, io.NewSectionReader(f, entry.Offset, entry.Size), d.cacheDataAllocator); err != nil {
-		return true, false, err
+		return true, false, err, nil
 	}
-	return true, true, nil
+	return true, true, nil, nil
 }
 
 const (

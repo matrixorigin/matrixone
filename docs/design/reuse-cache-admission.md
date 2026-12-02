@@ -4,6 +4,9 @@ Owner: #30849; implementation PR #32093.
 Status: revised three-PR coding plan approved by the user's “Implement the plan” instruction on 2026-11-03. The compact-group and local-shuffle-filter designs remain independent and unchanged.
 Risk: R3 (hot path, resource ownership and generation lifecycle).
 
+The 4.2-dev backport applies this policy to the branch's existing local, S3,
+disk and remote decode paths with the release allocator's size classes.
+
 ## Contract and implementation
 
 Retain normal allocation and S3-FIFO behavior before the existing reader threshold. Beyond it use MemoryCacheNoEvict: cache lookups remain normal, but conversion may reserve only unused cache backing capacity. A first touch can be cached immediately when space is available. Refusal uses transient decode storage, never forced eviction or a wait for pinned buffers. Explicit SkipMemoryCacheWrites overrides this mode.

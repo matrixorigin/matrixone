@@ -83,6 +83,7 @@ type DiskCache struct {
 type diskCachePathUpdate struct {
 	_               byte
 	evictionPending bool
+	deleting        bool
 	deletion        *diskCachePathDeletion
 }
 
@@ -487,9 +488,9 @@ func (d *DiskCache) read(
 			// try full file
 			diskPath = fullPath
 			if !fullFileOnly {
-				downloading, filled, err := d.readFromDownload(ctx, diskPath, entry, beforeFullFileRead)
-				if err != nil {
-					return err, nil
+				downloading, filled, diskErr, prepareErr := d.readFromDownload(ctx, diskPath, entry, beforeFullFileRead)
+				if diskErr != nil || prepareErr != nil {
+					return diskErr, prepareErr
 				}
 				if entry.done && !filled {
 					numRead--
@@ -828,6 +829,8 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	var dst io.Writer = f
 	if trackDownload {
 		download = d.startDownload(diskPath, f.Name())
+	}
+	if download != nil {
 		dst = downloadProgressWriter{w: f, download: download}
 		finishUpdate := doneUpdate
 		doneUpdate = func() error {
@@ -1368,6 +1371,10 @@ func (d *DiskCache) beginPathDeletion(path string) *diskCachePathDeletion {
 	if ownPath {
 		update = new(diskCachePathUpdate)
 		d.updatingPaths.m[path] = update
+	}
+	update.deleting = true
+	if download := d.download(path); download != nil {
+		d.finishDownload(path, download)
 	}
 	if update.deletion == nil {
 		update.deletion = &diskCachePathDeletion{done: make(chan struct{})}

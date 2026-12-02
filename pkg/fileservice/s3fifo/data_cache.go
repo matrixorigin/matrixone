@@ -113,7 +113,11 @@ func (d *DataCache) GetWithPinAdmission(_ context.Context, key fscache.CacheKey,
 // dataSizes preserves support for custom Data implementations without size
 // methods. Allocator-owned data reports the size of its retained backing.
 func dataSizes(data fscache.Data) (logical, backing int64) {
-	logical = int64(len(data.Bytes()))
+	if sized, ok := data.(interface{ Size() int64 }); ok {
+		logical = sized.Size()
+	} else {
+		logical = int64(len(data.Bytes()))
+	}
 	if sized, ok := data.(interface{ BackingSize() int64 }); ok {
 		if size := sized.BackingSize(); size >= logical {
 			return logical, size

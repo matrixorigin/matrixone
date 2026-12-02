@@ -238,8 +238,9 @@ func TestNoEvictExplicitSkipAndDestination(t *testing.T) {
 func TestNoEvictSharedDecodeDiskConversion(t *testing.T) {
 	ctx := t.Context()
 	fs := newSelectedDecodeFS(t, true)
-	seed := &IOVector{FilePath: "resident", Entries: []IOEntry{{Size: 128 << 10,
-		CachedData: fs.memCache.AllocateCacheData(ctx, 128<<10)}}}
+	capacity := fs.memCache.cache.Capacity()
+	seed := &IOVector{FilePath: "resident", Entries: []IOEntry{{Size: capacity,
+		CachedData: fs.memCache.AllocateCacheData(ctx, int(capacity))}}}
 	releaseSeed := sync.OnceFunc(seed.Release)
 	t.Cleanup(releaseSeed)
 	require.NoError(t, fs.memCache.Update(ctx, seed, false))
@@ -268,7 +269,7 @@ func TestNoEvictSharedDecodeDiskConversion(t *testing.T) {
 	require.Equal(t, int32(1), conversions.Load())
 	require.Equal(t, "abc", string(second.Entries[0].CachedData.Bytes()))
 	require.False(t, fs.memCache.cacheAdmissionAllowed(second.Entries[0].CachedData))
-	require.Equal(t, int64(128<<10), fs.memCache.cache.Used())
+	require.Equal(t, capacity, fs.memCache.cache.Used())
 	normal := vector(0)
 	t.Cleanup(normal.Release)
 	read(normal)

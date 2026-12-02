@@ -1,6 +1,12 @@
 # File-service cache ownership, eviction and object downloads
 
-Version: v2, 2026-11-06. Scope: [PR #32275](https://github.com/matrixorigin/matrixone/pull/32275), issue [#32274](https://github.com/matrixorigin/matrixone/issues/32274). Builds on [thrash-aware whole-object prefetch](20261102-thrash-aware-prefetch.md) (#32033, #32034, #32040).
+Version: v2, 2026-11-06. Scope: [PR #32275](https://github.com/matrixorigin/matrixone/pull/32275), issue [#32274](https://github.com/matrixorigin/matrixone/issues/32274). Builds on [thrash-aware whole-object prefetch](https://github.com/matrixorigin/matrixone/blob/906848d5ef5a582b108a5bc2dc55c5006b4ec7be/docs/design/20261102-thrash-aware-prefetch.md) (#32033, #32034, #32040).
+
+The 4.2-dev backport uses the branch's existing allocator and size classes. It
+applies S3-FIFO to decoded data and metadata and LRU to the data disk cache.
+Whole-object streaming retains the release branch's staging limits and
+same-range fill coalescing. The index-file cache and per-table prefetch
+feedback below describe main's surrounding functionality.
 
 ## Review status
 

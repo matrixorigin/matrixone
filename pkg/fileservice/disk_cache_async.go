@@ -183,11 +183,7 @@ func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
 		granted := w.cache.reserveStagingBytes(w.ctx, w.path, need)
 		if granted == 0 {
 			if w.download != nil {
-				// Existing readers may still consume the completed prefix.
-				// Keep its staging charge until the normal cleanup.
-				w.download.end(false)
-				w.skipped = true
-				return len(p), nil
+				w.download.abandon()
 			}
 			if err := w.file.Truncate(0); err != nil {
 				return 0, err
