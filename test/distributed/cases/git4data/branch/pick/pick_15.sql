@@ -1822,3 +1822,24 @@ drop database pick_sys_restore;
 -- @session
 drop snapshot pick_system_state;
 drop account pick_sys_restore;
+
+-- @testcase: Bounded PICK from transaction-local forks with typed arrays and SET
+create database pick_array_fork;
+use pick_array_fork;
+create table parent(k int primary key,v int,scores array(int),labels set('x','y'));
+begin;
+insert into parent values(2,20,'[7,9]','x,y');
+data branch create table src from parent;
+data branch create table dst_fail from parent;
+data branch create table dst_skip from parent;
+commit;
+create snapshot pick_array_lo for table pick_array_fork src;
+update src set v=52 where k=2;
+create snapshot pick_array_hi for table pick_array_fork src;
+data branch pick src into dst_fail between snapshot pick_array_lo and pick_array_hi when conflict fail;
+select k,v from dst_fail order by k;
+data branch pick src into dst_skip between snapshot pick_array_lo and pick_array_hi when conflict skip;
+select k,v from dst_skip order by k;
+drop snapshot pick_array_hi;
+drop snapshot pick_array_lo;
+drop database pick_array_fork;

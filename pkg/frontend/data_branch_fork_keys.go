@@ -120,10 +120,12 @@ const dataBranchForkRowProofPrefix = 0xff
 func forkColumnValueSQL(col *plan.ColDef) string {
 	name := "fork_image." + sqlquote.Ident(col.Name)
 	// Use the stored ordinal or bitmap, matching the probe vectors.
-	if types.T(col.Typ.Id) == types.T_enum {
+	oid := types.T(col.Typ.Id)
+	if oid == types.T_enum {
 		return "cast(" + name + " as smallint unsigned)"
 	}
-	if col.Typ.Enumvalues != "" {
+	// Typed JSON arrays also use Enumvalues for their declared element type.
+	if oid == types.T_uint64 && col.Typ.Enumvalues != "" {
 		return "cast(" + name + " as bigint unsigned)"
 	}
 	return name

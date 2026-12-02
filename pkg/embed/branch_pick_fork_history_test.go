@@ -522,9 +522,9 @@ func TestBoundedPickForkCapture(t *testing.T) {
 		exec("create database bounded_fork_capture")
 		defer exec("drop database bounded_fork_capture")
 		exec("use bounded_fork_capture")
-		exec("create table root(k int primary key,v int,n bf16,f float16,g float8,h float4,a vecf4(4),b vecf8(4),shape geometry32)")
+		exec("create table root(k int primary key,v int,n bf16,f float16,g float8,h float4,a vecf4(4),b vecf8(4),shape geometry32,scores array(int),labels set('x','y'))")
 		exec("begin")
-		exec("insert into root values (2,20,1.5,null,1,1,'[1,2,3,4]','[4,3,2,1]',cast(st_geomfromtext('POINT(1 2)') as geometry32))")
+		exec("insert into root values (2,20,1.5,null,1,1,'[1,2,3,4]','[4,3,2,1]',cast(st_geomfromtext('POINT(1 2)') as geometry32),'[7,9]','x,y')")
 		exec("data branch create table src from root")
 		for _, dst := range []string{"dst_fail", "dst_skip"} {
 			exec("data branch create table " + dst + " from root")
