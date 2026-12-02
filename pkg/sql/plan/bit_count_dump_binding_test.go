@@ -189,6 +189,16 @@ func TestRecoverVerifiedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 	}
 }
 
+func TestRecoverVerifiedBitCountRejectsUnprovedCheck(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
+		"create table t(d double, constraint ck check(bit_count(cast(d as double)) + cast(d as decimal(20,4)) / 3 < 2))"))
+	restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+	require.Nil(t, restored)
+	require.False(t, releasedPower)
+}
+
 func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
 	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 	const ddl = "create table t(d double, g bigint as (bit_count(cast(d as double)) + 1) stored)"

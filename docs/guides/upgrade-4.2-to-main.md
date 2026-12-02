@@ -91,9 +91,9 @@ not create a materialization boundary.
 ## Restore a verified v4.2.8 or v4.2.9 physical table dump
 
 A physical v1 table dump records schema and object checksums. It omits the
-source build and the executable bindings of generated expressions. Establish
-from your source records that the archive and the relevant generated columns
-were authored by v4.2.8 or v4.2.9. Obtain the SHA-256 of the original `manifest.json`
+source build and executable expression bindings. Establish from your source
+records that the archive and the relevant generated columns and CHECK
+constraints were authored by v4.2.8 or v4.2.9. Obtain the SHA-256 of the original `manifest.json`
 from your verified backup records. The checksum identifies the archived bytes.
 The source records establish their provenance.
 
@@ -106,17 +106,20 @@ LOAD TABLE restored FROM '/archive/table'
 ```
 
 This option checks the released numeric schema fingerprint and each object
-checksum. It recovers generated `BIT_COUNT` on a FLOAT or DOUBLE column or a
-direct floating cast of a numeric column. It also handles addition and
-multiplication of these counts and nonnegative integer literals when every
-intermediate result is an exactly representable integer in DOUBLE. The target must
-use the default table collation and have numeric columns with no secondary
-index relations. Numeric composite primary keys are supported when the
-target reproduces the release schema fingerprint, including the declared key
-order. Differences in historical schema rendering can still prevent a match,
-for example when a MEDIUMINT column rendered as INT in the release hash. The
-release fingerprint does not identify text collations or secondary index
-key metadata. Ambiguity in other expressions or the
+checksum. It recovers `BIT_COUNT` on a FLOAT or DOUBLE column or a direct
+floating cast of a numeric column. In generated columns and CHECK comparison
+operands, addition and multiplication of these counts and nonnegative integer
+literals are supported when every intermediate result is an exactly
+representable integer in DOUBLE. An anonymous CHECK uses its released name
+only for matching the archive fingerprint.
+
+The target must have numeric columns and use the default table collation or
+have a collation-independent layout carried forward from the release. Numeric
+composite primary keys must reproduce the released key order and schema
+fingerprint. Compatible numeric secondary indexes also require matching index
+relation fingerprints and object checksums. Differences in historical schema
+rendering can still prevent a match, for example when a MEDIUMINT column
+rendered as INT in the release hash. Ambiguity in other expressions or the
 column binding scope causes the restore to fail. For an archive with uncertain
 provenance, recover an authoritative source copy. Upgrade that copy to a
 version that writes bound dumps, then export a new archive.

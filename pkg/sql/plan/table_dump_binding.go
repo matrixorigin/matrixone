@@ -932,6 +932,28 @@ func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
 	return found
 }
 
+func releasedBitCountExpressionIsBounded(kind string, expr tree.Expr) bool {
+	switch kind {
+	case "generated":
+		_, ok := releasedBitCountArithmeticBound(expr)
+		return ok
+	case "check":
+		comparison, ok := unwrapParenExpr(expr).(*tree.ComparisonExpr)
+		if !ok {
+			return false
+		}
+		switch comparison.Op {
+		case tree.EQUAL, tree.NOT_EQUAL, tree.LESS_THAN, tree.LESS_THAN_EQUAL,
+			tree.GREAT_THAN, tree.GREAT_THAN_EQUAL, tree.NULL_SAFE_EQUAL:
+			// Both operands must have exact, mode-independent numeric values.
+			_, leftOK := releasedBitCountArithmeticBound(comparison.Left)
+			_, rightOK := releasedBitCountArithmeticBound(comparison.Right)
+			return leftOK && rightOK
+		}
+	}
+	return false
+}
+
 // BIT_COUNT yields an integer in [0, 64] or NULL. The published numeric
 // binders can promote surrounding arithmetic to DOUBLE. A v1 archive lacks
 // the executable tree, so every intermediate must be exactly representable.
@@ -1391,8 +1413,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// only a mode-independent floating binding. Integer bindings must
 			// still round-trip through an ordinary v1 dump.
 			proveBitCount := false
-			if recovery != nil && recovery.verifiedRelease && item.kind == "generated" && visit.hasBitCount && ordinaryParserModes == 1 {
-				_, proveBitCount = releasedBitCountArithmeticBound(ast)
+			if recovery != nil && recovery.verifiedRelease && visit.hasBitCount && ordinaryParserModes == 1 {
+				proveBitCount = releasedBitCountExpressionIsBounded(item.kind, ast)
 			}
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}

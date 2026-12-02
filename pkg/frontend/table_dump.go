@@ -2624,9 +2624,6 @@ func prepareReleasedNumericTableDumpLoad(ctx context.Context, ses *Session, dbNa
 		len(manifest.BoundExpressions) != 0 || manifest.ExpressionHash != "" {
 		return moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires an original physical v1 table dump")
 	}
-	if len(refs) != 1 || len(manifest.Relations) != 1 {
-		return moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires a table without secondary index relations")
-	}
 	def := refs[0].relation.GetTableDef(ctx)
 	for _, col := range def.Cols {
 		// Both release fingerprints omit text collation metadata. Restrict
@@ -2652,19 +2649,38 @@ func prepareReleasedNumericTableDumpLoad(ctx context.Context, ses *Session, dbNa
 		}
 		return moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires numeric columns")
 	}
-	relation := manifest.Relations[0]
-	if relation.LogicalSchemaHash != "" || len(relation.AutoIncrement) != 0 {
-		return moerr.NewInvalidInputNoCtx("released numeric table dump contains newer relation metadata")
-	}
-	for _, item := range relation.Objects {
-		if !validTableDumpSHA256(item.SHA256) {
-			return moerr.NewInvalidInputNoCtx("released table dump object requires a SHA-256 checksum")
+	for _, relation := range manifest.Relations {
+		if relation.LogicalSchemaHash != "" || len(relation.AutoIncrement) != 0 {
+			return moerr.NewInvalidInputNoCtx("released numeric table dump contains newer relation metadata")
 		}
+		for _, item := range relation.Objects {
+			if !validTableDumpSHA256(item.SHA256) {
+				return moerr.NewInvalidInputNoCtx("released table dump object requires a SHA-256 checksum")
+			}
+		}
+	}
+	if def.DefaultCharset == uint32(types.CharsetLegacy) && tableDumpV1CollationIndependent(def) {
+		// The release had no table default charset. Its numeric fingerprint
+		// omits that field, including for a target carried across upgrades.
+		fingerprintDef := *def
+		fingerprintDef.DefaultCharset = uint32(types.CharsetUTF8)
+		def = &fingerprintDef
 	}
 	resolve := tableDumpLegacyTinyTextResolver(ses, dbName, nil)
 	hash, err := tableSchemaHashWithOptions(ctx, def, resolve, tableDumpSchemaReleaseNumeric)
 	if err != nil {
 		return err
+	}
+	if hash != manifest.SchemaHash && len(def.Checks) != 0 {
+		// The released fingerprint can name an anonymous CHECK differently.
+		// Reuse the release proof for its declaration and both main hashes.
+		compatibleHash, err := tableDumpReleasedPowerMainHash(ctx, def, manifest, nil)
+		if err != nil {
+			return err
+		}
+		if compatibleHash != "" {
+			hash = compatibleHash
+		}
 	}
 	refs[0].SchemaHash = hash
 	return nil
@@ -2854,13 +2870,15 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 		if !ok {
 			return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")
 		}
-		matches := tableDumpRelationSchemaMatches(targetRef.tableDumpRelation, relationDump)
-		if releasedPower && relationDump.Role == "index" {
+		var matches bool
+		if relationDump.Role == "index" && (releasedPower || stmt.Source != nil) {
 			matches, err = tableDumpReleasedIndexSchemaMatches(
 				ctx, targetDef, targetRef.relation.GetTableDef(ctx), targetRef.tableDumpRelation, relationDump, manifest.Version)
 			if err != nil {
 				return err
 			}
+		} else {
+			matches = tableDumpRelationSchemaMatches(targetRef.tableDumpRelation, relationDump)
 		}
 		if !matches {
 			return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")

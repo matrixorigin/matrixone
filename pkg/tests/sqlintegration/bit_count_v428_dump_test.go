@@ -33,6 +33,7 @@ import (
 type bitCountArchiveManifest struct {
 	CreateSQL string `json:"create_sql"`
 	Relations []struct {
+		Role    string `json:"role"`
 		Objects []struct {
 			FixturePath string `json:"fixture_path"`
 		}
@@ -121,7 +122,8 @@ func TestLoadV428BitCountArchive(t *testing.T) {
 		s.exec("create table indexed_schema like t")
 		s.exec("create index by_d on indexed_schema(d)")
 		_, err = s.conn.ExecContext(s.ctx, "load table indexed_schema from '"+archive+"'"+source)
-		require.ErrorContains(t, err, "requires a table without secondary index relations")
+		require.ErrorContains(t, err, "target table schema does not match table dump")
+		s.scalar("select count(*) from indexed_schema", "0")
 
 		object[0] ^= 1
 		require.NoError(t, os.WriteFile(objectPath, object, 0600))
@@ -177,6 +179,93 @@ func TestLoadReleasedBitCountArithmeticArchives(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestLoadV428BitCountCheckArchive(t *testing.T) {
+	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
+	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))
+	require.NoError(t, err)
+	manifest := readBitCountArchive(t, archive, checksum)
+	require.Len(t, manifest.Relations, 1)
+
+	withBitCountDumpSession(t, "bit_count_v428_check", func(s bitCountDumpSession) {
+		s.exec(manifest.CreateSQL)
+		_, err := s.conn.ExecContext(s.ctx, "insert into checked values (9,3.9)")
+		require.ErrorContains(t, err, "Check constraint 'accepted_bits' is violated")
+		s.exec("insert into checked values (9,2.9)")
+		s.exec("truncate table checked")
+		load := "load table checked from '" + archive + "'"
+		_, err = s.conn.ExecContext(s.ctx, load)
+		require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+		s.scalar("select count(*) from checked", "0")
+
+		s.exec(load + " with release 'v4.2.8' checksum '" + checksum + "'")
+		s.scalar("select count(*) from checked where (id=1 and d=3.9) or (id=2 and d=1.0) or (id=3 and d is null)", "3")
+		s.exec("insert into checked values (4,3.9)")
+		_, err = s.conn.ExecContext(s.ctx, "insert into checked values (5,2.9)")
+		require.ErrorContains(t, err, "Check constraint 'accepted_bits' is violated")
+		_, err = s.conn.ExecContext(s.ctx, "update checked set d=2.9 where id=4")
+		require.ErrorContains(t, err, "Check constraint 'accepted_bits' is violated")
+		s.scalar("select count(*) from checked where id=4 and d=3.9", "1")
+		s.scalar("select count(*) from checked", "4")
+
+		const anonymousChecksum = "39778eb84b21fa2cd326751b38f260d13afb9f50b53eec1774d0b2be2e162906"
+		anonymousArchive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "anonymous_check"))
+		require.NoError(t, err)
+		anonymous := readBitCountArchive(t, anonymousArchive, anonymousChecksum)
+		s.exec(anonymous.CreateSQL)
+		anonymousSource := " from '" + anonymousArchive + "' with release 'v4.2.8' checksum '" + anonymousChecksum + "'"
+		s.exec("load table declared" + anonymousSource)
+		s.scalar("select count(*) from declared where id=1 and d=3.9", "1")
+		s.exec("insert into declared values (2,3.9)")
+		_, err = s.conn.ExecContext(s.ctx, "update declared set d=2.9 where id=2")
+		require.ErrorContains(t, err, "Check constraint 'declared_chk_1' is violated")
+
+		s.exec("create table wrong_check (id int primary key, d double, constraint different_bits check (bit_count(cast(d as double)) < 2))")
+		_, err = s.conn.ExecContext(s.ctx, "load table wrong_check"+anonymousSource)
+		require.ErrorContains(t, err, "target table schema does not match table dump")
+		s.scalar("select count(*) from wrong_check", "0")
+	})
+}
+
+func TestLoadV428BitCountSecondaryIndexArchive(t *testing.T) {
+	const checksum = "18d02dcbda4c26152cadfac1d8e074c132ff9285fc4844ccda1ec1c5d82b958e"
+	archive := t.TempDir()
+	require.NoError(t, os.CopyFS(archive, os.DirFS(filepath.Join("testdata", "bit_count_v428_check_index", "index"))))
+	manifest := readBitCountArchive(t, archive, checksum)
+	require.Len(t, manifest.Relations, 2)
+	require.Equal(t, "index", manifest.Relations[1].Role)
+	require.Len(t, manifest.Relations[1].Objects, 1)
+	indexPath := filepath.Join(archive, manifest.Relations[1].Objects[0].FixturePath)
+	object, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, object)
+
+	withBitCountDumpSession(t, "bit_count_v428_index", func(s bitCountDumpSession) {
+		s.exec(manifest.CreateSQL)
+		source := " from '" + archive + "' with release 'v4.2.8' checksum '" + checksum + "'"
+		s.exec("create table wrong_index (id int primary key, d double, s bigint as (bit_count(cast(d as double))) stored, key ix_d(id))")
+		_, err := s.conn.ExecContext(s.ctx, "load table wrong_index"+source)
+		require.ErrorContains(t, err, "target table schema does not match table dump")
+		s.scalar("select count(*) from wrong_index", "0")
+
+		object[0] ^= 1
+		require.NoError(t, os.WriteFile(indexPath, object, 0600))
+		_, err = s.conn.ExecContext(s.ctx, "load table indexed"+source)
+		require.ErrorContains(t, err, "object")
+		require.ErrorContains(t, err, "does not match manifest checksum")
+		s.scalar("select count(*) from indexed", "0")
+		object[0] ^= 1
+		require.NoError(t, os.WriteFile(indexPath, object, 0600))
+
+		s.exec("load table indexed" + source)
+		s.scalar("select count(*) from indexed", "3")
+		s.scalar("select concat(id, ':', s) from indexed force index(ix_d) where d=3.9", "1:1")
+		s.exec("insert into indexed(id,d) values (4,3.9)")
+		s.exec("update indexed set d=-0.6 where id=1")
+		s.scalar("select concat(id, ':', s) from indexed force index(ix_d) where d=3.9", "4:1")
+		s.scalar("select concat(id, ':', s) from indexed force index(ix_d) where d=-0.6", "1:64")
+	})
 }
 
 func TestLoadV428BitCountCompositeKeyArchive(t *testing.T) {
