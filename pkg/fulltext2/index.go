@@ -490,12 +490,42 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
-// phraseDf returns the corpus-global LIVE document frequency of a phrase (the number of LIVE
-// docs matching the contiguous phrase, summed over segments), memoizing only the COUNT. Each
-// segment's matchPhrase slice is counted and immediately discarded (count-and-discard), so the
-// df scan holds at most one segment's hits at a time — never the whole corpus. Only live ords
-// are counted (mirrors the live term df above and streamPhrase's pass 1), so a dirty tail does
-// not inflate the phrase idf relative to the compacted corpus.
+// liveSinglePhraseDF uses term document frequencies for one exact slot. Dirty
+// loaded segments can count live postings from the encoded directory without
+// allocating a directory or decoding positional payloads.
+func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
+	if seg.dict == nil {
+		if p := seg.terms[term]; p != nil {
+			return idx.liveTermDF(si, p)
+		}
+		return 0
+	}
+	if idx.liveOrd[si] == nil {
+		directory, ok := seg.validatedPhraseDirectory(term)
+		if !ok {
+			return 0
+		}
+		return directory.df
+	}
+	c := seg.newPhraseCursor(term)
+	if c == nil {
+		return 0
+	}
+	defer releasePhraseCursors([]*phraseCursor{c})
+	df := 0
+	for !c.atEnd() {
+		ord := c.doc()
+		if ord != math.MaxInt64 && idx.isLive(si, ord) {
+			df++
+		}
+		c.idx++
+	}
+	return df
+}
+
+// phraseDf memoizes the corpus-global LIVE document count for a phrase.
+// Exact slots stream through positional cursors. Prefix slots use the fallback
+// matcher one segment at a time. Both paths exclude superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
@@ -504,10 +534,22 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 		return d
 	}
 	d := 0
+	exact := exactPhraseSlots(slots)
 	for si, seg := range gs.idx.segments {
-		for _, h := range seg.matchPhrase(slots) { // counted, then the slice is released this iteration
-			if gs.idx.isLive(si, h.ord) {
+		if exact && len(slots) == 1 {
+			d += gs.idx.liveSinglePhraseDF(si, seg, slots[0].term)
+			continue
+		}
+		count := func(ord int64, _ int) {
+			if gs.idx.isLive(si, ord) {
 				d++
+			}
+		}
+		if exact {
+			seg.visitExactPhrase(slots, count)
+		} else {
+			for _, h := range seg.matchPhrase(slots) {
+				count(h.ord, h.tf)
 			}
 		}
 	}
