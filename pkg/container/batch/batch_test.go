@@ -485,9 +485,9 @@ func TestBatchUnmarshalSeparatesBorrowedAliasedReuseVectorsWithoutMpool(t *testi
 func TestBatchShrink(t *testing.T) {
 	bat := newBatch([]types.Type{types.T_int8.ToType()}, 4)
 	mp := bat.Vecs[0].MPool()
-	require.NoError(t, bat.Shrink([]int64{0}, true, mp))
+	require.NoError(t, shrinkRows(t, bat, []int64{0}, true, mp))
 	require.Equal(t, 3, bat.rowCount)
-	require.NoError(t, bat.Shrink([]int64{0, 2}, false, mp))
+	require.NoError(t, shrinkRows(t, bat, []int64{0, 2}, false, mp))
 	require.Equal(t, 2, bat.rowCount)
 }
 
@@ -640,7 +640,7 @@ func TestShrinkFailureLeavesRowCountUnpublished(t *testing.T) {
 				sels.AddMany([]uint64{1, 2})
 				require.Error(t, bat.ShrinkByMask(&sels, false, 0, mp))
 			} else {
-				require.Error(t, bat.Shrink([]int64{1, 2}, false, mp))
+				require.Error(t, shrinkRows(t, bat, []int64{1, 2}, false, mp))
 			}
 			require.Equal(t, 3, bat.RowCount())
 			require.Equal(t, []int64{20, 30}, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0]))
@@ -858,3 +858,183 @@ func TestExtraBufMoveFromOwnerAndFromView(t *testing.T) {
 		}
 	})
 }
+
+func TestBatchUnionByMask(t *testing.T) {
+	mp := mpool.MustNewZero()
+	src := NewWithSize(2)
+	src.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	src.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	for i := 0; i < 100; i++ {
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(i), i%10 == 0, mp))
+		require.NoError(t, vector.AppendBytes(src.Vecs[1], []byte(fmt.Sprintf("row-%03d-long-enough-to-spill", i)), false, mp))
+	}
+	src.SetRowCount(100)
+	mask := new(bitmap.Bitmap)
+	require.NoError(t, mask.InitWithSize(100, mp))
+	for r := 0; r < 100; r += 3 {
+		mask.Add(uint64(r))
+	}
+
+	dst := NewWithSize(2)
+	dst.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	dst.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, dst.UnionByMask(src, mask, mp))
+	require.Equal(t, 34, dst.RowCount())
+	for i := 0; i < 34; i++ {
+		r := 3 * i
+		require.Equal(t, r%10 == 0, dst.Vecs[0].IsNull(uint64(i)))
+		if r%10 != 0 {
+			require.Equal(t, int64(r), vector.GetFixedAtNoTypeCheck[int64](dst.Vecs[0], i))
+		}
+		require.Equal(t, fmt.Sprintf("row-%03d-long-enough-to-spill", r), dst.Vecs[1].GetStringAt(i))
+	}
+	dst.Clean(mp)
+	src.Clean(mp)
+	mask.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+// shrinkRows keeps (or, with negate, removes) the listed rows through a mask.
+func shrinkRows(t testing.TB, bat *Batch, rows []int64, negate bool, mp *mpool.MPool) error {
+	var mask bitmap.Bitmap
+	mask.Init(mp)
+	defer mask.Free()
+	require.NoError(t, mask.InitWithRows(int64(bat.RowCount()), rows, mp))
+	return bat.ShrinkByMask(&mask, negate, 0, mp)
+}
+
+// Union applies one row list to every column; rows may repeat and come in
+// any order.
+func TestBatchUnionRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	src := NewWithSize(2)
+	src.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	src.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	for i := 0; i < 100; i++ {
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(i), i%10 == 0, mp))
+		require.NoError(t, vector.AppendBytes(src.Vecs[1], []byte(fmt.Sprintf("row-%03d-long-enough-to-spill", i)), false, mp))
+	}
+	src.SetRowCount(100)
+	rows := []int64{99, 0, 50, 50, 7, 10}
+
+	dst := NewWithSize(2)
+	dst.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	dst.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, dst.Union(src, rows, mp))
+	require.Equal(t, len(rows), dst.RowCount())
+	for i, r := range rows {
+		require.Equal(t, r%10 == 0, dst.Vecs[0].IsNull(uint64(i)))
+		if r%10 != 0 {
+			require.Equal(t, r, vector.GetFixedAtNoTypeCheck[int64](dst.Vecs[0], i))
+		}
+		require.Equal(t, fmt.Sprintf("row-%03d-long-enough-to-spill", r), dst.Vecs[1].GetStringAt(i))
+	}
+	dst.Clean(mp)
+	src.Clean(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+// Permute reorders every column once, even when a vector appears in two
+// columns, and an empty list leaves the batch alone.
+func TestBatchPermute(t *testing.T) {
+	mp := mpool.MustNewZero()
+	bat := NewWithSize(3)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	for i := 0; i < 5; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), i == 3, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(fmt.Sprintf("value-%d-long-enough-to-spill-out", i)), false, mp))
+	}
+	bat.Vecs[2] = bat.Vecs[0]
+	bat.SetRowCount(5)
+	require.NoError(t, bat.Permute(nil, mp))
+	require.Equal(t, 5, bat.RowCount())
+
+	rows := []int64{4, 3, 3, 0}
+	require.NoError(t, bat.Permute(rows, mp))
+	require.Equal(t, 4, bat.RowCount())
+	for i, r := range rows {
+		require.Equal(t, r == 3, bat.Vecs[0].IsNull(uint64(i)))
+		if r != 3 {
+			require.Equal(t, r, vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[2], i))
+		}
+		require.Equal(t, fmt.Sprintf("value-%d-long-enough-to-spill-out", r), bat.Vecs[1].GetStringAt(i))
+	}
+	bat.Vecs[2] = nil
+	bat.Clean(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+// A batch wider than permuteScanWidth finds a repeated vector with a set and
+// still permutes it once.
+func TestBatchPermuteWide(t *testing.T) {
+	mp := mpool.MustNewZero()
+	const width = permuteScanWidth + 4
+	bat := NewWithSize(width)
+	shared := vector.NewVec(types.T_int64.ToType(), mp)
+	for i := range bat.Vecs {
+		if i%2 == 1 {
+			bat.Vecs[i] = shared
+			continue
+		}
+		bat.Vecs[i] = vector.NewVec(types.T_int64.ToType(), mp)
+	}
+	for _, vec := range bat.Vecs {
+		if vec == shared && vec.Length() > 0 {
+			continue
+		}
+		for r := 0; r < 4; r++ {
+			require.NoError(t, vector.AppendFixed(vec, int64(r), false, mp))
+		}
+	}
+	bat.SetRowCount(4)
+	rows := []int64{3, 1, 1}
+	require.NoError(t, bat.Permute(rows, mp))
+	require.Equal(t, 3, bat.RowCount())
+	for i, vec := range bat.Vecs {
+		require.Equal(t, rows, vector.MustFixedColWithTypeCheck[int64](vec), "column %d", i)
+	}
+	for i, vec := range bat.Vecs {
+		if vec != shared {
+			vec.Free(mp)
+		}
+		bat.Vecs[i] = nil
+	}
+	shared.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestBatchInitVectors(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for n := range 12 {
+		var bat Batch
+		bat.InitVectors(n)
+		require.Len(t, bat.Vecs, n)
+		require.Equal(t, n, cap(bat.Vecs))
+		for round := range 2 { // FreeColumns leaves the vectors for the next fill
+			for i, vec := range bat.Vecs {
+				require.Zero(t, vec.Length())
+				*vec = *vector.NewVec(types.T_int64.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(vec, int64(100*round+i), false, mp))
+			}
+			bat.SetRowCount(1)
+			for i, vec := range bat.Vecs {
+				require.Equal(t, int64(100*round+i), vector.GetFixedAtNoTypeCheck[int64](vec, 0))
+			}
+			bat.FreeColumns(mp)
+			require.Zero(t, bat.RowCount())
+			require.Zero(t, bat.Allocated())
+			require.Zero(t, mp.CurrNB())
+		}
+	}
+	for n := 1; n <= 8; n++ {
+		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() {
+			var bat Batch
+			bat.InitVectors(n)
+			vecsSink = bat.Vecs
+		}), "%d vectors", n)
+	}
+}
+
+var vecsSink []*vector.Vector

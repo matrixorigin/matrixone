@@ -48,7 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/address"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/status"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 var (
@@ -127,7 +127,6 @@ type store struct {
 	moCluster           clusterservice.MOCluster
 	replicas            *sync.Map
 	stopper             *stopper.Stopper
-	shutdownC           chan struct{}
 	closeOnce           sync.Once
 	closeErr            error
 	quiesced            atomic.Bool
@@ -137,11 +136,9 @@ type store struct {
 	commandPollWakeup   chan struct{}
 	heartbeatWakeup     chan struct{}
 	commandMu           sync.Mutex
-	shutdownAckMu       sync.Mutex
 	lastCommandBatchID  uint64
 	ackedCommandBatchID atomic.Uint64
 	appliedCommandIDs   map[logservice.ScheduleCommandIdentity]struct{}
-	shutdownBatchID     atomic.Uint64
 	lastCommandHash     [32]byte
 	legacyDedupeArmed   bool
 
@@ -259,7 +256,6 @@ func NewService(
 	cfg *Config,
 	rt runtime.Runtime,
 	fileService fileservice.FileService,
-	shutdownC chan struct{},
 	publish func(Service),
 	opts ...Option) (result Service, err error) {
 	if err := cfg.Validate(); err != nil {
@@ -274,7 +270,7 @@ func NewService(
 	opts = append(opts, WithConfigData(configKVMap))
 
 	// start common stuff
-	common.InitTAEMPool()
+	engine.InitTAEMPool()
 
 	// get metadata fs
 	metadataFS, err := fileservice.Get[fileservice.ReplaceableFileService](fileService, defines.LocalFileServiceName)
@@ -287,7 +283,6 @@ func NewService(
 		rt:                  rt,
 		fileService:         fileService,
 		metadataFileService: metadataFS,
-		shutdownC:           shutdownC,
 		heartbeatWakeup:     make(chan struct{}, 1),
 		addressMgr:          address.NewAddressManager(cfg.ServiceHost, cfg.PortBase),
 	}

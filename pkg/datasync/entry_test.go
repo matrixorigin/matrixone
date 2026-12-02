@@ -24,10 +24,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	driverEntry "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/logservicedriver"
@@ -351,12 +352,12 @@ func genRecordWithLocation(num uint16, upstreamLsn uint64) (logservice.LogRecord
 }
 
 func genRecordWithCkpFiles(files []string, upstreamLsn uint64) (logservice.LogRecord, error) {
-	vec := containers.NewVector(types.T_char.ToType())
+	vec := vector.NewVec(types.T_char.ToType(), engine.DefaultAllocator)
 	for _, file := range files {
-		vec.Append([]byte(file), false)
+		vec.MustAppendValue([]byte(file), false)
 	}
-	defer vec.Close()
-	buf, err := vec.GetDownstreamVector().MarshalBinary()
+	defer vector.ReleaseVector(vec)
+	buf, err := vec.MarshalBinary()
 	if err != nil {
 		return logservice.LogRecord{}, err
 	}

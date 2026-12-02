@@ -82,9 +82,9 @@ func TestExactRowsAdmissionAcrossOwners(t *testing.T) {
 						if exact {
 							require.NoError(t, err)
 							_, err = origin.Lock(ctx, table, [][]byte{{11}}, id, opts)
-							require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade), "fixed capacity must reject without widening: %v", err)
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded), "fixed capacity must reject without widening: %v", err)
 						} else {
-							require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade), "%v", err)
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
 							// The shared read can reuse an already coarsened lock. A strict
 							// admission above still rejects the same transaction/table.
 							opts.Mode, opts.ReuseOwnedRange = pb.LockMode_Shared, true
@@ -123,7 +123,7 @@ func TestExactRowsRejectsOwnedRangeThroughProxy(t *testing.T) {
 			opts := newTestRowSharedOptions()
 			opts.KeepRows = true
 			_, err = origin.Lock(ctx, table, [][]byte{{3}}, id, opts)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade), "%v", err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
 			require.IsType(t, &localLockTableProxy{}, origin.tableGroups.get(0, table))
 			// A fresh exact request traverses the proxy to the owner and can acquire a
 			// disjoint key; its row remains compatible with an independent Shared owner.
@@ -202,7 +202,7 @@ func TestExactRowsWaitingOutcomes(t *testing.T) {
 						t.Fatal(ctx.Err())
 					}
 					if name == "coarsening-wins" {
-						require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade), "%v", err)
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
 					} else {
 						require.ErrorIs(t, err, context.Canceled)
 						require.NoError(t, s.Unlock(ctx, blocker, timestamp.Timestamp{}))

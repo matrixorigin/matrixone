@@ -194,7 +194,12 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		}
 	}
 
-	ddlStr, _, err := ConstructCreateTableSQL(ctx, tableDef, snapshot, false, nil)
+	// The render itself observes every foreign-key parent it renders
+	// (review 6098082745): rendering through the dependency-observant entry
+	// captures those identities from the same successful catalog lookups
+	// that supplied the REFERENCES clauses, so the captured set can never
+	// diverge from the rendered spellings and no second resolution runs.
+	ddlStr, _, fkParentRefs, dbDefaultRef, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +207,26 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	sql := "SELECT %s AS `Table`, %s AS `Create Table`"
 	sql = fmt.Sprintf(sql, formatStrLit(tblName), formatStrLit(ddlStr))
 
-	return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATETABLE)
+	result, err := returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATETABLE)
+	if err != nil {
+		return nil, err
+	}
+	// The literal rewrite never scans t, so PREPARE would otherwise capture no
+	// dependency and a cross-session alteration or snapshot loss could not
+	// invalidate a warmed handle (#33353). The snapshot-qualified ref keeps the
+	// historical identity immutable while the plan still revalidates the named
+	// snapshot itself. The foreign-key parents observed by the render join the
+	// capture set here (review 6098082745): appendPrepareSchemas deduplicates
+	// repeated parents and keeps subscription parents carrying the
+	// revalidation resolver's subscription identity.
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, fkParentRefs, false, snapshot)
+	if dbDefaultRef != nil {
+		// The rendered table-level charset spelling read this database's
+		// defaults row: keep prepared reuse coupled to that exact catalog
+		// input (review 6099442104).
+		result.GetQuery().CatalogDependencies = appendPrepareSchemas(result.GetQuery().CatalogDependencies, dbDefaultRef)
+	}
+	return result, nil
 }
 
 // buildShowCreateView
@@ -223,7 +247,7 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 		return nil, err
 	}
 
-	_, tableDef, err := ctx.Resolve(dbName, tblName, snapshot, nil)
+	obj, tableDef, err := ctx.Resolve(dbName, tblName, snapshot, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +272,15 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 
 	// logutil.Info(sqlStr)
 
-	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATETABLE)
+	result, err := returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATETABLE)
+	if err != nil {
+		return nil, err
+	}
+	// The stored definition is materialized as a literal, so the plan itself
+	// cannot recover the view identity. Capture the resolved target for
+	// EXECUTE-time invalidation, exactly as SHOW COLUMNS does (#33353).
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, nil, false, snapshot)
+	return result, nil
 }
 
 // showCreateViewSQL returns the rewrite query for SHOW CREATE VIEW. The view
@@ -559,7 +591,7 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 	if err != nil {
 		return nil, err
 	}
-	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, dependencies, dependsOnUdf)
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, dependencies, dependsOnUdf, nil)
 	return result, nil
 }
 
@@ -629,7 +661,7 @@ func buildShowTableValues(stmt *tree.ShowTableValues, ctx CompilerContext) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, dependencies, dependsOnUdf)
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, dependencies, dependsOnUdf, nil)
 	return result, nil
 }
 
@@ -638,11 +670,18 @@ func isUserViewMetadata(database string, def *TableDef) bool {
 		!slices.Contains(catalog.SystemDatabases, strings.ToLower(database))
 }
 
-func setShowMetadataDependencies(query *Query, obj *ObjectRef, def *TableDef, dependencies []*ObjectRef, dependsOnUdf bool) {
+// setShowMetadataDependencies records the resolved target of a rewritten SHOW
+// plan so PREPARE captures its identity for EXECUTE-time invalidation. The
+// rewritten SELECT (a literal for SHOW CREATE, catalog scans for SHOW COLUMNS
+// and SHOW INDEX) does not scan the target itself, so dependency collection has
+// no scan to recover the object. snapshot is the qualifier the builder resolved
+// the target under: a snapshot-qualified ref is immutable history, while an
+// ordinary ref must revalidate the live table.
+func setShowMetadataDependencies(query *Query, obj *ObjectRef, def *TableDef, dependencies []*ObjectRef, dependsOnUdf bool, snapshot *Snapshot) {
 	query.CatalogDependencies = appendPrepareSchemas(query.CatalogDependencies, dependencies...)
 	// Include ordinary targets too: replacing a table with a View changes the
 	// metadata row source, not just the values stored in the catalog.
-	query.CatalogDependencies = appendPrepareSchemas(query.CatalogDependencies, prepareSchemaRefWithSnapshot(obj, def, nil))
+	query.CatalogDependencies = appendPrepareSchemas(query.CatalogDependencies, prepareSchemaRefWithSnapshot(obj, def, snapshot))
 	query.ViewMetadataDependsOnUdf = query.ViewMetadataDependsOnUdf || dependsOnUdf
 }
 
@@ -863,7 +902,7 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext, isPrepareStmt
 	}
 	var result *Plan
 	if stmt.Where != nil {
-		result, err = returnByWhereAndBaseSQLWithPrepare(ctx, sql, stmt.Where, ddlType, isPrepareStmt)
+		result, err = buildShowWhereSelect(ctx, sql, stmt.Where, isPrepareStmt, stmt.RewriteOption)
 	} else if stmt.Like != nil {
 		likeExpr := stmt.Like
 		likeExpr.Left = tree.NewUnresolvedColName("attname")
@@ -874,7 +913,7 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext, isPrepareStmt
 	if err != nil {
 		return nil, err
 	}
-	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, viewDependencies, viewMetadataDependsOnUdf)
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, viewDependencies, viewMetadataDependsOnUdf, nil)
 	return result, nil
 }
 
@@ -1093,6 +1132,10 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 	}
 
+	if err = checkShowRewriteMetadata(ctx, stmt.RewriteOption, dbName, tblName, tableDef,
+		subscription == nil && obj.GetPubInfo() == nil); err != nil {
+		return nil, err
+	}
 	ddlType := plan.DataDefinition_SHOW_INDEX
 
 	if obj.PubInfo != nil {
@@ -1174,10 +1217,22 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 	}
 	showIndexSql := fmt.Sprintf(sql, sqlquote.String(displayTblName), MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(tblName), sqlquote.String(catalog.AliasPrefix+"%"))
 
+	var result *Plan
 	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, showIndexSql, stmt.Where, ddlType)
+		result, err = buildShowWhereSelect(ctx, showIndexSql, stmt.Where, false, stmt.RewriteOption)
+	} else {
+		result, err = returnByRewriteSQL(ctx, showIndexSql, ddlType)
 	}
-	return returnByRewriteSQL(ctx, showIndexSql, ddlType)
+	if err != nil {
+		return nil, err
+	}
+	// The rewritten query scans the catalog rather than the target, so a
+	// dropped or rebuilt table would otherwise keep serving warmed handles
+	// from its old plan (#33367). Capture the resolved object so EXECUTE
+	// revalidates the target's identity and version, and a missing table
+	// rebuilds into the same error a direct or fresh statement reports.
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, nil, false, snapshot)
+	return result, nil
 }
 
 // buildShowGrants rewrites SHOW GRANTS into a single query over
@@ -1411,6 +1466,18 @@ func buildShowVariables(stmt *tree.ShowVariables, ctx CompilerContext) (*Plan, e
 	}, nil
 }
 
+// we deal with 'show collation' statement in frontend now.
+// so just return an empty plan in building plan for prepare statment is ok.
+func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
+	return &Plan{
+		Plan: &plan.Plan_Ddl{
+			Ddl: &plan.DataDefinition{
+				DdlType: plan.DataDefinition_SHOW_COLLATION,
+			},
+		},
+	}, nil
+}
+
 func buildShowStatus(stmt *tree.ShowStatus, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_STATUS
 	sql := "select '' as `Variable_name`, '' as `Value` where 0"
@@ -1464,11 +1531,11 @@ func showSnapshotSpec(atTsExpr *tree.AtTimeStamp, snapshot *Snapshot) string {
 
 func returnByWhereAndBaseSQL(ctx CompilerContext, baseSQL string,
 	where *tree.Where, ddlType plan.DataDefinition_DdlType) (*Plan, error) {
-	return returnByWhereAndBaseSQLWithPrepare(ctx, baseSQL, where, ddlType, false)
+	return buildShowWhereSelect(ctx, baseSQL, where, false, nil)
 }
 
-func returnByWhereAndBaseSQLWithPrepare(ctx CompilerContext, baseSQL string,
-	where *tree.Where, ddlType plan.DataDefinition_DdlType, isPrepareStmt bool) (*Plan, error) {
+func buildShowWhereSelect(ctx CompilerContext, baseSQL string, where *tree.Where,
+	isPrepareStmt bool, rewrite *tree.RewriteOption) (*Plan, error) {
 	sql := fmt.Sprintf("SELECT * FROM (%s) tbl", baseSQL)
 	newStmt, err := getRewriteSQLStmt(ctx, sql)
 	if err != nil {
@@ -1477,8 +1544,10 @@ func returnByWhereAndBaseSQLWithPrepare(ctx CompilerContext, baseSQL string,
 	defer newStmt.Free()
 	// The predicate belongs to the authored SHOW. Preserve its prepare mode
 	// when binding it as part of the rewritten SELECT.
-	newStmt.(*tree.Select).Select.(*tree.SelectClause).Where = where
-	return BuildPlan(ctx, newStmt, isPrepareStmt, nil)
+	selectStmt := newStmt.(*tree.Select)
+	selectStmt.Select.(*tree.SelectClause).Where = where
+	selectStmt.RewriteOption = rewrite
+	return BuildPlan(ctx, selectStmt, isPrepareStmt, nil)
 }
 
 func returnByLikeAndSQL(ctx CompilerContext, sql string, like *tree.ComparisonExpr,

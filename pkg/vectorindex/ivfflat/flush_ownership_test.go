@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
@@ -61,12 +60,12 @@ func TestIVFFlushPreservesPartitionOwnership(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(row.Vecs[1], insert, false, mp))
 	require.NoError(t, vector.AppendBytes(row.Vecs[2], []byte(pk), false, mp))
 	row.SetRowCount(1)
-	proto, err := batch.BatchToProtoBatch(row, rowAttrs)
+	rowData, err := batch.MarshalVectors(row.Vecs)
 	require.NoError(t, err)
 	packer := types.NewPacker()
 	defer packer.Close()
 	before := logtailreplay.NewPartitionState("pre-apply", false, 1234, false)
-	before.HandleRowsInsert(ctx, proto, 0, packer, mp)
+	before.HandleRowsInsert(ctx, rowData, rowAttrs, 0, packer, mp)
 	decoded := func() *batch.Batch {
 		mem := before.NewRowsIter(snapshot, nil, false)
 		defer mem.Close()
@@ -131,9 +130,9 @@ func TestIVFFlushPreservesPartitionOwnership(t *testing.T) {
 	appendObject(snapshotStats, create, flushCommit)
 	appendObject(immutableStats, flushCommit, types.TS{})
 	objectList.SetRowCount(2)
-	objects, err := batch.BatchToProtoBatch(objectList, objectListAttrs)
+	objects, err := batch.MarshalVectors(objectList.Vecs)
 	require.NoError(t, err)
-	after.HandleDataObjectList(ctx, &api.Entry{EntryType: api.Entry_DataObject, DatabaseId: 12, TableId: 1234, Bat: objects}, fs, mp)
+	after.HandleDataObjectList(ctx, &api.Entry{EntryType: api.Entry_DataObject, DatabaseId: 12, TableId: 1234, Attrs: objectListAttrs, Bat: api.NewEncodedBatch(objects)}, fs, mp)
 	require.Zero(t, after.ApproxInMemRows(), "applied flush removes committed rows from the replay memtable")
 	require.Equal(t, 1, before.ApproxInMemRows(), "other replica still precedes the flush")
 
@@ -159,15 +158,15 @@ func TestIVFFlushPreservesPartitionOwnership(t *testing.T) {
 		for i := 0; i < blocks.Len(); i++ {
 			loc := blocks.Get(i).MetaLocation()
 			require.Equal(t, wantObject, loc.ObjectId(), "physical version must match the retained snapshot")
-			cols := containers.NewVectors(2)
+			cols := batch.NewWithVectors(2)
 			_, release, _, readErr := ioutil.LoadColumnsData(ctx, []uint16{0, objectio.SEQNUM_COMMITTS}, []types.Type{types.T_varchar.ToType(), types.T_TS.ToType()}, fs, loc, cols, mp, 0)
 			require.NoError(t, readErr)
 			func() {
 				defer release()
-				commits := vector.MustFixedColWithTypeCheck[types.TS](&cols[1])
+				commits := vector.MustFixedColWithTypeCheck[types.TS](cols.Vecs[1])
 				for i, ts := range commits {
 					if ts.LE(&tsRead) {
-						out = append(out, cols[0].GetStringAt(i))
+						out = append(out, cols.Vecs[0].GetStringAt(i))
 					}
 				}
 			}()

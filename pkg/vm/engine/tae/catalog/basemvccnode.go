@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -107,53 +106,33 @@ func (un *EntryMVCCNode) ApplyCommit(ts types.TS) (err error) {
 	return nil
 }
 
-func (un EntryMVCCNode) AppendObjectTuple(bat *containers.Batch, create bool) {
-	startTSVec := bat.GetVectorByName(EntryNode_CreateAt)
-	vector.AppendFixed(
-		startTSVec.GetDownstreamVector(),
-		un.CreatedAt,
-		false,
-		startTSVec.GetAllocator(),
-	)
-	if create {
-		vector.AppendFixed(
-			bat.GetVectorByName(EntryNode_DeleteAt).GetDownstreamVector(),
-			types.TS{},
-			false,
-			startTSVec.GetAllocator(),
-		)
-		return
+// AppendObjectTuple appends the create and delete timestamps to createdAt and
+// deletedAt.
+func (un EntryMVCCNode) AppendObjectTuple(createdAt, deletedAt *vector.Vector, create bool) error {
+	if err := vector.AppendFixed(createdAt, un.CreatedAt, false, createdAt.MPool()); err != nil {
+		return err
 	}
-	vector.AppendFixed(
-		bat.GetVectorByName(EntryNode_DeleteAt).GetDownstreamVector(),
-		un.DeletedAt,
-		false,
-		startTSVec.GetAllocator(),
-	)
+	deleteTS := un.DeletedAt
+	if create {
+		deleteTS = types.TS{}
+	}
+	return vector.AppendFixed(deletedAt, deleteTS, false, deletedAt.MPool())
 }
 
-func (un EntryMVCCNode) AppendTupleWithCommitTS(bat *containers.Batch, ts types.TS) {
-	startTSVec := bat.GetVectorByName(EntryNode_CreateAt)
+// AppendTupleWithCommitTS is AppendObjectTuple with ts for an uncommitted one.
+func (un EntryMVCCNode) AppendTupleWithCommitTS(createdAt, deletedAt *vector.Vector, ts types.TS) error {
 	createTS := un.CreatedAt
 	if createTS.Equal(&txnif.UncommitTS) {
 		createTS = ts
 	}
-	vector.AppendFixed(
-		startTSVec.GetDownstreamVector(),
-		createTS,
-		false,
-		startTSVec.GetAllocator(),
-	)
+	if err := vector.AppendFixed(createdAt, createTS, false, createdAt.MPool()); err != nil {
+		return err
+	}
 	deleteTS := un.DeletedAt
 	if deleteTS.Equal(&txnif.UncommitTS) {
 		deleteTS = ts
 	}
-	vector.AppendFixed(
-		bat.GetVectorByName(EntryNode_DeleteAt).GetDownstreamVector(),
-		deleteTS,
-		false,
-		startTSVec.GetAllocator(),
-	)
+	return vector.AppendFixed(deletedAt, deleteTS, false, deletedAt.MPool())
 }
 
 func ReadEntryNodeTuple(createAt, deleteAt types.TS) (un *EntryMVCCNode) {

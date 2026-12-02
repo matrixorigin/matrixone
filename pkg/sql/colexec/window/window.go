@@ -427,8 +427,10 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			if err = ctr.evalAggVector(ctr.bat, proc); err != nil {
 				return result, err
 			}
-			if err = ctr.validateLagLeadOffsets(0, window, proc); err != nil {
-				return result, err
+			for i := range window.WinSpecList {
+				if err = ctr.validateLagLeadOffsets(i, window, proc); err != nil {
+					return result, err
+				}
 			}
 			if err = ctr.validateIndicatorPeriods(0, window, proc); err != nil {
 				return result, err
@@ -3134,7 +3136,7 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 		ctr.os = nil
 	}
 
-	if err := bat.Shuffle(ctr.sels, vecMP); err != nil {
+	if err := bat.Permute(ctr.sels, vecMP); err != nil {
 		return false, err
 	}
 
@@ -3142,7 +3144,7 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 	for k := idx; k < len(ctr.aggVecs); k++ {
 		for v := range ctr.aggVecs[k].Vec {
 			if ctr.aggVecs[k].Vec[v] != nil && !ctr.aggVecs[k].Vec[v].IsConst() {
-				if err := ctr.aggVecs[k].Vec[v].Shuffle(ctr.sels, vecMP); err != nil {
+				if err := ctr.aggVecs[k].Vec[v].Permute(ctr.sels, vecMP); err != nil {
 					return false, err
 				}
 			}
@@ -3151,7 +3153,7 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 
 	t := len(ctr.orderVecs) - 1
 	if len(ctr.orderVecs[t].Vec) > 0 {
-		if err := ctr.orderVecs[t].Vec[0].Shuffle(ctr.sels, vecMP); err != nil {
+		if err := ctr.orderVecs[t].Vec[0].Permute(ctr.sels, vecMP); err != nil {
 			return false, err
 		}
 	}

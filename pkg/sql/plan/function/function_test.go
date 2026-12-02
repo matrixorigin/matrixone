@@ -1481,7 +1481,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		MO_SHOW_VISIBLE_BIN: true, MO_SHOW_VISIBLE_BIN_ENUM: true, MO_SHOW_COL_UNIQUE: true,
 		MO_LOG_DATE: true, MO_WIN_TRUNCATE: true, MO_WIN_DIVISOR: true, MO_EXPLAIN_PHY: true,
 		DATABASE: true, USER: true, FOUND_ROWS: true, ROW_COUNT: true, LAST_INSERT_ID: true, LAST_QUERY_ID: true,
-		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true,
+		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true, FK_IGNORE_CHECK: true,
 		// Admission entries mirror cast_assign/cast_ignore: volatile so
 		// sql_mode resolves at execution, execution-stable within one
 		// statement.
@@ -1559,6 +1559,10 @@ func TestFunctionLookupRejectsInvalidOverload(t *testing.T) {
 func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
 
+	powerArgs := []*plan.Expr{notNull, notNull}
+	require.True(t, DeduceNotNullable(EncodeOverloadID(POW, 0), powerArgs))
+	require.False(t, DeduceNotNullable(EncodeOverloadID(POW, 1), powerArgs))
+
 	for _, tt := range []struct {
 		name     string
 		fid      int32
@@ -1568,7 +1572,6 @@ func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 		{name: "division by zero", fid: DIV, argCount: 2},
 		{name: "integer division by zero", fid: INTEGER_DIV, argCount: 2},
 		{name: "modulo by zero", fid: MOD, argCount: 2},
-		{name: "power domain or overflow", fid: POW, argCount: 2},
 		{name: "exponential overflow", fid: EXP, argCount: 1},
 		{name: "cotangent zero", fid: COT, argCount: 1},
 		{name: "inverse hyperbolic cosine domain", fid: ACOSH, argCount: 1},

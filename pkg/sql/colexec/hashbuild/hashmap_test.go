@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -286,7 +287,7 @@ func TestAccountedEmptyJoinMapUsesPhysicalAllocationAsSoleCharge(t *testing.T) {
 			require.NoError(t, err)
 			mp := mpool.MustNewZero()
 
-			jm, err := NewAccountedEmptyJoinMap(tc.keyWidth, account, mp)
+			jm, err := NewAccountedEmptyJoinMap(tc.keyWidth, false, account, mp)
 			require.NoError(t, err)
 			descriptorBytes := hashtable.HashMapBlockDescriptorBytes()
 			expectedInitial := tc.initialBytes + descriptorBytes
@@ -319,7 +320,7 @@ func TestAccountedEmptyJoinMapInitialFailureRollsBackController(t *testing.T) {
 	require.NoError(t, err)
 	mp := mpool.MustNewZero()
 
-	jm, err := NewAccountedEmptyJoinMap(4, account, mp)
+	jm, err := NewAccountedEmptyJoinMap(4, false, account, mp)
 	require.Nil(t, jm)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Zero(t, account.Snapshot().Used)
@@ -342,7 +343,7 @@ func TestAccountedJoinMapLateFreeKeepsOriginalGeneration(t *testing.T) {
 	firstAccount, err := registry.OpenWithController(capBytes, firstGeneration)
 	require.NoError(t, err)
 	mp := mpool.MustNewZero()
-	jm, err := NewAccountedEmptyJoinMap(4, firstAccount, mp)
+	jm, err := NewAccountedEmptyJoinMap(4, false, firstAccount, mp)
 	require.NoError(t, err)
 	firstUsed := firstGeneration.Used()
 	require.Positive(t, firstUsed)
@@ -1564,10 +1565,10 @@ func TestFreeThenBuildRepopulatesCache(t *testing.T) {
 // failingExecutor always returns an error; used to simulate BuildHashmap failure paths.
 type failingExecutor struct{}
 
-func (f failingExecutor) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (f failingExecutor) Eval(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, moerr.NewInternalErrorNoCtx("exec failed")
 }
-func (f failingExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (f failingExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, moerr.NewInternalErrorNoCtx("exec failed")
 }
 func (f failingExecutor) IsColumnExpr() bool { return false }

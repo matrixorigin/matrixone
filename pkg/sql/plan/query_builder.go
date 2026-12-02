@@ -90,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -223,7 +226,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                make(map[int32]*TableDef),
 		tag2NodeID:               make(map[int32]int32),
 		isPrepareStatement:       isPrepareStatement,
-		deleteNode:               make(map[uint64]int32),
+		deleteSteps:              make(map[deleteSourceKey]int32),
 		skipStats:                skipStats,
 		optimizationHistory:      make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -4240,6 +4243,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			colRefCnt[autoIncrementRef]++
 			colRefCnt[autoIncrementGeneratedRef]++
 		}
+		var admissionCols []*plan.ColRef
+		if ref := node.PreInsertUkCtx.InsertAdmitted; ref != nil {
+			admissionCols = append(admissionCols, ref)
+		}
+		for _, fk := range node.PreInsertUkCtx.InsertForeignKeys {
+			for i := range fk.OfferedCols {
+				admissionCols = append(admissionCols, &fk.OfferedCols[i])
+			}
+		}
+		for _, ref := range admissionCols {
+			colRefCnt[[2]int32{ref.RelPos, ref.ColPos}]++
+		}
+
 		var pkRef [2]int32
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			pkRef = [2]int32{childTag, node.PreInsertUkCtx.PkColumn}
@@ -4262,6 +4278,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
 			return nil, err
+		}
+
+		for _, admission := range admissionCols {
+			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]--
+			if err := builder.remapSingleColRef(admission, childRemapping.globalToLocal, &remapInfo); err != nil {
+				return nil, err
+			}
 		}
 
 		for _, exprs := range node.PreInsertUkCtx.KeyDiagnosticExprs {
@@ -4692,7 +4715,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.countColRefs(rootID, colRefCnt)
 		builder.prepareSpecialIndexGuards(rootID)
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyForceIndexHints(rootID, nil, colRefCnt, idxColMap)
+		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
 		if err == nil {
 			builder.qry.Steps[i] = rootID
 			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
@@ -6349,15 +6372,15 @@ func (builder *QueryBuilder) bindCte(
 	var left *tree.SelectStatement
 	var stmts []tree.SelectStatement
 	var distinct bool
-	left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
-	if err != nil {
-		return 0, err
+	if cteRef.declaredRecursive {
+		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	isR := len(stmts) > 0
 
-	if isR && !cteRef.isRecursive {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "not declare RECURSIVE: '%v'", tree.String(stmt, dialect.MYSQL))
-	} else if !isR {
+	if !isR {
 		nodeID, err = builder.bindNoRecursiveCte(ctx, s, cteRef, table)
 		if err != nil {
 			return 0, err
@@ -6407,19 +6430,19 @@ func (builder *QueryBuilder) bindCte(
 // normal binding and optional numeric probes. The parser owns case normalization.
 func cteReferences(with *tree.With) (map[string]*CTERef, string) {
 	refs := make(map[string]*CTERef, len(with.CTEs))
-	later := make([]string, 0, len(with.CTEs))
 	for i := len(with.CTEs) - 1; i >= 0; i-- {
 		cte := with.CTEs[i]
 		name := string(cte.Name.Alias)
 		if refs[name] != nil {
 			return nil, name
 		}
-		masked := make(map[string]bool, len(later))
-		for _, name := range later {
-			masked[name] = true
+		refs[name] = &CTERef{
+			declaredRecursive: with.IsRecursive,
+			isRecursive:       with.IsRecursive,
+			ast:               cte,
+			blockByName:       refs,
+			position:          i,
 		}
-		refs[name] = &CTERef{ast: cte, isRecursive: with.IsRecursive, maskedCTEs: masked}
-		later = append(later, name)
 	}
 	return refs, ""
 }
@@ -13436,8 +13459,9 @@ func (builder *QueryBuilder) bindView(
 		builder.isForUpdate = savedIsForUpdate
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
+	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
-		defines.WithPersistentViewBinding(previousWarningContext), JSONMergeWarningStoredView))
+		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)
 
 	if capture, ok := builder.compCtx.(viewDependencyScope); ok {
@@ -13918,9 +13942,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			break
 		}
 
-		if len(schema) == 0 && ctx.bindingNonRecurCte() && table == ctx.cteName {
-			return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
-		} else if len(schema) == 0 {
+		if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
 				// The reference resolved to the very declaration that is being
@@ -13933,10 +13955,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", moerr.NewParseErrorf(builder.GetContext(),
 						"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
 				}
-				if ctx.cteInBinding(table) {
-					if ctx.bindingNonRecurCte() {
-						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
+				if cteRef.declaredRecursive && ctx.bindingNonRecurCte() && ctx.cteInBinding(table, cteRef) {
+					if ctx.cteState.cte == cteRef {
+						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
 					}
+					return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 				}
 				// An outer recursive CTE can remain active while a nested recursive
 				// CTE replaces the current state. Find the state that owns this
@@ -13985,6 +14008,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			lower := builder.compCtx.GetLowerCaseTableNames()
 			key := rewriteTableKey(schema, table, lower)
 			if chain := ctx.remapOption.Rewrites[key]; len(chain) > 0 {
+				builder.qry.HasTableRewrite = true
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
 				// layer's body resolves to the next inner layer (the chain minus
@@ -14471,7 +14495,15 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, "", moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
 		targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, string(tbl.As.Alias))]
-		if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
+		writePolicy := builder.dmlRewriteTarget(tbl.Expr)
+		if writePolicy != nil {
+			// Resolve the physical write target once. Its policy is applied to
+			// that scan below, after ordinary source admission and binding.
+			rewrite := ctx.remapOption
+			ctx.remapOption = nil
+			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
+			ctx.remapOption = rewrite
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
 			// Build the scan directly so only the explicit alias is bound.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else if derivedSelect != nil && len(targets) > 0 {
@@ -14582,6 +14614,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", err
 				}
 			}
+		}
+		if writePolicy != nil {
+			nodeID, err = builder.applyDMLTargetRewrite(nodeID, midNode, ctx, writePolicy)
 		}
 		return
 	case *tree.StatementSource:
@@ -15375,6 +15410,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildSqlTvf(tbl, ctx, exprs, nil)
 		case "table_stats":
 			nodeId = builder.buildTableStats(tbl, ctx, exprs, nil)
+		case "mo_index_stats":
+			nodeId, err = builder.buildIndexStats(tbl, ctx, exprs)
 		case "load_file_chunks":
 			nodeId = builder.buildLoadFileChunks(tbl, ctx, exprs, nil)
 		case indexFileChunksFuncName:

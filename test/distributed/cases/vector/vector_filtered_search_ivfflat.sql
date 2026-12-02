@@ -1,9 +1,8 @@
--- IVFFLAT filtered search modes (#28988). mode=pre and mode=iterative search only the
--- rows that pass the filter: inside the index search when INCLUDE columns or the primary
--- key cover it (iterative), else through the keys of the filtered rows (a membership
--- join). mode=pre searches the nprobe nearest lists once. mode=iterative probes the
--- nearest lists in rounds until it holds the candidate budget, all lists are probed, or
--- max_nprobe is reached; a membership set of 100 keys or fewer is scanned in every list.
+-- IVFFLAT filtered search modes (#28988, #26241). mode=pre and mode=iterative apply
+-- filters on INCLUDE columns and the primary key inside the index search, and use a
+-- membership join for remaining filters. PRE starts with nprobe and widens when the
+-- SQL page is short. Iterative targets the candidate budget. Both stop at max_nprobe
+-- or the end of the centroid list. A small exact membership set searches every list.
 -- mode=include is an alias of mode=iterative. Each query is compared with mode=force.
 drop database if exists vector_filtered_search_ivfflat;
 create database vector_filtered_search_ivfflat;
@@ -60,12 +59,24 @@ set @k = 7;
 execute s using @k;
 deallocate prepare s;
 
--- mode=pre searches the nprobe nearest lists once: the nearest lists hold no qualifying row
+-- The initial five lists have no member. PRE must scan the remaining lists to fill the page.
 -- @separator:table
--- @regex("round_count=1 ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("round_count=2 buckets_searched=10", true)
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
-select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
+select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
+select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'max_nprobe=2') x;
+-- A full page stops after the initial list even if the candidate budget is larger.
+-- @separator:table
+-- @regex("round_count=1 buckets_searched=1", true)
+explain analyze select id from t where category = 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=1', 'itopk=1000';
 select group_concat(id order by id) from (select id from t where id in (3, 700, 999) order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
+
+-- With all ten lists eligible, ids 600..1000 guarantee a full page for any draw.
+-- Sampling the predicate again after candidate selection can shorten the page.
+select count(*) from (select id from t
+where id >= 600 or hex(random_bytes(category + 1)) < '16'
+order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=10') x;
 
 -- mode=include is an alias of mode=iterative
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
@@ -111,10 +122,8 @@ select group_concat(id order by id) from (select id from t_inc where category = 
 explain select id from t_inc where category = 1 and tag = 4 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre';
 select group_concat(id order by id) from (select id from t_inc where category = 1 and tag = 4 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre', 'nprobe=10') x;
 select group_concat(id order by id) from (select id from t_inc where category = 1 and tag = 4 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=force') x;
--- pre runs a filter on INCLUDE columns and the primary key in one search of the nprobe
--- lists, not as an exact membership set: 10 qualifying rows outside those lists are not
--- found; iterative widens and finds them
-select count(*) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
+-- INCLUDE and primary-key predicates also widen when the initial lists are empty.
+select group_concat(id order by id) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 select group_concat(id order by id) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*__mo_index_pri_col > 500", true)

@@ -22,24 +22,25 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-// exactKeys retains immutable key bytes and one globally sorted, chunked row
-// directory. The directory avoids copying variable-width keys or creating a
-// whole-build Vector. Two-level binary search probes one complete exact set.
+// exactKeys retains one globally sorted, chunked directory of key addresses,
+// or of raw bits for serialized float row identities. Two-level binary search
+// probes one complete exact set without creating a whole-build vector.
 type exactKeys struct {
-	keys    *keycodec.KeyPayload
-	views   []vector.Vector
-	rows    [][]uint64
-	typ     types.Type
-	refs    atomic.Int32
-	release func()
+	keys             *keycodec.KeyPayload
+	views            []vector.Vector
+	rows             [][]uint64
+	typ              types.Type
+	serialFloatProbe types.T
+	refs             refs.Count
+	release          func()
 }
 
 func (f *exactKeys) value(address uint64) []byte {
@@ -72,6 +73,21 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	if keys == nil || !types.MembershipKeyTypeCompatible(keys.Type().Oid, typ.Oid) || (!keycodec.SupportsExactRawRuntimeFilter(typ.Oid) && typ.Oid != types.T_float32 && typ.Oid != types.T_float64) {
 		return nil, moerr.NewInvalidInputNoCtx("docfilter: unsupported exact key domain")
 	}
+	return newExactKeys(ctx, keys, typ, 0, admission)
+}
+
+// NewExactSerialFloatKeys probes fixed-width float keys against a payload of
+// SERIAL(float) results. Unlike SQL float equality, this domain distinguishes
+// signed zero and NaN payloads. IVF uses it to filter stored row identities.
+func NewExactSerialFloatKeys(ctx context.Context, keys *keycodec.KeyPayload, probeType types.T, admission MemoryAdmission) (MembershipFilter, error) {
+	if keys == nil || keys.Type().Oid != types.T_varchar || keys.Type().Charset != types.CharsetBinary ||
+		(probeType != types.T_float32 && probeType != types.T_float64) { // typeswitch:partial the raw-bit codec below only decodes FLOAT and DOUBLE keys.
+		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid serialized float key domain")
+	}
+	return newExactKeys(ctx, keys, keys.Type(), probeType, admission)
+}
+
+func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type, serialFloatProbe types.T, admission MemoryAdmission) (MembershipFilter, error) {
 	n, parts := keys.Rows(), uint64(keys.ChunkCount())
 	rowParts := (n + 8191) / 8192
 	// Include Go allocation rounding and both descriptor directories. Scratch
@@ -85,7 +101,7 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	if err != nil {
 		return nil, err
 	}
-	f := &exactKeys{keys: keys, typ: typ, release: release}
+	f := &exactKeys{keys: keys, typ: typ, serialFloatProbe: serialFloatProbe, release: release}
 	if !keys.Retain() {
 		if release != nil {
 			release()
@@ -108,6 +124,22 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	}
 	f.views = make([]vector.Vector, keys.ChunkCount())
 	runs := make([][]uint64, len(f.views))
+	compareRows := func(a, b uint64) int { return f.compare(f.value(a), f.value(b)) }
+	var packedWidth int
+	var packedTag byte
+	if serialFloatProbe != 0 {
+		// Determine the exact single-field layout from the existing serializer.
+		// A different tuple shape must not look like a valid membership set.
+		var buf [9]byte
+		p := types.NewPackerWithFixedBuffer(buf[:])
+		if serialFloatProbe == types.T_float32 {
+			p.EncodeFloat32(0)
+		} else {
+			p.EncodeFloat64(0)
+		}
+		packedWidth, packedTag = len(p.GetBuf()), p.GetBuf()[0]
+		compareRows = cmp.Compare[uint64]
+	}
 	part := 0
 	err = keys.VisitEncoded(ctx, func(data []byte) error {
 		v := &f.views[part]
@@ -116,11 +148,30 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 		}
 		run := make([]uint64, 0, v.Length())
 		for row := 0; row < v.Length(); row++ {
-			if !v.IsNull(uint64(row)) && !f.notJoinable(v.GetRawBytesAt(row)) {
+			if v.IsNull(uint64(row)) {
+				continue
+			}
+			value := v.GetRawBytesAt(row)
+			if serialFloatProbe != 0 {
+				// Decode once on build, instead of allocating or comparing in the
+				// packed domain for every persisted/in-memory candidate probe.
+				if len(value) != packedWidth || value[0] != packedTag {
+					return moerr.NewInvalidInputNoCtx("docfilter: malformed serialized float key")
+				}
+				x, _, err := types.UnpackNthElement(value, 0)
+				if err != nil {
+					return err
+				}
+				if serialFloatProbe == types.T_float32 {
+					run = append(run, uint64(math.Float32bits(x.(float32))))
+				} else {
+					run = append(run, math.Float64bits(x.(float64)))
+				}
+			} else if !f.notJoinable(value) {
 				run = append(run, uint64(part)<<13|uint64(row))
 			}
 		}
-		slices.SortFunc(run, func(a, b uint64) int { return f.compare(f.value(a), f.value(b)) })
+		slices.SortFunc(run, compareRows)
 		runs[part] = run
 		part++
 		return nil
@@ -131,7 +182,7 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	positions := make([]int, len(runs))
 	heap := make([]int, 0, len(runs))
 	less := func(a, b int) bool {
-		return f.compare(f.value(runs[a][positions[a]]), f.value(runs[b][positions[b]])) < 0
+		return compareRows(runs[a][positions[a]], runs[b][positions[b]]) < 0
 	}
 	down := func(root int) {
 		for {
@@ -189,6 +240,28 @@ func (f *exactKeys) Test(value []byte) bool {
 	if !f.Valid() || f.notJoinable(value) {
 		return false
 	}
+	if f.serialFloatProbe != 0 {
+		var bits uint64
+		// typeswitch:partial NewExactSerialFloatKeys admits only 4-byte FLOAT and 8-byte DOUBLE keys.
+		switch f.serialFloatProbe {
+		case types.T_float32:
+			if len(value) != 4 {
+				return false
+			}
+			bits = uint64(types.DecodeFixed[uint32](value))
+		case types.T_float64:
+			if len(value) != 8 {
+				return false
+			}
+			bits = types.DecodeFixed[uint64](value)
+		}
+		i := sort.Search(len(f.rows), func(i int) bool { row := f.rows[i]; return row[len(row)-1] >= bits })
+		if i == len(f.rows) {
+			return false
+		}
+		_, found := slices.BinarySearch(f.rows[i], bits)
+		return found
+	}
 	i := sort.Search(len(f.rows), func(i int) bool { row := f.rows[i]; return f.compare(f.value(row[len(row)-1]), value) >= 0 })
 	if i == len(f.rows) {
 		return false
@@ -216,41 +289,24 @@ func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uin
 func (f *exactKeys) Valid() bool { return f != nil && f.refs.Load() > 0 }
 func (f *exactKeys) Exact() bool { return true }
 func (f *exactKeys) Share() MembershipFilter {
-	for {
-		n := f.refs.Load()
-		if n <= 0 {
-			return nil
-		}
-		if f.refs.CompareAndSwap(n, n+1) {
-			return f
-		}
+	if !f.refs.TryRetain() {
+		return nil
 	}
+	return f
 }
 func (f *exactKeys) Free() {
-	if f == nil {
+	if f == nil || !f.refs.TryRelease() {
 		return
 	}
-	for {
-		n := f.refs.Load()
-		if n <= 0 {
-			return
-		}
-		if !f.refs.CompareAndSwap(n, n-1) {
-			continue
-		}
-		if n == 1 {
-			for i := range f.views {
-				f.views[i].Free(nil)
-			}
-			f.views = nil
-			f.rows = nil
-			f.keys.Release()
-			f.keys = nil
-			if f.release != nil {
-				f.release()
-				f.release = nil
-			}
-		}
-		return
+	for i := range f.views {
+		f.views[i].Free(nil)
+	}
+	f.views = nil
+	f.rows = nil
+	f.keys.Release()
+	f.keys = nil
+	if f.release != nil {
+		f.release()
+		f.release = nil
 	}
 }

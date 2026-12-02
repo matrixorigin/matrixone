@@ -63,21 +63,23 @@ func (n *Bitmap) Init(mp *mpool.MPool) {
 }
 
 // prepareInit readies n for an Init* call that names mp. A read-only bitmap
-// drops the words it references and takes mp; an owned bitmap must already
-// belong to mp, and keeps its words for reuse.
+// drops the words it references and takes mp, and so does a bitmap that
+// holds no words (a freed one): nothing of its old pool is left to return.
+// A bitmap holding words must already belong to mp, and keeps them for
+// reuse.
 func (n *Bitmap) prepareInit(mp *mpool.MPool) error {
 	if mp == nil {
 		return errNoPool()
 	}
-	if n.mp == nil {
-		n.data = nil
-		n.shift = 0
-		n.mp = mp
+	if n.mp == mp {
 		return nil
 	}
-	if n.mp != mp {
+	if n.mp != nil && cap(n.data) > 0 {
 		return moerr.NewInternalErrorNoCtx("bitmap: mpool does not match the bitmap's pool")
 	}
+	n.data = nil
+	n.shift = 0
+	n.mp = mp
 	return nil
 }
 
@@ -90,7 +92,8 @@ func (n *Bitmap) mustWrite() {
 }
 
 // Free returns n's words to its pool and leaves n empty, keeping the pool.
-// A read-only bitmap only drops its reference. Free is idempotent.
+// A read-only bitmap only drops its reference. Free is idempotent. A later
+// Init* call that names another pool moves the empty bitmap to that pool.
 func (n *Bitmap) Free() {
 	if n == nil {
 		return

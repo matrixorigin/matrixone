@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type HybridBloomFilter = hybridFilter
@@ -42,7 +41,7 @@ type hybridFilter struct {
 // non-overlapping sub-slices — one allocation for all three hash arrays.
 // builder is an optional BinaryFuseBuilder for reusing internal buffers.
 func NewHybridBloomFilter(
-	data containers.Vector,
+	data *vector.Vector,
 	level1PrefixFnId uint8,
 	level1Prefix func([]byte) []byte,
 	level2PrefixFnId uint8,
@@ -75,9 +74,7 @@ func NewHybridBloomFilter(
 		level2Hashes = append(level2Hashes, hashV1(level2Prefix(v)))
 		return nil
 	}
-	if err := containers.ForeachWindowBytes(
-		data.GetDownstreamVector(), 0, n, op, nil,
-	); err != nil {
+	if err := vector.ForeachRaw(data, 0, n, op); err != nil {
 		return nil, err
 	}
 	if buf != nil {
@@ -189,7 +186,7 @@ func (bf *hybridFilter) MayContainsKey(key []byte) (bool, error) {
 }
 
 func (bf *hybridFilter) MayContainsAnyKeys(
-	keys containers.Vector, mp *mpool.MPool,
+	keys *vector.Vector, mp *mpool.MPool,
 ) (bool, *nulls.Nulls, error) {
 	return bf.bloomFilter.MayContainsAnyKeys(keys, mp)
 }

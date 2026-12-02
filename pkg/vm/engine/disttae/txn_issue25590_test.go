@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +44,7 @@ import (
 	colexecdeletion "github.com/matrixorigin/matrixone/pkg/sql/colexec/deletion"
 	colexecinsert "github.com/matrixorigin/matrixone/pkg/sql/colexec/insert"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -1493,6 +1495,11 @@ type issue25590PostPersistFailFS struct {
 	// review). One-shot, so the recovery retry runs cleanly.
 	failAfterDeletesArmed bool
 	failAfterDeletes      int
+	// afterDelete parks a successful deletion call before it returns: the
+	// files are gone and the caller does not know yet. deletedParked counts
+	// the parked calls.
+	afterDelete   chan struct{}
+	deletedParked int
 }
 
 // armPostPersistFailure installs the post-persist write failure trigger.
@@ -1678,7 +1685,19 @@ func (fs *issue25590PostPersistFailFS) Delete(ctx context.Context, paths ...stri
 		return moerr.NewInternalErrorNoCtx(
 			"issue25590 injected fs delete failure")
 	}
-	return fs.FileService.Delete(ctx, paths...)
+	if err := fs.FileService.Delete(ctx, paths...); err != nil {
+		return err
+	}
+	fs.mu.Lock()
+	after := fs.afterDelete
+	if after != nil {
+		fs.deletedParked++
+	}
+	fs.mu.Unlock()
+	if after != nil {
+		<-after
+	}
+	return nil
 }
 
 // armDeleteFailureFor makes every deletion call that contains path fail
@@ -3775,7 +3794,6 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { pool.Release() })
 
-	ctx := context.Background()
 	failFS := issue25590SwapProcSharedFS(t, txn)
 	txn.engine.fs = failFS
 	require.NoError(t, txn.engine.ResetGCWorkerPool(pool))
@@ -3788,33 +3806,37 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 
 	prodBudget := unpublishedPendingDrainBudget
 	issue25590WithCleanupKnob(t, &unpublishedPendingDrainBudget, 100*time.Millisecond)
-	// The stall resolves well after the budget already aborts the
-	// ladder's first attempt - a context-less drain would stay parked
-	// until then and collect the file, the budget owns the return.
+	// Keep the storage call blocked until the budget ends the actual drain.
+	// Waiting for its join handle proves that release cannot have ended it.
 	release := failFS.armDeleteBlock()
-	stall := time.AfterFunc(4*time.Second, release)
-	t.Cleanup(func() { stall.Stop(); release() })
+	waitForDrain := func(timeout time.Duration) bool {
+		pending := &txn.engine.unpublishedPending
+		pending.mu.Lock()
+		idle := pending.drainIdle
+		pending.mu.Unlock()
+		if idle == nil {
+			return true
+		}
+		select {
+		case <-idle:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+	t.Cleanup(func() {
+		release()
+		txn.engine.cancelUnpublishedPendingDrains()
+		if !waitForDrain(10 * time.Second) {
+			t.Error("cleanup drain did not stop before restoring the budget")
+		}
+	})
 	txn.engine.enqueueUnpublishedPending([]string{orphanPath})
-
-	// The ladder's first deletion parks on the stall, the budget aborts
-	// it, and no further round runs: one parked call, the file still on
-	// storage, the name still owned by the queue - and that state is
-	// stable well past the moment the stall resolves.
-	require.Eventually(t, func() bool {
-		txn.engine.unpublishedPending.mu.Lock()
-		defer txn.engine.unpublishedPending.mu.Unlock()
-		return len(txn.engine.unpublishedPending.names) == 1
-	}, 3*time.Second, 20*time.Millisecond,
-		"the queued name survives the budget-spent ladder")
-	require.Eventually(t, func() bool {
-		return failFS.blockedDeleteCalls() == 1
-	}, 3*time.Second, 10*time.Millisecond,
-		"the ladder's first deletion parks inside the stall before the budget aborts it")
-	require.Never(t, func() bool {
-		_, statErr := failFS.StatFile(ctx, orphanPath)
-		return failFS.blockedDeleteCalls() != 1 || moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
-	}, 6*time.Second, 50*time.Millisecond,
-		"the budget-spent ladder must make exactly one parked attempt and never collect the stalled file")
+	require.True(t, waitForDrain(3*time.Second), "the budget must end the drain while deletion is blocked")
+	require.Equal(t, 1, failFS.blockedDeleteCalls())
+	require.Zero(t, failFS.deleteCallCount())
+	require.Equal(t, []string{orphanPath}, issue25590QueuedNames(txn.engine))
+	issue25590RequireKept(t, failFS.FileService, orphanPath, "the timed out deletion must leave the queued file on storage")
 
 	// The stall ends and the next drain - scheduled through a real
 	// enqueue - collects everything through the now-unblocked storage.
@@ -3827,21 +3849,10 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	laterOrphan := unique + "-2001"
 	issue25590WriteRawFile(t, failFS.FileService, laterOrphan)
 	txn.engine.enqueueUnpublishedPending([]string{laterOrphan})
-	require.Eventually(t, func() bool {
-		_, errA := failFS.StatFile(ctx, orphanPath)
-		_, errB := failFS.StatFile(ctx, laterOrphan)
-		return moerr.IsMoErrCode(errA, moerr.ErrFileNotFound) &&
-			moerr.IsMoErrCode(errB, moerr.ErrFileNotFound)
-	}, 10*time.Second, 20*time.Millisecond,
-		"the drain after the stall collects both objects through one healthy deletion")
-	// The file system can observe both deletions a few microseconds before
-	// the helper's retire-filter empties the queue under the mutex: a
-	// successful drain must still be ABLE to reach the empty queue, never
-	// instantly BE there - so wait for the retirement, not a moment.
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(txn.engine)) == 0
-	}, 5*time.Second, 5*time.Millisecond,
-		"a successful drain empties the queue")
+	require.True(t, waitForDrain(10*time.Second), "the recovery drain must finish")
+	issue25590RequireGone(t, failFS.FileService, orphanPath, "the orphan from the timed out drain")
+	issue25590RequireGone(t, failFS.FileService, laterOrphan, "the orphan from the new enqueue")
+	require.Empty(t, issue25590QueuedNames(txn.engine), "the recovered batch must retire both names")
 	require.Equal(t, 1, failFS.deleteCallCount(),
 		"exactly one deletion reached the storage - the recovered batch")
 	require.Equal(t, 2, failFS.blockedDeleteCalls(),
@@ -5208,81 +5219,64 @@ func TestIssue25590AdmissionPreservesTotalAcrossOwnershipTransfers(t *testing.T)
 // queue, must NOT conclude behind it, waits for the handoff, and
 // collects the parked caller's name before Close returns.
 func TestIssue25590CloseWaitsForParkedGCProducer(t *testing.T) {
-	colexec.NewServer("")
-	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	e := txn.engine
-	e.pClient = PushClient{}
+	synctest.Test(t, func(t *testing.T) {
+		fs := newCleanFS(t)
+		const name = "producer-orphan"
+		issue25590WriteRawFile(t, fs, name)
 
-	pool, err := ants.NewPool(GCPoolSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { pool.Release() })
+		pool, err := ants.NewPool(1)
+		require.NoError(t, err)
+		op, stop := client.NewTestTxnOperator(t.Context())
+		defer stop()
+		e := &Engine{gcPool: pool, fs: fs}
+		txn := &Transaction{engine: e, op: op}
 
-	failFS := issue25590SwapProcSharedFS(t, txn)
-	e.fs = failFS
-	require.NoError(t, e.ResetGCWorkerPool(pool))
-	issue25590WithCleanupKnob(
-		t, &unpublishedPendingCloseDrainTimeout, 10*time.Second)
+		admitted := make(chan struct{})
+		releaseProducer := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseProducer) })
+		gcFilesAfterAdmit = func() {
+			close(admitted)
+			<-releaseProducer
+		}
 
-	unique := "issue25590-" + uuid.NewString()[:8]
-	producerName := unique + "-producer-orphan"
-	issue25590WriteRawFile(t, failFS.FileService, producerName)
+		gcReturned := make(chan error, 1)
+		go func() {
+			defer close(gcReturned)
+			gcReturned <- gcFiles(txn, cloneGCTxnRollback, name)
+		}()
+		defer func() {
+			release()
+			<-gcReturned
+			gcFilesAfterAdmit = nil
+			_ = e.Close()
+		}()
+		synctest.Wait()
+		select {
+		case <-admitted:
+		default:
+			t.Fatal("GC caller did not reach the admission barrier")
+		}
+		require.Empty(t, issue25590QueuedNames(e), "the parked producer still owns the orphan")
 
-	// Park a real gcFiles caller between its admission snapshot and its
-	// first pool submission — the descheduled-caller window round 14
-	// arms exactly.
-	hookHit := make(chan struct{})
-	releaseProducer := make(chan struct{})
-	gcFilesAfterAdmit = func() {
-		close(hookHit)
-		<-releaseProducer
-	}
-	defer func() { gcFilesAfterAdmit = nil }()
+		closeReturned := make(chan error, 1)
+		go func() { closeReturned <- e.Close() }()
+		// Let the drain poll the empty queue while the admitted producer is
+		// still parked. Inside synctest this advances only the virtual clock.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.True(t, pool.IsClosed())
+		select {
+		case err := <-closeReturned:
+			t.Fatalf("Close returned while the admitted producer still owned the orphan: %v", err)
+		default:
+		}
 
-	gcReturned := make(chan error, 1)
-	go func() {
-		gcReturned <- gcFiles(txn, cloneGCTxnRollback, producerName)
-	}()
-	<-hookHit
-	e.gcMu.Lock()
-	producers := e.gcProducers
-	e.gcMu.Unlock()
-	require.Equal(t, int64(1), producers,
-		"the parked caller is registered as an outstanding producer")
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer owns the name: no owner sees it yet")
-
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Eventually(t, pool.IsClosed, 5*time.Second, 5*time.Millisecond,
-		"Close released the idle pool and entered the coordinated final drain")
-	// The final drain sees the empty queue — and must not conclude
-	// while the producer count is above zero.
-	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("Close concluded on the empty queue while an admitted GC producer was still parked: %v", closeErr)
-	case <-time.After(2 * time.Second):
-	}
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer still owes its handoff: the queue stayed empty")
-
-	// Resume the producer: the pool release already refused its
-	// submission — the lossless handoff is its landing, and Close's
-	// coordinated drain collects it inside the same shutdown deadline.
-	close(releaseProducer)
-	require.NoError(t, <-gcReturned,
-		"gcFiles returns nil through the lossless handoff")
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(e)) == 1
-	}, 5*time.Second, 5*time.Millisecond,
-		"the resumed producer's handoff reached the queue")
-
-	closeErr := <-closeReturned
-	require.NoError(t, closeErr,
-		"Close concluded only after the parked producer's handoff was collected")
-	require.Empty(t, issue25590QueuedNames(e),
-		"queue empty at Close return")
-	issue25590RequireGone(t, failFS.FileService, producerName,
-		"the coordinated final drain deleted the parked producer's name before Close returned")
+		release()
+		require.NoError(t, <-gcReturned, "GC hands off the orphan after the pool closes")
+		require.NoError(t, <-closeReturned)
+		require.Empty(t, issue25590QueuedNames(e), "queue empty at Close return")
+		issue25590RequireGone(t, fs, name, "Close deleted the producer's orphan before returning")
+	})
 }
 
 // TestIssue25590AdmissionBoundedWhileCleanupDeletionStalls pins the
@@ -5586,6 +5580,7 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// Park the terminal handoff exactly inside the round-15 window.
 	hookHit := make(chan struct{})
 	resumeHandoff := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeHandoff) })
 	orphanHandoffAfterClear = func() {
 		close(hookHit)
 		<-resumeHandoff
@@ -5605,9 +5600,37 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	require.Equal(t, int64(1), liveBefore,
 		"the failed publication's orphan is live-accounted before the transfer")
 
-	rollbackDone := make(chan error, 1)
-	go func() { rollbackDone <- txn.Rollback(ctx) }()
-	<-hookHit
+	wait := func(done <-chan struct{}, operation string) bool {
+		t.Helper()
+		select {
+		case <-done:
+			return true
+		case <-time.After(15 * time.Second):
+			t.Errorf("%s did not finish", operation)
+			return false
+		}
+	}
+	rollbackDone := make(chan struct{})
+	var rollbackErr error
+	go func() {
+		rollbackErr = txn.Rollback(ctx)
+		close(rollbackDone)
+	}()
+	var closeDone chan struct{}
+	defer func() {
+		resume()
+		wait(rollbackDone, "rollback cleanup")
+		if closeDone != nil {
+			wait(closeDone, "engine close cleanup")
+		}
+	}()
+	select {
+	case <-hookHit:
+	case <-rollbackDone:
+		t.Fatalf("rollback returned before parking the orphan transfer: %v", rollbackErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback did not reach the orphan transfer")
+	}
 
 	// Mid-window: the names left the transaction's list and reached no
 	// owner. Round 16 makes the parked transfer HOLD the queue mutex
@@ -5635,25 +5658,31 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// teardown - let alone run the pre-release drain join or observe an
 	// empty queue. The pool therefore stays unreleased, and Close
 	// un-returned, for as long as the transfer is parked mid-window.
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Never(t, pool.IsClosed, 2*time.Second, 5*time.Millisecond,
-		"Close cannot release its pool behind a parked mid-window transfer: it waits behind the window's queue mutex before its first queue-side step")
+	closeDone = make(chan struct{})
+	var closeErr error
+	go func() {
+		closeErr = e.Close()
+		close(closeDone)
+	}()
+	require.Eventually(t, e.dynamicCtx.closed.Load, 5*time.Second, 5*time.Millisecond,
+		"Close must start while the orphan transfer is parked")
 	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("round-15 finding 2: Close concluded while a transaction-owned orphan transfer was still parked mid-window: %v", closeErr)
+	case <-closeDone:
+		t.Fatalf("Close concluded while a transaction-owned orphan transfer was parked: %v", closeErr)
 	case <-time.After(2 * time.Second):
 	}
+	require.False(t, pool.IsClosed(), "Close cannot release the pool while the transfer holds the queue mutex")
 
 	// Resume the handoff INSIDE the shutdown budget: the enqueue makes
 	// the names visible, the scheduling on the closed engine refuses and
 	// leaves them queued, the registration drops, and Close's own final
 	// drain collects — the physical deletion happens before Close
 	// returns, on storage that was healthy the whole time.
-	close(resumeHandoff)
-	require.NoError(t, <-rollbackDone,
-		"the resumed rollback completed its handoff and returned")
-	closeErr := <-closeReturned
+	resume()
+	if !wait(rollbackDone, "resumed rollback") || !wait(closeDone, "engine close") {
+		return
+	}
+	require.NoError(t, rollbackErr, "the resumed rollback completed its handoff and returned")
 	require.NoError(t, closeErr,
 		"Close concluded only after the resumed orphan transfer was collected")
 	require.Empty(t, issue25590QueuedNames(e),
@@ -6417,6 +6446,167 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 		"the RECORDED object's file - its deletion is owned by its record's lifecycle, never by an unwind")
 }
 
+// issue25590GCOrder is where the engine GC worker, which a completed compaction
+// hands its rewritten originals to, is while the test checks the completed
+// pass. The worker deletes the files, ends their ledger ownership, then drops
+// the transaction's recorded copy, all without the transaction lock.
+type issue25590GCOrder string
+
+const (
+	issue25590GCDeleting issue25590GCOrder = "worker about to delete"
+	issue25590GCDeleted  issue25590GCOrder = "worker deleted, not settled"
+	issue25590GCSettled  issue25590GCOrder = "worker finished"
+	issue25590GCRacing   issue25590GCOrder = "worker racing"
+)
+
+func issue25590ForEachGCOrder(t *testing.T, test func(t *testing.T, order issue25590GCOrder)) {
+	for _, order := range []issue25590GCOrder{
+		issue25590GCDeleting, issue25590GCDeleted, issue25590GCSettled, issue25590GCRacing,
+	} {
+		t.Run(string(order), func(t *testing.T) { test(t, order) })
+	}
+}
+
+// issue25590ArmGCOrder, called before the pass, makes the worker stop where
+// order says. reach, called after the pass, returns once it is there; objects
+// is how many the pass records. release lets it go on.
+func issue25590ArmGCOrder(
+	t *testing.T, txn *Transaction, fs *issue25590PostPersistFailFS,
+	order issue25590GCOrder, objects int,
+) (reach, release func()) {
+	t.Helper()
+	reach, release = func() {}, func() {}
+	parked := func(count *int) func() {
+		return func() {
+			require.Eventually(t, func() bool {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				return *count == 1
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	switch order {
+	case issue25590GCDeleting:
+		release = fs.armDeleteIgnoreCtxBlock()
+		reach = parked(&fs.ignoredDeletes)
+	case issue25590GCDeleted:
+		gate := make(chan struct{})
+		release = sync.OnceFunc(func() { close(gate) })
+		fs.mu.Lock()
+		fs.afterDelete = gate
+		fs.mu.Unlock()
+		reach = parked(&fs.deletedParked)
+	case issue25590GCSettled:
+		reach = func() {
+			require.Eventually(t, func() bool {
+				return issue25590GCIsSettled(txn, objects)
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	t.Cleanup(release)
+	return reach, release
+}
+
+// issue25590GCIsSettled reports whether the GC worker is done with every
+// object but the n recorded ones.
+func issue25590GCIsSettled(txn *Transaction, n int) bool {
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	accepted := len(q.gcAccepted)
+	q.mu.Unlock()
+	return accepted == 0 && len(issue25590RecordedSnapshot(txn)) == n
+}
+
+// issue25590AssertCompactedOwnership checks who owns each object of a
+// completed compaction: kept are the objects its records name, dirty the
+// originals it rewrote. Most of it holds wherever the worker is; the rest is
+// what order fixes.
+func issue25590AssertCompactedOwnership(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	kept, dirty []string, order issue25590GCOrder,
+) {
+	t.Helper()
+	// Against the worker's order, so that what is gone here is gone below.
+	recorded := issue25590RecordedSnapshot(txn)
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	owned := make(map[string]int, len(q.ownedNames)) // to its accepted GC jobs
+	for name := range q.ownedNames {
+		owned[name] = q.gcAccepted[name]
+	}
+	live, inFlight, accepted, queued := q.live, q.inFlight, len(q.gcAccepted), slices.Clone(q.names)
+	q.mu.Unlock()
+
+	require.Equal(t, int64(len(owned)), live)
+	require.Zero(t, inFlight)
+	for _, name := range slices.Concat(kept, dirty) {
+		require.NotContains(t, queued, name, "no deletion failed, so none is queued for retry")
+	}
+	for _, name := range kept {
+		require.Contains(t, owned, name, "a live object keeps its owner")
+		require.Zero(t, owned[name], "no GC job may hold a live object")
+		require.Contains(t, recorded, name)
+		issue25590RequireKept(t, fs, name, "a live object")
+	}
+	ownedDirty := 0
+	for _, name := range dirty {
+		jobs, isOwned := owned[name]
+		_, isRecorded := recorded[name]
+		if isOwned {
+			ownedDirty++
+			require.Equal(t, 1, jobs, "an owned original is owed to one GC job")
+			require.True(t, isRecorded, "the recorded copy goes after the ownership")
+		} else {
+			issue25590RequireGone(t, fs, name, "an original loses its owner only once deleted")
+		}
+		switch order {
+		case issue25590GCDeleting:
+			require.True(t, isOwned)
+			issue25590RequireKept(t, fs, name, "the worker has not deleted it")
+		case issue25590GCDeleted:
+			require.True(t, isOwned, "the worker has not settled it")
+			issue25590RequireGone(t, fs, name, "the worker has deleted it")
+		case issue25590GCSettled:
+			require.False(t, isOwned)
+			require.False(t, isRecorded)
+		}
+	}
+	require.Equal(t, len(kept)+ownedDirty, len(owned), "one member per object, and no other")
+	require.Equal(t, ownedDirty, accepted)
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+}
+
+// issue25590AssertGCOrder checks the completed pass, whose metadata entries
+// are idxes, at order. It then lets the worker finish, checking at every step
+// it can observe, and where it ends.
+func issue25590AssertGCOrder(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	idxes []int, originals map[string]bool, order issue25590GCOrder, release func(),
+) {
+	t.Helper()
+	// The records name the replacements and the clean originals; the other
+	// originals are the ones rewritten.
+	kept := make([]string, 0, len(idxes))
+	for _, idx := range idxes {
+		kept = append(kept, issue25590StatsNamesOfMeta(t, txn, idx)...)
+	}
+	dirty := make([]string, 0, 2)
+	for name := range originals {
+		if !slices.Contains(kept, name) {
+			dirty = append(dirty, name)
+		}
+	}
+	require.Len(t, kept, len(originals))
+	require.Len(t, dirty, 2)
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, order)
+	release()
+	for start := time.Now(); !issue25590GCIsSettled(txn, len(kept)); {
+		issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCRacing)
+		require.Less(t, time.Since(start), 30*time.Second, "the worker did not settle")
+	}
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCSettled)
+}
+
 func issue25590AssertLiveMapSize(t *testing.T, txn *Transaction, want int, msgAndArgs ...interface{}) {
 	t.Helper()
 	require.Len(t, issue25590RecordedSnapshot(txn), want, msgAndArgs...)
@@ -6474,6 +6664,10 @@ func issue25590RecordedLen(txn *Transaction) int {
 // persisted-but-unrecorded replacement to the cleanup ownership so the
 // queue drains the orphaned file while every original stays kept.
 func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements)
+}
+
+func issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -6748,10 +6942,12 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	// originals retire only now - and no duplicated live entry from the
 	// half-recorded earlier pass exists anywhere.
 	unpublishedPendingAdmissionLimit = knobSaved
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, objCount)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass under the restored bound completes")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size(),
 		"the completed compaction embodies the deletions and clears their marks")
@@ -6778,11 +6974,8 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 		issue25590RequireKept(t, failFS.FileService, name,
 			"the completed pass's replacement object")
 	}
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(objCount+2), live,
-		"replacements' reservations converted into exactly one owned member per object")
-	require.Zero(t, inFlight)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	require.Empty(t, txn.pendingObjectCleanup)
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, originalNames, order, release)
 }
 
 // TestIssue25590RecordFailureAfterStagedReplacementRetracts is the
@@ -6797,6 +6990,10 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 // the cleanup ownership, and the retried pass - with the refusal disarmed -
 // rewrites both objects without duplicating any surviving row.
 func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590RecordFailureAfterStagedReplacementRetracts)
+}
+
+func issue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -7074,10 +7271,12 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	// rewrites BOTH dirty objects exactly once.
 	stageDisarm()
 	unpublishedPendingAdmissionLimit = 500000
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, totalObjs)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass completes with the refusal disarmed")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size())
 	for i := range metas {
@@ -7097,11 +7296,8 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	}
 	require.Equal(t, 2, freshReplacements,
 		"exactly two fresh replacement names - one re-rewrite per dirty object")
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(totalObjs+2), live)
-	require.Zero(t, inFlight)
 	require.Empty(t, txn.pendingObjectCleanup)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, allOriginalNames, order, release)
 }
 
 // TestIssue25590FailedRecordCopyKeepsObjectRetrievable pins the
@@ -7684,9 +7880,10 @@ func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
 
 	// The consumer records INSIDE the statement.
 	bat := issue25590Round21TombstoneStatsBatch(t, txn.proc.Mp(), stats)
+	defer bat.Clean(txn.proc.Mp())
 	require.NoError(t, txn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
 		issue25590TableID, "db", "tbl", name, bat, issue25590TombstoneStatsAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		catalogCreateTNStoreForTest(), 0))
 
 	// Commit preparation drafts the payload: the quiesced handoff runs
 	// first (recorded-recheck), nothing moves to the queue, and — G3 — the
@@ -7771,9 +7968,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	txnA.UpdateSnapshotWriteOffset()
 	nameA, statsA, wA := issue25590Round21PushTombstone(t, txnA, failFS)
 	batA := issue25590Round21TombstoneStatsBatch(t, txnA.proc.Mp(), statsA)
+	defer batA.Clean(txnA.proc.Mp())
 	require.NoError(t, txnA.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameA, batA, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameA, batA, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wA.Close()
 	_, live, _ := issue25590LedgerNow(e)
 	require.Equal(t, int64(1), live, "the recorded object holds the bound's one unit")
@@ -7827,9 +8025,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnC)
 	nameC, statsC, wC := issue25590Round21PushTombstone(t, txnC, failFS)
 	batC := issue25590Round21TombstoneStatsBatch(t, txnC.proc.Mp(), statsC)
+	defer batC.Clean(txnC.proc.Mp())
 	require.NoError(t, txnC.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameC, batC, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameC, batC, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wC.Close()
 	_, err = txnC.Commit(ctx)
 	require.NoError(t, err)
@@ -7854,9 +8053,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnD)
 	nameD, statsD, wD := issue25590Round21PushTombstone(t, txnD, failFS)
 	batD := issue25590Round21TombstoneStatsBatch(t, txnD.proc.Mp(), statsD)
+	defer batD.Clean(txnD.proc.Mp())
 	require.NoError(t, txnD.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameD, batD, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameD, batD, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wD.Close()
 	_, err = txnD.Commit(ctx)
 	require.NoError(t, err)

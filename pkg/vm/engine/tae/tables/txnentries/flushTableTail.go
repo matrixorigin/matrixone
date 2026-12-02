@@ -24,6 +24,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -31,9 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -68,7 +68,7 @@ type flushTableTailEntry struct {
 	// in the flushing process, before packed them into the created object.
 	delTbls []*objectio.Blockid
 	// some statistics
-	pageIds              []*common.ID
+	pageIds              []*model.ID
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
 	transferredDels      transferredDeleteSet
@@ -207,14 +207,14 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 	if entry.createdObjHandle == nil {
 		return
 	}
-	var rowIDVec, pkVec containers.Vector
+	var rowIDVec, pkVec *vector.Vector
 	pendingDels := make(transferredDeleteSet)
 	defer func() {
 		if rowIDVec != nil {
-			rowIDVec.Close()
+			vector.ReleaseVector(rowIDVec)
 		}
 		if pkVec != nil {
-			pkVec.Close()
+			vector.ReleaseVector(pkVec)
 		}
 	}()
 	for i, obj := range entry.aobjMetas {
@@ -225,14 +225,14 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			// empty frozen aobjects, it can not has any more deletes
 			continue
 		}
-		var bat *containers.Batch
+		var bat *batch.BatchWithDeletes
 		if bat, err = tables.TombstoneRangeScanByObject(
 			ctx,
 			entry.tableEntry,
 			*obj.ID(),
 			scanStart, // NOTE HERE
 			to,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 			entry.rt.VectorPool.Small,
 		); err != nil {
 			return
@@ -241,9 +241,9 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 		if bat == nil || bat.Length() == 0 {
 			continue
 		}
-		rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).GetDownstreamVector())
-		ts := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr).GetDownstreamVector())
-		deletesPK := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+		rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[objectio.TombstoneAttr_Rowid_Idx])
+		ts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[objectio.TombstoneAttr_NA_CommitTs_Idx])
+		deletesPK := bat.Vecs[objectio.TombstoneAttr_PK_Idx]
 
 		count := len(rowid)
 		for i := 0; i < count; i++ {
@@ -263,14 +263,21 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			id := entry.createdObjHandle.Fingerprint()
 			id.SetBlockOffset(uint16(destpos.BlkIdx))
 			if pkVec == nil {
-				pkVec = containers.MakeVector(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
+				pkVec = vector.NewVec(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
 			}
 			if rowIDVec == nil {
-				rowIDVec = containers.MakeVector(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
+				rowIDVec = vector.NewVec(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
 			}
 			rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*entry.createdObjHandle.GetID(), destpos.BlkIdx, destpos.RowIdx)
-			rowIDVec.Append(rowID, false)
-			pkVec.Append(deletesPK.Get(i), false)
+			if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err == nil {
+				err = pkVec.UnionOne(deletesPK, int64(i), pkVec.MPool())
+			}
+			if err != nil {
+				bat.Close()
+				vector.ReleaseVector(rowIDVec)
+				vector.ReleaseVector(pkVec)
+				return
+			}
 			pendingDels.add(rowid[i])
 			transCnt++
 		}

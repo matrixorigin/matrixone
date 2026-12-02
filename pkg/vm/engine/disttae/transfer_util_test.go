@@ -20,12 +20,15 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/stretchr/testify/require"
 )
@@ -171,6 +174,76 @@ func TestTransferFlowBatchesAcrossObjectBlocks(t *testing.T) {
 	require.Equal(t, rowCount*2, flow.transferred.rowCnt)
 }
 
+// transferTestReader appends batches of rows rows, of keys counting up, to the
+// batch it is given, then ends or fails.
+type transferTestReader struct {
+	engine.Reader
+	objectID      objectio.ObjectId
+	batches, rows int
+	err           error
+
+	reads int
+	seen  map[*batch.Batch]int
+}
+
+func (r *transferTestReader) Read(
+	_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch,
+) (bool, error) {
+	r.seen[bat]++
+	if bat.RowCount() != 0 || bat.Vecs[0].Length() != 0 {
+		return false, moerr.NewInternalErrorNoCtx("the reader got a batch that is not empty")
+	}
+	if r.reads == r.batches {
+		return r.err == nil, r.err
+	}
+	for i := range r.rows {
+		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(r.objectID, 0, uint32(i))
+		if err := vector.AppendFixed(bat.Vecs[0], rowID, false, mp); err != nil {
+			return false, err
+		}
+		if err := vector.AppendFixed(bat.Vecs[1], int64(r.reads*r.rows+i), false, mp); err != nil {
+			return false, err
+		}
+	}
+	bat.SetRowCount(r.rows)
+	r.reads++
+	return false, nil
+}
+
+// The source is read into one buffer, which goes back to the list however the
+// read ends.
+func TestTransferFlowReusesReadBuffer(t *testing.T) {
+	for _, readErr := range []error{nil, moerr.NewInternalErrorNoCtx("read failed")} {
+		mp := mpool.MustNewZero()
+		reader := &transferTestReader{
+			objectID: objectio.NewObjectid(), batches: 50, rows: 100,
+			err: readErr, seen: make(map[*batch.Batch]int),
+		}
+		flow := &TransferFlow{
+			attrTypes:         []types.Type{types.T_Rowid.ToType(), types.T_int64.ToType()},
+			buffer:            batch.NewFreeListWithLimit(mpool.MB * 8),
+			sourcer:           reader,
+			isObjectDeletedFn: func(*objectio.ObjectId) bool { return true },
+			mp:                mp,
+		}
+		flow.transferred.objDetails = make(map[string]int)
+
+		require.ErrorIs(t, flow.processSource(context.Background()), readErr)
+		require.Len(t, reader.seen, 1, "one buffer for every read")
+		require.Equal(t, 1, flow.buffer.Len(), "and it is put back")
+
+		// every row of every read is staged once, in order
+		require.Equal(t, reader.batches*reader.rows, flow.staged.RowCount())
+		keys := vector.MustFixedColWithTypeCheck[int64](flow.staged.Vecs[1])
+		for i, key := range keys {
+			require.Equal(t, int64(i), key)
+		}
+		flow.staged.Clean(mp)
+		flow.buffer.Close(mp)
+		require.Zero(t, mp.CurrNB())
+	}
+}
+
 func makeRepeated[T any](value T, count int) []T {
 	values := make([]T, count)
 	for i := range values {
@@ -207,9 +280,9 @@ func TestTransferFlowStagesOnlyObjectsDeletedInWindow(t *testing.T) {
 	liveBatch.Vecs[6], err = vector.NewConstFixed(types.T_TS.ToType(), types.TS{}, 1, mp)
 	require.NoError(t, err)
 	liveBatch.SetRowCount(1)
-	liveProto, err := batch.BatchToProtoBatch(liveBatch, nil)
+	liveEncoded, err := liveBatch.MarshalBinary()
 	require.NoError(t, err)
-	state.HandleDataObjectList(ctx, &api.Entry{Bat: liveProto}, nil, mp)
+	state.HandleDataObjectList(ctx, &api.Entry{Bat: api.NewEncodedBatch(liveEncoded)}, nil, mp)
 	_, exists := state.GetObject(*liveAppendableStats.ObjectShortName())
 	require.False(t, exists)
 

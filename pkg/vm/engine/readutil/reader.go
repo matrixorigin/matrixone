@@ -42,8 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -289,13 +287,16 @@ type withFilterMixin struct {
 type reader struct {
 	withFilterMixin
 
-	source engine.DataSource
+	source   engine.DataSource
+	readSpec *objectio.ColumnReadSpec
 
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
 
-	// cacheVectors is used for vector reuse
-	cacheVectors containers.Vectors
+	// cacheVecs are the vectors of the scratch batch block reads load columns
+	// into, kept for reuse; nil until a read loads one. They hold no memory
+	// between reads.
+	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
 }
@@ -583,7 +584,11 @@ func NewReader(
 			name:       tableDef.Name,
 			filterHint: filterHint,
 		},
-		source: source,
+		source:   source,
+		readSpec: objectio.NewColumnReadSpecFromTableDef(tableDef),
+	}
+	if remote, ok := source.(*RemoteDataSource); ok {
+		remote.readSpec = r.readSpec
 	}
 	r.columns.phyAddrPos = -1
 	r.filterState.expr = expr
@@ -598,10 +603,10 @@ func (r *reader) Close() error {
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
-	if r.cacheVectors.Allocated() > 0 {
+	if cacheBat := (batch.Batch{Vecs: r.cacheVecs}); cacheBat.Allocated() > 0 {
 		logutil.Fatal("cache vector is not empty")
 	}
-	r.cacheVectors = nil
+	r.cacheVecs = nil
 	return nil
 }
 
@@ -625,6 +630,11 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		// Optional PK pushdown may decline the expression. Only truncate
+		// qualifying positions; an upper-layer residual must see the full block.
+		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
+			return
+		}
 		r.orderByLimit = &objectio.IndexReaderTopOp{
 			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
 			ColPos:       col.ColPos,
@@ -936,7 +946,7 @@ func (r *reader) read(
 					zap.String("ts", r.ts.DebugString()),
 					zap.Duration("duration", time.Since(start)),
 					zap.Error(err),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("blk", blkStr),
 				)
 			}
@@ -948,13 +958,13 @@ func (r *reader) read(
 			case engine.InMem:
 				buf.WriteString(fmt.Sprintf("[InMem] Source %v || Data %v",
 					r.source.String(),
-					common.MoBatchToString(outBatch, 5),
+					batch.MoBatchToString(outBatch, 5),
 				),
 				)
 			case engine.Persisted:
 				if outBatch.RowCount() > 0 {
 					buf.WriteString(fmt.Sprintf("[Blk] Info %v || Data %v",
-						blkInfo.String(), common.MoBatchToString(outBatch, 5)),
+						blkInfo.String(), batch.MoBatchToString(outBatch, 5)),
 					)
 				}
 			}
@@ -1028,7 +1038,7 @@ func (r *reader) read(
 			// explicitly; otherwise rowCount can stay > 0 while distVec is empty.
 			if len(sels) == 0 {
 				outBatch.CleanOnlyData()
-			} else if err := outBatch.Shuffle(sels, mp); err != nil {
+			} else if err := outBatch.Permute(sels, mp); err != nil {
 				return false, false, err
 			}
 
@@ -1063,6 +1073,7 @@ func (r *reader) read(
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
 		statsCtx, numRead, numHit = prepareGatherStats(ctx)
 	}
+	statsCtx = objectio.WithColumnReadSpec(statsCtx, r.readSpec)
 
 	policy := fileservice.GetFileServicePolicy(ctx)
 
@@ -1071,9 +1082,7 @@ func (r *reader) read(
 	}
 	r.readBlockCnt++
 
-	if len(r.cacheVectors) == 0 {
-		r.cacheVectors = containers.NewVectors(len(r.columns.seqnums) + 2)
-	}
+	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
 		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
 		outBatch.Vecs = append(outBatch.Vecs, detachedDistVec)
@@ -1102,7 +1111,7 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 			earlyColumns,
@@ -1129,11 +1138,12 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 		)
 	}
+	r.cacheVecs = cacheBat.Vecs
 	if err != nil {
 		return false, lateMaterialized, err
 	}

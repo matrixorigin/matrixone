@@ -124,3 +124,43 @@ sale_id    product_id    sale_amount    sale_date
 6    2    1500.00    1992-05-01
 7    1    2000.00    1991-07-01
 drop table insert_ignore_06;
+drop database if exists part_index_33393;
+create database part_index_33393;
+use part_index_33393;
+create table partition_indexes(id int primary key, code varchar(20), n int, key obsolete(code)) partition by range columns(id)(partition p0 values less than(10));
+insert into partition_indexes values(1,'shared',101);
+alter table partition_indexes drop index obsolete;
+alter table partition_indexes add index by_code(code);
+alter table partition_indexes add unique index uq_n(n);
+alter table partition_indexes add partition(partition p1 values less than(20), partition p2 values less than(30));
+insert into partition_indexes values(11,'shared',111),(21,'shared',121);
+select id from partition_indexes force index(by_code) where code='shared' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+11  𝄀
+21
+select id from partition_indexes force index(uq_n) where n=111;
+➤ id[4,32,0]  𝄀
+11
+insert into partition_indexes values(12,'duplicate',111);
+Duplicate entry '111' for key 'n'
+select count(*) from partition_indexes;
+➤ count(*)[-5,64,0]  𝄀
+3
+update partition_indexes set code='changed',n=211 where id=11;
+select id from partition_indexes force index(by_code) where code='changed';
+➤ id[4,32,0]  𝄀
+11
+select id from partition_indexes force index(uq_n) where n=211;
+➤ id[4,32,0]  𝄀
+11
+begin;
+alter table partition_indexes add partition(partition p3 values less than(40));
+use part_index_33393;
+alter table partition_indexes add index by_n_code(n,code);
+commit;
+insert into partition_indexes values(31,'changed',131);
+select id from partition_indexes force index(by_n_code) where n=131 and code='changed';
+➤ id[4,32,0]  𝄀
+31
+drop database part_index_33393;

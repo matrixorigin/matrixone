@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,6 +35,64 @@ func NewWithSize(n int) *Batch {
 		Vecs:     make([]*vector.Vector, n),
 		rowCount: 0,
 	}
+}
+
+// NewWithVectors returns a batch of n zero vectors; see InitVectors.
+func NewWithVectors(n int) *Batch {
+	bat := new(Batch)
+	bat.InitVectors(n)
+	return bat
+}
+
+// InitVectors makes bat, which must hold nothing, a batch of n zero vectors:
+// the form a reader fills column by column, with vectors of its pool or with
+// read-only references (objectio.MustVectorToCachedWithMpool). FreeColumns
+// empties it for the next read; Clean drops the vectors.
+//
+// Up to 8 vectors, the vectors and the pointers to them are one allocation,
+// and bat may be a local variable, so such a batch allocates no more often
+// than a []vector.Vector.
+func (bat *Batch) InitVectors(n int) {
+	var vecs []vector.Vector
+	bat.Vecs, vecs = newVectors(n)
+	for i := range vecs {
+		bat.Vecs[i] = &vecs[i]
+	}
+}
+
+type vectorSlab[V, P any] struct {
+	vecs V
+	ptrs P
+}
+
+func newVectors(n int) ([]*vector.Vector, []vector.Vector) {
+	switch n {
+	case 1:
+		s := new(vectorSlab[[1]vector.Vector, [1]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 2:
+		s := new(vectorSlab[[2]vector.Vector, [2]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 3:
+		s := new(vectorSlab[[3]vector.Vector, [3]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 4:
+		s := new(vectorSlab[[4]vector.Vector, [4]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 5:
+		s := new(vectorSlab[[5]vector.Vector, [5]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 6:
+		s := new(vectorSlab[[6]vector.Vector, [6]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 7:
+		s := new(vectorSlab[[7]vector.Vector, [7]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	case 8:
+		s := new(vectorSlab[[8]vector.Vector, [8]*vector.Vector])
+		return s.ptrs[:], s.vecs[:]
+	}
+	return make([]*vector.Vector, n), make([]vector.Vector, n)
 }
 
 // NewWithTypes returns a batch of empty vectors of attTypes, all from mp.
@@ -66,8 +125,55 @@ func (bat *Batch) CheckLength() error {
 // run the same binary (shutdown upgrade only) and the bytes are never
 // persisted, so the format carries no version or legacy sections.
 func (bat *Batch) MarshalBinary() ([]byte, error) {
-	var w bytes.Buffer
-	return bat.MarshalBinaryWithBuffer(&w, false)
+	var w binaryAppender
+	if err := bat.MarshalBinaryTo(&w); err != nil {
+		return nil, err
+	}
+	return w.buf, nil
+}
+
+// binaryAppender is the writer MarshalBinary encodes into. MarshalBinaryTo
+// sizes it exactly through EnsureCapacity, and the typed writes keep the
+// small headers from escaping to the heap through io.Writer.
+type binaryAppender struct {
+	buf []byte
+}
+
+func (a *binaryAppender) Len() int { return len(a.buf) }
+
+func (a *binaryAppender) EnsureCapacity(n int) error {
+	a.buf = slices.Grow(a.buf, n-len(a.buf))
+	return nil
+}
+
+func (a *binaryAppender) Write(p []byte) (int, error) {
+	a.buf = append(a.buf, p...)
+	return len(p), nil
+}
+
+func (a *binaryAppender) WriteByte(v byte) error {
+	a.buf = append(a.buf, v)
+	return nil
+}
+
+func (a *binaryAppender) WriteUint32(v uint32) error {
+	a.buf = binary.NativeEndian.AppendUint32(a.buf, v)
+	return nil
+}
+
+func (a *binaryAppender) WriteInt32(v int32) error {
+	a.buf = binary.NativeEndian.AppendUint32(a.buf, uint32(v))
+	return nil
+}
+
+func (a *binaryAppender) WriteUint64(v uint64) error {
+	a.buf = binary.NativeEndian.AppendUint64(a.buf, v)
+	return nil
+}
+
+func (a *binaryAppender) WriteInt64(v int64) error {
+	a.buf = binary.NativeEndian.AppendUint64(a.buf, uint64(v))
+	return nil
 }
 
 func (bat *Batch) MarshalBinaryWithBuffer(w *bytes.Buffer, reset bool) ([]byte, error) {
@@ -81,10 +187,10 @@ func (bat *Batch) MarshalBinaryWithBuffer(w *bytes.Buffer, reset bool) ([]byte, 
 }
 
 func (bat *Batch) MarshalBinarySize() (int, error) {
-	return bat.prepareMarshalBinary(nil)
+	return bat.prepareMarshalBinary(nil, false)
 }
 
-func (bat *Batch) prepareMarshalBinary(plans []vector.MarshalBinaryPlan) (int, error) {
+func (bat *Batch) prepareMarshalBinary(plans []vector.MarshalBinaryPlan, trusted bool) (int, error) {
 	if bat == nil {
 		return 0, moerr.NewInvalidInputNoCtx("invalid batch for marshal")
 	}
@@ -115,7 +221,13 @@ func (bat *Batch) prepareMarshalBinary(plans []vector.MarshalBinaryPlan) (int, e
 				"cannot marshal a nil batch vector",
 			)
 		}
-		plan, err := vec.PrepareMarshalBinary()
+		var plan vector.MarshalBinaryPlan
+		var err error
+		if trusted {
+			plan, err = vec.PrepareMarshalBinaryTrusted()
+		} else {
+			plan, err = vec.PrepareMarshalBinary()
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -152,7 +264,7 @@ func (bat *Batch) MarshalBinaryTo(w io.Writer) error {
 	} else {
 		plans = make([]vector.MarshalBinaryPlan, len(bat.Vecs))
 	}
-	size, err := bat.prepareMarshalBinary(plans)
+	size, err := bat.prepareMarshalBinary(plans, false)
 	if err != nil {
 		return err
 	}
@@ -196,6 +308,64 @@ func (bat *Batch) MarshalBinaryTo(w io.Writer) error {
 		return err
 	}
 	return writeBatchMarshalInt32(w, bat.ShuffleIDX)
+}
+
+// marshalTrustedSize is MarshalBinarySize for a valid batch; see
+// vector.PrepareMarshalBinaryTrusted. It allocates nothing.
+func (bat *Batch) marshalTrustedSize() (int, error) {
+	return bat.prepareMarshalBinary(nil, true)
+}
+
+// errBatchChanged reports a batch that no longer matches the size its
+// encoding was given: it changed while borrowed.
+func errBatchChanged() error {
+	return moerr.NewInvalidInputNoCtx("batch changed while marshaling")
+}
+
+// marshalTrustedTo writes MarshalBinary's encoding of a valid batch into dst,
+// which must hold exactly marshalTrustedSize bytes. It allocates nothing.
+func (bat *Batch) marshalTrustedTo(dst []byte) error {
+	if bat == nil {
+		return io.ErrClosedPipe
+	}
+	dst = dst[:len(dst):len(dst)]
+	if bat.selection != nil {
+		return errSelectedBatch()
+	}
+	if len(dst) < 12 {
+		return errBatchChanged()
+	}
+	binary.NativeEndian.PutUint64(dst, uint64(bat.rowCount))
+	binary.NativeEndian.PutUint32(dst[8:], uint32(len(bat.Vecs)))
+	n := 12
+	for _, vec := range bat.Vecs {
+		if vec == nil {
+			return moerr.NewInvalidInputNoCtx("cannot marshal a nil batch vector")
+		}
+		plan, err := vec.PrepareMarshalBinaryTrusted()
+		if err != nil {
+			return err
+		}
+		if len(dst)-n < 4+plan.Size() {
+			return errBatchChanged()
+		}
+		binary.NativeEndian.PutUint32(dst[n:], uint32(plan.Size()))
+		end := n + 4 + plan.Size()
+		written, err := plan.MarshalToBytes(dst[n+4 : end : end])
+		if err != nil {
+			return err
+		}
+		n += 4 + written
+	}
+	if len(dst)-n != 4+len(bat.extraBuf)+8 {
+		return errBatchChanged()
+	}
+	binary.NativeEndian.PutUint32(dst[n:], uint32(len(bat.extraBuf)))
+	n += 4
+	n += copy(dst[n:], bat.extraBuf)
+	binary.NativeEndian.PutUint32(dst[n:], uint32(bat.Recursive))
+	binary.NativeEndian.PutUint32(dst[n+4:], uint32(bat.ShuffleIDX))
+	return nil
 }
 
 type batchPrimitiveWriter interface {
@@ -273,6 +443,13 @@ func (c *batchUnmarshalCursor) readUint32() (uint32, error) {
 }
 
 func (bat *Batch) UnmarshalBinaryWithAnyMp(data []byte, mp *mpool.MPool) (err error) {
+	return bat.unmarshalBinary(data, mp, true)
+}
+
+// unmarshalBinary decodes data. Without validateValues it trusts data to
+// come from MarshalBinary of a valid batch: the framing and sizes are still
+// checked, but not the null bitmaps or varlen payloads.
+func (bat *Batch) unmarshalBinary(data []byte, mp *mpool.MPool, validateValues bool) (err error) {
 	cursor := batchUnmarshalCursor{data: data}
 	rowCount, err := cursor.readInt64()
 	if err != nil {
@@ -360,7 +537,12 @@ func (bat *Batch) UnmarshalBinaryWithAnyMp(data []byte, mp *mpool.MPool) (err er
 		} else {
 			vecs[i].Free(mp)
 		}
-		if err := vecs[i].UnmarshalBinary(vecData); err != nil {
+		if validateValues {
+			err = vecs[i].UnmarshalBinary(vecData)
+		} else {
+			err = vecs[i].UnmarshalBinaryTrusted(vecData)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -691,47 +873,42 @@ func (bat *Batch) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, 
 	return nil
 }
 
-func (bat *Batch) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
-	if err := requireCompacted("Shrink", bat); err != nil {
+// Permute reorders every column of bat in place: row i becomes old row
+// rows[i] (see Vector.Permute). A vector that appears in several columns is
+// permuted once.
+func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
+	if err := requireCompacted("Permute", bat); err != nil {
 		return err
 	}
-	if !negate {
-		if len(sels) == bat.rowCount {
-			return nil
-		}
+	if len(rows) == 0 {
+		return nil
 	}
-	for _, vec := range bat.Vecs {
-		if err := vec.Shrink(sels, negate, mp); err != nil {
+	// A narrow batch scans the columns before it for a repeat; a wide one
+	// keeps a set, so that the check stays linear in the width.
+	var seen map[*vector.Vector]struct{}
+	if len(bat.Vecs) > permuteScanWidth {
+		seen = make(map[*vector.Vector]struct{}, len(bat.Vecs))
+	}
+	for i, vec := range bat.Vecs {
+		if seen != nil {
+			if _, ok := seen[vec]; ok {
+				continue
+			}
+			seen[vec] = struct{}{}
+		} else if slices.Contains(bat.Vecs[:i], vec) {
+			continue
+		}
+		if err := vec.Permute(rows, m); err != nil {
 			return err
 		}
 	}
-	if negate {
-		bat.rowCount -= len(sels)
-		return nil
-	}
-	bat.rowCount = len(sels)
+	bat.rowCount = len(rows)
 	return nil
 }
 
-func (bat *Batch) Shuffle(sels []int64, m *mpool.MPool) error {
-	if err := requireCompacted("Shuffle", bat); err != nil {
-		return err
-	}
-	if len(sels) > 0 {
-		mp := make(map[*vector.Vector]uint8)
-		for _, vec := range bat.Vecs {
-			if _, ok := mp[vec]; ok {
-				continue
-			}
-			mp[vec]++
-			if err := vec.Shuffle(sels, m); err != nil {
-				return err
-			}
-		}
-		bat.rowCount = len(sels)
-	}
-	return nil
-}
+// permuteScanWidth is the widest batch whose repeated columns Permute finds
+// by scanning, without allocating a set.
+const permuteScanWidth = 16
 
 func (bat *Batch) Size() int {
 	var size int
@@ -1011,6 +1188,33 @@ func (bat *Batch) CloneSelectedColumnsTo(
 	return nil
 }
 
+// CopyFrom replaces bat's rows with a copy of src's in mp. A nil or read-only
+// vector of bat is replaced by one of mp; the others must be mp's.
+func (bat *Batch) CopyFrom(src *Batch, mp *mpool.MPool) error {
+	if len(src.Vecs) == 0 {
+		return nil
+	}
+	if err := requireCompacted("CopyFrom", src); err != nil {
+		return err
+	}
+	for i, vec := range src.Vecs {
+		if bat.Vecs[i] != nil && bat.Vecs[i].IsReadOnly() {
+			bat.Vecs[i].Free(nil)
+			bat.Vecs[i] = nil
+		}
+		if bat.Vecs[i] == nil {
+			bat.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		} else {
+			bat.Vecs[i].ResetWithNewType(vec.GetType())
+		}
+		if err := bat.Vecs[i].UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
+			return err
+		}
+	}
+	bat.SetRowCount(bat.Vecs[0].Length())
+	return nil
+}
+
 // ViewInto makes dst a view of bat: the same vectors, row count
 // and selection. dst owns nothing it references (no vectors, selection or
 // ExtraBuf); it is valid while bat is, and is released by dropping it.
@@ -1078,12 +1282,16 @@ func (bat *Batch) CleanOnlyData() {
 	bat.selection = nil
 }
 
+// FreeColumns releases the memory of every vector and leaves bat empty with
+// its vectors in place.
 func (bat *Batch) FreeColumns(m *mpool.MPool) {
 	for _, vec := range bat.Vecs {
 		if vec != nil {
 			vec.Free(m)
 		}
 	}
+	bat.rowCount = 0
+	bat.selection = nil
 }
 
 func (bat *Batch) String() string {
@@ -1140,12 +1348,32 @@ func (bat *Batch) Dup(mp *mpool.MPool) (*Batch, error) {
 	return bat.Clone(mp)
 }
 
+// Union appends rows of bat2 to every column of bat: output row
+// bat.RowCount()+i is bat2 row sels[i]. Rows may be in any order and may
+// repeat; this is how a remaplist.List is applied to a batch.
 func (bat *Batch) Union(bat2 *Batch, sels []int64, m *mpool.MPool) error {
 	if err := requireCompacted("Union", bat, bat2); err != nil {
 		return err
 	}
 	for i, vec := range bat.Vecs {
 		if err := vec.Union(bat2.Vecs[i], sels, m); err != nil {
+			return err
+		}
+	}
+	if len(bat.Vecs) > 0 {
+		bat.rowCount = bat.Vecs[0].Length()
+	}
+	return nil
+}
+
+// UnionByMask appends, in order, the rows of bat2 set in mask to every
+// column of bat: the row-selection form of Union, with no row list.
+func (bat *Batch) UnionByMask(bat2 *Batch, mask *bitmap.Bitmap, m *mpool.MPool) error {
+	if err := requireCompacted("UnionByMask", bat, bat2); err != nil {
+		return err
+	}
+	for i, vec := range bat.Vecs {
+		if err := vec.UnionByMask(bat2.Vecs[i], mask, m); err != nil {
 			return err
 		}
 	}

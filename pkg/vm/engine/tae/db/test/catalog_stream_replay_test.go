@@ -24,17 +24,18 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -68,8 +69,8 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 			rel, e := testutil.CreateRelation2(ctx, txn, db, schema)
 			require.NoError(t, e)
 			if i == tableCount-1 {
-				bat := catalog.MockBatch(schema, 1)
-				savedKey = vector.GetFixedAtNoTypeCheck[int32](bat.GetVectorByName("mock_0").GetDownstreamVector(), 0)
+				bat := testutils.MockSchemaBatch(schema, 1)
+				savedKey = vector.GetFixedAtNoTypeCheck[int32](bat.Vecs[0], 0)
 				e = rel.Append(ctx, bat)
 				bat.Close()
 				require.NoError(t, e)
@@ -100,11 +101,11 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 	colTable, err := catDB.GetTableEntryByID(pkgcatalog.MO_COLUMNS_ID)
 	require.NoError(t, err)
 	countColumns := func(readTxn txnif.AsyncTxn) (int, int, error) {
-		blocks := make(map[*containers.Batch]struct{})
+		blocks := make(map[*batch.BatchWithDeletes]struct{})
 		visible := 0
-		err := tables.ScanSysTable(ctx, colTable, readTxn, func(b *containers.Batch, row int) error {
+		err := tables.ScanSysTable(ctx, colTable, readTxn, func(b *batch.BatchWithDeletes, row int) error {
 			blocks[b] = struct{}{}
-			if b.GetVectorByName(pkgcatalog.SystemColAttr_DBName).GetDownstreamVector().GetStringAt(row) == "stream_replay" {
+			if b.Vecs[catalog.SystemColumnSchema.GetColIdx(pkgcatalog.SystemColAttr_DBName)].GetStringAt(row) == "stream_replay" {
 				visible++
 			}
 			return nil
@@ -120,12 +121,12 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 	require.Equal(t, tableCount*(columns+1), oldColumns)
 	require.NoError(t, oldSnapshot.Commit(ctx))
 	visitError := errors.New("stop visiting")
-	err = tables.ScanSysTable(ctx, colTable, txn, func(*containers.Batch, int) error { return visitError })
+	err = tables.ScanSysTable(ctx, colTable, txn, func(*batch.BatchWithDeletes, int) error { return visitError })
 	require.ErrorIs(t, err, visitError)
 	cancelled, cancelScan := context.WithCancelCause(ctx)
 	cancelCause := errors.New("replay cancelled")
 	cancelScan(cancelCause)
-	err = tables.ScanSysTable(cancelled, colTable, txn, func(*containers.Batch, int) error {
+	err = tables.ScanSysTable(cancelled, colTable, txn, func(*batch.BatchWithDeletes, int) error {
 		t.Fatal("visitor invoked after cancellation")
 		return nil
 	})
@@ -260,13 +261,13 @@ func TestCatalogReplayReadFailureReleasesPools(t *testing.T) {
 	// Closing the DB must not invalidate a vector still owned by a caller.
 	typ := types.T_int64.ToType()
 	held := reopened.Runtime.VectorPool.Small.GetVector(&typ)
-	defer held.Close()
-	held.Append(int64(42), false)
+	defer vector.ReleaseVector(held)
+	held.MustAppendValue(int64(42), false)
 	err = reopened.Close()
 	reopenedClosed = true
 	require.NoError(t, err)
-	require.Equal(t, int64(42), held.Get(0))
-	held.Close()
+	require.Equal(t, int64(42), held.GetValue(0))
+	vector.ReleaseVector(held)
 	require.Zero(t, reopened.Runtime.VectorPool.Small.Allocated())
 	require.Zero(t, reopened.Runtime.VectorPool.Transient.Allocated())
 }

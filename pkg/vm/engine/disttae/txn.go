@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -49,7 +50,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/panjf2000/ants/v2"
 	"go.uber.org/zap"
@@ -394,8 +394,6 @@ func (txn *Transaction) shrinkWorkspaceEntryBatchLocked(idx int, sels []int64) (
 	}
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
-	slices.Sort(sels)
-	sels = slices.Compact(sels)
 	txn.unaccountWorkspaceEntryLocked(entry)
 	txn.unaccountInsertKeyOffsetsLocked(entry)
 	if err := shrinkBatchWithRowids(bat, sels, wmp); err != nil {
@@ -527,7 +525,7 @@ func (txn *Transaction) assertWorkspaceAccountingLocked() {
 		}
 		return
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if err := txn.checkWorkspaceAccountingLocked(); err != nil {
 			panic(err)
 		}
@@ -706,7 +704,7 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 			}
 			var dataStr string
 			if bat != nil {
-				dataStr = common.MoBatchToString(bat, maxCnt)
+				dataStr = batch.MoBatchToString(bat, maxCnt)
 			}
 			logutil.Info(
 				"INJECT-LOG-WORKSPACE",
@@ -761,186 +759,24 @@ func (txn *Transaction) dumpBatch(ctx context.Context, offset int) error {
 	return txn.dumpBatchLocked(ctx, offset)
 }
 
-func checkPKDupGeneric[T comparable](
-	mp map[any]bool,
-	t *types.Type,
-	pk *vector.Vector,
-	vals []T,
-	start, count int) (bool, string) {
-	nsp := pk.GetNulls()
-	for i, v := range vals[start : start+count] {
-		// SQL standard: NULL != NULL, skip NULLs from duplicate check
-		if nsp.Contains(uint64(start + i)) {
-			continue
-		}
-		if _, ok := mp[v]; ok {
-			entry := common.TypeStringValue(*t, v, false)
-			return true, entry
-		}
-		mp[v] = true
-	}
-	return false, ""
-}
-
-// checkPKDupArray de-duplicates a narrow vector (bf16/f16/int8/uint8) primary-key
-// column by its textual form, mirroring the T_array_float32/float64 cases. Vector
-// columns are rejected as primary keys at DDL admission (build_ddl.go inline,
-// checkPrimaryKeyPartType for ALTER, build_index_util.go for table-level), so this
-// is defense-in-depth: it keeps checkPKDup from reaching its default panic if a
-// narrow-vector pk ever arrives here.
-func checkPKDupArray[T types.ArrayElement](
-	mp map[any]bool,
-	t *types.Type,
-	pk *vector.Vector,
-	start, count int) (bool, string) {
-	nsp := pk.GetNulls()
-	for i := start; i < start+count; i++ {
-		if nsp.Contains(uint64(i)) {
-			continue
-		}
-		v := types.ArrayToString[T](vector.GetArrayAt[T](pk, i))
-		if _, ok := mp[v]; ok {
-			entry := common.TypeStringValue(*t, pk.GetBytesAt(i), false)
-			return true, entry
-		}
-		mp[v] = true
-	}
-	return false, ""
-}
-
 func checkPKDup(
 	mp map[any]bool,
 	pk *vector.Vector,
 	start, count int) (bool, string) {
 	colType := pk.GetType()
-	switch colType.Oid {
-	case types.T_bool:
-		vs := vector.MustFixedColNoTypeCheck[bool](pk)
-		return checkPKDupGeneric[bool](mp, colType, pk, vs, start, count)
-	case types.T_bit:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		return checkPKDupGeneric[uint64](mp, colType, pk, vs, start, count)
-	case types.T_int8:
-		vs := vector.MustFixedColNoTypeCheck[int8](pk)
-		return checkPKDupGeneric[int8](mp, colType, pk, vs, start, count)
-	case types.T_int16:
-		vs := vector.MustFixedColNoTypeCheck[int16](pk)
-		return checkPKDupGeneric[int16](mp, colType, pk, vs, start, count)
-	case types.T_int32:
-		vs := vector.MustFixedColNoTypeCheck[int32](pk)
-		return checkPKDupGeneric[int32](mp, colType, pk, vs, start, count)
-	case types.T_int64:
-		vs := vector.MustFixedColNoTypeCheck[int64](pk)
-		return checkPKDupGeneric[int64](mp, colType, pk, vs, start, count)
-	case types.T_uint8:
-		vs := vector.MustFixedColNoTypeCheck[uint8](pk)
-		return checkPKDupGeneric[uint8](mp, colType, pk, vs, start, count)
-	case types.T_uint16:
-		vs := vector.MustFixedColNoTypeCheck[uint16](pk)
-		return checkPKDupGeneric[uint16](mp, colType, pk, vs, start, count)
-	case types.T_uint32:
-		vs := vector.MustFixedColNoTypeCheck[uint32](pk)
-		return checkPKDupGeneric[uint32](mp, colType, pk, vs, start, count)
-	case types.T_uint64:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		return checkPKDupGeneric[uint64](mp, colType, pk, vs, start, count)
-	case types.T_decimal64:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal64](pk)
-		return checkPKDupGeneric[types.Decimal64](mp, colType, pk, vs, start, count)
-	case types.T_decimal128:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal128](pk)
-		return checkPKDupGeneric[types.Decimal128](mp, colType, pk, vs, start, count)
-	case types.T_uuid:
-		vs := vector.MustFixedColNoTypeCheck[types.Uuid](pk)
-		return checkPKDupGeneric[types.Uuid](mp, colType, pk, vs, start, count)
-	case types.T_float32:
-		vs := vector.MustFixedColNoTypeCheck[float32](pk)
-		return checkPKDupGeneric[float32](mp, colType, pk, vs, start, count)
-	case types.T_float64:
-		vs := vector.MustFixedColNoTypeCheck[float64](pk)
-		return checkPKDupGeneric[float64](mp, colType, pk, vs, start, count)
-	case types.T_date:
-		vs := vector.MustFixedColNoTypeCheck[types.Date](pk)
-		return checkPKDupGeneric[types.Date](mp, colType, pk, vs, start, count)
-	case types.T_timestamp:
-		vs := vector.MustFixedColNoTypeCheck[types.Timestamp](pk)
-		return checkPKDupGeneric[types.Timestamp](mp, colType, pk, vs, start, count)
-	case types.T_time:
-		vs := vector.MustFixedColNoTypeCheck[types.Time](pk)
-		return checkPKDupGeneric[types.Time](mp, colType, pk, vs, start, count)
-	case types.T_datetime:
-		vs := vector.MustFixedColNoTypeCheck[types.Datetime](pk)
-		return checkPKDupGeneric[types.Datetime](mp, colType, pk, vs, start, count)
-	case types.T_enum:
-		vs := vector.MustFixedColNoTypeCheck[types.Enum](pk)
-		return checkPKDupGeneric[types.Enum](mp, colType, pk, vs, start, count)
-	case types.T_TS:
-		vs := vector.MustFixedColNoTypeCheck[types.TS](pk)
-		return checkPKDupGeneric[types.TS](mp, colType, pk, vs, start, count)
-	case types.T_Rowid:
-		vs := vector.MustFixedColNoTypeCheck[types.Rowid](pk)
-		return checkPKDupGeneric[types.Rowid](mp, colType, pk, vs, start, count)
-	case types.T_Blockid:
-		vs := vector.MustFixedColNoTypeCheck[types.Blockid](pk)
-		return checkPKDupGeneric[types.Blockid](mp, colType, pk, vs, start, count)
-	case types.T_char, types.T_varchar, types.T_json,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := pk.UnsafeGetStringAt(i)
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, []byte(v), false)
-				return true, entry
-			}
-			mp[v] = true
+	if !vector.SupportsAny(colType.Oid) {
+		panic(moerr.NewInternalErrorNoCtxf("%s not supported", colType.String()))
+	}
+	for i := start; i < start+count; i++ {
+		// SQL standard: NULL != NULL, skip NULLs from duplicate check
+		if pk.IsNull(uint64(i)) {
+			continue
 		}
-	case types.T_array_float32:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := types.ArrayToString[float32](vector.GetArrayAt[float32](pk, i))
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, pk.GetBytesAt(i), false)
-				return true, entry
-			}
-			mp[v] = true
+		key := vector.RowKey(pk, i)
+		if _, ok := mp[key]; ok {
+			return true, types.TypeStringValue(*colType, vector.GetAny(pk, i, false), false)
 		}
-	case types.T_array_float64:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := types.ArrayToString[float64](vector.GetArrayAt[float64](pk, i))
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, pk.GetBytesAt(i), false)
-				return true, entry
-			}
-			mp[v] = true
-		}
-	case types.T_array_bf16:
-		if found, entry := checkPKDupArray[types.BF16](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_float16:
-		if found, entry := checkPKDupArray[types.Float16](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_int8:
-		if found, entry := checkPKDupArray[int8](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_uint8:
-		if found, entry := checkPKDupArray[uint8](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	default:
-		panic(moerr.NewInternalErrorNoCtxf("%s not supported", pk.GetType().String()))
+		mp[key] = true
 	}
 	return false, ""
 }
@@ -4513,13 +4349,20 @@ func (txn *Transaction) deleteBatch(
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
 	var (
-		mp             = make(map[types.Rowid]uint8)
-		deleteBlkId    = make(map[types.Blockid]bool)
-		rowids         = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
-		min1           = uint32(math.MaxUint32)
-		max1           = uint32(0)
-		cnRowIdOffsets = make([]int64, 0, len(rowids))
+		mp          = make(map[types.Rowid]uint8)
+		deleteBlkId = make(map[types.Blockid]bool)
+		rowids      = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+		min1        = uint32(math.MaxUint32)
+		max1        = uint32(0)
+		// Rows removed from bat: first the CN-written rows, then the rows
+		// that delete uncommitted workspace writes.
+		dels bitmap.Bitmap
 	)
+	dels.Init(batMP)
+	defer dels.Free()
+	if err := dels.InitWithSize(int64(len(rowids)), batMP); err != nil {
+		return bat, err
+	}
 	server := colexec.MustGetServer(txn.engine.service)
 
 	for i, rowid := range rowids {
@@ -4531,7 +4374,7 @@ func (txn *Transaction) deleteBatch(
 
 		if server.GetCnSegmentType(rowid.BorrowSegmentID(), tableId, txn.op.Txn().ID) == colexec.TxnWorkspaceUnCommitType {
 			txn.deletedBlocks.addDeletedBlocks(tableId, &blkid, []int64{int64(rowOffset)})
-			cnRowIdOffsets = append(cnRowIdOffsets, int64(i))
+			dels.Add(uint64(i))
 			continue
 		}
 
@@ -4545,24 +4388,25 @@ func (txn *Transaction) deleteBatch(
 		// update workspace
 	}
 	// cn rowId antiShrink
-	if err := bat.Shrink(cnRowIdOffsets, true, batMP); err != nil {
+	if err := bat.ShrinkByMask(&dels, true, 0, batMP); err != nil {
 		return bat, err
 	}
 	if bat.RowCount() == 0 {
 		return bat, nil
 	}
-	var sels []int64
-	txn.deleteTableWrites(databaseId, tableId, sels, deleteBlkId, min1, max1, mp)
+	txn.deleteTableWrites(databaseId, tableId, nil, deleteBlkId, min1, max1, mp)
 
-	sels = sels[:0]
 	rowids = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+	if err := dels.InitWithSize(int64(len(rowids)), batMP); err != nil {
+		return bat, err
+	}
 	for k, rowid := range rowids {
-		// put rowid to be deleted into sels.
+		// mark the rowids deleted in the workspace.
 		if mp[rowid] != 0 {
-			sels = append(sels, int64(k))
+			dels.Add(uint64(k))
 		}
 	}
-	if err := bat.Shrink(sels, true, batMP); err != nil {
+	if err := bat.ShrinkByMask(&dels, true, 0, batMP); err != nil {
 		return bat, err
 	}
 	return bat, nil
@@ -5768,7 +5612,7 @@ func (txn *Transaction) getCachedTableByKey(
 }
 
 func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err error) {
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug(
 			"Transaction.Commit",
 			zap.String("txn", txn.op.Txn().DebugString()),
@@ -5961,6 +5805,7 @@ func missingCreatedDatabaseWriteError(ctx context.Context, pending map[databaseK
 }
 
 func (txn *Transaction) FinalizeCommit(ctx context.Context) {
+	txn.releaseCommitPayload()
 	if txn.isCCPRTxn && txn.engine.ccprTxnCache != nil {
 		txn.engine.ccprTxnCache.OnTxnCommit(txn.op.Txn().ID)
 	}
@@ -5989,6 +5834,7 @@ func (txn *Transaction) FinalizeCommit(ctx context.Context) {
 }
 
 func (txn *Transaction) FinalizeCommitWithUnknownResult(ctx context.Context) {
+	txn.releaseCommitPayload()
 	if txn.isCCPRTxn && txn.engine.ccprTxnCache != nil {
 		txn.engine.ccprTxnCache.OnTxnUnknownResult(txn.op.Txn().ID)
 	}
@@ -6182,6 +6028,7 @@ func skipTransfer(ctx context.Context, txn *Transaction) bool {
 }
 
 func (txn *Transaction) Rollback(ctx context.Context) error {
+	txn.releaseCommitPayload()
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
 	if !txn.ReadOnly() && len(txn.writes) > 0 {

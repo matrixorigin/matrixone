@@ -22,11 +22,12 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -141,17 +142,13 @@ func runReplayPromotionLateSettings(t *testing.T, tc replayPromotionCase) {
 			require.NoError(t, err)
 			encoded, err := types.EncodeJson(jsonValue)
 			require.NoError(t, err)
-			bat := containers.BuildBatch(
-				[]string{"account_id", "tid", "version", "settings", "extra_info"},
-				[]types.Type{types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_uint32.ToType(), types.T_json.ToType(), types.T_varchar.ToType()},
-				containers.Options{},
-			)
+			bat := batch.NewBatchWithDeletesTypes([]types.Type{types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_uint32.ToType(), types.T_json.ToType(), types.T_varchar.ToType()}, engine.DefaultAllocator)
 			t.Cleanup(bat.Close)
-			bat.Vecs[0].Append(uint32(0), false)
-			bat.Vecs[1].Append(rel.ID(), false)
-			bat.Vecs[2].Append(uint32(merge.MergeSettingsVersion_Curr), false)
-			bat.Vecs[3].Append(encoded, false)
-			bat.Vecs[4].Append([]byte(""), false)
+			bat.Vecs[0].MustAppendValue(uint32(0), false)
+			bat.Vecs[1].MustAppendValue(rel.ID(), false)
+			bat.Vecs[2].MustAppendValue(uint32(merge.MergeSettingsVersion_Curr), false)
+			bat.Vecs[3].MustAppendValue(encoded, false)
+			bat.Vecs[4].MustAppendValue([]byte(""), false)
 			require.NoError(t, settingsTable.Append(ctx, bat))
 		}
 	}

@@ -4676,6 +4676,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_int64},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4686,6 +4687,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4696,6 +4698,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_any},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -7803,6 +7806,14 @@ var supportedArrayOperations = []FuncNew{
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
+	{
+		functionId: MO_IVF_EXACT_RANKABLE,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads:  ivfExactRankableOverloads(),
+	},
+
 	// function `l2_distance`
 	{
 		functionId: L2_DISTANCE,
@@ -9834,10 +9845,22 @@ var supportedMathBuiltIns = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatchWithBoolNumericCast,
+		// Persisted expressions from v4.2.9 address overload 0.
+		bindingOverloads: []int{powerNullOnNonFiniteOverload},
 
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				args:       []types.T{types.T_float64, types.T_float64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return powerLegacy
+				},
+			},
+			{
+				overloadId: powerNullOnNonFiniteOverload,
 				args:       []types.T{types.T_float64, types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
@@ -14163,6 +14186,25 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 }
 
+func fkIgnoreCheckBuiltin(id int) FuncNew {
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_bool},
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload { return fkIgnoreCheck },
+		}},
+	}
+}
+
 var supportedOthersBuiltIns = []FuncNew{
 	{functionId: TO_CALENDAR_INTERVAL, class: plan.Function_STRICT,
 		layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch, Overloads: calendarIntervalOverloads()},
@@ -17044,7 +17086,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						value2, null := errMsgs.GetStrValue(0)
@@ -17071,7 +17113,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
 						columnNames := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17131,7 +17173,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						errTypes := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17150,6 +17192,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "unsupported_dml" {
+									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+								}
 								if errType == "odku_pk_mutation" {
 									return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
 								}
@@ -17173,22 +17218,8 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
-	{
-		functionId: LOAD_FK_IGNORE_CHECK,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
-			overloadId:      0,
-			args:            []types.T{types.T_bool},
-			volatile:        true,
-			executionStable: true,
-			retType: func([]types.Type) types.Type {
-				return types.T_bool.ToType()
-			},
-			newOp: func() executeLogicOfOverload { return loadFKIgnoreCheck },
-		}},
-	},
+	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
+	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
 
 	{
 		functionId: MO_ASSERT_SNAPSHOT_AFTER,
@@ -17228,7 +17259,6 @@ var supportedOthersBuiltIns = []FuncNew{
 					result vector.FunctionResultWrapper,
 					proc *process.Process,
 					length int,
-					_ *FunctionSelectList,
 				) error {
 					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
@@ -17291,7 +17321,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						isEmpty := parameters[0].Length() == 0
 						res := vector.MustFunctionResult[bool](result)
 						for i := uint64(0); i < uint64(length); i++ {
@@ -17326,7 +17356,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
 						rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
 						res := vector.MustFunctionResult[bool](result)
@@ -17367,15 +17397,19 @@ var supportedOthersBuiltIns = []FuncNew{
 	// function `python_user_defined_function`
 	{
 		functionId: PYTHON_UDF,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    checkPythonUdf,
 		Overloads: []overload{
 			{
 				overloadId: 0,
 				retType:    pythonUdfRetType,
+				// A Python routine is user code.  It may observe invocation
+				// context or maintain process-local state, so planning must never
+				// execute it once and broadcast the result to all rows.
+				volatile: true,
 				newOp: func() executeLogicOfOverload {
-					return runPythonUdf
+					return rejectPythonJSONPlan
 				},
 			},
 		},
@@ -17636,10 +17670,10 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 	return overloads
 }
 
-func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return ctl.MoCtl(ivecs, result, proc, length)
 }
 
-func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return fj.FaultInject(ivecs, result, proc, length)
 }

@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -73,7 +72,7 @@ func (w *CNS3Writer) String() string {
 		w.isTombstone,
 		flushOnSync,
 		len(flushOnSyncBatches),
-		common.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
+		batch.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
 	)
 
 	return buf.String()
@@ -256,7 +255,6 @@ func newCNS3DataWriter(
 
 	sinkerOpts = append(sinkerOpts, ioutil.WithMemorySizeThreshold(memoryThreshold))
 	sinkerOpts = append(sinkerOpts, ioutil.WithTailSizeCap(0))
-	sinkerOpts = append(sinkerOpts, ioutil.WithOffHeap())
 	if !flushOnSync {
 		sinkerOpts = append(sinkerOpts, ioutil.WithBoundedRuns())
 	}
@@ -716,7 +714,7 @@ func SortByKey(
 		}
 	}
 	if needSort {
-		return bat.Shuffle(sels, m)
+		return bat.Permute(sels, m)
 	}
 	return nil
 }

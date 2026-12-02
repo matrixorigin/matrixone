@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -3977,6 +3978,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType("experimental_ivf_index"),
 		Default:           int8(0),
 	},
+	"local_csv_workers": {
+		Name:              "local_csv_workers",
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("local_csv_workers", 0, 16, false),
+		Default:           int64(0),
+	},
 	"experimental_parquet_load_parallel": {
 		Name:              "experimental_parquet_load_parallel",
 		Scope:             ScopeSession,
@@ -4115,7 +4124,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("probe_limit", 1, 80000, false),
+		Type:              InitSystemVariableIntType("probe_limit", 1, catalog.MaxIVFProbeLimit, false),
 		Default:           int64(5),
 	},
 	"vector_itopk": {

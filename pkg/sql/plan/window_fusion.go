@@ -15,9 +15,11 @@
 package plan
 
 import (
+	"math"
 	"strings"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -47,18 +49,32 @@ func fusionWindowSpec(expr *plan.Expr) bool {
 	if w == nil || len(w.PartitionBy) == 0 || w.WindowFunc.GetF() == nil {
 		return false
 	}
-	// MIN/MAX on columns cannot introduce aggregate overflow or evaluate a
-	// fallible expression earlier. Broader aggregate eligibility needs an
-	// independent error-domain proof, not just matching window definitions.
-	if !strings.EqualFold(w.Name, "min") && !strings.EqualFold(w.Name, "max") {
-		return false
-	}
 	f := w.WindowFunc.GetF()
-	if f.Func == nil || uint64(f.Func.Obj)&function.Distinct != 0 || len(f.Args) != 1 ||
-		(f.Args[0].GetCol() == nil && f.Args[0].GetLit() == nil) {
+	if f.Func == nil || uint64(f.Func.Obj)&function.Distinct != 0 || len(f.Args) == 0 ||
+		(f.Args[0].GetLit() == nil && !fusionColumn(f.Args[0])) {
 		return false
 	}
-	if !comparisonEvaluationIsTotal(function.LESS_THAN, f.Args[0].Typ, f.Args[0].Typ) {
+	// Only admit arguments that cannot introduce a new data-dependent error
+	// when evaluated alongside the other window slots.
+	switch strings.ToLower(w.Name) {
+	case "min", "max":
+		if len(f.Args) != 1 || f.Args[0].GetF() != nil || !comparisonEvaluationIsTotal(function.LESS_THAN, f.Args[0].Typ, f.Args[0].Typ) {
+			return false
+		}
+	case "first_value", "last_value":
+		if len(f.Args) != 1 || len(w.OrderBy) == 0 {
+			return false
+		}
+	case "lag", "lead":
+		if len(w.OrderBy) == 0 || len(f.Args) > 3 || (len(f.Args) >= 2 && !fusionInteger(f.Args[1], 0)) ||
+			(len(f.Args) == 3 && f.Args[2].GetLit() == nil) {
+			return false
+		}
+	case "nth_value":
+		if len(w.OrderBy) == 0 || len(f.Args) != 2 || !fusionInteger(f.Args[1], 1) {
+			return false
+		}
+	default:
 		return false
 	}
 	frame := w.Frame
@@ -69,7 +85,7 @@ func fusionWindowSpec(expr *plan.Expr) bool {
 		return false
 	}
 	for _, expr := range w.PartitionBy {
-		if expr.GetCol() == nil {
+		if !fusionPartitionKey(expr) {
 			return false
 		}
 	}
@@ -79,6 +95,48 @@ func fusionWindowSpec(expr *plan.Expr) bool {
 		}
 	}
 	return true
+}
+
+// Offsets and modulo divisors must be known before the rewrite. In
+// particular a prepared parameter cannot acquire eligibility from its type.
+func fusionInteger(expr *plan.Expr, minimum int64) bool {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || lit.Src != nil || expr.PreparedNumeric != nil || !types.T(expr.Typ.Id).IsInteger() {
+		return false
+	}
+	if v, ok := literalSignedValue(lit); ok {
+		return v >= minimum
+	}
+	v, ok := literalUnsignedValue(lit)
+	return ok && v >= uint64(minimum) && v <= math.MaxInt64
+}
+
+// A numeric literal default can make the binder widen the source column
+// (for example, LAG(int_column, 1, 42) reads it as BIGINT).
+func fusionColumn(expr *plan.Expr) bool {
+	if expr.GetCol() != nil {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 || f.Args[0].GetCol() == nil || f.Args[1].GetT() == nil {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	return id == function.CAST && types.T(f.Args[0].Typ.Id).IsInteger() && types.T(expr.Typ.Id).IsInteger() &&
+		singleRowCastIsTotal(f.Args[0].Typ, expr.Typ)
+}
+
+func fusionPartitionKey(expr *plan.Expr) bool {
+	if expr.GetCol() != nil {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 || !types.T(expr.Typ.Id).IsInteger() {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	return id == function.MOD && fusionColumn(f.Args[0]) && types.T(f.Args[0].Typ.Id).IsInteger() &&
+		fusionInteger(f.Args[1], 1)
 }
 
 func sameFusionWindowLayout(a, b *plan.WindowSpec) bool {
@@ -108,8 +166,15 @@ func mapFusionExpr(expr *plan.Expr, column func(*plan.ColRef) *plan.Expr) *plan.
 				}
 			}
 		case *plan.Expr_W:
-			if !rewrite(v.W.WindowFunc) {
-				return false
+			for _, arg := range v.W.WindowFunc.GetF().Args {
+				// Only the source column of an admitted widening cast has a
+				// binding. Its target type is a descriptor, not an input.
+				if arg.GetF() != nil && fusionColumn(arg) {
+					arg = arg.GetF().Args[0]
+				}
+				if !rewrite(arg) {
+					return false
+				}
 			}
 			// Ordinary Window retains logical PARTITION BY references for
 			// diagnostics; its child Partition owns their physical evaluation.

@@ -34,13 +34,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/txnentries"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -79,7 +80,7 @@ type mergeObjectsTask struct {
 	num       uint16
 
 	arena      *objectio.WriteArena
-	tnDataBats []*containers.Batch // cached TN batch wrappers, one per merged object
+	tnDataBats []*batch.BatchWithDeletes // cached TN batch wrappers, one per merged object
 }
 
 func NewMergeObjectsTask(
@@ -89,10 +90,43 @@ func NewMergeObjectsTask(
 	rt *dbutils.Runtime,
 	targetObjSize uint32,
 	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, false)
+}
+
+// NewMergeObjectsTaskExact rejects the entire named-object request if any
+// input disappeared before the transaction task was created.
+func NewMergeObjectsTaskExact(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, true)
+}
+
+func newMergeObjectsTask(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool,
+	requireComplete bool) (task *mergeObjectsTask, err error) {
 	objs := mergedObjs
 	mergedObjs = make([]*catalog.ObjectEntry, 0, len(objs))
 	for _, obj := range objs {
-		if obj.HasDropIntent() {
+		if requireComplete {
+			if obj == nil {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			// A drop installs a new version; the captured entry may remain active.
+			current, lookupErr := obj.GetTable().GetObjectByID(obj.ID(), isTombstone)
+			if lookupErr != nil || current == nil || current.HasDropIntent() {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			obj = current
+		} else if obj.HasDropIntent() {
 			continue
 		}
 		mergedObjs = append(mergedObjs, obj)
@@ -114,7 +148,7 @@ func NewMergeObjectsTask(
 		isTombstone:      isTombstone,
 		nMergedBlk:       make([]int, len(mergedObjs)),
 		blkCnt:           make([]int, len(mergedObjs)),
-		tnDataBats:       make([]*containers.Batch, len(mergedObjs)),
+		tnDataBats:       make([]*batch.BatchWithDeletes, len(mergedObjs)),
 		targetObjSize:    targetObjSize,
 		createAt:         time.Now(),
 		segmentID:        objectio.NewSegmentid(),
@@ -219,7 +253,7 @@ func (task *mergeObjectsTask) GetSortKeyType() types.Type {
 // impl DisposableVecPool
 func (task *mergeObjectsTask) GetVector(typ *types.Type) (*vector.Vector, func()) {
 	v := task.rt.VectorPool.Transient.GetVector(typ)
-	return v.GetDownstreamVector(), v.Close
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (task *mergeObjectsTask) GetMPool() *mpool.MPool {
@@ -236,7 +270,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 		return nil, nil, nil, mergesort.ErrNoMoreBlocks
 	}
 	var err error
-	var data *containers.Batch
+	var data *batch.BatchWithDeletes
 	var retBatch *batch.Batch
 
 	// Zero-copy mode: always get a fresh TN batch so vectors wrap
@@ -272,7 +306,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	} else {
 		err = obj.HybridScan(
@@ -280,7 +314,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	}
 	if err != nil {
@@ -291,16 +325,15 @@ func (task *mergeObjectsTask) LoadNextBatch(
 
 	if task.isTombstone {
 		mergeStartTS := task.txn.GetStartTS()
-		err = data.Vecs[0].Foreach(func(v any, isNull bool, row int) error {
-			rowID := v.(types.Rowid)
+		err = vector.ForeachFixed(data.Vecs[0], nil, func(rowID types.Rowid, _ bool, row int) error {
 			objectID := rowID.BorrowObjectID()
 			obj, err := task.tableEntry.GetObjectByID(objectID, false)
 			if err != nil || canPruneTombstoneTarget(obj, mergeStartTS) {
-				data.Delete(row)
+				data.Delete(row, engine.MergeAllocator)
 				return nil
 			}
 			return nil
-		}, nil)
+		})
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -317,9 +350,9 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	for i, idx := range task.idxs {
 		if idx == objectio.SEQNUM_COMMITTS {
 			id := slices.Index(task.attrs, objectio.TombstoneAttr_CommitTs_Attr)
-			retBatch.Vecs[id] = data.Vecs[i].GetDownstreamVector()
+			retBatch.Vecs[id] = data.Vecs[i]
 		} else {
-			retBatch.Vecs[idx] = data.Vecs[i].GetDownstreamVector()
+			retBatch.Vecs[idx] = data.Vecs[i]
 		}
 	}
 
@@ -327,9 +360,9 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	if task.tid == 2 && !task.isTombstone {
 		// reuse the rel_id column
 		logical_idx := slices.Index(task.attrs, pkgcatalog.SystemRelAttr_LogicalID)
-		if data.Vecs[logical_idx].GetDownstreamVector().IsConstNull() {
+		if data.Vecs[logical_idx].IsConstNull() {
 			tid_idx := slices.Index(task.attrs, pkgcatalog.SystemRelAttr_ID)
-			retBatch.Vecs[logical_idx] = data.Vecs[tid_idx].GetDownstreamVector()
+			retBatch.Vecs[logical_idx] = data.Vecs[tid_idx]
 			logutil.Info("LIDX-DEBUG vector sub", zap.Int("logical_id", data.Length()))
 		}
 	}
@@ -482,7 +515,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		logutil.Warn(
 			"[MERGE-SLOW-SCHED]",
 			zap.String("task", task.Name()),
-			common.AnyField("duration", time.Since(task.createAt)),
+			zap.Any("duration", time.Since(task.createAt)),
 		)
 	}
 
@@ -547,7 +580,7 @@ func HandleMergeEntryInTxn(
 
 	mergedObjs := make([]*catalog.ObjectEntry, 0, len(entry.MergedObjs))
 	createdObjs = make([]*catalog.ObjectEntry, 0, len(entry.CreatedObjs))
-	ids := make([]*common.ID, 0, len(entry.MergedObjs)*2)
+	ids := make([]*model.ID, 0, len(entry.MergedObjs)*2)
 
 	// drop merged blocks and objects
 	for _, item := range entry.MergedObjs {
@@ -578,7 +611,7 @@ func HandleMergeEntryInTxn(
 		objstats := objectio.NewObjectStatsWithObjectID(objID, false, sorted, false)
 		err := objectio.SetObjectStats(objstats, &stats)
 		// another site to SetLevel is in commiting append in table space
-		if entry.Level > 0 || objstats.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		if entry.Level > 0 || objstats.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 			// for layzer > 0, bump up level
 			// for layzer 0, only bump up level when the produced object's origin size > 90MB
 			if entry.Level < 7 {

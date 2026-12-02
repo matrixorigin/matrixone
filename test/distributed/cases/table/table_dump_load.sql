@@ -9,6 +9,11 @@ remove files from stage if exists 'stage://table_dump_load_stage/metadata/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/objects/*';
 remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
+remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
+remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
+remove files from stage if exists 'stage://table_dump_load_stage/named/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_alias/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_namespace/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
@@ -54,6 +59,86 @@ create table index_dst (id varchar(255) primary key, value varchar(32), key idx_
 load table index_dst from 'stage://table_dump_load_stage/indexed';
 select count(*) from index_dst;
 
+-- Replay the live schema after CREATE INDEX, with a renamed anonymous CHECK
+-- and a default authored under a different SQL mode.
+set @dump_sql_mode = @@sql_mode;
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create table schema_src (id int primary key, n int, label varchar(8) default 'a\b', check (n > 0)) comment='path\bin''s';
+create index ix_n on schema_src(n);
+set sql_mode = '';
+dump table schema_src to 'stage://table_dump_load_stage/schema' metadata only;
+insert into schema_src(id,n) values (2,0);
+load table schema_dst from 'stage://table_dump_load_stage/schema';
+select column_name from information_schema.statistics
+where table_schema = 'table_dump_load_bvt' and table_name = 'schema_dst' and index_name = 'ix_n';
+select table_name, hex(table_comment) as comment_bytes
+from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name in ('schema_src', 'schema_dst')
+order by table_name;
+insert into schema_dst(id,n) values (1,2);
+select hex(label) as default_bytes from schema_dst;
+insert into schema_dst(id,n) values (2,0);
+-- Historical zero dates and a surviving anonymous CHECK with a gap in its
+-- numbering must replay under the caller's strict mode without changing it.
+create table alter_src (id int, d date default '0000-00-00', check (id <> 0));
+alter table alter_src add check (id > 0);
+alter table alter_src drop check alter_src_chk_1;
+dump table alter_src to 'stage://table_dump_load_stage/altered' metadata only;
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+load table alter_src from 'stage://table_dump_load_stage/altered';
+load table alter_dst from 'stage://table_dump_load_stage/altered';
+insert into alter_dst(id,d) values (-1,'2020-01-01');
+create table strict_control (d date default '0000-00-00');
+insert into alter_src(id) values (1);
+insert into alter_dst(id) values (1);
+set sql_mode = '';
+insert into alter_dst(id) values (1);
+select cast(d as char) as stored_default from alter_dst;
+
+-- A user may explicitly choose a name that looks engine-generated.
+create table named_src (id int);
+alter table named_src add constraint named_src_chk_1 check (id > 0);
+dump table named_src to 'stage://table_dump_load_stage/named' metadata only;
+load table named_dst from 'stage://table_dump_load_stage/named';
+
+-- The destination's generated name can collide with a source explicit symbol.
+create database table_dump_load_check_alias_bvt;
+create table check_alias_src (v int, constraint dst_chk_2 check (v > 0), check (v < 100), constraint renamed_dst_chk_2 check (v <> 50));
+dump table check_alias_src to 'stage://table_dump_load_stage/check_alias' metadata only;
+load table table_dump_load_check_alias_bvt.dst from 'stage://table_dump_load_stage/check_alias';
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'dst'
+order by constraint_name;
+insert into table_dump_load_check_alias_bvt.dst values (1);
+insert into table_dump_load_check_alias_bvt.dst values (101);
+insert into table_dump_load_check_alias_bvt.dst values (0);
+alter table table_dump_load_check_alias_bvt.dst rename to renamed_dst;
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'renamed_dst'
+order by constraint_name;
+alter table table_dump_load_check_alias_bvt.renamed_dst rename column v to n;
+alter table table_dump_load_check_alias_bvt.renamed_dst rename to final_dst, rename column n to amount;
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'final_dst'
+order by constraint_name;
+insert into table_dump_load_check_alias_bvt.final_dst values (0);
+-- The CHECK namespace is shared by sibling tables. Preserve the second
+-- anonymous CHECK's preferred suffix when the first one's name is taken.
+create table same_name (v int, check (v > 0), check (v < 100));
+create table table_dump_load_check_alias_bvt.sibling (
+    v int, constraint same_name_chk_1 check (v <> 7)
+);
+dump table same_name to 'stage://table_dump_load_stage/check_namespace' metadata only;
+load table table_dump_load_check_alias_bvt.same_name from 'stage://table_dump_load_stage/check_namespace';
+select table_name, constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name in ('same_name', 'sibling')
+order by table_name, constraint_name;
+insert into table_dump_load_check_alias_bvt.same_name values (0);
+insert into table_dump_load_check_alias_bvt.same_name values (101);
+insert into table_dump_load_check_alias_bvt.sibling values (7);
+drop database table_dump_load_check_alias_bvt;
+set sql_mode = @dump_sql_mode;
+
 -- Persisted expressions may be authored under different division increments.
 -- The restored table must evaluate future rows like the source, even when its
 -- CREATE skeleton was parsed under a different session value.
@@ -70,11 +155,6 @@ select q,r from binding_src;
 -- @separator:table
 select mo_ctl('dn', 'flush', 'table_dump_load_bvt.binding_src');
 dump table binding_src to 'stage://table_dump_load_stage/binding' metadata only;
-create table binding_dst (
-    a decimal(10,2), b decimal(10,2),
-    q decimal(30,12) default (a / b),
-    r decimal(30,12) generated always as (a / b) stored
-);
 load table binding_dst from 'stage://table_dump_load_stage/binding';
 insert into binding_dst(a,b) values (1,3);
 select q,r from binding_dst order by q;
@@ -183,6 +263,78 @@ select id,data,a,b,j,g,h,j is null,hex(j) from table_dump_load_nn_restore_bvt.bi
 select id,data,a,b,j,g,h,j is null,hex(j) from binding_nn_src order by id;
 drop database table_dump_load_nn_restore_bvt;
 
+-- Recreate a missing target from an archive produced by the released writer.
+create stage table_dump_legacy_random_stage url = 'file://$resources/table_dump_random_bytes_v429/';
+begin;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+rollback;
+select count(*) as restored_tables from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_random_bytes';
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select id,n,hex(fingerprint) from restored_random_bytes order by id;
+insert into restored_random_bytes(id,n) values (3,8);
+select length(fingerprint) as bytes from restored_random_bytes where id=3;
+insert into restored_random_bytes(id,n) values (-1,4);
+create table new_random_check (n int, check(length(random_bytes(n)) = n));
+truncate table restored_random_bytes;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select count(*) as restored_rows from restored_random_bytes;
+load table restored_indexed_random from 'stage://table_dump_legacy_random_stage/indexed';
+select id,hex(fingerprint) from restored_indexed_random force index (ix_legacy_n) where n=4;
+-- This released archive needs NO_BACKSLASH_ESCAPES to reproduce its
+-- fingerprint. The anonymous CHECK must be named for the new owner.
+set @dump_sql_mode = @@sql_mode;
+set sql_mode = '';
+load table restored_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_anon;
+select hex(table_comment) as comment_bytes from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_anon';
+insert into restored_anon values (2,5);
+insert into restored_anon values (-1,4);
+-- LIKE and TRUNCATE preserve generated CHECKs while retaining their SHOW
+-- CREATE spelling. The unchanged released archive can populate those tables.
+create table cloned_anon like restored_anon;
+truncate table restored_anon;
+load table restored_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+load table cloned_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_anon;
+select id,n from cloned_anon;
+insert into cloned_anon values (-1,4);
+truncate table cloned_anon;
+alter table cloned_anon rename to renamed_anon;
+load table renamed_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from renamed_anon;
+load table historical_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+truncate table historical_anon;
+load table historical_anon from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from historical_anon;
+create table legacy_name_owner (v int, constraint restored_collision_chk_1 check (v > 0));
+load table restored_collision from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_collision;
+insert into restored_collision values (-1,4);
+truncate table restored_collision;
+load table restored_collision from 'stage://table_dump_legacy_random_stage/anonymous';
+select id,n from restored_collision;
+-- A current re-dump of an upgraded table keeps the released name in the
+-- bound expressions. It does not require the historical POWER expression era.
+load table restored_bound_anon from 'stage://table_dump_legacy_random_stage/bound_anonymous';
+select id,n from restored_bound_anon;
+insert into restored_bound_anon values (-1,4);
+truncate table restored_bound_anon;
+load table restored_bound_anon from 'stage://table_dump_legacy_random_stage/bound_anonymous';
+select id,n from restored_bound_anon;
+set sql_mode = @dump_sql_mode;
+drop stage table_dump_legacy_random_stage;
+
+-- A released SQL-only archive can contain a narrower CHECK comparison.
+create stage table_dump_narrow_random_stage url = 'file://$resources/table_dump_random_bytes_v428/';
+load table restored_narrow from 'stage://table_dump_narrow_random_stage/';
+select id, n, bytes from restored_narrow order by id;
+insert into restored_narrow values (2, 1, 32);
+insert into restored_narrow values (3, 1, 256);
+select id, n, bytes from restored_narrow order by id;
+drop stage table_dump_narrow_random_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';
@@ -190,6 +342,11 @@ remove files from stage if exists 'stage://table_dump_load_stage/metadata/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/objects/*';
 remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
+remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
+remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
+remove files from stage if exists 'stage://table_dump_load_stage/named/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_alias/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_namespace/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';

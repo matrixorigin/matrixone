@@ -671,63 +671,6 @@ func (s *Scope) removeFkeysRelationships(c *Compile, dbName string) error {
 	return nil
 }
 
-// checkConstraintNamesAvailable reports ER_CHECK_CONSTRAINT_DUP_NAME (3822)
-// when any CHECK of the new table reuses a name already declared by another
-// table in the same database.
-func checkConstraintNamesAvailable(ctx context.Context, dbSource engine.Database, newTable string, checks []*plan.CheckDef) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	wanted := make(map[string]struct{}, len(checks))
-	for _, check := range checks {
-		if check != nil {
-			wanted[strings.ToLower(check.GetName())] = struct{}{}
-		}
-	}
-	if len(wanted) == 0 {
-		return nil
-	}
-	relNames, err := dbSource.Relations(ctx)
-	if err != nil {
-		return err
-	}
-	for _, relName := range relNames {
-		if relName == newTable {
-			continue
-		}
-		rel, err := dbSource.Relation(ctx, relName, nil)
-		if err != nil {
-			// A sibling may vanish between Relations and Relation when an
-			// internal recreate (e.g. TRUNCATE) drops it in the same
-			// transaction, or when a concurrent DROP commits. Nothing remains
-			// to collide with.
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-				continue
-			}
-			return err
-		}
-		def := rel.GetTableDef(ctx)
-		// Physical partitions and index tables borrow their logical owner's
-		// identities. Only logical tables participate in the schema namespace.
-		if def == nil || features.IsPartition(def.FeatureFlag) || features.IsIndexTable(def.FeatureFlag) {
-			continue
-		}
-		checks, err := checkConstraintIdentities(ctx, def)
-		if err != nil {
-			return err
-		}
-		for _, check := range checks {
-			if check == nil {
-				continue
-			}
-			if _, dup := wanted[strings.ToLower(check.GetName())]; dup {
-				return moerr.NewDuplicateCheckConstraintName(ctx, check.GetName())
-			}
-		}
-	}
-	return nil
-}
-
 // validateRenamedCheckConstraintNames rejects a table rename whose CHECK
 // names would collide once generated <table>_chk_<n> names move with the
 // table. An intra-table duplicate (a rewritten generated name landing on an
@@ -750,7 +693,7 @@ func (c *Compile) validateRenamedCheckConstraintNames(database, oldName, newName
 // names in one set: the rename-column request overwrites the catalog checks,
 // so carrying the pre-rename names would leave the renamed table owning
 // <t>_chk_<n> and block recreating `t`.
-func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
+func composeCheckNamesAcrossAlterActions(ctx context.Context, qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
 	if len(checks) == 0 {
 		return checks
 	}
@@ -760,7 +703,13 @@ func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.Ch
 			continue
 		}
 		if act, ok := action.Action.(*plan.AlterTable_Action_AlterName); ok {
-			composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			if original := qry.GetTableDef(); original != nil {
+				source := *original
+				source.Checks = composed
+				composed = plan2.RenameTableCheckConstraintNames(ctx, &source, act.AlterName.OldName, act.AlterName.NewName)
+			} else {
+				composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			}
 		}
 	}
 	return composed
@@ -1705,7 +1654,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				if err != nil {
 					return err
 				}
-				if err := c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks); err != nil {
+				if slices.ContainsFunc(currentDef.Checks, func(check *plan.CheckDef) bool { return check != nil }) {
+					source := plan2.RecoverGeneratedCheckOrdinals(c.proc.Ctx, currentDef)
+					renamed := plan2.RenameTableCheckConstraintNames(c.proc.Ctx, source, oldName, newName)
+					err = c.validateIntroducedCheckConstraintNames(dbName, oldName, catalogChecks, renamed)
+				} else {
+					err = c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -1722,7 +1678,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			// already carry the final CHECK names; it overwrites the catalog
 			// checks below, so the separate rename-table rewrite must not be
 			// lost.
-			checks = composeCheckNamesAcrossAlterActions(qry, checks)
+			checks = composeCheckNamesAcrossAlterActions(c.proc.Ctx, qry, checks)
 			reqs = append(reqs, api.NewRenameColumnReqWithChecks(
 				did, tid,
 				act.AlterRenameColumn.OldName, // origin name
@@ -2103,7 +2059,16 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 	// unrelated sibling.
 	trustedChecks, _ := c.proc.Ctx.Value(defines.TrustedCheckConstraintNames{}).(bool)
 	if !qry.GetTemporary() && !trustedChecks {
-		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, qry.GetTableDef().GetChecks()); err != nil {
+		checks := qry.GetTableDef().GetChecks()
+		if _, replay := plan2.TableDumpSchemaReplay(c.proc.Ctx); replay {
+			checks, err = allocateTableDumpCheckNames(c.proc.Ctx, dbSource, tblName, checks)
+			if err != nil {
+				return err
+			}
+			// Publish the CHECK identities selected for this catalog snapshot.
+			extra.Checks = checks
+		}
+		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, checks); err != nil {
 			return err
 		}
 	}
@@ -4274,7 +4239,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 	}
 
-	// TRUNCATE is a copy-and-swap rebuild: it creates a replacement relation
+	// TRUNCATE creates an empty replacement relation
 	// before the ordinary DROP path retires the old physical generation. Reuse
 	// ALTER's lineage publication protocol so the replacement remains the live
 	// branch child and the old generation stays protected for DIFF/MERGE.
@@ -4403,6 +4368,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err := c.runSqlWithAccountIdAndOptions(dropSQL, int32(accountID), dropOpts); err != nil {
 			return err
 		}
+		// TRUNCATE replaces the physical table, so replay its bound expressions.
+		originalCtx := c.proc.Ctx
+		c.proc.Ctx = plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		defer func() { c.proc.Ctx = originalCtx }()
 		return c.runSqlWithAccountIdAndOptions(createSQL, int32(accountID), createOpts)
 	}
 	if !isTemp {
@@ -4428,6 +4397,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
 	if lineagePlan.enabled {
+		lineagePlan.clearsRows = true
 		if err = c.preserveAlterDataBranchLineage(
 			lineagePlan, oldID, newID, db, table,
 		); err != nil {

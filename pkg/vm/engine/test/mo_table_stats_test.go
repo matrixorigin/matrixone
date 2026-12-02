@@ -32,8 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/require"
@@ -326,10 +326,10 @@ func TestHandleGetChangedList(t *testing.T) {
 
 	rowsCnt := 8192 * 2
 
-	dbBatch := catalog.MockBatch(schema, rowsCnt)
+	dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer dbBatch.Close()
-	bat := containers.ToCNBatch(dbBatch)
-	batAttrs := dbBatch.Attrs
+	bat := dbBatch.AsBatch()
+	batAttrs := schema.Attrs()
 
 	dbName := "db1"
 	tblNames := []string{"test1", "test2", "test3"}

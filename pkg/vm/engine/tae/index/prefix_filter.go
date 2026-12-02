@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type prefixBloomFilter struct {
@@ -36,7 +35,7 @@ type prefixBloomFilter struct {
 // buf is an optional scratch buffer; pass &mySlice to reuse it across calls.
 // builder is an optional BinaryFuseBuilder for reusing internal buffers.
 func NewPrefixBloomFilter(
-	data containers.Vector,
+	data *vector.Vector,
 	prefixFnId uint8,
 	prefixFn func([]byte) []byte,
 	buf *[]uint64,
@@ -59,9 +58,7 @@ func NewPrefixBloomFilter(
 		hashes = append(hashes, hashV1(prefixFn(v)))
 		return nil
 	}
-	if err := containers.ForeachWindowBytes(
-		data.GetDownstreamVector(), 0, n, op, nil,
-	); err != nil {
+	if err := vector.ForeachRaw(data, 0, n, op); err != nil {
 		return nil, err
 	}
 	if buf != nil {
@@ -131,7 +128,7 @@ func (bf *prefixBloomFilter) MayContainsKey(key []byte) (bool, error) {
 }
 
 func (bf *prefixBloomFilter) MayContainsAnyKeys(
-	keys containers.Vector, _ *mpool.MPool,
+	keys *vector.Vector, _ *mpool.MPool,
 ) (bool, *nulls.Nulls, error) {
 	panic("not supported")
 }

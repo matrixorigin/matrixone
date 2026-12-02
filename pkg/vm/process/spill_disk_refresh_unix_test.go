@@ -105,6 +105,65 @@ func TestMemoryOnlyBudgetPromotesBeforeSpill(t *testing.T) {
 	}
 }
 
+func TestIndependentMemoryGenerationNeverSamplesOrSpills(t *testing.T) {
+	const service = "__process_local_cn__"
+	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
+	t.Cleanup(func() {
+		executionResourceCNBudgets.Delete(service)
+		if present {
+			executionResourceCNBudgets.Store(service, previous)
+		}
+	})
+	path := t.TempDir()
+	local, err := fileservice.NewLocalFS(context.Background(), defines.LocalFileServiceName, path, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { local.Close(context.Background()) })
+	var samples atomic.Int32
+	fs := &spillRefreshTestFS{FileService: local, root: func() string { samples.Add(1); return path }}
+	// An explicit spill limit must not leak into a memory-only owner either.
+	proc := &Process{Base: &BaseProcess{FileService: fs, Lim: Limitation{Size: 2 << 20, SpillSize: 8 << 20}}}
+
+	check := func() {
+		generation, err := proc.OpenIndependentMemoryGeneration()
+		require.NoError(t, err)
+		defer generation.Close()
+		require.Equal(t, proc.Base.executionResourceBudget.Cap(), generation.Cap())
+		memory, err := generation.ReserveTransientMemory(256)
+		require.NoError(t, err)
+		require.Equal(t, uint64(256), generation.Used())
+		memory.Release()
+		require.Zero(t, generation.Used())
+		_, err = generation.ReserveSpillDisk(1)
+		require.ErrorIs(t, err, ErrExecutionResourceAdmission)
+		_, err = generation.ReserveSpillFD(1)
+		require.ErrorIs(t, err, ErrExecutionResourceAdmission)
+	}
+	check()
+	parent := proc.Base.executionResourceBudget
+	t.Cleanup(parent.budget.Close)
+	t.Cleanup(parent.Close)
+	require.Zero(t, samples.Load(), "memory-only owner must not inspect the spill filesystem")
+	require.False(t, parent.spillDiskInitialized.Load())
+
+	// The parent can still be promoted for a spill-capable caller, and an owner
+	// opened after the promotion stays memory-only.
+	promoted, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	require.Same(t, parent, promoted)
+	require.Equal(t, int32(1), samples.Load())
+	disk, err := promoted.ReserveSpillDisk(1)
+	require.NoError(t, err)
+	disk.Release()
+	check()
+	require.Equal(t, int32(1), samples.Load())
+	require.False(t, parent.Closed())
+	require.Positive(t, parent.SpillDiskCap())
+
+	var nilProc *Process
+	_, err = nilProc.OpenIndependentMemoryGeneration()
+	require.ErrorIs(t, err, ErrExecutionResourceInvalid)
+}
+
 func TestMemoryOnlyBudgetRejectsClosedGenerationPromotion(t *testing.T) {
 	const service = "__process_local_cn__"
 	previous, present := executionResourceCNBudgets.LoadAndDelete(service)

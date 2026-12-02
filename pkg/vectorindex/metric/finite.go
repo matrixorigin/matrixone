@@ -74,6 +74,13 @@ func CheckFiniteDist[T types.RealNumbers](d T, what string) (T, error) {
 
 const nonFiniteMsg = ": vector magnitude is too large, the result overflows the element domain"
 
+// IsDistanceOverflow recognizes the error from the distance boundary without
+// changing its established SQL error code or swallowing other internal errors.
+func IsDistanceOverflow(err error, m MetricType) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrInternal) &&
+		err.Error() == "internal error: "+MetricWhat(m)+nonFiniteMsg
+}
+
 // nanToPosInf maps a NaN distance to +Inf. A SIMD kernel that sums signed products
 // in several float lanes can produce NaN (a lane overflowing to +Inf cancelling one
 // at -Inf) where a sequential sum would stay finite. NaN is unordered, so it breaks

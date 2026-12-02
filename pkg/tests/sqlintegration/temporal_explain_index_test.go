@@ -260,9 +260,23 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		// The same dynamic SQL must remain eligible for a fresh cost decision
 		// after a previously selective index choice becomes dense, and back.
 		denseClock := time.Date(2019, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()
+		// Only the clock varies. The base table and the unrelated DDL leave
+		// the exact reference rows unchanged across execution protocols.
+		var denseExpected map[int64]string
+		expectedAt := func(clock int64) map[int64]string {
+			t.Helper()
+			if clock == sparseClock {
+				return expected
+			}
+			if denseExpected == nil {
+				denseExpected = ids("select id,d from events ignore index(idx_d) where d > now(6)")
+				require.Len(t, denseExpected, 100001)
+			}
+			return denseExpected
+		}
 		for _, clock := range []int64{sparseClock, denseClock, sparseClock} {
 			exec(fmt.Sprintf("set timestamp=%d", clock))
-			want := ids("select id,d from events ignore index(idx_d) where d > now(6)")
+			want := expectedAt(clock)
 			require.Equal(t, want, ids(query))
 			require.Equal(t, want, ids(query))
 			path := explain("explain ", query)
@@ -279,7 +293,7 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		// of the selective-to-dense transition.
 		exec(fmt.Sprintf("set timestamp=%d", sparseClock))
 		exec("prepare temporal_prepared from 'select id,d from events where d > now(6)'")
-		require.Equal(t, ids("select id,d from events ignore index(idx_d) where d > now(6)"), ids("execute temporal_prepared"))
+		require.Equal(t, expected, ids("execute temporal_prepared"))
 		binaryPrepared, err := conn.PrepareContext(ctx, "select id,d from events where d > now(6) and id >= ?")
 		require.NoError(t, err)
 		defer binaryPrepared.Close()
@@ -287,11 +301,11 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			t.Helper()
 			return readIDs(t, func() (*sql.Rows, error) { return binaryPrepared.QueryContext(ctx, int64(0)) })
 		}
-		require.Equal(t, ids("select id,d from events ignore index(idx_d) where d > now(6)"), binaryIDs())
+		require.Equal(t, expected, binaryIDs())
 		exec("create table unrelated_ddl(id int)")
 		for _, clock := range []int64{sparseClock, denseClock, sparseClock} {
 			exec(fmt.Sprintf("set timestamp=%d", clock))
-			want := ids("select id,d from events ignore index(idx_d) where d > now(6)")
+			want := expectedAt(clock)
 			require.Equal(t, want, ids("execute temporal_prepared"))
 			require.Equal(t, want, ids("execute temporal_prepared"))
 			require.Equal(t, want, binaryIDs(), "binary prepared execution must retain clock and schema behavior")

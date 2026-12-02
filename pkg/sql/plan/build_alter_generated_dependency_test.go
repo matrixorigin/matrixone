@@ -261,6 +261,23 @@ func TestAlterCopyAffectedForeignKeyColumnsIncludesDirectValueChanges(t *testing
 			targetType: planpb.Type{Id: int32(types.T_varbinary), Width: 20, Charset: uint32(types.CharsetBinary)},
 		},
 		{
+			name:       "decimal gaining unsigned despite precision widening",
+			sourceType: planpb.Type{Id: int32(types.T_decimal128), Width: 20, Scale: 2},
+			targetType: planpb.Type{Id: int32(types.T_decimal128), Width: 24, Scale: 2, NumericAttributes: types.NumericAttributeZerofillMask},
+			affected:   true,
+		},
+		{
+			name:       "decimal removing unsigned",
+			sourceType: planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2, NumericAttributes: types.NumericAttributeUnsigned},
+			targetType: planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2},
+			affected:   true,
+		},
+		{
+			name:       "unsigned decimal changing only zerofill",
+			sourceType: planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2, NumericAttributes: types.NumericAttributeUnsigned},
+			targetType: planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2, NumericAttributes: types.NumericAttributeZerofillMask},
+		},
+		{
 			name:       "decimal precision widening",
 			sourceType: planpb.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 1},
 			targetType: planpb.Type{Id: int32(types.T_decimal64), Width: 12, Scale: 1},

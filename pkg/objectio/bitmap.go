@@ -199,6 +199,35 @@ func GetReusableBitmap() Bitmap {
 	}
 }
 
+// GetSearchBitmap returns a reusable bitmap for a storage search result over
+// rows rows (at most BitmapBitsInPool), cleared. ReleaseSearchBitmap returns
+// it. A search runs once per block read; the pool saves an allocation and a
+// free of the words each time.
+func GetSearchBitmap(rows int) (Bitmap, error) {
+	if rows > BitmapBitsInPool {
+		bm := GetNoReuseBitmap()
+		return bm, bm.bm.InitWithSize(int64(rows), bitmapMP)
+	}
+	bm := GetReusableBitmap()
+	// The pool's words cover BitmapBitsInPool rows: this reuses them.
+	return bm, bm.bm.InitWithSize(int64(rows), bm.bm.MPool())
+}
+
+// ReleaseSearchBitmap releases a bitmap from GetSearchBitmap. A pooled one
+// gets back the pool's length first, so the pool's other users (delete masks)
+// find the bitmap they expect.
+func ReleaseSearchBitmap(bm *Bitmap) {
+	if bm.put != nil && bm.bm.Len() != BitmapBitsInPool {
+		if err := bm.bm.InitWithSize(BitmapBitsInPool, bm.bm.MPool()); err != nil {
+			// Cannot fail: the words already cover the pool's length. Drop
+			// the bitmap from the pool rather than return a short one.
+			bm.bm.Free()
+			bm.put = nil
+		}
+	}
+	bm.Release()
+}
+
 // GetNoReuseBitmap returns an empty bitmap that Release frees.
 func GetNoReuseBitmap() Bitmap {
 	bm := new(bitmap.Bitmap)

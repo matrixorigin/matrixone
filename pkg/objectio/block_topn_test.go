@@ -17,10 +17,12 @@ package objectio
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"testing/iotest"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -133,8 +135,10 @@ func TestBlockTopNSelections(t *testing.T) {
 		{"dense", nil, []int64{1, 3}, []float64{1, 4}, 3},
 		{"sparse", []int64{0, 2}, []int64{0, 2}, []float64{16, 9}, 2},
 		{"empty", []int64{}, []int64{}, []float64{}, 0},
-		{"unsorted", []int64{5, 0, 3, 1}, []int64{3, 1}, []float64{4, 1}, 3},
-		{"duplicate", []int64{1, 1, 3}, []int64{1, 1}, []float64{1, 1}, 2},
+		// A bitmap selection is a sorted set, so the former unsorted and
+		// duplicate list cases are their set equivalents.
+		{"scattered", []int64{0, 1, 3, 5}, []int64{1, 3}, []float64{1, 4}, 3},
+		{"pair", []int64{1, 3}, []int64{1, 3}, []float64{1, 4}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs.requests, fs.conversions = nil, 0
@@ -145,7 +149,7 @@ func TestBlockTopNSelections(t *testing.T) {
 			require.IsType(t, &scopedChunkedData{}, r.block.Entries[2].CachedData)
 			require.Len(t, fs.requests, 1)
 			require.Len(t, fs.requests[0], 3, "synthetic predecessor must not split or shift the physical read")
-			rows, dists, err := r.TopN(t.Context(), tc.selected)
+			rows, dists, err := r.TopN(t.Context(), rowsMask(t, tc.selected))
 			require.NoError(t, err)
 			require.Equal(t, tc.want, rows)
 			require.Equal(t, tc.dists, dists)
@@ -201,10 +205,11 @@ func TestReadBlockBySearchAndTopNReusesFilterColumns(t *testing.T) {
 		[]*vector.Vector{pk, payloadOut},
 		1,
 		types.T_array_float32.ToType(),
-		func(filters []vector.Vector) ([]int64, error) {
+		func(filters []*vector.Vector, out *bitmap.Bitmap) error {
 			require.Len(t, filters, 1)
-			require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, vector.MustFixedColWithTypeCheck[int64](&filters[0]))
-			return []int64{0, 2, 4}, nil
+			require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, vector.MustFixedColWithTypeCheck[int64](filters[0]))
+			setRows(out, []int64{0, 2, 4})
+			return nil
 		},
 		op,
 		fs,
@@ -243,7 +248,7 @@ func TestReadBlockBySearchAndTopNEmptyFilterSkipsVector(t *testing.T) {
 		[]*vector.Vector{out},
 		1,
 		types.T_array_float32.ToType(),
-		func([]vector.Vector) ([]int64, error) { return []int64{}, nil },
+		func([]*vector.Vector, *bitmap.Bitmap) error { return nil },
 		newTopNTestOp(2),
 		fs,
 		location,
@@ -275,7 +280,7 @@ func TestReadBlockBySearchAndTopNLegacyVector(t *testing.T) {
 		[]*vector.Vector{pk},
 		1,
 		types.T_array_float32.ToType(),
-		func([]vector.Vector) ([]int64, error) { return []int64{0, 1, 3}, nil },
+		func(_ []*vector.Vector, out *bitmap.Bitmap) error { setRows(out, []int64{0, 1, 3}); return nil },
 		newTopNTestOp(2),
 		storage,
 		location,
@@ -288,45 +293,41 @@ func TestReadBlockBySearchAndTopNLegacyVector(t *testing.T) {
 	require.Equal(t, []int64{1, 3}, vector.MustFixedColWithTypeCheck[int64](pk))
 }
 
-func TestReadBlockBySearchAndTopNRejectsInvalidSelections(t *testing.T) {
+// The selection callback fills a cleared bitmap over the block that the read
+// owns; it cannot return nil, unsorted, duplicate, or negative rows, so only
+// its error path remains to reject.
+func TestReadBlockBySearchAndTopNSelectionCallback(t *testing.T) {
 	mp := newTopNTestMP(t)
 	source := newTopNTestVector(t, mp, []float32{4, 1, 3, 2})
 	payload, _ := encodeTopNTestChunks(t, source, 2, mp)
 	storage := newBlockTopNTestFS(t)
 	location, _ := persistBlockTopNTest(t, storage, source, payload, mp)
-	for _, test := range []struct {
-		name string
-		rows []int64
-	}{
-		{name: "nil", rows: nil},
-		{name: "duplicate", rows: []int64{1, 1}},
-		{name: "unsorted", rows: []int64{2, 1}},
-		{name: "negative", rows: []int64{-1}},
-		{name: "past end", rows: []int64{4}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			out := vector.NewVec(types.T_int64.ToType(), mp)
-			defer out.Free(mp)
-			_, _, _, err := ReadBlockBySearchAndTopN(
-				t.Context(),
-				[]uint16{0},
-				[]types.Type{types.T_int64.ToType()},
-				[]uint16{0},
-				[]types.Type{types.T_int64.ToType()},
-				[]*vector.Vector{out},
-				1,
-				types.T_array_float32.ToType(),
-				func([]vector.Vector) ([]int64, error) { return test.rows, nil },
-				newTopNTestOp(2),
-				storage,
-				location,
-				mp,
-				fileservice.SkipFullFilePreloads,
-			)
-			require.Error(t, err)
-			require.Zero(t, out.Length())
-		})
-	}
+	selectErr := errors.New("select failure")
+	out := vector.NewVec(types.T_int64.ToType(), mp)
+	defer out.Free(mp)
+	_, _, _, err := ReadBlockBySearchAndTopN(
+		t.Context(),
+		[]uint16{0},
+		[]types.Type{types.T_int64.ToType()},
+		[]uint16{0},
+		[]types.Type{types.T_int64.ToType()},
+		[]*vector.Vector{out},
+		1,
+		types.T_array_float32.ToType(),
+		func(_ []*vector.Vector, rows *bitmap.Bitmap) error {
+			require.Equal(t, int64(4), rows.Len())
+			require.True(t, rows.IsEmpty())
+			rows.Add(1)
+			return selectErr
+		},
+		newTopNTestOp(2),
+		storage,
+		location,
+		mp,
+		fileservice.SkipFullFilePreloads,
+	)
+	require.ErrorIs(t, err, selectErr)
+	require.Zero(t, out.Length())
 }
 
 func TestReadBlockBySearchAndTopNValidatesContract(t *testing.T) {
@@ -338,7 +339,7 @@ func TestReadBlockBySearchAndTopNValidatesContract(t *testing.T) {
 		outputDestinations []*vector.Vector
 		topColumn          uint16
 		topType            types.Type
-		selectRows         func([]vector.Vector) ([]int64, error)
+		selectRows         func([]*vector.Vector, *bitmap.Bitmap) error
 		topReader          *IndexReaderTopOp
 		mp                 *mpool.MPool
 	}
@@ -355,7 +356,7 @@ func TestReadBlockBySearchAndTopNValidatesContract(t *testing.T) {
 			outputDestinations: []*vector.Vector{out},
 			topColumn:          1,
 			topType:            types.T_array_float32.ToType(),
-			selectRows:         func([]vector.Vector) ([]int64, error) { return []int64{}, nil },
+			selectRows:         func([]*vector.Vector, *bitmap.Bitmap) error { return nil },
 			topReader:          newTopNTestOp(1),
 			mp:                 mp,
 		}
@@ -430,7 +431,7 @@ func TestBlockTopNCacheInteroperability(t *testing.T) {
 	storage.FlushCache(t.Context())
 	fs := &blockTopNTestFS{FileService: storage}
 	r := readBlockTopNTest(t, fs, location, mp, newTopNTestOp(2))
-	_, _, err := r.TopN(t.Context(), []int64{0, 1})
+	_, _, err := r.TopN(t.Context(), rowsMask(t, []int64{0, 1}))
 	require.NoError(t, err)
 	require.Equal(t, 1, fs.conversions)
 	r.Release()
@@ -490,7 +491,7 @@ func TestBlockTopNThresholdAndErrors(t *testing.T) {
 	bad, _ := persistBlockTopNTest(t, storage, source, payload, mp)
 	fs := &blockTopNTestFS{FileService: storage}
 	r = readBlockTopNTest(t, fs, bad, mp, newTopNTestOp(2))
-	_, _, err = r.TopN(t.Context(), []int64{0, 1})
+	_, _, err = r.TopN(t.Context(), rowsMask(t, []int64{0, 1}))
 	require.NoError(t, err)
 	_, _, err = r.TopN(t.Context(), nil)
 	require.Error(t, err)

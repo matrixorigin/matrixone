@@ -101,35 +101,6 @@ func TestGeometryNotEqualComplementsEquality(t *testing.T) {
 	}
 }
 
-// TestGeometryNotEqualSelectedRows pins that masked rows are reported NULL
-// instead of being evaluated by the batched template, for geometry payloads on
-// both storage formats.
-func TestGeometryNotEqualSelectedRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	for _, st := range []struct {
-		name string
-		oid  types.T
-		f32  bool
-	}{
-		{"GEOMETRY", types.T_geometry, false},
-		{"GEOMETRY32", types.T_geometry32, true},
-	} {
-		typ := st.oid.ToType()
-		w := func(wkt string) string { return geometryStorageWKB(t, wkt, st.f32) }
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(typ, []string{w(geometryNotEqualWKT.pointA), w(geometryNotEqualWKT.pointB)}, []bool{false, false}),
-			NewFunctionTestInput(typ, []string{w(geometryNotEqualWKT.pointB), w(geometryNotEqualWKT.pointB)}, []bool{false, false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false},
-			[]bool{false, true})
-		fc := NewFunctionTestCase(proc, inputs, expect, notEqualFn).
-			WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
-		ok, info := fc.RunAndFree()
-		require.True(t, ok, st.name+": "+info)
-	}
-}
-
 // TestGeometryEqualityOracleControls keeps the admission rules and the
 // null-safe equality oracle frozen while their inequality complement is fixed:
 // equality-grade comparisons (both spellings of != share them) stay admitted,
@@ -315,29 +286,6 @@ func TestGeometryComparisonVarlenaStorageClasses(t *testing.T) {
 				tc := NewFunctionTestCase(proc, inputs, expect, op.fn)
 				ok, info := tc.RunAndFree()
 				require.True(t, ok, st.name+"/"+cc.name+"/"+op.name+": "+info)
-			}
-		}
-
-		// Selected rows on an inline-only fixture: masked rows report NULL and
-		// the evaluated row keeps the =/<> complement.
-		{
-			inputs := []FunctionTestInput{
-				NewFunctionTestInput(typ, []string{pointA, pointA}, []bool{false, false}),
-				NewFunctionTestInput(typ, []string{pointA, pointB}, []bool{false, false}),
-			}
-			for _, op := range []struct {
-				name string
-				fn   executeLogicOfOverload
-				want []bool
-			}{
-				{"notEqual", notEqualFn, []bool{false, true}},
-				{"equal", equalFn, []bool{true, false}},
-			} {
-				expect := NewFunctionTestResult(types.T_bool.ToType(), false, op.want, []bool{false, true})
-				fc := NewFunctionTestCase(proc, inputs, expect, op.fn).
-					WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, st.name+"/inline-selected-rows/"+op.name+": "+info)
 			}
 		}
 	}

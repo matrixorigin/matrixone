@@ -21,6 +21,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -2143,12 +2144,11 @@ func (m *mockTombstoner) UnmarshalBinary(buf []byte) error {
 func (m *mockTombstoner) PrefetchTombstones(ctx context.Context, srvId string, fs fileservice.FileService, bid []objectio.Blockid) {
 }
 
-func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rowsOffset []int64, deleted *objectio.Bitmap) (left []int64) {
-	return rowsOffset
+func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rows *bitmap.Bitmap, deleted *objectio.Bitmap) {
 }
 
-func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rowsOffset []int64, deletedMask *objectio.Bitmap) (left []int64, err error) {
-	return rowsOffset, nil
+func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rows *bitmap.Bitmap, deletedMask *objectio.Bitmap) error {
+	return nil
 }
 
 func (m *mockTombstoner) Merge(other engine.Tombstoner) error {
@@ -2268,6 +2268,10 @@ func (m *mockRelation) CollectChanges(ctx context.Context, from, to types.TS, sk
 
 func (m *mockRelation) CollectObjectList(ctx context.Context, from, to types.TS, bat *batch.Batch, mp *mpool.MPool) error {
 	return nil
+}
+
+func (m *mockRelation) VisibleObjectCount(ctx context.Context) (int, error) {
+	return 0, nil
 }
 
 func (m *mockRelation) ApproxObjectsNum(ctx context.Context) int {

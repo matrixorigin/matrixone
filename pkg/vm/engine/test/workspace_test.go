@@ -40,8 +40,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -93,9 +93,9 @@ func Test_BasicInsertDelete(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 10
-	bat := catalog2.MockBatch(schema, rowsCount)
-	bat1 := containers.ToCNBatch(bat)
-	bat1Attrs := bat.Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
+	bat1 := bat.AsBatch()
+	bat1Attrs := schema.Attrs()
 
 	// write table
 	{
@@ -187,9 +187,9 @@ func Test_BasicS3InsertDelete(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 10
-	bat := catalog2.MockBatch(schema, rowsCount)
-	bat1 := containers.ToCNBatch(bat)
-	bat1Attrs := bat.Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
+	bat1 := bat.AsBatch()
+	bat1Attrs := schema.Attrs()
 
 	// write table
 	{
@@ -345,9 +345,9 @@ func Test_Issue25557MidTxnDumpKeepsWorkspaceVisibility(t *testing.T) {
 	}()
 
 	rowsCount := 10
-	bat := catalog2.MockBatch(schema, rowsCount)
-	bat1 := containers.ToCNBatch(bat)
-	bat1Attrs := bat.Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
+	bat1 := bat.AsBatch()
+	bat1Attrs := schema.Attrs()
 
 	_, relation, txn, err = disttaeEngine.GetTable(ctx, databaseName, tableName)
 	require.NoError(t, err)
@@ -445,8 +445,8 @@ func Test_Issue25557MultiEntryDumpCompaction(t *testing.T) {
 	schema.Name = tableName
 
 	totalRows := 210
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, totalRows))
-	batAttrs := catalog2.MockBatch(schema, totalRows).Attrs
+	bat := testutils.MockSchemaBatch(schema, totalRows).AsBatch()
+	batAttrs := schema.Attrs()
 	bat1, err := bat.Window(0, 10)
 	bat1Attrs := batAttrs
 	require.NoError(t, err)
@@ -565,10 +565,10 @@ func Test_Issue25557DumpWindowAppendKeepsPrefix(t *testing.T) {
 
 	rowsA := 200
 	rowsB := 5
-	batA := containers.ToCNBatch(catalog2.MockBatch(schemaA, rowsA))
-	batAAttrs := catalog2.MockBatch(schemaA, rowsA).Attrs
-	batB := containers.ToCNBatch(catalog2.MockBatch(schemaB, rowsB))
-	batBAttrs := catalog2.MockBatch(schemaB, rowsB).Attrs
+	batA := testutils.MockSchemaBatch(schemaA, rowsA).AsBatch()
+	batAAttrs := schemaA.Attrs()
+	batB := testutils.MockSchemaBatch(schemaB, rowsB).AsBatch()
+	batBAttrs := schemaB.Attrs()
 
 	// table A's write crosses the threshold on its own (its entry includes
 	// the generated rowid vector on top of batA), while table B's small
@@ -770,8 +770,8 @@ func Test_Issue25557ObjectCompactionNoDeadlock(t *testing.T) {
 	require.NoError(t, err)
 
 	// the tiny write threshold flushes the insert to S3 during the write
-	bat := catalog2.MockBatch(schema, insertCnt)
-	require.NoError(t, table.Write(ctx, containers.ToCNBatch(bat), bat.Attrs))
+	bat := testutils.MockSchemaBatch(schema, insertCnt)
+	require.NoError(t, table.Write(ctx, bat.AsBatch(), schema.Attrs()))
 
 	entryCnt := 0
 	txn.GetWorkspace().(*disttae.Transaction).ForEachTableWrites(
@@ -880,8 +880,8 @@ func Test_Issue25557MultiEntryDeleteDumpAtCommit(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, rowsCount))
-	batAttrs := catalog2.MockBatch(schema, rowsCount).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount).AsBatch()
+	batAttrs := schema.Attrs()
 
 	// insert and commit the rows the deletes will target
 	{
@@ -1024,8 +1024,8 @@ func Test_MultiTxnInsertDelete(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, rowsCount))
-	batAttrs := catalog2.MockBatch(schema, rowsCount).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount).AsBatch()
+	batAttrs := schema.Attrs()
 	bat1, err := bat.Window(0, 10)
 	bat1Attrs := batAttrs
 	require.NoError(t, err)
@@ -1192,8 +1192,8 @@ func Test_MultiTxnS3InsertDelete(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, rowsCount))
-	batAttrs := catalog2.MockBatch(schema, rowsCount).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount).AsBatch()
+	batAttrs := schema.Attrs()
 	bat1, err := bat.Window(0, 10)
 	bat1Attrs := batAttrs
 	require.NoError(t, err)
@@ -1352,10 +1352,10 @@ func Test_MultiTxnS3Tombstones(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 30
-	bat := catalog2.MockBatch(schema, 0)
+	bat := testutils.MockSchemaBatch(schema, 0)
 	for i := range rowsCount {
-		bat.Vecs[0].Append(int32(i/10), false)
-		bat.Vecs[1].Append(int64(i), false)
+		bat.Vecs[0].MustAppendValue(int32(i/10), false)
+		bat.Vecs[1].MustAppendValue(int64(i), false)
 	}
 
 	// txn1 insert 0-30
@@ -1364,7 +1364,7 @@ func Test_MultiTxnS3Tombstones(t *testing.T) {
 		_, relation, txn, err = disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
 
-		require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), bat.Attrs, false, true))
+		require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, bat.AsBatch(), schema.Attrs(), false, true))
 		require.NoError(t, txn.Commit(ctx))
 	}
 
@@ -1527,11 +1527,11 @@ func Test_BasicRollbackStatement(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := catalog2.MockBatch(schema, rowsCount)
-	bat1 := containers.ToCNBatch(bat.Window(0, 10))
-	bat1Attrs := bat.Window(0, 10).Attrs
-	bat2 := containers.ToCNBatch(bat.Window(10, 10))
-	bat2Attrs := bat.Window(10, 10).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
+	bat1 := bat.Window(0, 10).AsBatch()
+	bat1Attrs := schema.Attrs()
+	bat2 := bat.Window(10, 10).AsBatch()
+	bat2Attrs := schema.Attrs()
 
 	// write table
 	{
@@ -1644,11 +1644,11 @@ func Test_BasicRollbackStatementS3(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := catalog2.MockBatch(schema, rowsCount)
-	bat1 := containers.ToCNBatch(bat.Window(0, 10))
-	bat1Attrs := bat.Window(0, 10).Attrs
-	bat2 := containers.ToCNBatch(bat.Window(10, 10))
-	bat2Attrs := bat.Window(10, 10).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
+	bat1 := bat.Window(0, 10).AsBatch()
+	bat1Attrs := schema.Attrs()
+	bat2 := bat.Window(10, 10).AsBatch()
+	bat2Attrs := schema.Attrs()
 
 	// write table
 	{
@@ -1761,9 +1761,9 @@ func Test_RollbackDeleteAndDrop(t *testing.T) {
 	schema3.Name = "test3"
 	txnop := p.StartCNTxn()
 
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	_, rels := p.CreateDBAndTables(txnop, "db", schema, schema2, schema3)
-	require.NoError(t, rels[2].Write(p.Ctx, containers.ToCNBatch(bat), bat.Attrs))
+	require.NoError(t, rels[2].Write(p.Ctx, bat.AsBatch(), schema.Attrs()))
 	require.NoError(t, txnop.Commit(p.Ctx))
 
 	v, ok := runtime.ServiceRuntime("").GetGlobalVariables(runtime.InternalSQLExecutor)
@@ -1850,8 +1850,8 @@ func Test_MultiTxnRollbackStatement(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, rowsCount))
-	batAttrs := catalog2.MockBatch(schema, rowsCount).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount).AsBatch()
+	batAttrs := schema.Attrs()
 	bat1, err := bat.Window(0, 10)
 	bat1Attrs := batAttrs
 	require.NoError(t, err)
@@ -2034,8 +2034,8 @@ func Test_MultiTxnRollbackStatementS3(t *testing.T) {
 	require.NoError(t, err)
 
 	rowsCount := 20
-	bat := containers.ToCNBatch(catalog2.MockBatch(schema, rowsCount))
-	batAttrs := catalog2.MockBatch(schema, rowsCount).Attrs
+	bat := testutils.MockSchemaBatch(schema, rowsCount).AsBatch()
+	batAttrs := schema.Attrs()
 	bat1, err := bat.Window(0, 10)
 	bat1Attrs := batAttrs
 	require.NoError(t, err)
@@ -2223,8 +2223,8 @@ func Test_DeleteUncommittedBlock(t *testing.T) {
 		_, table, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
 
-		bat := catalog2.MockBatch(schema, insertCnt)
-		err = table.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		bat := testutils.MockSchemaBatch(schema, insertCnt)
+		err = table.Write(ctx, bat.AsBatch(), schema.Attrs())
 		require.NoError(t, err)
 
 		entryCnt := 0
@@ -2329,8 +2329,8 @@ func Test_BigDeleteWriteS3(t *testing.T) {
 		_, table, txn, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
 		require.NoError(t, err)
 
-		bat := catalog2.MockBatch(schema, insertCnt)
-		err = table.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		bat := testutils.MockSchemaBatch(schema, insertCnt)
+		err = table.Write(ctx, bat.AsBatch(), schema.Attrs())
 		require.NoError(t, err)
 
 		//delete 100 rows
@@ -2385,7 +2385,7 @@ func Test_CNTransferTombstoneObjects(t *testing.T) {
 	require.NotNil(t, rel)
 	require.NoError(t, cnTxnOp.Commit(ctx))
 
-	bat := catalog2.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	bats := bat.Split(2)
 
 	require.Equal(t, 2, len(bats))
@@ -2806,10 +2806,10 @@ func Test_WorkspaceForceDumpOnGlobalAccumulation(t *testing.T) {
 
 	for i := 0; i < totalWrites; i++ {
 		func() {
-			bat := catalog2.MockBatch(schema, rowsCount)
+			bat := testutils.MockSchemaBatch(schema, rowsCount)
 			defer bat.Close()
-			cnBat := containers.ToCNBatch(bat)
-			cnBatAttrs := bat.Attrs
+			cnBat := bat.AsBatch()
+			cnBatAttrs := schema.Attrs()
 
 			// Simulate NewCompile → UpdateSnapshotWriteOffset
 			ws.UpdateSnapshotWriteOffset()
@@ -2950,10 +2950,10 @@ func Test_WorkspaceForceDumpNoIncrStatement(t *testing.T) {
 
 	for i := 0; i < totalWrites; i++ {
 		func() {
-			bat := catalog2.MockBatch(schema, rowsCount)
+			bat := testutils.MockSchemaBatch(schema, rowsCount)
 			defer bat.Close()
-			cnBat := containers.ToCNBatch(bat)
-			cnBatAttrs := bat.Attrs
+			cnBat := bat.AsBatch()
+			cnBatAttrs := schema.Attrs()
 
 			ws.UpdateSnapshotWriteOffset()
 

@@ -24,6 +24,7 @@ import (
 	"golang.org/x/exp/rand"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/minmax"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
@@ -106,8 +107,8 @@ func minMaxFixture[T types.FixedSizeT](tb testing.TB, typ types.T, values []T, p
 	return v
 }
 
-// GetMinMaxValue over bool and int64 columns of every size around the int64
-// kernel's 32-row threshold and word boundaries, with NULL masks and owned or
+// GetMinMaxValue over bool and int64 columns at sizes around the unroll width
+// and word boundaries, with NULL masks and owned or
 // read-only backing; it must not modify the vector.
 func TestGetMinMaxValueFixed(t *testing.T) {
 	for _, n := range []int{0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 129} {
@@ -179,17 +180,27 @@ func TestGetMinMaxValueConst(t *testing.T) {
 				require.Equal(t, b, types.DecodeBool(hi))
 			}()
 		}
-		if n == 1 {
-			v, err := NewConstFixed(types.T_int64.ToType(), int64(math.MinInt64), n, mp)
-			require.NoError(t, err)
-			func() {
-				defer v.Free(mp)
-				ok, lo, hi := v.GetMinMaxValue()
-				require.True(t, ok)
-				require.Equal(t, int64(math.MinInt64), types.DecodeInt64(lo))
-				require.Equal(t, int64(math.MinInt64), types.DecodeInt64(hi))
-			}()
-		}
+		v, err := NewConstFixed(types.T_int64.ToType(), int64(math.MinInt64), n, mp)
+		require.NoError(t, err)
+		ok, lo, hi := v.GetMinMaxValue()
+		require.True(t, ok)
+		require.Equal(t, int64(math.MinInt64), types.DecodeInt64(lo))
+		require.Equal(t, int64(math.MinInt64), types.DecodeInt64(hi))
+		v.Free(mp)
+
+		v, err = NewConstFixed(types.T_float64.ToType(), 1.5, n, mp)
+		require.NoError(t, err)
+		ok, lo, hi = v.GetMinMaxValue()
+		require.True(t, ok)
+		require.Equal(t, 1.5, types.DecodeFloat64(lo))
+		require.Equal(t, 1.5, types.DecodeFloat64(hi))
+		v.Free(mp)
+
+		v, err = NewConstFixed(types.T_float64.ToType(), math.NaN(), n, mp)
+		require.NoError(t, err)
+		ok, _, _ = v.GetMinMaxValue()
+		require.False(t, ok)
+		v.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB())
 }
@@ -236,8 +247,8 @@ func TestGetMinMaxValueInt64Windows(t *testing.T) {
 }
 
 // The unrolled kernels agree with a plain loop for every integer-backed type
-// and for float32/float64 (NaN skipped), at sizes around the unroll threshold
-// and width, through GetMinMaxValue.
+// and for float32/float64 (NaN skipped), at sizes around the unroll width
+// and word boundaries, through GetMinMaxValue.
 func TestGetMinMaxValueUnrolledKernels(t *testing.T) {
 	sizes := []int{1, 4, 5, 31, 32, 33, 34, 35, 64, 65, 129}
 	t.Run("integer", func(t *testing.T) {
@@ -263,7 +274,7 @@ func TestGetMinMaxValueUnrolledKernels(t *testing.T) {
 	})
 }
 
-func checkIntegerMinMax[T integerT](t *testing.T, oid types.T, sizes []int) {
+func checkIntegerMinMax[T minmax.IntegerT](t *testing.T, oid types.T, sizes []int) {
 	t.Helper()
 	r := rand.New(rand.NewSource(uint64(oid)))
 	var zero T
@@ -373,6 +384,73 @@ func checkFloatMinMax[T ~float32 | ~float64](t *testing.T, oid types.T, sizes []
 	}
 }
 
+// NULL rows hold extreme values (and NaN) that must not reach the bounds. The
+// masks cover every mix of valid, partly NULL and all-NULL 64-row blocks, and a
+// null bitmap that is shorter than, or starts inside, the column.
+func TestGetMinMaxValueNullBlocks(t *testing.T) {
+	checkNullMinMax(t, types.T_int8, []int8{math.MinInt8, math.MaxInt8})
+	checkNullMinMax(t, types.T_int64, []int64{math.MinInt64, math.MaxInt64})
+	checkNullMinMax(t, types.T_uint32, []uint32{0, math.MaxUint32})
+	checkNullMinMax(t, types.T_timestamp, []types.Timestamp{math.MinInt64, math.MaxInt64})
+	checkNullMinMax(t, types.T_float32, []float32{float32(math.Inf(-1)), float32(math.Inf(1)), float32(math.NaN())})
+	checkNullMinMax(t, types.T_float64, []float64{math.Inf(-1), math.Inf(1), math.NaN()})
+}
+
+func checkNullMinMax[T minmax.IntegerT | minmax.FloatT](t *testing.T, oid types.T, extremes []T) {
+	t.Helper()
+	masks := map[string]func(i int) bool{
+		"first":        func(i int) bool { return i == 0 },
+		"only-first":   func(i int) bool { return i != 0 },
+		"only-70":      func(i int) bool { return i != 70 },
+		"first-block":  func(i int) bool { return i < 64 },
+		"second-block": func(i int) bool { return i/64 == 1 },
+		"later-blocks": func(i int) bool { return i >= 64 },
+		"alternating":  func(i int) bool { return i%2 == 0 },
+		"block-edges":  func(i int) bool { return i%64 == 0 || i%64 == 63 },
+	}
+	for _, n := range []int{1, 2, 63, 64, 65, 127, 128, 129, 200} {
+		for name, isNull := range masks {
+			for _, offset := range []int{0, 1, 5, 64} {
+				t.Run(fmt.Sprintf("%s/%d/%s/%d", oid, n, name, offset), func(t *testing.T) {
+					mp := mpool.MustNewZero()
+					v := NewVec(oid.ToType(), mp)
+					defer func() { v.Free(mp); require.Zero(t, mp.CurrNB()) }()
+					// Rows outside the window are extreme too, and not NULL.
+					for i := 0; i < offset; i++ {
+						require.NoError(t, AppendFixed(v, extremes[i%len(extremes)], false, mp))
+					}
+					var wantLo, wantHi T
+					found := false
+					for i := 0; i < n; i++ {
+						x := T(20 + i*37%91)
+						if isNull(i) {
+							x = extremes[i%len(extremes)]
+						} else if !found {
+							wantLo, wantHi, found = x, x, true
+						} else {
+							wantLo, wantHi = min(wantLo, x), max(wantHi, x)
+						}
+						require.NoError(t, AppendFixed(v, x, false, mp))
+						if isNull(i) {
+							v.SetNull(uint64(offset + i))
+						}
+					}
+					require.NoError(t, AppendFixed(v, extremes[0], false, mp))
+					w, err := v.Window(offset, offset+n)
+					require.NoError(t, err)
+					defer w.Free(w.MPool())
+					ok, lo, hi := w.GetMinMaxValue()
+					require.Equal(t, found, ok)
+					if found {
+						require.Equal(t, wantLo, types.DecodeFixed[T](lo))
+						require.Equal(t, wantHi, types.DecodeFixed[T](hi))
+					}
+				})
+			}
+		}
+	}
+}
+
 func minMaxValues(n int, pattern string) ([]bool, []int64) {
 	bs, ints := make([]bool, n), make([]int64, n)
 	for i := range bs {
@@ -440,7 +518,7 @@ func BenchmarkGetMinMaxValueByType(b *testing.B) {
 	}
 }
 
-func benchMinMaxType[T integerT | ~float32 | ~float64](b *testing.B, oid types.T, n int) {
+func benchMinMaxType[T minmax.IntegerT | minmax.FloatT](b *testing.B, oid types.T, n int) {
 	b.Run(fmt.Sprintf("%s/%d", oid, n), func(b *testing.B) {
 		r := rand.New(rand.NewSource(1))
 		xs := make([]T, n)
@@ -451,6 +529,35 @@ func benchMinMaxType[T integerT | ~float32 | ~float64](b *testing.B, oid types.T
 		v := NewVec(oid.ToType(), mp)
 		b.Cleanup(func() { v.Free(mp) })
 		require.NoError(b, AppendFixedList(v, xs, nil, mp))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			minMaxOK, minMaxLo, minMaxHi = v.GetMinMaxValue()
+		}
+	})
+}
+
+// BenchmarkGetMinMaxValueNulls covers one block of random values with randomly
+// placed NULL rows.
+func BenchmarkGetMinMaxValueNulls(b *testing.B) {
+	for _, percent := range []int{0, 1, 10, 50, 90, 99} {
+		benchMinMaxNulls[int64](b, types.T_int64, percent)
+		benchMinMaxNulls[float64](b, types.T_float64, percent)
+	}
+}
+
+func benchMinMaxNulls[T int64 | float64](b *testing.B, oid types.T, percent int) {
+	b.Run(fmt.Sprintf("%s/%d%%", oid, percent), func(b *testing.B) {
+		const n = 8192
+		r := rand.New(rand.NewSource(1))
+		mp := mpool.MustNewZero()
+		v := NewVec(oid.ToType(), mp)
+		b.Cleanup(func() { v.Free(mp) })
+		for i := 0; i < n; i++ {
+			// Row 1 is always NULL, so 0% is a column with a single NULL.
+			isNull := i == 1 || r.Intn(100) < percent
+			require.NoError(b, AppendFixed(v, T(r.Int63n(1<<40)), isNull, mp))
+		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {

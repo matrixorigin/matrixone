@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 
@@ -109,7 +110,7 @@ var metaLoadCalls = make(map[mataCacheKey]*loadGroup)
 // waiters advance. users bounds the lifetime of an abandoned map entry.
 type loadGroup struct {
 	current *loadCall
-	users   int
+	users   refs.LockedCount
 }
 
 type loadCall struct {
@@ -382,8 +383,7 @@ func dedupLoad(ctx context.Context, key mataCacheKey, load func() ([]byte, error
 	defer func() {
 		if group != nil {
 			metaLoadMu.Lock()
-			group.users--
-			if group.users == 0 && metaLoadCalls[key] == group {
+			if group.users.TryRelease() && metaLoadCalls[key] == group {
 				delete(metaLoadCalls, key)
 			}
 			metaLoadMu.Unlock()
@@ -406,12 +406,15 @@ func dedupLoad(ctx context.Context, key mataCacheKey, load func() ([]byte, error
 				group = &loadGroup{}
 				metaLoadCalls[key] = group
 			}
-			group.users++
+			group.users.Retain()
 		}
 		if pending := group.current; pending != abandoned {
 			metaLoadMu.Unlock()
+			wait := fileservice.ReadWaitTrackerFromContext(ctx)
+			start := wait.Start()
 			select {
 			case <-pending.done:
+				wait.Stop(start)
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -433,6 +436,7 @@ func dedupLoad(ctx context.Context, key mataCacheKey, load func() ([]byte, error
 				}
 				return pending.val, nil
 			case <-ctx.Done():
+				wait.Stop(start)
 				return nil, ctx.Err()
 			}
 		}
