@@ -671,6 +671,10 @@ func TestInitialHAKeeperOrphanRestoresQuorum(t *testing.T) {
 	retired = pb.ShardInfoQueryResult{ShardID: shard, Epoch: membership.ConfigChangeID, Replicas: map[uint64]pb.ReplicaInfo{
 		1: {UUID: membership.Nodes[1]}, 2: {UUID: membership.Nodes[2]},
 	}}
+	// The retired store has been offline while other test processes may have
+	// claimed its old Raft port. The first restart above already checks recovery
+	// at the original address; this one checks that retirement survives restart.
+	configs[2].RaftAddress = getTestRaftAddress()
 	open(2)
 	bootstrapStore()
 	_, err := services[2].store.nh.GetNodeUser(shard)
