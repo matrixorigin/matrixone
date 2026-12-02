@@ -92,5 +92,8 @@ drop table if exists test_decimal_window;
 drop role if exists lag;
 drop role if exists lead;
 
+-- All five value functions share the same ordering, including the widened LAG/LEAD source.
+select id, lag(id,2,42) over w as a, lead(id,2,42) over w as b, first_value(id) over w as c, last_value(id) over w as d, nth_value(id,2) over w as e from test_value_window window w as (partition by mod(id,3) order by year_col,id rows between unbounded preceding and unbounded following) order by id;
+
 -- Cleanup
 drop table if exists test_value_window;
