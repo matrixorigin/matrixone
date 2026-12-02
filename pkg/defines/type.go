@@ -306,6 +306,10 @@ type IvfReaderParam struct{}
 // predicate. The planner must keep Top-K above that predicate.
 type IvfExactSearch struct{}
 
+// IvfIntegerSetSearch marks an inner IVF query using the integer-set overload.
+// Older CNs cannot execute that overload during a rolling upgrade.
+type IvfIntegerSetSearch struct{}
+
 const IvfExactPkInName = "_ivf_exact_pk_in"
 
 // RemoteRunContext marks a pipeline executing through remote-run RPC.

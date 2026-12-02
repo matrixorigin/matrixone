@@ -173,6 +173,7 @@ func RunIvfExactSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.R
 // for pruning and to its SQL predicate for exact qualification before LIMIT.
 func RunIvfIntegerSetSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
 	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfExactSearch{}, true)
+	ctx = context.WithValue(ctx, defines.IvfIntegerSetSearch{}, true)
 	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, keys)
 	stmt := sqlproc.StatementOption().WithParams([]string{string(keys)})
 	scoped := *sqlproc
