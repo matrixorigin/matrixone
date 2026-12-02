@@ -13,13 +13,15 @@ Node List:
 Full List of Resources:
   * Promoted: [ node2 ]
   * p_fs (ocf:heartbeat:Filesystem): Started node2
+Daemon Status:
+  pacemaker: active/enabled
 """
 NO_FAILURES = "[PASS] 无 Failed Actions"
 UNKNOWN_STATUS = "[FAIL] 不能确认 Failed Actions"
 
 PCS = """#!/bin/sh
 case "$*" in
-    'status xml') printf '%s' "$PCS_XML" ;;
+    'status xml') cat pcs.xml ;;
     status)
         if [ ! -f pcs-text-queried ]; then
             touch pcs-text-queried
@@ -37,10 +39,20 @@ esac
 
 
 class DeployCheckTest(unittest.TestCase):
-    def run_check(self, status, *, xml="", stderr="", exit_code=0):
+    def run_check(self, status, *, xml="", stderr="", exit_code=0, volume="fixture-drbd"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "pcs.xml").write_text(xml)
+            (root / "regular-file").touch()
+            # Model one block device without mknod, root, or access to a host disk.
+            # All other file predicates (including missing devices) use Bash itself.
+            (root / "bash-env").write_text("""function [ {
+    if [[ $1 == -b && $2 == "$FIXTURE_BLOCK" ]]; then return 0; fi
+    builtin [ "$@"
+}
+""")
             stubs = {
+                "drbdadm": "#!/bin/sh\necho 'mo role:Primary\n  disk:UpToDate\n    replication:Established peer-disk:UpToDate'\n",
                 "pcs": PCS,
                 "corosync-quorumtool": "#!/bin/sh\necho 'Quorate: Yes'\n",
                 "crm_attribute": "#!/bin/sh\nexit 0\n",
@@ -56,9 +68,10 @@ class DeployCheckTest(unittest.TestCase):
                 cwd=root,
                 env={
                     "PATH": f"{root}:/usr/bin:/bin",
-                    "DRBD_VOLUME": str(root / "no-drbd-device"),
+                    "FIXTURE_BLOCK": str(root / "fixture-drbd"),
+                    "BASH_ENV": str(root / "bash-env"),
+                    "DRBD_VOLUME": str(root / volume),
                     "PCS_TEXT": status,
-                    "PCS_XML": xml,
                     "PCS_STDERR": stderr,
                     "PCS_EXIT": str(exit_code),
                     "HEALTHY_STATUS": HEALTHY_STATUS,
@@ -72,12 +85,37 @@ class DeployCheckTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(reason, result.stdout)
         self.assertNotIn(NO_FAILURES, result.stdout)
-        self.assertIn("PASS=8 WARN=0 FAIL=1", result.stdout)
+        self.assertIn("PASS=9 WARN=0 FAIL=1", result.stdout)
 
     def test_empty_or_unrecognized_status_fails(self):
         for status in ("", "  \n\t", "fixture unrecognized status", "Cluster name: mo\n"):
             with self.subTest(status=status):
                 self.assert_failed(self.run_check(status), UNKNOWN_STATUS)
+
+    def test_truncated_status_fails(self):
+        for partial in (
+            HEALTHY_STATUS.partition("Full List of Resources:")[0] + "Full List of Resources:",
+            HEALTHY_STATUS.partition("Daemon Status:")[0],
+            "Cluster name: mo\nFull List of Resources:\nDaemon Status:\n",
+        ):
+            with self.subTest(partial=partial):
+                self.assert_failed(self.run_check(partial), UNKNOWN_STATUS)
+
+    def test_large_xml_failure_is_not_lost(self):
+        resources = '<resource id="p_mo"/>\n' * 50000
+        xml = f'<crm_mon><resources>\n{resources}</resources><failures><failure op="monitor"/></failures></crm_mon>'
+        result = self.run_check(HEALTHY_STATUS, xml=xml)
+        self.assert_failed(result, "[FAIL] 存在 1 条 Failed Resource Actions")
+
+    def test_invalid_drbd_volume_fails(self):
+        for volume in ("missing-drbd", "regular-file"):
+            with self.subTest(volume=volume):
+                result = self.run_check(HEALTHY_STATUS, volume=volume)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[FAIL] DRBD 逻辑卷", result.stdout)
+                self.assertIn(NO_FAILURES, result.stdout)
+                self.assertNotIn("[PASS] DRBD 两侧数据已一致", result.stdout)
+                self.assertIn("PASS=9 WARN=0 FAIL=1", result.stdout)
 
     def test_status_must_come_from_stdout(self):
         result = self.run_check("", stderr=HEALTHY_STATUS)
@@ -91,13 +129,14 @@ class DeployCheckTest(unittest.TestCase):
         for status in (
             HEALTHY_STATUS,
             HEALTHY_STATUS.replace("Full List of Resources", "Full list of resources"),
-            "Cluster name: mo\nOnline: [ node1 node2 ]\nNo resources\n",
+            "Cluster name: mo\nFull list of resources:\np_fs (ocf::heartbeat:Filesystem): Started node2\nDaemon Status:\n",
+            "Cluster name: mo\nOnline: [ node1 node2 ]\nNo resources\nDaemon Status:\n  pacemaker: active/enabled\n",
         ):
             with self.subTest(status=status):
                 result = self.run_check(status)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(NO_FAILURES, result.stdout)
-                self.assertIn("PASS=9 WARN=0 FAIL=0", result.stdout)
+                self.assertIn("PASS=10 WARN=0 FAIL=0", result.stdout)
 
     def test_reported_failures_still_fail(self):
         for heading in ("Failed Actions", "Failed Resource Actions", "Failed Fencing Actions"):

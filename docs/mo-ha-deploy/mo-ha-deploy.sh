@@ -1218,8 +1218,8 @@ get_crm_prop(){ crm_attribute --type crm_config --query --name "$1" 2>/dev/null 
 check_failed_resource_actions(){
   local xml="" xrc=0 text="" trc=0 n=0
   xml="$(pcs status xml 2>/dev/null)" || xrc=$?
-  if [ "$xrc" = 0 ] && printf '%s\n' "$xml" | grep -q '<'; then
-    n="$(printf '%s\n' "$xml" | grep -cE '<failure[[:space:]/>]' || true)"
+  if [ "$xrc" = 0 ]; then
+    n="$(grep -cE '<failure([[:space:]/>]|$)' <<< "$xml" || true)"
     if [ "${n:-0}" -gt 0 ]; then
       bad "存在 ${n} 条 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
       return
@@ -1238,10 +1238,19 @@ check_failed_resource_actions(){
     bad "存在 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
     return
   fi
-  # XML 中没有资源失败记录时，仍需可识别的文本状态来检查历史 fencing 失败。
-  if ! grep -qiE '^[[:space:]]*Cluster name:[[:space:]]*[^[:space:]]' <<< "$text" ||
-     ! grep -qiE '^[[:space:]]*(Full List of Resources:|([*][[:space:]]+)?No resources)[[:space:]]*$' <<< "$text"; then
-    bad "不能确认 Failed Actions：pcs status 输出为空或无法识别"
+  # 在线 pcs status 在 crm_mon 的资源和历史失败记录之后追加 Daemon Status。
+  # 读到资源列表的中途也可能发生截断，此时不能确认后续没有历史失败。
+  if ! awk '
+    { line = tolower($0) }
+    line ~ /^cluster name:[[:space:]]*[^[:space:]]/ { named = 1; next }
+    named && line ~ /^full list of resources:[[:space:]]*$/ { in_list = 1; next }
+    named && line ~ /^[[:space:]]*([*][[:space:]]+)?no resources[[:space:]]*$/ { has_resources_section = 1; next }
+    in_list && (line ~ /^[[:space:]]+[^[:space:]]/ || line ~ /\([^()]+\)[[:space:]]*:/) { has_resources_section = 1 }
+    line ~ /^[^[:space:]]/ { in_list = 0 }
+    has_resources_section && line ~ /^daemon status:[[:space:]]*$/ { complete = 1 }
+    END { exit !complete }
+  ' <<< "$text"; then
+    bad "不能确认 Failed Actions：pcs status 输出为空、不完整或无法识别"
     return
   fi
   ok "无 Failed Actions"
@@ -1418,6 +1427,8 @@ stage_check(){
 
   if [ -b "$DRBD_VOLUME" ]; then
     check_drbd_consistency
+  else
+    bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
   fi
 
   printf "\n${C}== 检查汇总 ==${N}\n  PASS=%d WARN=%d FAIL=%d\n" "$PASS" "$WARN" "$FAIL"
