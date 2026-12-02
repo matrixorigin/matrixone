@@ -474,7 +474,7 @@ func tableDumpManifestCreateSQL(
 	if def == nil {
 		return "", nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
-	hasEnum, hasLegacyEnum := tableDumpEnumMetadata(def)
+	hasEnum := tableDumpHasEnum(def)
 	if def.DefaultCharset == uint32(types.CharsetLegacy) && def.EnumUnsupportedDefault != "" {
 		return "", nil, moerr.NewNotSupportedNoCtx("cannot replay split ENUM and text table defaults")
 	}
@@ -496,7 +496,7 @@ func tableDumpManifestCreateSQL(
 		// and CREATE LIKE so dump/load preserves both the table default and any
 		// partially migrated column overrides.
 		normalizeTableDumpLegacyTextMetadata(clone)
-		if hasLegacyEnum && def.DefaultCharset == uint32(types.CharsetLegacy) {
+		if hasEnum && def.DefaultCharset == uint32(types.CharsetLegacy) {
 			// Keep the table's ENUM inheritance while normalizing old text.
 			clone.DefaultCharset = uint32(types.CharsetLegacy)
 		}
@@ -510,15 +510,16 @@ func tableDumpManifestCreateSQL(
 	return canonical, ordinals, nil
 }
 
-func tableDumpEnumMetadata(def *plan.TableDef) (hasEnum, hasLegacyEnum bool) {
-	hasEnum = def.EnumUnsupportedDefault != ""
+func tableDumpHasEnum(def *plan.TableDef) bool {
+	if def.EnumUnsupportedDefault != "" {
+		return true
+	}
 	for _, col := range def.Cols {
 		if col != nil && !col.Hidden && types.T(col.Typ.Id) == types.T_enum {
-			hasEnum = true
-			hasLegacyEnum = hasLegacyEnum || col.Typ.EnumCollation == types.EnumCollationLegacy
+			return true
 		}
 	}
-	return hasEnum, hasLegacyEnum
+	return false
 }
 
 func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) sqlplan.TableDumpCheckOrdinals {

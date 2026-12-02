@@ -3730,7 +3730,7 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 	// retain its historical bytewise ordering. SHOW CREATE uses the same public
 	// compatibility spelling for catalog rows that still contain legacy text.
 	clone := DeepCopyTableDef(tableDef, true)
-	if clone.DefaultCharset == uint32(types.CharsetLegacy) && !hasLegacyEnumColumn(clone) {
+	if clone.DefaultCharset == uint32(types.CharsetLegacy) && !ordinaryTableHasEnumColumn(clone) {
 		clone.DefaultCharset = uint32(types.CharsetUTF8MB4Bin)
 	}
 	for _, col := range clone.Cols {
@@ -4890,8 +4890,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			return err
 		}
 	}
-	if hasLegacyTableReplayOption(stmt.Options) && (stmt.IsClusterTable || stmt.Temporary || !hasLegacyEnumColumn(createTable.TableDef)) {
-		return moerr.NewNotSupported(ctx.GetContext(), "legacy table replay collation requires an ordinary table with a legacy ENUM")
+	if hasLegacyTableReplayOption(stmt.Options) && (stmt.IsClusterTable || stmt.Temporary || !ordinaryTableHasEnumColumn(createTable.TableDef)) {
+		return moerr.NewNotSupported(ctx.GetContext(), "legacy table replay collation requires an ordinary table with an ENUM column")
 	}
 	return nil
 }

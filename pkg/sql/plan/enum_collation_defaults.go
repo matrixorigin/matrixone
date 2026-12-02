@@ -30,12 +30,12 @@ const (
 	legacyTableCollationName = "__mo_table_legacy_main_v1"
 )
 
-func hasLegacyEnumColumn(table *planpb.TableDef) bool {
+func ordinaryTableHasEnumColumn(table *planpb.TableDef) bool {
 	if table == nil || table.IsTemporary || (table.TableType != "" && table.TableType != catalog.SystemOrdinaryRel) {
 		return false
 	}
 	for _, col := range table.Cols {
-		if col != nil && !col.Hidden && isEnumPlanType(&col.Typ) && col.Typ.EnumCollation == 0 {
+		if col != nil && !col.Hidden && isEnumPlanType(&col.Typ) {
 			return true
 		}
 	}

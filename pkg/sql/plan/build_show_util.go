@@ -234,8 +234,10 @@ func constructCreateTableSQLWithCommentFormat(
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
 	displayTableCharset := effectiveTableCharsetForShowCreate(tableDef)
+	// A stored ENUM column may have explicit collation even when the table
+	// retains legacy inheritance. Render those two declarations independently.
 	legacyEnumTableDefault := !legacyStoredComments && tableDef.DefaultCharset == uint32(types.CharsetLegacy) &&
-		tableDef.EnumUnsupportedDefault == "" && hasLegacyEnumColumn(tableDef)
+		tableDef.EnumUnsupportedDefault == "" && ordinaryTableHasEnumColumn(tableDef)
 	if legacyEnumTableDefault {
 		displayTableCharset = uint32(types.CharsetLegacy)
 	}

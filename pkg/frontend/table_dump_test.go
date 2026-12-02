@@ -3116,6 +3116,12 @@ func TestTableDumpManifestPreservesLegacyEnum(t *testing.T) {
 	require.Zero(t, def.DefaultCharset)
 	require.Zero(t, def.Cols[1].Typ.Charset)
 
+	def.Cols[0].Typ.EnumCollation = types.EnumCollationUTF8Bin
+	createSQL, _, err = tableDumpManifestCreateSQL(t.Context(), def, nil)
+	require.NoError(t, err)
+	require.Contains(t, createSQL, "enum('A','a') COLLATE utf8mb4_bin")
+	require.Contains(t, createSQL, "__mo_table_legacy_main_v1")
+
 	def.EnumUnsupportedDefault = "utf8mb4_unicode_ci"
 	_, _, err = tableDumpManifestCreateSQL(t.Context(), def, nil)
 	require.ErrorContains(t, err, "split ENUM")

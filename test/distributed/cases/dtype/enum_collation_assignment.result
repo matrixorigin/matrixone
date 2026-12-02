@@ -199,7 +199,7 @@ invalid input: unsupported collation '__mo_enum_legacy_main_v1'
 create table invalid_legacy_charset(e enum('a') character set utf8mb4 collate __mo_enum_legacy_main_v1);
 invalid input: legacy ENUM replay collation cannot specify a character set
 create table invalid_legacy_table(id int) collate=__mo_table_legacy_main_v1;
-not supported: legacy table replay collation requires an ordinary table with a legacy ENUM
+not supported: legacy table replay collation requires an ordinary table with an ENUM column
 create table empty_src(id int,e enum('','x') collate utf8mb4_bin);
 create table empty_dst(id int,e enum('x','') collate utf8mb4_bin);
 insert into empty_src values (1,1),(3,null);
@@ -375,7 +375,7 @@ insert into projected_helper select 4,cast_value_to_index('b,a','b',0,2) union a
 insert into projected_helper select id+10,cast_value_to_index(concat('a,',hex(e)),'a',0,2) from src where id=1 union all select 12,null;
 not supported: projected ENUM ordinal requires a known source domain or an explicit cast
 select id,e+0,hex(cast(e as char)) from projected_helper order by id;
-➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  hex(cast(e as char))[-1,16383,0]  𝄀
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  hex(cast(e as varchar))[-1,16383,0]  𝄀
 1  ¦  2  ¦  61  𝄀
 2  ¦  3  ¦  62  𝄀
 3  ¦  2  ¦  61  𝄀

@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,12 +59,6 @@ func TestEnumIdentityPopulatedIndexBackfill(t *testing.T) {
 			var name string
 			require.NoError(tb, db.QueryRowContext(ctx, "select i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname=? and i.name=? and (?='' or i.algo_table_type=?) limit 1", table, index, role, role).Scan(&name))
 			return "`" + strings.ReplaceAll(name, "`", "``") + "`"
-		}
-		indexCount := func(tb *testing.T, table string) int {
-			tb.Helper()
-			var n int
-			require.NoError(tb, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname=? and i.name not in ('PRIMARY')", table).Scan(&n))
-			return n
 		}
 		exec(t, "create database enum_identity_backfill")
 		exec(t, "use enum_identity_backfill")
@@ -143,11 +139,27 @@ func TestEnumIdentityPopulatedIndexBackfill(t *testing.T) {
 		})
 		t.Run("async_include_final_schema", func(t *testing.T) {
 			exec(t, "create table ai(id int primary key,e enum('a','A') collate __mo_enum_legacy_main_v1,v vecf32(2))")
-			exec(t, "create index ai_idx using ivfflat on ai(v) lists=1 op_type 'vector_l2_ops' async include(e)")
-			exec(t, "alter table ai modify e enum('a','A') collate utf8mb4_bin")
+			var executor *iscp.ISCPTaskExecutor
+			require.Eventually(t, func() bool {
+				var ready bool
+				executor, ready = iscp.GetExecutorRuntime(cn.ServiceID())
+				return ready
+			}, 30*time.Second, 100*time.Millisecond)
+			func() {
+				// Publish the new schema before the worker can start either build.
+				require.NoError(t, executor.Pause())
+				defer func() { require.NoError(t, executor.Resume()) }()
+				exec(t, "create index ai_idx using ivfflat on ai(v) lists=1 op_type 'vector_l2_ops' async include(e)")
+				exec(t, "alter table ai modify e enum('a','A') collate utf8mb4_bin")
+			}()
 			exec(t, "insert into ai values(1,'A','[1,2]')")
-			require.Equal(t, []string{"2"}, values(t, "select cast(e+0 as char) from ai"))
-			require.NotZero(t, indexCount(t, "ai"))
+			entries := hidden(t, "ai", "ai_idx", "entries")
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				var ordinal int
+				err := db.QueryRowContext(ctx, "select __mo_index_include_e+0 from "+entries+" where __mo_index_pri_col=1").Scan(&ordinal)
+				require.NoError(c, err)
+				require.Equal(c, 2, ordinal)
+			}, 30*time.Second, 100*time.Millisecond, "async index must store the new ENUM ordinal")
 		})
 		t.Run("legacy_ignored_ordinals", func(t *testing.T) {
 			exec(t, "create table ignored_legacy(e enum('a','A','') collate __mo_enum_legacy_main_v1 primary key,v vecf32(2))")
