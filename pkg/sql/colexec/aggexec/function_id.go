@@ -59,4 +59,6 @@ const (
 	AggIdOfMaxBy               int64 = 559 << 32
 	AggIdOfMaxByNonNull        int64 = 560 << 32
 	AggIdOfFirstRow            int64 = 637 << 32
+
+	AggIdOfIndexPrefixFrequencies int64 = 641 << 32
 )

@@ -53,9 +53,7 @@ func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator)
 		       case when mod(result * 79, 150000) < 15665 then 7 else mod(result * 79, 150000) + 10 end,
 		       mod(result * 173, 200003), repeat('x', 200)
 		from generate_series(1, 150000) g`)
-	// Point sampling only observes resident predicate columns. Analyzing the
-	// wide payload too can evict those columns from the embedded cache.
-	exec("analyze table runs (workspace_id, workflow_id, task_id)")
+	exec("analyze table runs")
 
 	query := func(hint string, key int) string {
 		return fmt.Sprintf("select * from runs%s where workspace_id = 1 and workflow_id = 1 and task_id = %d order by created_at, id limit 1", hint, key)
@@ -68,10 +66,14 @@ func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator)
 		require.Contains(t, plan, "Sort Key: runs.created_at INTERNAL, runs.id INTERNAL")
 		require.Contains(t, plan, "Limit: 1")
 		for _, scan := range []string{"Table Scan on top1_scattered.runs", "Index Table Scan on runs.ix_task"} {
-			pattern := regexp.QuoteMeta(scan) + `[^\n]*\n\s*Analyze:[^\n]*inputRows=1\b`
-			require.Regexp(t, pattern, plan)
+			requireScanInputRows(t, plan, scan, 1)
 		}
 	}
+	// The same indexes must reverse order when the composite key is rare and
+	// task_id is hot. A single index-wide average cannot make both choices.
+	reversed, err := testutils.QueryText(ctx, conn, "explain analyze select * from runs where workspace_id=1500 and workflow_id=1500 and task_id=7 order by created_at,id limit 1")
+	require.NoError(t, err)
+	require.Contains(t, reversed, "Index Table Scan on runs.ix_flow")
 	for _, tc := range []struct{ task, id int }{{100010, 100000}, {7, 26590}} {
 		for _, hint := range []string{"", " ignore index (ix_flow)"} {
 			var id, workspace, workflow, task, created int
@@ -82,4 +84,61 @@ func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator)
 			require.Equal(t, strings.Repeat("x", 200), body)
 		}
 	}
+}
+
+// Both b and d have 100 distinct values, but only d is determined by a.
+// Above the cache sampling budget, a fresh reader must still distinguish
+// 30, 300 and 3,000 backfill rows using the statistics collected by ANALYZE.
+func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	writer, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer writer.Close()
+	for _, q := range []string{
+		"create database point_correlation",
+		"create table point_correlation.t (id bigint primary key,a int not null,b int not null,d smallint not null,c bigint not null,payload bigint not null,index ix_ab(a,b),index ix_ad(a,d),index ix_c(c))",
+		"insert into point_correlation.t select result,(result-1)%100,floor((result-1)/100)%100,(result-1)%100,(result-1)%1000,result*7 from generate_series(1,300000)g",
+	} {
+		_, err = writer.ExecContext(ctx, q)
+		require.NoError(t, err, q)
+	}
+	rows, err := writer.QueryContext(ctx, "analyze table point_correlation.t")
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	require.Len(t, cols, 6)
+	require.True(t, rows.Next())
+	var ndv [6]uint64
+	require.NoError(t, rows.Scan(&ndv[0], &ndv[1], &ndv[2], &ndv[3], &ndv[4], &ndv[5]))
+	require.InDelta(t, 100, ndv[1], 5)
+	require.InDelta(t, ndv[1], ndv[3], 1)
+	require.False(t, rows.Next())
+	require.NoError(t, rows.Err())
+	reader, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer reader.Close()
+	for _, tc := range []struct {
+		pred, idx string
+		hits      int
+	}{{"b=1", "ix_ab", 30}, {"d=1", "ix_c", 300}} {
+		q := " from point_correlation.t where a=1 and " + tc.pred + " and c=101"
+		got, err := testutils.QueryText(ctx, reader, "explain analyze select *"+q+" order by payload,id limit 1")
+		require.NoError(t, err)
+		// The index scan produces the candidate keys. The base scan can
+		// stop earlier once the top row is known.
+		requireScanInputRows(t, got, "Index Table Scan on t."+tc.idx, tc.hits)
+		var hits int
+		require.NoError(t, reader.QueryRowContext(ctx, "select count(*)"+q).Scan(&hits))
+		require.Equal(t, tc.hits, hits)
+	}
+}
+
+func requireScanInputRows(t *testing.T, explained, scan string, rows int) {
+	t.Helper()
+	pattern := fmt.Sprintf(`%s[^\n]*\n\s*Analyze:[^\n]*\binputRows=%d\b`, regexp.QuoteMeta(scan), rows)
+	require.Regexp(t, pattern, explained)
 }

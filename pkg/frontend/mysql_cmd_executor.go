@@ -1315,17 +1315,9 @@ func handleShowVariables(ses FeSession, execCtx *ExecCtx, sv *tree.ShowVariables
 func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) error {
 	ses.EnterFPrint(FPHandleAnalyzeStmt)
 	defer ses.ExitFPrint(FPHandleAnalyzeStmt)
-	// rewrite analyzeStmt to `select approx_count_distinct(col), .. from tbl`
-	// IMO, this approach is simple and future-proof
-	// Although this rewriting processing could have been handled in rewrite module,
-	// `handleAnalyzeStmt` can be easily managed by cron jobs in the future
-
-	//backup the inside statement
+	// Collect the visible column NDVs and optional index-prefix statistics in one scan.
 	prevInsideStmt := ses.ReplaceDerivedStmt(true)
-	defer func() {
-		//restore the inside statement
-		ses.ReplaceDerivedStmt(prevInsideStmt)
-	}()
+	defer ses.ReplaceDerivedStmt(prevInsideStmt)
 	if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 		defer tcc.SetExecCtx(execCtx)
 		tcc.SetExecCtx(execCtx)
@@ -1338,6 +1330,8 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 	results := make([]ExecResult, 0, len(stmt.Entries))
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
+		var table *plan.TableDef
+		var prefixes []plan2.AnalyzeIndexPrefix
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
 			// call below may have left it pointing at a closed tempExecCtx
@@ -1345,17 +1339,36 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 				tcc.SetExecCtx(execCtx)
 			}
-			resolved, err := resolveTableVisibleColumns(ses, execCtx.reqCtx, entry.Table)
+			obj, def, err := resolveAnalyzeTable(ses, execCtx.reqCtx, entry.Table)
 			if err != nil {
 				return err
 			}
-			cols = resolved
+			table = def
+			for _, col := range def.Cols {
+				if !col.Hidden {
+					cols = append(cols, tree.Identifier(col.GetOriginCaseName()))
+				}
+			}
+			if len(cols) == 0 {
+				return moerr.NewInternalErrorf(execCtx.reqCtx, "ANALYZE TABLE: no visible columns found for table %s", entry.Table.Name())
+			}
+			// Rewrites may analyze a role-filtered projection of the table.
+			_, hinted := leadingHintContent(execCtx.sqlOfStmt)
+			if !execCtx.rewriteEnabled && !hinted && obj != nil && obj.PubInfo == nil && obj.SubscriptionName == "" && entry.Table.AtTsExpr == nil &&
+				!ses.GetTxnHandler().InMultiStmtTransactionMode() && currentProtocolVersion(execCtx.proc) >= defines.MORPCVersion13 {
+				prefixes = plan2.AnalyzeIndexPrefixes(def)
+			}
 		}
-		sql := buildAnalyzeDerivedSQL(entry, cols)
+		sql := buildAnalyzeDerivedSQL(entry, cols, prefixes...)
 		sql = inheritAnalyzeRewriteHint(execCtx.sqlOfStmt, sql)
 		result, err := executeAnalyzeDerivedQuery(ses, execCtx, sql)
 		if err != nil {
 			return err
+		}
+		if len(prefixes) > 0 {
+			if err := publishAnalyzePrefixes(ses, execCtx.reqCtx, table, cols, prefixes, result); err != nil {
+				return err
+			}
 		}
 		results = append(results, result)
 	}
@@ -1475,7 +1488,7 @@ func (r *analyzeDerivedResponder) GetU32(id PropertyID) uint32 { return r.live.G
 func (r *analyzeDerivedResponder) GetU8(id PropertyID) uint8   { return r.live.GetU8(id) }
 func (r *analyzeDerivedResponder) GetBool(id PropertyID) bool  { return r.live.GetBool(id) }
 
-func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierList) string {
+func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierList, prefixes ...plan2.AnalyzeIndexPrefix) string {
 	ctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteIdentifier())
 	ctx.WriteString("select ")
 	for i, ident := range cols {
@@ -1485,6 +1498,22 @@ func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierL
 		ctx.WriteString("approx_count_distinct(")
 		ctx.WriteIdentifier(ident)
 		ctx.WriteByte(')')
+	}
+	for _, prefix := range prefixes {
+		tuple := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteIdentifier())
+		tuple.WriteString("serial_full(")
+		for i, col := range prefix.Columns {
+			if i > 0 {
+				tuple.WriteByte(',')
+			}
+			tuple.WriteIdentifier(tree.Identifier(col.GetOriginCaseName()))
+		}
+		tuple.WriteByte(')')
+		key := tuple.String()
+		ctx.WriteString(",_index_prefix_frequencies(" + key + ")")
+		if prefix.NDVColumn < 0 {
+			ctx.WriteString(",approx_count_distinct(" + key + ")")
+		}
 	}
 	ctx.WriteString(" from ")
 	entry.Table.Format(ctx)
@@ -1498,40 +1527,28 @@ func resolveAnalyzeDatabase(tcc *TxnCompilerContext, tbl *tree.TableName) string
 	return tcc.DefaultDatabase()
 }
 
-// resolveTableVisibleColumns returns the names of all visible (non-hidden) columns
-// of the given table. Used by ANALYZE TABLE without an explicit column list.
-func resolveTableVisibleColumns(ses *Session, ctx context.Context, tbl *tree.TableName) (tree.IdentifierList, error) {
+func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
 	tcc := ses.GetTxnCompileCtx()
 	dbName := resolveAnalyzeDatabase(tcc, tbl)
 	if dbName == "" {
-		return nil, moerr.NewNoDB(ctx)
+		return nil, nil, moerr.NewNoDB(ctx)
 	}
 	tblName := string(tbl.Name())
 
 	snapshot, err := resolveSnapshot(ses, tbl.AtTsExpr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	_, tableDef, err := tcc.Resolve(dbName, tblName, snapshot)
+	obj, tableDef, err := tcc.Resolve(dbName, tblName, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, dbName, tblName)
+		return nil, nil, moerr.NewNoSuchTable(ctx, dbName, tblName)
 	}
 
-	var cols tree.IdentifierList
-	for _, col := range tableDef.Cols {
-		if col.Hidden {
-			continue
-		}
-		cols = append(cols, tree.Identifier(col.GetOriginCaseName()))
-	}
-	if len(cols) == 0 {
-		return nil, moerr.NewInternalErrorf(ctx, "ANALYZE TABLE: no visible columns found for table %s", tblName)
-	}
-	return cols, nil
+	return obj, tableDef, nil
 }
 
 func handleCheckTableStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.CheckTableStmt) error {

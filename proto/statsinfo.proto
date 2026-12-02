@@ -65,6 +65,8 @@ message StatsInfo {
   int64 ApproxObjectNumber = 10;
   double TableCnt = 11;
   string TableName = 12;
+  // Measured equality-prefix distributions, replaced with the table statistics.
+  map<string, IndexPrefixStats> IndexPrefixes = 14;
   reserved 13;
 //  int64 TimeSecond = 13;
 }
@@ -79,4 +81,10 @@ message StatsInfoKey {
 
 message StatsInfoKeys {
   repeated StatsInfoKey Keys = 1 [(gogoproto.nullable) = false];
+}
+
+message IndexPrefixStats {
+  uint64 Rows = 1;
+  uint64 Distinct = 2;
+  map<fixed64, uint64> Frequent = 3;
 }

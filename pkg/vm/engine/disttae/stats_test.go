@@ -2259,3 +2259,26 @@ func TestGlobalStatsGetDoesNotCacheRemoteInfoAfterUnsubscribe(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+func TestIndexPrefixStatsPublication(t *testing.T) {
+	key := statsinfo.StatsInfoKey{AccId: 2, TableID: 9001}
+	original := &statsinfo.StatsInfo{TableCnt: 50}
+	gs := &GlobalStats{}
+	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: original}
+	e := &Engine{globalStats: gs}
+	freq := map[string]*statsinfo.IndexPrefixStats{"a": {Rows: 50, Distinct: 8}}
+	next := e.SetIndexPrefixStats(key, original, freq)
+	require.NotNil(t, next)
+	require.Nil(t, original.IndexPrefixes, "an existing planner may hold this snapshot")
+	require.Same(t, next, gs.mu.statsInfoMap[key])
+	require.Equal(t, freq, next.IndexPrefixes)
+	require.Nil(t, e.SetIndexPrefixStats(key, original, freq), "late publication after another ANALYZE")
+	fresh := &statsinfo.StatsInfo{TableCnt: 70}
+	gs.mu.statsInfoMap[key] = fresh
+	require.Nil(t, e.SetIndexPrefixStats(key, next, freq), "the original stats were refreshed")
+	require.Nil(t, e.SetIndexPrefixStats(key, fresh, freq), "different population")
+	require.Nil(t, fresh.IndexPrefixes)
+	gs.RemoveTid(key.TableID)
+	require.Nil(t, e.SetIndexPrefixStats(key, fresh, freq), "a removed table must stay removed")
+	require.Empty(t, gs.mu.statsInfoMap)
+}
