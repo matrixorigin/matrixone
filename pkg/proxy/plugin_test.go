@@ -228,7 +228,7 @@ func TestPluginRouter_SelectBypassesBreakerOnTransfer(t *testing.T) {
 	pr := newPluginRouter("", base, p)
 	tr, ok := any(pr).(transferRouter)
 	require.True(t, ok)
-	cn, err := tr.RouteForTransfer(context.TODO(), "", clientInfo{labelInfo: labelInfo{Tenant: "t1"}}, nil)
+	cn, err := tr.RouteForTransfer(context.TODO(), "", clientInfo{labelInfo: labelInfo{Tenant: "t1"}}, transferSource{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, cn)
 	require.Equal(t, "cn0", cn.uuid)

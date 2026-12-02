@@ -21,13 +21,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
-type TunnelDeliver interface {
-	// Deliver tries to enqueue a tunnel for transfer. Busy rebalance tunnels
-	// can be reconsidered by the next pass; busy scaling tunnels keep intent.
-	Deliver(*tunnel, transferType)
-
-	// Count returns the number of tunnels in the queue.
-	Count() int
+// A request identifies the source seen by its producer. Rebalance requests
+// also carry the registration sequence to distinguish reconnections to it.
+type transferRequest struct {
+	tunnel   *tunnel
+	source   string
+	sequence uint64
+	typ      transferType
 }
 
 var (
@@ -37,37 +37,20 @@ var (
 )
 
 type tunnelDeliver struct {
-	logger *log.MOLogger
-	queue  chan<- *tunnel
+	logger      *log.MOLogger
+	queue       chan<- transferRequest
+	connManager *connManager
 }
 
-// newTunnelDeliver creates a new tunnel deliver.
-func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) *tunnelDeliver {
-	return &tunnelDeliver{
-		logger: logger,
-		queue:  queue,
-	}
+func newTunnelDeliver(queue chan<- transferRequest, logger *log.MOLogger, cm *connManager) *tunnelDeliver {
+	return &tunnelDeliver{logger: logger, queue: queue, connManager: cm}
 }
 
-// Deliver implements the TunnelDeliver interface.
-func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
-	d.deliver(t, typ, nil)
-}
-
-func (d *tunnelDeliver) deliverRebalanceCandidate(candidate rebalanceCandidate) {
-	d.deliver(candidate.tunnel, transferByRebalance, &candidate)
-}
-
-func (d *tunnelDeliver) deliver(t *tunnel, typ transferType, candidate *rebalanceCandidate) {
-	if t == nil {
-		return
-	}
-	if !t.mu.TryLock() {
-		if typ == transferByScaling {
-			// Discovery may remove the draining CN before the next scan. Keep
-			// its scaling intent so the next safe response boundary migrates it.
-			t.setTransferIntentForType(true, transferByScaling)
-		}
+// deliver validates the source and claims the transfer under one tunnel lock.
+// A busy tunnel can be reconsidered without waiting on its data path.
+func (d *tunnelDeliver) deliver(request transferRequest) {
+	t := request.tunnel
+	if t == nil || !t.mu.TryLock() {
 		return
 	}
 	defer t.mu.Unlock()
@@ -84,38 +67,27 @@ func (d *tunnelDeliver) deliver(t *tunnel, typ transferType, candidate *rebalanc
 		})
 		return
 	}
-
-	preDeliver := func() {
-		// Set the transfer type according to the parameter.
-		t.setTransferType(typ)
-		t.mu.rebalanceCandidate = candidate
-		// Before enqueue the entry, set the transfer state to true.
-		t.mu.inTransfer = true
+	if t.mu.sc == nil {
+		return
+	}
+	source := t.mu.sc.GetCNServer()
+	if source == nil || source.uuid != request.source {
+		return
+	}
+	// A re-registration on the same CN also invalidates a rebalance selection.
+	// This lock order matches replacement closing its old backend.
+	if request.typ != transferByScaling &&
+		!d.connManager.hasRegistration(source.hash, source.uuid, t, request.sequence) {
+		return
 	}
 
-	// If the queue is full, we reset transfer state and transfer type.
-	queueFullAction := func() {
+	t.mu.inTransfer = true
+	select {
+	case d.queue <- request:
+	default:
 		t.mu.inTransfer = false
-		t.mu.rebalanceCandidate = nil
-		t.setTransferType(transferByRebalance)
-		if typ == transferByScaling {
-			t.setTransferIntentForType(true, transferByScaling)
-		}
 		d.logger.WarnEventLazy(eventProxyRebalanceQueueFull, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID()), zap.Int("queue-capacity", cap(d.queue))}
 		})
 	}
-
-	preDeliver()
-
-	select {
-	case d.queue <- t:
-	default:
-		queueFullAction()
-	}
-}
-
-// Count implements the TunnelDeliver interface.
-func (d *tunnelDeliver) Count() int {
-	return len(d.queue)
 }

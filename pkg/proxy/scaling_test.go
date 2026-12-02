@@ -30,46 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestScalingBusyTunnelKeepsIntentAfterCNRemoval(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	runtime.SetupServiceBasedRuntime("", rt)
-	hc := &mockHAKeeperClient{}
-	mc := clusterservice.NewMOCluster("", hc, time.Hour)
-	defer mc.Close()
-	rt.SetGlobalVariables(runtime.ClusterService, mc)
-	labels := newLabelInfo("t1", nil)
-	source := prepareCN("draining", hc, LabelHash("busy-scaling"), labels, nil)
-	hc.Lock()
-	hc.value.CNStores[0].WorkState = metadata.WorkState_Draining
-	hc.Unlock()
-	mc.ForceRefresh(true)
-
-	manager := newConnManager()
-	tun := newTunnel(t.Context(), rt.Logger(), newCounterSet(), withRebalancePolicy(RebalancePolicyPassive))
-	tun.cc = &clientConn{connID: 1}
-	tun.mu.started = true
-	manager.connect(source, tun)
-	queue := make(chan *tunnel, 1)
-	s := newScaling(manager, newTunnelDeliver(queue, rt.Logger()), mc, rt.Logger(), false)
-
-	tun.mu.Lock()
-	s.doScaling()
-	intent, queued := tun.transferIntent.Load(), len(queue)
-	tun.mu.Unlock()
-	require.True(t, intent)
-	require.Zero(t, queued)
-
-	hc.Lock()
-	hc.value.CNStores = nil
-	hc.Unlock()
-	mc.ForceRefresh(true)
-	s.doScaling()
-	require.True(t, tun.transferIntent.Load(), "removal must not discard the observed scaling intent")
-	require.Empty(t, queue)
-	require.NoError(t, tun.Close())
-	require.False(t, tun.transferIntent.Load())
-}
-
 func TestDoScalingIn(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
@@ -150,5 +110,64 @@ func TestDoScalingIn(t *testing.T) {
 			}
 			tp.re.connManager.Unlock()
 		}
+	}
+}
+
+func TestScalingRetainsUnqueuedDrain(t *testing.T) {
+	for _, reason := range []string{"busy", "full"} {
+		t.Run(reason, func(t *testing.T) {
+			logger := runtime.DefaultRuntime().Logger()
+			hc := &mockHAKeeperClient{}
+			hc.updateCN("draining", "draining-addr", nil)
+			require.NoError(t, hc.updateCNWorkState(t.Context(), logpb.CNWorkState{
+				UUID: "draining", State: metadata.WorkState_Draining,
+			}))
+			mc := clusterservice.NewMOCluster("", hc, time.Hour)
+			defer mc.Close()
+			mc.ForceRefresh(true)
+			queue := make(chan transferRequest, 1)
+			manager := newConnManager()
+			s := newScaling(manager, newTunnelDeliver(queue, logger, manager), mc, logger, false)
+			tun := newTunnel(t.Context(), logger, nil, withRebalancePolicy(RebalancePolicyPassive))
+			defer func() { require.NoError(t, tun.Close()) }()
+			tun.cc = &clientConn{}
+			tun.mu.started = true
+			source := &CNServer{uuid: "draining", pluginSelected: true}
+			tun.mu.sc = &mockServerConn{cn: source}
+			manager.connect(source, tun)
+			if reason == "busy" {
+				func() {
+					tun.mu.Lock()
+					defer tun.mu.Unlock()
+					done := make(chan struct{})
+					go func() {
+						s.doScaling(t.Context())
+						close(done)
+					}()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("scaling waited on a busy tunnel")
+					}
+				}()
+			} else {
+				queue <- transferRequest{}
+				s.doScaling(t.Context())
+				require.Equal(t, transferRequest{}, <-queue)
+			}
+			require.False(t, tun.mu.inTransfer)
+			require.Empty(t, queue)
+			hc.Lock()
+			hc.value.CNStores = nil
+			hc.Unlock()
+			mc.ForceRefresh(true)
+			s.doScaling(t.Context())
+			require.Len(t, queue, 1, "retain the drain after discovery removes the source")
+			require.Equal(t, transferRequest{tunnel: tun, source: source.uuid, typ: transferByScaling}, <-queue)
+
+			manager.disconnect(source, tun)
+			s.doScaling(t.Context())
+			require.Empty(t, s.draining)
+		})
 	}
 }

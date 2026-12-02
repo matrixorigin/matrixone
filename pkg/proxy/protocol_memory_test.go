@@ -353,7 +353,7 @@ func TestClientConnProtocolMemoryAdmissionUsesTransferContext(t *testing.T) {
 	}
 	transferCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = client.BuildConnWithServer(transferCtx, "old-backend")
+	_, err = client.BuildConnWithServer(transferCtx, transferSource{addr: "old-backend"})
 	require.ErrorIs(t, err, errProxyConnectionLimit)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int64(1), limiter.used.Load())
@@ -379,7 +379,7 @@ func TestClientConnProtocolMemoryTransferCancellationAfterAdmission(t *testing.T
 	transferCtx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, err := client.BuildConnWithServer(transferCtx, "old-backend")
+		_, err := client.BuildConnWithServer(transferCtx, transferSource{addr: "old-backend"})
 		result <- err
 	}()
 	<-entered
@@ -417,7 +417,7 @@ func TestClientConnProtocolMemoryCancellationWinsConnectHandoff(t *testing.T) {
 		return backend, nil
 	}
 
-	conn, err := client.BuildConnWithServer(transferCtx, "old-backend")
+	conn, err := client.BuildConnWithServer(transferCtx, transferSource{addr: "old-backend"})
 	require.Nil(t, conn)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, limiter.used.Load(), "canceled handoff must release global headroom")

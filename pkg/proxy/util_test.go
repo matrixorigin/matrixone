@@ -62,24 +62,6 @@ func TestConvert(t *testing.T) {
 	require.Equal(t, b2, b3)
 }
 
-func TestPickTunnels(t *testing.T) {
-	ts := make(tunnelSet)
-	res := pickTunnels(ts, 3, 0, false)
-	require.Equal(t, len(res), 0)
-
-	t1 := &tunnel{}
-	ts.add(t1)
-	res = pickTunnels(ts, 3, 0, false)
-	require.Equal(t, len(res), 1)
-
-	t2 := &tunnel{}
-	ts.add(t2)
-	t3 := &tunnel{}
-	ts.add(t3)
-	res = pickTunnels(ts, 2, 0, false)
-	require.Equal(t, len(res), 2)
-}
-
 func TestSortSlice(t *testing.T) {
 	var sorted = []any{"a", "b", "c", "d"}
 	var s1 = []any{"c", "b", "a", "d"}

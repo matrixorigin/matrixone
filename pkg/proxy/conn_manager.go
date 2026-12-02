@@ -91,7 +91,7 @@ func (s tunnelSet) countWithoutIntent(cutoff uint64, pluginOnly bool) int {
 	for t, registration := range s {
 		if registration.sequence <= cutoff &&
 			(!pluginOnly || registration.origin == routeOriginPlugin) &&
-			!t.transferIntent.Load() {
+			!t.hasTransferIntent() {
 			r++
 		}
 	}
@@ -386,6 +386,13 @@ func (m *connManager) rebalanceCutoff() uint64 {
 	m.Lock()
 	defer m.Unlock()
 	return m.registrationSequence
+}
+
+func (m *connManager) hasRegistration(hash LabelHash, cnID string, t *tunnel, sequence uint64) bool {
+	m.Lock()
+	defer m.Unlock()
+	ci := m.conns[hash]
+	return ci != nil && sequence != 0 && ci.cnTunnels[cnID][t].sequence == sequence
 }
 
 // count returns the total connection count.

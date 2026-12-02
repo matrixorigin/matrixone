@@ -127,7 +127,24 @@ func connectRouterWithContext(
 // recovery probe. The transfer path is control-plane traffic, not a new
 // client-session connect.
 type transferRouter interface {
-	RouteForTransfer(ctx context.Context, sid string, client clientInfo, filter func(string) bool) (*CNServer, error)
+	RouteForTransfer(ctx context.Context, sid string, client clientInfo, source transferSource, filter func(string) bool) (*CNServer, error)
+}
+
+// transferSource identifies the current backend and why the reservation
+// wants to move it. The zero value is used when establishing a session.
+type transferSource struct {
+	addr string
+	cn   *CNServer
+	typ  transferType
+}
+
+func (s transferSource) matches(id, addr string) bool {
+	return s.addr != "" && addr == s.addr ||
+		s.cn != nil && (s.cn.uuid != "" && s.cn.uuid == id || s.cn.addr != "" && s.cn.addr == addr)
+}
+
+func (s transferSource) excludes(id, addr string, filter func(string) bool) bool {
+	return s.matches(id, addr) || filter != nil && filter(addr)
 }
 
 // cacheReuseChecker is implemented by routers that can decide whether a cached
@@ -292,13 +309,7 @@ func (r *router) selectForSuperTenant(sid string, c clientInfo, filter func(stri
 		sid,
 		c.labelInfo.genSelector(clusterservice.EQ_Globbing), c.username, filter,
 		func(s *metadata.CNService) {
-			cns = append(cns, &CNServer{
-				reqLabel:            c.labelInfo,
-				cnLabel:             s.Labels,
-				uuid:                s.ServiceID,
-				addr:                s.SQLAddress,
-				admissionGeneration: s.ViewMetadataAdmissionGeneration,
-			})
+			cns = append(cns, cnForClient(c, s))
 		})
 	return cns
 }
@@ -314,13 +325,7 @@ func (r *router) selectForCommonTenant(
 	route.RouteForCommonTenant(
 		sid,
 		c.labelInfo.genSelector(clusterservice.EQ_Globbing), filter, func(s *metadata.CNService) {
-			cns = append(cns, &CNServer{
-				reqLabel:            c.labelInfo,
-				cnLabel:             s.Labels,
-				uuid:                s.ServiceID,
-				addr:                s.SQLAddress,
-				admissionGeneration: s.ViewMetadataAdmissionGeneration,
-			})
+			cns = append(cns, cnForClient(c, s))
 		},
 	)
 	return cns
@@ -378,14 +383,66 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 	return s, nil
 }
 
-// RouteForTransfer selects a CN for session transfer / migration. It uses the
-// same label/filter selection as Route, but intentionally bypasses the
-// breaker/probe gate so transfer traffic does not consume or mutate
-// breaker-managed recovery probes.
+// RouteForTransfer chooses a destination without reserving a health probe.
 func (r *router) RouteForTransfer(
-	ctx context.Context, sid string, c clientInfo, filter func(string) bool,
+	ctx context.Context, _ string, c clientInfo, source transferSource, filter func(string) bool,
 ) (*CNServer, error) {
-	cns := r.routeCandidates(sid, c, filter)
+	return r.routeForTransfer(ctx, c, source, filter, nil)
+}
+
+// Source validation and destination selection use the same discovery snapshot.
+// In particular, excluding the source must not change the preferred tier.
+func (r *router) routeForTransfer(
+	ctx context.Context, c clientInfo, source transferSource, filter func(string) bool, recommended *metadata.CNService,
+) (*CNServer, error) {
+	var working []metadata.CNService
+	var pluginTarget *CNServer
+	var sourcePresent, sourceServing, sourceDraining bool
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, r.moCluster, clusterservice.NewSelector(),
+		func(cn metadata.CNService) bool {
+			serving := canRouteToCN(cn)
+			if source.matches(cn.ServiceID, cn.SQLAddress) {
+				sourcePresent, sourceServing, sourceDraining = true, serving, isDraining(cn)
+			}
+			if serving {
+				working = append(working, cn)
+				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress &&
+					!source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
+					pluginTarget = cnForClient(c, &cn)
+					pluginTarget.pluginSelected = true
+				}
+			}
+			return true
+		})
+	if err != nil {
+		return nil, err
+	}
+	if source.typ == transferByScaling && sourcePresent && !sourceDraining ||
+		source.typ == transferByEvacuation && source.cn != nil && source.cn.pluginSelected && sourceServing {
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+
+	var cns []*CNServer
+	var sourceEligible bool
+	var tierCount int
+	err = visitPreferredCNs(ctx, working, c, func(cn *metadata.CNService) {
+		tierCount++
+		sourceEligible = sourceEligible || source.matches(cn.ServiceID, cn.SQLAddress)
+		if pluginTarget == nil && !source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
+			cns = append(cns, cnForClient(c, cn))
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sourceEligible && (source.typ == transferByEvacuation ||
+		source.typ == transferByRebalance && tierCount == 1) {
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	if pluginTarget != nil {
+		return pluginTarget, nil
+	}
+
 	cnCount := len(cns)
 	v2.ProxyAvailableBackendServerNumGauge.
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))
@@ -433,25 +490,32 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	// CNs form priority tiers: whether a cached fallback remains eligible can
 	// change when another CN is added or removed.
 	eligible := false
-	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
-	appendFn := func(service *metadata.CNService) {
+	err := visitPreferredCNs(context.Background(), candidates, client, func(service *metadata.CNService) {
 		if service.ServiceID == cn.uuid &&
 			service.ViewMetadataAdmissionGeneration == cn.admissionGeneration {
 			eligible = true
 		}
-	}
+	})
+	return err == nil && eligible
+}
+
+func visitPreferredCNs(ctx context.Context, candidates []metadata.CNService, client clientInfo, visit func(*metadata.CNService)) error {
+	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
 	if client.isSuperTenant() {
-		if err := route.RouteForSuperTenantCandidates(
-			context.Background(), candidates, selector, client.username, nil, appendFn,
-		); err != nil {
-			return false
-		}
-	} else if err := route.RouteForCommonTenantCandidates(
-		context.Background(), candidates, selector, nil, appendFn,
-	); err != nil {
-		return false
+		return route.RouteForSuperTenantCandidates(ctx, candidates, selector, client.username, nil, visit)
 	}
-	return eligible
+	return route.RouteForCommonTenantCandidates(ctx, candidates, selector, nil, visit)
+}
+
+func cnForClient(client clientInfo, cn *metadata.CNService) *CNServer {
+	return &CNServer{
+		reqLabel:            client.labelInfo,
+		cnLabel:             cn.Labels,
+		uuid:                cn.ServiceID,
+		addr:                cn.SQLAddress,
+		hash:                client.hash,
+		admissionGeneration: cn.ViewMetadataAdmissionGeneration,
+	}
 }
 
 func (r *router) connect(

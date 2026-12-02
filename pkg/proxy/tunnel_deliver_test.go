@@ -19,96 +19,65 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTunnelDeliver_Deliver(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	logger := rt.Logger()
+	logger := runtime.DefaultRuntime().Logger()
+	queue := make(chan transferRequest, 2)
+	manager := newConnManager()
+	deliver := newTunnelDeliver(queue, logger, manager)
+	source := &CNServer{uuid: "cn", hash: "tenant"}
 
-	queue := make(chan *tunnel, 10)
-	deliver := newTunnelDeliver(queue, logger)
+	deliver.deliver(transferRequest{})
+	require.Empty(t, queue)
 
-	// a nil tunnel
-	deliver.Deliver(nil, transferByRebalance)
-	assert.Equal(t, 0, deliver.Count())
+	makeRequest := func(tun *tunnel) transferRequest {
+		tun.mu.sc = &mockServerConn{cn: source}
+		manager.connect(source, tun)
+		return transferRequest{
+			tunnel: tun, source: source.uuid, typ: transferByRebalance,
+			sequence: manager.conns[source.hash].cnTunnels[source.uuid][tun].sequence,
+		}
+	}
+	tun := &tunnel{cc: &clientConn{connID: 12}}
+	request := makeRequest(tun)
+	deliver.deliver(request)
+	require.Empty(t, queue)
 
-	tun1 := &tunnel{cc: &clientConn{connID: 12}}
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 0, deliver.Count())
-
-	startTunnel := func(tun *tunnel) {
+	tun.mu.started = true
+	func() {
 		tun.mu.Lock()
 		defer tun.mu.Unlock()
-		tun.mu.started = true
-	}
-
-	// start the tunnel
-	startTunnel(tun1)
-	func() {
-		tun1.mu.Lock()
-		defer tun1.mu.Unlock()
 		returned := make(chan struct{})
 		go func() {
-			deliver.Deliver(tun1, transferByRebalance)
+			deliver.deliver(request)
 			close(returned)
 		}()
 		select {
 		case <-returned:
-			assert.Empty(t, queue)
+			require.Empty(t, queue)
 		case <-time.After(3 * time.Second):
 			t.Fatal("delivery waited for a busy tunnel")
 		}
 	}()
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 1, deliver.Count())
+	deliver.deliver(request)
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 
-	// deliver again, but cannot deliver it.
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 1, deliver.Count())
+	second := makeRequest(&tunnel{cc: &clientConn{connID: 13}})
+	second.tunnel.mu.started = true
+	deliver.deliver(second)
+	require.Len(t, queue, 2)
 
-	for i := 0; i < 15; i++ {
-		tun := &tunnel{cc: &clientConn{connID: uint32(20 + i)}}
-		startTunnel(tun)
-		deliver.Deliver(tun, transferByRebalance)
-		if i < 9 {
-			assert.Equal(t, i+2, deliver.Count())
-		} else {
-			assert.Equal(t, 10, deliver.Count())
-		}
-	}
-}
-
-func TestTunnelDeliverBusyScalingRetainsIntent(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	tun := newTunnel(t.Context(), rt.Logger(), newCounterSet(), withRebalancePolicy(RebalancePolicyPassive))
-	tun.cc = &clientConn{connID: 1}
-	tun.mu.started = true
-	queue := make(chan *tunnel, 1)
-	deliver := newTunnelDeliver(queue, rt.Logger())
-
-	tun.mu.Lock()
-	returned := make(chan struct{})
-	go func() {
-		deliver.Deliver(tun, transferByScaling)
-		close(returned)
-	}()
-	select {
-	case <-returned:
-	case <-time.After(3 * time.Second):
-		tun.mu.Unlock()
-		t.Fatal("scaling delivery blocked on a busy tunnel")
-	}
-	require.True(t, tun.transferIntent.Load())
-	require.Empty(t, queue)
-	tun.mu.Unlock()
-
-	// Once discovery forgets this source there may be no later scaling pass.
-	// The intent survives until a response boundary or tunnel close.
-	require.True(t, tun.transferIntent.Load())
-	require.NoError(t, tun.Close())
-	require.False(t, tun.transferIntent.Load())
-	tun.setTransferIntentForType(true, transferByScaling)
-	require.False(t, tun.transferIntent.Load(), "closed tunnel cannot regain scaling intent")
+	third := makeRequest(&tunnel{cc: &clientConn{connID: 14}})
+	third.tunnel.mu.started = true
+	deliver.deliver(third)
+	require.Len(t, queue, 2)
+	require.False(t, third.tunnel.mu.inTransfer, "a full queue must release admission")
+	require.Equal(t, request, <-queue)
+	deliver.deliver(third)
+	require.Len(t, queue, 2)
+	require.Equal(t, second, <-queue)
+	require.Equal(t, third, <-queue)
 }
