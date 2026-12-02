@@ -260,7 +260,7 @@ func TestInitExecuteStmtParamPreservesNumericProtocolProvenance(t *testing.T) {
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
-		vector.PrepareParamFloat,
+		vector.PrepareParamFloat32,
 		vector.PrepareParamFloat,
 		vector.PrepareParamDecimal,
 		vector.PrepareParamDecimal,
@@ -301,11 +301,11 @@ func TestBinaryProtocolPrepareParamKind(t *testing.T) {
 		{defines.MYSQL_TYPE_LONG, vector.PrepareParamInteger},
 		{defines.MYSQL_TYPE_LONGLONG, vector.PrepareParamInteger},
 		{defines.MYSQL_TYPE_YEAR, vector.PrepareParamInteger},
-		{defines.MYSQL_TYPE_FLOAT, vector.PrepareParamFloat},
+		{defines.MYSQL_TYPE_BIT, vector.PrepareParamInteger},
+		{defines.MYSQL_TYPE_FLOAT, vector.PrepareParamFloat32},
 		{defines.MYSQL_TYPE_DOUBLE, vector.PrepareParamFloat},
 		{defines.MYSQL_TYPE_DECIMAL, vector.PrepareParamDecimal},
 		{defines.MYSQL_TYPE_NEWDECIMAL, vector.PrepareParamDecimal},
-		{defines.MYSQL_TYPE_BIT, vector.PrepareParamNone},
 		{defines.MYSQL_TYPE_VAR_STRING, vector.PrepareParamNone},
 	} {
 		require.Equal(t, test.want, binaryProtocolPrepareParamKind(test.mysqlType), "type %v", test.mysqlType)
@@ -322,6 +322,7 @@ func TestSQLVariablePrepareParamKind(t *testing.T) {
 		{types.T_int64, vector.PrepareParamInteger},
 		{types.T_uint64, vector.PrepareParamInteger},
 		{types.T_year, vector.PrepareParamInteger},
+		{types.T_float32, vector.PrepareParamFloat32},
 		{types.T_float64, vector.PrepareParamFloat},
 		{types.T_decimal128, vector.PrepareParamDecimal},
 		{types.T_varchar, vector.PrepareParamNone},
@@ -330,6 +331,7 @@ func TestSQLVariablePrepareParamKind(t *testing.T) {
 	}
 	require.Equal(t, vector.PrepareParamBoolean, prepareParamKindFromValue(true))
 	require.Equal(t, vector.PrepareParamInteger, prepareParamKindFromValue(uint64(5)))
+	require.Equal(t, vector.PrepareParamFloat32, prepareParamKindFromValue(float32(5)))
 	require.Equal(t, vector.PrepareParamFloat, prepareParamKindFromValue(float64(5)))
 	require.Equal(t, vector.PrepareParamNone, prepareParamKindFromValue("5"))
 }

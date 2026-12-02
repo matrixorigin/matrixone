@@ -30,6 +30,16 @@ import (
 	planutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
+// A direct prepared marker must reach the UPDATE projection before the
+// assignment converter chooses how to interpret its execution-time value.
+func (builder *QueryBuilder) isPreparedSpecialUpdateParam(typ Type, expr tree.Expr) bool {
+	if !builder.isPrepareStatement || !isEnumOrSetPlanType(&typ) {
+		return false
+	}
+	_, isParam := unwrapParenExpr(expr).(*tree.ParamExpr)
+	return isParam
+}
+
 // OLD row images already have the stored column type. Only presentation
 // wrappers and type-specific constraints need normalization for index maintenance.
 func normalizeUpdateStoredValue(ctx context.Context, expr *Expr, target Type) (*Expr, error) {
@@ -237,9 +247,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 			}
 
+			deferSpecial := false
 			for _, colDef := range tableDef.Cols {
 				if colDef.Name == colName {
-					if isEnumOrSetPlanType(&colDef.Typ) {
+					deferSpecial = builder.isPreparedSpecialUpdateParam(colDef.Typ, updateExpr)
+					if !deferSpecial && isEnumOrSetPlanType(&colDef.Typ) {
 						updateExpr, err = wrapAstExprForMySQLSpecialType(builder.GetContext(), colDef.Typ, updateExpr)
 						if err != nil {
 							return 0, err
@@ -259,7 +271,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			}
 
 			oldPos := oldColName2Idx[alias+"."+colName]
-			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; isNumericAssignmentTarget(typ) {
+			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; !deferSpecial && isNumericAssignmentTarget(typ) {
 				updateNumericTargets[oldPos] = typ
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
