@@ -1669,6 +1669,7 @@ func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
 		return nil, err
 	}
 	expr.parameterResults[0] = document
+	outerSelection := selected
 	if document.IsConstNull() || !document.GetNulls().IsEmpty() {
 		rows := &expr.branchRows
 		if err := expr.initSelected(rows, selected, rowCount); err != nil {
@@ -1685,17 +1686,26 @@ func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
 		}
 		selected = rows
 	}
-	if noRowsSelected(selected, rowCount) || rowCount == 0 {
+	if rowCount == 0 {
 		return selected, nil
 	}
-	if jsonSearchModeNeedsDocumentCheck(expr.parameterExecutor[1]) {
+	hasDocumentRows := !noRowsSelected(selected, rowCount)
+	if hasDocumentRows && jsonSearchModeNeedsDocumentCheck(expr.parameterExecutor[1]) {
 		isBin := isBinaryLiteralResult(expr.parameterExecutor[0], document)
 		if err := function.ValidateJSONSearchDocuments(proc, document, isBin, rowCount, selected); err != nil {
 			return nil, err
 		}
 	}
 	for i := 1; i < len(expr.parameterExecutor); i++ {
-		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selected)
+		argumentSelection := selected
+		if i == 3 {
+			// The constant escape owns diagnostics for every row on which
+			// the enclosing expression invoked JSON_SEARCH.
+			argumentSelection = outerSelection
+		} else if !hasDocumentRows {
+			continue
+		}
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, argumentSelection)
 		if err != nil {
 			return nil, err
 		}
