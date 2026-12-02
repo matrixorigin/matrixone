@@ -1515,6 +1515,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// The explicit PRE producer below copies remainingFilters before ranking.
 	// If it enforces the complete source range, the reader must not round it again.
 	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
+		// PRE matches floating keys by numeric equality and reads current IVF
+		// entries. Keep the source sort when either can change row identity.
+		if types.T(ivfCtx.pkType.Id).IsFloat() || IsSnapshotValid(scanNode.ScanSnapshot) {
+			return nodeID, nil
+		}
 		distRange = nil
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.

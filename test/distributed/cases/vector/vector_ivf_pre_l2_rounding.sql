@@ -23,12 +23,27 @@ select mo_ctl('dn','flush','ivf_pre_l2_rounding.wide') like '%"OK"%' as flushed;
 select mo_ctl('dn','flush',concat('ivf_pre_l2_rounding.',@l2_entries)) like '%"OK"%' as flushed;
 create table inclusive_page(id int primary key);
 create table strict_page(id int primary key);
+-- +0 and -0 are distinct stored keys. Only the +0 row qualifies.
+create table signed_keys(k double primary key, seq int, v vecf32(2));
+insert into signed_keys values(cast('0.0' as double),0,'[0.125,0]'),(cast('-0.0' as double),-1,'[0.225,0]'),(1,1,'[1,0]');
+create index iv_signed using ivfflat on signed_keys(v) lists=1 op_type 'vector_l2_ops' quantization 'float32';
+create table signed_page(seq int);
+select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';
 begin;
+insert into signed_page select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
 insert into inclusive_page select id from wide where g=7 and id>0 and l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129)))<=cast('11.48912525177002' as double) order by l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129))) limit 9 offset 235 by rank with option 'mode=pre';
 insert into strict_page select id from wide where g in (7,19) and l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129)))<cast('11.48912525177002' as double) order by l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129))) limit 9 offset 235 by rank with option 'mode=pre';
 commit;
 -- @session:id=1{
+select seq from ivf_pre_l2_rounding.signed_page order by seq;
 select id from ivf_pre_l2_rounding.inclusive_page order by id;
 select id from ivf_pre_l2_rounding.strict_page order by id;
 -- @session}
+drop snapshot if exists ivf_pre_round_before;
+create snapshot ivf_pre_round_before for database ivf_pre_l2_rounding;
+update small set v='[9,0]' where id=1;
+update small set v='[0,0]' where id=2;
+select id from small {snapshot='ivf_pre_round_before'} where g=1 and id>0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+select id from small where g=1 and id>0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+drop snapshot ivf_pre_round_before;
 drop database ivf_pre_l2_rounding;

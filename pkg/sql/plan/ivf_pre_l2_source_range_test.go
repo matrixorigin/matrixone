@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
@@ -65,15 +66,24 @@ func TestIvfPreSourceOwnsL2Range(t *testing.T) {
 
 func TestIvfPreL2RangePlan(t *testing.T) {
 	for _, tc := range []struct {
+		name         string
+		pk           types.T
 		quantization string
+		historical   bool
 		indexed      bool
 	}{
-		{"float32", !gpumode.GpuMode},
-		{"float16", false},
+		{"lossless", types.T_varchar, "float32", false, !gpumode.GpuMode},
+		{"lossy", types.T_varchar, "float16", false, false},
+		{"float key", types.T_float32, "float32", false, false},
+		{"double key", types.T_float64, "float32", false, false},
+		{"historical source", types.T_varchar, "float32", true, false},
 	} {
-		t.Run(tc.quantization, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
-			scan.TableDef.Cols[0].Typ = pb.Type{Id: int32(types.T_varchar), Width: 32}
+			scan.TableDef.Cols[0].Typ.Id = int32(tc.pk)
+			if tc.historical {
+				scan.ScanSnapshot = &pb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+			}
 			for _, def := range index.IndexDefs {
 				def.IndexAlgoParams = `{"op_type":"vector_l2_ops","quantization":"` + tc.quantization + `"}`
 			}
