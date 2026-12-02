@@ -685,7 +685,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		wrapper := tableDumpBindContext{CompilerContext: ctx, ctx: bindCtx, increment: increment}
 		scratch := *def
 		scratch.Checks = nil
-		if err := appendCheckDef(wrapper, &scratch, item.name, ast, -1); err != nil {
+		if err := appendCheckDef(wrapper, &scratch, item.name, ast, -1, 0); err != nil {
 			return nil, err
 		}
 		if len(scratch.Checks) != 1 {

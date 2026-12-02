@@ -942,7 +942,8 @@ func TestHandleDumpTable(t *testing.T) {
 	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
 
 	def := &plan.TableDef{
-		Name: "orders",
+		// v4.1 retained this clause in the SQL and accepted violating rows.
+		Name: "orders", Createsql: "create table orders(o_orderkey bigint, check (o_orderkey > 0))",
 		Cols: []*plan.ColDef{{
 			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
 			Default: &plan.Default{},
@@ -987,7 +988,12 @@ func TestHandleDumpTable(t *testing.T) {
 	require.NoError(t, err)
 	manifest, err := readTableDumpManifest(context.Background(), dumpFS)
 	require.NoError(t, err)
+	require.NotContains(t, strings.ToUpper(manifest.CreateSQL), "CHECK")
+	liveHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+	require.Equal(t, liveHash, manifest.SchemaHash)
 	require.Len(t, manifest.Relations, 1)
+	require.Equal(t, liveHash, manifest.Relations[0].SchemaHash)
 	require.Len(t, manifest.Relations[0].Objects, 1)
 	require.Equal(t, object.Name, manifest.Relations[0].Objects[0].Name)
 	_, err = dumpFS.StatFile(context.Background(), tableDumpReadyName)
@@ -1358,7 +1364,10 @@ func TestDecodeTableDumpManifestBoundsCollectionsBeforeMaterializing(t *testing.
 		tableDumpFormatVersion,
 		emptyObjects(tableDumpMaxAutoIncr+1),
 	)))
-	require.ErrorContains(t, err, "more than 65536 auto-increment columns")
+	require.ErrorContains(t, err, "more than 65536 auto_increment entries")
+
+	_, err = decodeTableDumpManifest([]byte(`{"check_ordinals":[` + strings.Repeat("0,", tableDumpMaxChecks) + `1]}`))
+	require.ErrorContains(t, err, "more than 16384 check_ordinals entries")
 }
 
 func TestDecodeTableDumpManifestUnknownAndMalformedFields(t *testing.T) {
@@ -2910,28 +2919,28 @@ func TestTableDumpManifestCreateSQLRebuildsAlteredLegacyText(t *testing.T) {
 		}
 	}
 
-	createSQL, err := tableDumpManifestCreateSQL(t.Context(), definition(0, 10, 10), nil)
+	createSQL, _, err := tableDumpManifestCreateSQL(t.Context(), definition(0, 10, 10), nil)
 	require.NoError(t, err)
 	require.Contains(t, strings.ToUpper(createSQL), "`PAYLOAD` TINYTEXT")
 	require.Contains(t, createSQL, "COLLATE=utf8mb4_bin")
 
 	partiallyMigrated := definition(0, 10, 10)
 	partiallyMigrated.Cols[0].Typ.Charset = uint32(types.CharsetUTF8)
-	createSQL, err = tableDumpManifestCreateSQL(t.Context(), partiallyMigrated, nil)
+	createSQL, _, err = tableDumpManifestCreateSQL(t.Context(), partiallyMigrated, nil)
 	require.NoError(t, err)
 	require.Contains(t, createSQL, "COLLATE utf8mb4_general_ci")
 	require.Contains(t, createSQL, "COLLATE=utf8mb4_bin")
 
-	createSQL, err = tableDumpManifestCreateSQL(t.Context(), definition(1, 10, 10), nil)
+	createSQL, _, err = tableDumpManifestCreateSQL(t.Context(), definition(1, 10, 10), nil)
 	require.NoError(t, err)
 	require.Contains(t, strings.ToUpper(createSQL), "`PAYLOAD` TINYTEXT")
 
-	createSQL, err = tableDumpManifestCreateSQL(t.Context(), definition(0, 11, 10), nil)
+	createSQL, _, err = tableDumpManifestCreateSQL(t.Context(), definition(0, 11, 10), nil)
 	require.NoError(t, err)
 	require.NotContains(t, strings.ToUpper(createSQL), "TINYTEXT")
 	require.Contains(t, strings.ToUpper(createSQL), "`PAYLOAD` TEXT")
 
-	_, err = tableDumpManifestCreateSQL(t.Context(), nil, nil)
+	_, _, err = tableDumpManifestCreateSQL(t.Context(), nil, nil)
 	require.Error(t, err)
 }
 
@@ -2954,7 +2963,7 @@ func TestTableDumpManifestCreateSQLKeepsCheckNamingIntent(t *testing.T) {
 				}},
 				Checks: []*plan.CheckDef{{Name: tc.storedName, OriginSql: "`id` > 0"}},
 			}
-			sql, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
+			sql, _, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
 			require.NoError(t, err)
 			create := parseTableDumpCreateDeclaration(t.Context(), sql, "")
 			require.NotNil(t, create)
@@ -2980,7 +2989,7 @@ func TestTableDumpManifestCreateSQLPreservesLegacyUnboundedBlob(t *testing.T) {
 		}},
 	}
 
-	createSQL, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
+	createSQL, _, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
 	require.NoError(t, err)
 	require.Contains(t, strings.ToUpper(createSQL), "`PAYLOAD` LONGBLOB")
 }

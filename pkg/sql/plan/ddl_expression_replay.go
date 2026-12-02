@@ -35,7 +35,22 @@ type legacyTableExpressionReplayKey struct{}
 // generated columns and CHECK constraints while a persisted definition is
 // replayed or verified.
 func WithLegacyTableExpressionReplay(ctx context.Context) context.Context {
-	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, true)
+	return WithTableDumpSchemaReplay(ctx, nil)
+}
+
+// TableDumpCheckOrdinals records suffixes that no longer match their CHECK's
+// one-based position after ALTER. Ordinary archives need no overrides.
+type TableDumpCheckOrdinals []uint32
+
+func (ordinals TableDumpCheckOrdinals) ForCheck(index int) uint32 {
+	if index < len(ordinals) && ordinals[index] != 0 {
+		return ordinals[index]
+	}
+	return uint32(index + 1)
+}
+
+func WithTableDumpSchemaReplay(ctx context.Context, ordinals TableDumpCheckOrdinals) context.Context {
+	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, ordinals)
 }
 
 // persistedDDLReplay carries the already-bound expressions of an existing

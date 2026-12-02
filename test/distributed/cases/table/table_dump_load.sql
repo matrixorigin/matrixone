@@ -10,6 +10,8 @@ remove files from stage if exists 'stage://table_dump_load_stage/auto/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/objects/*';
 remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
 remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
+remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
+remove files from stage if exists 'stage://table_dump_load_stage/named/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
@@ -74,6 +76,28 @@ order by table_name;
 insert into schema_dst(id,n) values (1,2);
 select hex(label) as default_bytes from schema_dst;
 insert into schema_dst(id,n) values (2,0);
+-- Historical zero dates and a surviving anonymous CHECK with a gap in its
+-- numbering must replay under the caller's strict mode without changing it.
+create table alter_src (id int, d date default '0000-00-00', check (id <> 0));
+alter table alter_src add check (id > 0);
+alter table alter_src drop check alter_src_chk_1;
+dump table alter_src to 'stage://table_dump_load_stage/altered' metadata only;
+set sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE';
+load table alter_src from 'stage://table_dump_load_stage/altered';
+load table alter_dst from 'stage://table_dump_load_stage/altered';
+insert into alter_dst(id,d) values (-1,'2020-01-01');
+create table strict_control (d date default '0000-00-00');
+insert into alter_src(id) values (1);
+insert into alter_dst(id) values (1);
+set sql_mode = '';
+insert into alter_dst(id) values (1);
+select cast(d as char) as stored_default from alter_dst;
+
+-- A user may explicitly choose a name that looks engine-generated.
+create table named_src (id int);
+alter table named_src add constraint named_src_chk_1 check (id > 0);
+dump table named_src to 'stage://table_dump_load_stage/named' metadata only;
+load table named_dst from 'stage://table_dump_load_stage/named';
 set sql_mode = @dump_sql_mode;
 
 -- Persisted expressions may be authored under different division increments.
@@ -244,6 +268,8 @@ remove files from stage if exists 'stage://table_dump_load_stage/auto/*';
 remove files from stage if exists 'stage://table_dump_load_stage/auto/objects/*';
 remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
 remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
+remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
+remove files from stage if exists 'stage://table_dump_load_stage/named/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';

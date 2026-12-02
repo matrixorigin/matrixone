@@ -2734,14 +2734,7 @@ func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
 	}
 	dstChecks := make([]*plan.CheckDef, len(src.Checks))
 	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
-			continue
-		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
-		}
+		dstChecks[i] = deepCopyCheckDef(srcCheck)
 	}
 	ct.GetTableDef().Checks = dstChecks
 }
@@ -2788,7 +2781,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2820,7 +2813,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -2897,23 +2890,6 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 		return firstParseErr
 	}
 	return nil
-}
-
-// RecoverTableDumpChecks returns a definition that includes any CHECKs
-// recoverable from pre-upgrade catalog SQL. It leaves the live definition
-// unchanged so the fingerprint and replay text can use the same snapshot.
-func RecoverTableDumpChecks(ctx CompilerContext, tableDef *plan.TableDef) (*plan.TableDef, error) {
-	if len(tableDef.Checks) != 0 {
-		return tableDef, nil
-	}
-	recovered := *tableDef
-	if err := recoverLegacyChecks(ctx, &recovered); err != nil {
-		return nil, err
-	}
-	if len(recovered.Checks) == 0 {
-		return tableDef, nil
-	}
-	return &recovered, nil
 }
 
 // marshalExternalTableParam publishes the CREATE EXTERNAL TABLE source param
@@ -4536,14 +4512,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 		}
 		checkName := check.name
+		var generatedOrdinal uint32
 		if checkName == "" {
 			// Unnamed CHECKs are named <table>_chk_<n>, unique to the owning
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
-			checkName = AutoCheckConstraintName(createTable.TableDef.Name, len(createTable.TableDef.Checks)+1)
+			ordinals, _ := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+			generatedOrdinal = ordinals.ForCheck(len(createTable.TableDef.Checks))
+			checkName = AutoCheckConstraintName(createTable.TableDef.Name, int(generatedOrdinal))
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {
 			return err
 		}
 	}
@@ -4977,7 +4956,8 @@ func renameCheckConstraintsForClone(tableDef *plan.TableDef) {
 		if check == nil {
 			continue
 		}
-		check.Name = fmt.Sprintf("%s_chk_%d", tableDef.Name, i+1)
+		check.Name = AutoCheckConstraintName(tableDef.Name, i+1)
+		check.GeneratedNameOrdinal = uint32(i + 1)
 	}
 }
 
@@ -4987,6 +4967,7 @@ func appendCheckDef(
 	name string,
 	astExpr tree.Expr,
 	columnPos int,
+	generatedOrdinal uint32,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -5018,6 +4999,7 @@ func appendCheckDef(
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
+				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
 				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
@@ -5115,9 +5097,10 @@ func appendCheckDef(
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
-		Name:      name,
-		Check:     checkExpr,
-		OriginSql: originSQL,
+		Name:                 name,
+		Check:                checkExpr,
+		OriginSql:            originSQL,
+		GeneratedNameOrdinal: generatedOrdinal,
 	})
 	return nil
 }

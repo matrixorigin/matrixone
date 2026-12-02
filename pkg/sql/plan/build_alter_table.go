@@ -654,7 +654,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 		return nil, err
 	}
 	for _, check := range pendingChecks {
-		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1); err != nil {
+		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1, check.GeneratedNameOrdinal); err != nil {
 			return nil, err
 		}
 	}

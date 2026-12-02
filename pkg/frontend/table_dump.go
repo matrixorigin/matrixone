@@ -69,6 +69,7 @@ const (
 	tableDumpMaxObjects               = 250_000
 	tableDumpMaxBlocks                = 1_000_000
 	tableDumpMaxAutoIncr              = tableDumpMaxRelations * 16
+	tableDumpMaxChecks                = 16_384
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -77,15 +78,16 @@ const (
 )
 
 type tableDumpManifest struct {
-	Version          int                 `json:"version"`
-	SourceDatabase   string              `json:"source_database"`
-	SourceTable      string              `json:"source_table"`
-	CreateSQL        string              `json:"create_sql,omitempty"`
-	SchemaHash       string              `json:"schema_hash"`
-	BoundExpressions []byte              `json:"bound_expressions,omitempty"`
-	ExpressionHash   string              `json:"expression_hash,omitempty"`
-	MetadataOnly     bool                `json:"metadata_only"`
-	Relations        []tableDumpRelation `json:"relations"`
+	Version          int                            `json:"version"`
+	SourceDatabase   string                         `json:"source_database"`
+	SourceTable      string                         `json:"source_table"`
+	CreateSQL        string                         `json:"create_sql,omitempty"`
+	SchemaHash       string                         `json:"schema_hash"`
+	BoundExpressions []byte                         `json:"bound_expressions,omitempty"`
+	CheckOrdinals    sqlplan.TableDumpCheckOrdinals `json:"check_ordinals,omitempty"`
+	ExpressionHash   string                         `json:"expression_hash,omitempty"`
+	MetadataOnly     bool                           `json:"metadata_only"`
+	Relations        []tableDumpRelation            `json:"relations"`
 }
 
 type tableDumpRelation struct {
@@ -468,16 +470,16 @@ func tableDumpManifestCreateSQL(
 	ctx context.Context,
 	def *plan.TableDef,
 	resolve sqlplan.LegacyTinyTextTableResolver,
-) (string, error) {
+) (string, sqlplan.TableDumpCheckOrdinals, error) {
 	if def == nil {
-		return "", moerr.NewInternalErrorNoCtx("table definition is unavailable")
+		return "", nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
 	if !canReconstructTableSchema(def) {
-		return def.Createsql, nil
+		return def.Createsql, nil, nil
 	}
 	clone := sqlplan.CloneTableDefForPlan(def, true)
 	if err := sqlplan.RecoverLegacyTinyText(ctx, clone, resolve); err != nil {
-		return "", moerr.NewInternalErrorNoCtxf("cannot normalize table schema: %v", err)
+		return "", nil, moerr.NewInternalErrorNoCtxf("cannot normalize table schema: %v", err)
 	}
 	if tableDumpHasLegacyTextMetadata(def) {
 		// CharsetLegacy was persisted before the charset field had semantics, but
@@ -488,33 +490,52 @@ func tableDumpManifestCreateSQL(
 		// partially migrated column overrides.
 		normalizeTableDumpLegacyTextMetadata(clone)
 	}
-	preserveTableDumpAnonymousChecks(ctx, clone)
+	ordinals := preserveTableDumpAnonymousChecks(ctx, clone)
 	clone.Createsql = ""
 	canonical, err := sqlplan.ConstructCreateTableSQLForDump(clone)
 	if err != nil {
-		return "", moerr.NewInternalErrorNoCtxf("cannot reconstruct table schema: %v", err)
+		return "", nil, moerr.NewInternalErrorNoCtxf("cannot reconstruct table schema: %v", err)
 	}
-	return canonical, nil
+	return canonical, ordinals, nil
 }
 
-func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) {
+func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) sqlplan.TableDumpCheckOrdinals {
+	var ordinals sqlplan.TableDumpCheckOrdinals
 	if len(def.Checks) == 0 {
-		return
-	}
-	names := tableDumpDeclaredCheckNames(ctx, def.Createsql, def.DbName, def.Name)
-	if len(names) != len(def.Checks) {
-		return
+		return nil
 	}
 	def.Checks = slices.Clone(def.Checks)
-	for i, name := range names {
-		check := def.Checks[i]
-		if name == "" && check != nil &&
-			(check.Name == sqlplan.AutoCheckConstraintName(def.Name, i+1) || check.Name == fmt.Sprintf("__mo_chk_%d", i+1)) {
-			copy := *check
-			copy.Name = ""
-			def.Checks[i] = &copy
+	var declared []string
+	parsed := false
+	for i, check := range def.Checks {
+		if check == nil {
+			continue
 		}
+		ordinal := check.GeneratedNameOrdinal
+		if ordinal == 0 {
+			// Older catalogs did not distinguish explicit and generated names.
+			// Only the original anonymous declaration can establish that fact.
+			if check.Name != sqlplan.AutoCheckConstraintName(def.Name, i+1) && check.Name != fmt.Sprintf("__mo_chk_%d", i+1) {
+				continue
+			}
+			if !parsed {
+				declared = tableDumpDeclaredCheckNames(ctx, def.Createsql, def.DbName, def.Name)
+				parsed = true
+			}
+			if len(declared) != len(def.Checks) || declared[i] != "" {
+				continue
+			}
+		} else if ordinal != uint32(i+1) {
+			if ordinals == nil {
+				ordinals = make(sqlplan.TableDumpCheckOrdinals, len(def.Checks))
+			}
+			ordinals[i] = ordinal
+		}
+		copy := *check
+		copy.Name = ""
+		def.Checks[i] = &copy
 	}
+	return ordinals
 }
 
 func tableDumpHasLegacyTextMetadata(def *plan.TableDef) bool {
@@ -933,6 +954,9 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.SchemaHash)
 		case "bound_expressions":
 			err = decoder.Decode(&manifest.BoundExpressions)
+		case "check_ordinals":
+			var count int
+			manifest.CheckOrdinals, err = decodeTableDumpArray[uint32](decoder, "check_ordinals", &count, tableDumpMaxChecks)
 		case "expression_hash":
 			err = decoder.Decode(&manifest.ExpressionHash)
 		case "metadata_only":
@@ -1082,7 +1106,7 @@ func decodeTableDumpRelation(
 		case "logical_schema_hash":
 			err = decoder.Decode(&relation.LogicalSchemaHash)
 		case "auto_increment":
-			relation.AutoIncrement, err = decodeTableDumpAutoIncrement(decoder, autoIncrCount)
+			relation.AutoIncrement, err = decodeTableDumpArray[tableDumpAutoIncr](decoder, "auto_increment", autoIncrCount, tableDumpMaxAutoIncr)
 		case "objects":
 			relation.Objects, err = decodeTableDumpObjects(decoder, objectCount)
 		default:
@@ -1101,10 +1125,10 @@ func decodeTableDumpRelation(
 	return relation, nil
 }
 
-func decodeTableDumpAutoIncrement(
+func decodeTableDumpArray[T any](
 	decoder *json.Decoder,
-	autoIncrCount *int,
-) ([]tableDumpAutoIncr, error) {
+	field string, count *int, limit int,
+) ([]T, error) {
 	start, err := decoder.Token()
 	if err != nil {
 		return nil, err
@@ -1113,17 +1137,17 @@ func decodeTableDumpAutoIncrement(
 		return nil, nil
 	}
 	if start != json.Delim('[') {
-		return nil, moerr.NewInvalidInputNoCtx("table dump auto_increment must be a JSON array")
+		return nil, moerr.NewInvalidInputNoCtxf("table dump %s must be a JSON array", field)
 	}
-	state := make([]tableDumpAutoIncr, 0)
+	state := make([]T, 0)
 	for decoder.More() {
-		if *autoIncrCount >= tableDumpMaxAutoIncr {
+		if *count >= limit {
 			return nil, moerr.NewInvalidInputNoCtxf(
-				"table dump contains more than %d auto-increment columns", tableDumpMaxAutoIncr,
+				"table dump contains more than %d %s entries", limit, field,
 			)
 		}
-		(*autoIncrCount)++
-		var item tableDumpAutoIncr
+		(*count)++
+		var item T
 		if err = decoder.Decode(&item); err != nil {
 			return nil, err
 		}
@@ -1133,7 +1157,7 @@ func decodeTableDumpAutoIncrement(
 		if err != nil {
 			return nil, err
 		}
-		return nil, moerr.NewInvalidInputNoCtx("invalid table dump auto_increment array")
+		return nil, moerr.NewInvalidInputNoCtxf("invalid table dump %s array", field)
 	}
 	return state, nil
 }
@@ -1303,16 +1327,13 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	if err = validateTableDumpSchema(def); err != nil {
 		return err
 	}
-	compileCtx := ses.GetTxnCompileCtx()
-	def, err = sqlplan.RecoverTableDumpChecks(compileCtx, def)
-	if err != nil {
-		return err
-	}
+	// Old catalogs can retain CHECK syntax they never enforced. Both the
+	// archive and an existing target must describe the live constraints.
 	refs, err := getTableDumpRelations(ctx, ses, dbName, rel, def)
 	if err != nil {
 		return err
 	}
-	manifestCreateSQL, err := tableDumpManifestCreateSQL(
+	manifestCreateSQL, ordinals, err := tableDumpManifestCreateSQL(
 		ctx, def, tableDumpLegacyTinyTextResolver(ses, dbName, nil),
 	)
 	if err != nil {
@@ -1324,12 +1345,12 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 
 	manifest := &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: dbName, SourceTable: tableName,
-		CreateSQL: manifestCreateSQL, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
+		CreateSQL: manifestCreateSQL, CheckOrdinals: ordinals, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
 		Relations: make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
 		var sensitive bool
-		sensitive, err = sqlplan.AnalyzeTableDumpBindings(compileCtx, def, def)
+		sensitive, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), def, def)
 		if err != nil {
 			return err
 		}
@@ -1862,7 +1883,8 @@ func tableDumpRenamedCheckHash(
 	var aliases map[string]string
 	for i, name := range declaredNames {
 		check := target.Checks[i]
-		if name != "" || check == nil || check.Name != sqlplan.AutoCheckConstraintName(target.Name, i+1) {
+		ordinal := int(manifest.CheckOrdinals.ForCheck(i))
+		if name != "" || check == nil || check.Name != sqlplan.AutoCheckConstraintName(target.Name, ordinal) {
 			continue
 		}
 		if aliases == nil {
@@ -1870,7 +1892,7 @@ func tableDumpRenamedCheckHash(
 			verification.Checks = slices.Clone(target.Checks)
 		}
 		copy := *check
-		copy.Name = sqlplan.AutoCheckConstraintName(manifest.SourceTable, i+1)
+		copy.Name = sqlplan.AutoCheckConstraintName(manifest.SourceTable, ordinal)
 		verification.Checks[i] = &copy
 		aliases[strings.ToLower(check.Name)] = strings.ToLower(copy.Name)
 	}
@@ -2694,15 +2716,17 @@ func tableDumpTargetSQL(sql, mode, database, table string) string {
 
 type tableDumpDDLPlanContext struct {
 	sqlplan.CompilerContext
+	proc *process.Process
 	ctx  context.Context
 	mode string
 	sql  string
 }
 
-func (c tableDumpDDLPlanContext) GetContext() context.Context { return c.ctx }
-func (c tableDumpDDLPlanContext) GetRootSql() string          { return c.sql }
+func (c *tableDumpDDLPlanContext) GetContext() context.Context  { return c.ctx }
+func (c *tableDumpDDLPlanContext) GetRootSql() string           { return c.sql }
+func (c *tableDumpDDLPlanContext) GetProcess() *process.Process { return c.proc }
 
-func (c tableDumpDDLPlanContext) ResolveVariable(name string, system, global bool) (any, error) {
+func (c *tableDumpDDLPlanContext) ResolveVariable(name string, system, global bool) (any, error) {
 	if system && !global && strings.EqualFold(name, "sql_mode") {
 		return c.mode, nil
 	}
@@ -2741,8 +2765,17 @@ func matchTableDumpMainSchema(
 }
 
 func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string) (string, error) {
-	ctx = sqlplan.WithLegacyTableExpressionReplay(ctx)
+	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
 	lower := parserLowerCaseTableNames(ses)
+	parent := ses.GetTxnCompileCtx()
+	proc := parent.GetProcess().NewViewBindingProcess(ctx)
+	defer proc.Free()
+	proc.WarningSink = &process.WarningProbe{}
+	proc.SetStmtProfile(nil)
+	compiler := tableDumpDDLPlanContext{CompilerContext: parent, proc: proc, ctx: ctx}
+	// Default folding reads the process resolver as well as the compiler.
+	// Isolate both from the restoring session, just as the background CREATE is.
+	proc.SetResolveVariableFunc(compiler.ResolveVariable)
 	for _, mode := range sqlplan.TableDumpParserModesForOrigin(manifest.CreateSQL) {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -2765,8 +2798,10 @@ func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDum
 		if err != nil {
 			continue
 		}
-		compiler := tableDumpDDLPlanContext{ses.GetTxnCompileCtx(), ctx, mode, sql}
-		planned, err := sqlplan.BuildPlan(compiler, candidate, false, nil)
+		compiler.mode, compiler.sql = mode, sql
+		proc.GetSessionInfo().SqlMode = mode
+		refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
+		planned, err := sqlplan.BuildPlan(&compiler, candidate, false, nil)
 		candidate.Free()
 		if err != nil {
 			continue
@@ -2786,7 +2821,7 @@ func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDum
 			return "", err
 		}
 		if match.hash == "" && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
-			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(compiler, def)
+			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(&compiler, def)
 			if recoverErr == nil {
 				match.hash, err = tableDumpRecoveredBindingMainHash(ctx, recovered, manifest)
 				if err != nil {

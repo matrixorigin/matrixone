@@ -82,7 +82,7 @@ func preflightTableDumpBoundPayload(data []byte) error {
 			case 15:
 				checks++
 				child, nested = tableDumpWireCheck, true
-				if checks > 16_384 {
+				if checks > tableDumpMaxChecks {
 					return moerr.NewInvalidInputNoCtx("table dump has too many checks")
 				}
 			default:

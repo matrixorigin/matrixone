@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -254,9 +253,10 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 				copy := *def
 				if copy.ConstraintSymbol == "" {
 					for ordinal := len(checks) + 1; ; ordinal++ {
-						name := fmt.Sprintf("%s_chk_%d", source.Name, ordinal)
+						name := AutoCheckConstraintName(source.Name, ordinal)
 						if !checkNameTaken(name) {
 							copy.ConstraintSymbol = name
+							copy.GeneratedNameOrdinal = uint32(ordinal)
 							break
 						}
 					}
