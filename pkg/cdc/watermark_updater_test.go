@@ -4267,7 +4267,7 @@ func TestDurableProgressConcurrentReadersDrainIndependently(t *testing.T) {
 				observation := u.progressReads[*key]
 				readers := 0
 				if observation != nil {
-					readers = observation.readers
+					readers = int(observation.readers)
 				}
 				u.RUnlock()
 				require.Equal(t, 1, readers, "retired release must retain the replacement observation")
@@ -4280,7 +4280,7 @@ func TestDurableProgressConcurrentReadersDrainIndependently(t *testing.T) {
 				_, _, err := u.GetWatermarkProgress(ctx, key)
 				require.NoError(t, err)
 				u.RLock()
-				readers := u.progressReads[*key].readers
+				readers := int(u.progressReads[*key].readers)
 				u.RUnlock()
 				require.Equal(t, 1, readers)
 				exec.mu.Lock()

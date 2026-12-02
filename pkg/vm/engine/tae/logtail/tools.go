@@ -15,7 +15,6 @@
 package logtail
 
 import (
-	"bytes"
 	"cmp"
 	"fmt"
 	"slices"
@@ -26,31 +25,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
-
-func ToStringTemplate(vec *vector.Vector, printN int, opts ...common.TypePrintOpt) string {
-	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("[%d]: ", vec.Length()))
-	if printN < 0 || printN > vec.Length() {
-		printN = vec.Length()
-	}
-	first := true
-	typ := vec.GetType()
-	for i := 0; i < printN; i++ {
-		if !first {
-			_ = w.WriteByte(',')
-		}
-		v := vec.GetValue(i)
-		vIsNull := vec.IsNull(uint64(i))
-		_, _ = w.WriteString(common.TypeStringValue(*typ, v, vIsNull, opts...))
-		first = false
-	}
-
-	return w.String()
-}
 
 // make batch, append necessary field like commit ts
 func makeRespBatchFromSchema(schema *catalog.Schema, mp *mpool.MPool) *batch.BatchWithDeletes {
@@ -137,7 +115,7 @@ func DataChangeToLogtailBatch(
 			// logtail consumers expect flat vectors: expand a const one.
 			mp := vec.MPool()
 			if mp == nil {
-				mp = common.LogtailAllocator
+				mp = engine.LogtailAllocator
 			}
 			flat := vector.NewVec(*vec.GetType(), mp)
 			if err := flat.UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
@@ -218,7 +196,7 @@ func filterAbortedLogtailRows(src *batch.BatchWithDeletes, seqnums []uint16) {
 	for row := 0; row < src.Length(); row++ {
 		if (row < len(aborts) && aborts[row]) ||
 			(row < len(commitTSs) && commitTSs[row].Equal(&txnif.UncommitTS)) {
-			src.Delete(row, common.LogtailAllocator)
+			src.Delete(row, engine.LogtailAllocator)
 		}
 	}
 	if src.HasDelete() {

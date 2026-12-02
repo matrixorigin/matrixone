@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 
@@ -27,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/logservicedriver"
 )
 
@@ -47,7 +47,7 @@ const (
 	DefaultCheckpointGlobalMinCount      = 10
 	DefaultGlobalVersionInterval         = time.Hour
 	DefaultGCCheckpointInterval          = time.Minute
-	DefaultOverallFlushMemControl        = common.Const1GBytes
+	DefaultOverallFlushMemControl        = mpool.GB
 
 	DefaultScanGCInterval    = time.Minute * 30
 	DefaultGCTTL             = time.Hour
@@ -72,7 +72,6 @@ type Options struct {
 	SchedulerCfg  *SchedulerCfg  `toml:"scheduler-cfg"`
 	GCCfg         *GCCfg         `toml:"gc-cfg"`
 	LogtailCfg    *LogtailCfg
-	MergeCfg      *MergeConfig
 	CatalogCfg    *CatalogCfg
 
 	BulkTomestoneTxnThreshold uint64

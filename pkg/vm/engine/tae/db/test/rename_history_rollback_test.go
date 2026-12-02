@@ -24,8 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -73,7 +73,7 @@ func TestHistoricalRenameRollback(t *testing.T) {
 				require.NoError(t, err)
 				ids[name] = rel.ID()
 				bat := batch.NewBatchWithDeletes(0)
-				bat.AddVector(vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator))
+				bat.AddVector(vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator))
 				bat.Vecs[0].MustAppendValue(int64((i+1)*100), false)
 				err = rel.Append(ctx, bat)
 				bat.Close()

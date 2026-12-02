@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -113,13 +112,14 @@ type container struct {
 	// batchList is the data structure to store the all the received batches
 	batchList  []*batch.Batch
 	orderCols  [][]*vector.Vector
+	orderKeys  [][]vector.SQLColumn // of orderCols, for the in-memory merge
 	orderTypes []types.Type
 	// indexList[i] = k means the number of rows before k in batchList[i] has been merged and send.
 	indexList []int64
 
 	// expression executors for order columns.
 	executors []colexec.ExpressionExecutor
-	compares  []compare.Compare
+	compares  vector.SQLCompares
 
 	buf *batch.Batch
 	// bufMP is the pool buf was created with.
@@ -190,6 +190,7 @@ type spillRunReader struct {
 	batch       *batch.Batch
 	keyBatch    *batch.Batch
 	orderCols   []*vector.Vector
+	orderKeys   []vector.SQLColumn // of orderCols
 	rowIdx      int64
 	fixedWidth  bool
 	rowBytes    int
@@ -203,6 +204,7 @@ func (mergeOrder *MergeOrder) Reset(proc *process.Process, pipelineFailed bool, 
 	clear(ctr.orderCols)
 	ctr.batchList = ctr.batchList[:0]
 	ctr.orderCols = ctr.orderCols[:0]
+	ctr.orderKeys = nil
 	ctr.indexList = nil
 	ctr.inMemoryHeap = nil
 	ctr.inMemoryHeapPos = nil
@@ -239,6 +241,7 @@ func (mergeOrder *MergeOrder) Free(proc *process.Process, pipelineFailed bool, e
 	ctr := &mergeOrder.ctr
 	ctr.batchList = nil
 	ctr.orderCols = nil
+	ctr.orderKeys = nil
 	ctr.indexList = nil
 	ctr.inMemoryHeap = nil
 	ctr.inMemoryHeapPos = nil
@@ -589,6 +592,7 @@ func (r *spillRunReader) close(proc *process.Process) {
 		r.keyBatch = nil
 	}
 	r.orderCols = nil
+	r.orderKeys = nil
 	if r.file != nil {
 		r.file.Close()
 		r.file = nil
@@ -698,6 +702,7 @@ func (r *spillRunReader) readNextBatch(proc *process.Process, ctr *container) (b
 	if err != nil {
 		return false, err
 	}
+	r.orderKeys = vector.AppendSQLColumns(r.orderKeys[:0], r.orderCols...)
 	r.refreshDrainProfile()
 	r.rowIdx = 0
 	// The synchronous read/unmarshal cannot be interrupted. Observe cancellation

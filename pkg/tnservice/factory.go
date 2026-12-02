@@ -164,10 +164,6 @@ func (s *store) newTAEStorage(
 		GCDeleteWorkerNum: s.cfg.GCCfg.GCDeleteWorkerNum,
 	}
 
-	mergeCfg := &options.MergeConfig{
-		DisableZMBasedMerge: s.cfg.Merge.DisableZMBasedMerge,
-	}
-
 	logtailServerAddr := s.logtailServiceListenAddr()
 	logtailServerCfg := &options.LogtailServerCfg{
 		RpcMaxMessageSize:      int64(s.cfg.LogtailServer.RpcMaxMessageSize),
@@ -189,7 +185,6 @@ func (s *store) newTAEStorage(
 		Shard:                   shard,
 		CheckpointCfg:           ckpcfg,
 		GCCfg:                   gcCfg,
-		MergeCfg:                mergeCfg,
 		IncrementalDedup:        s.cfg.Txn.IncrementalDedup == "true",
 		IsStandalone:            s.cfg.InStandalone,
 		Ctx:                     ctx,

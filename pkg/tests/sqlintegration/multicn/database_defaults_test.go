@@ -31,15 +31,11 @@ import (
 )
 
 func TestDatabaseDefaultsTwoCNPreparedFreshness(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithPreStart(func(op embed.ServiceOperator) {
+	cluster := startPrivateMultiCNCluster(t, embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() == metadata.ServiceType_CN {
 			op.Adjust(func(cfg *embed.ServiceConfig) { cfg.CN.Txn.Mode = txn.TxnMode_Pessimistic.String() })
 		}
 	}))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	t.Cleanup(cancel)
 	open := func(index int) *sql.Conn {
@@ -135,15 +131,16 @@ func TestDatabaseDefaultsTwoCNPreparedFreshness(t *testing.T) {
 				exec(reader, "prepare inherited_default from "+statement)
 				defer exec(reader, "deallocate prepare inherited_default")
 			} else {
-				prepared, err = reader.PrepareContext(ctx, statement)
+				stmt, err := reader.PrepareContext(ctx, statement)
 				require.NoError(t, err)
+				prepared = stmt
 				defer func() { require.NoError(t, prepared.Close()) }()
 			}
 			exec(writer, "alter database defaults_two_cn collate utf8mb4_unicode_ci")
 			if prepared == nil {
 				exec(reader, "execute inherited_default")
 			} else {
-				_, err = prepared.ExecContext(ctx)
+				_, err := prepared.ExecContext(ctx)
 				require.NoError(t, err)
 			}
 			for _, conn := range []*sql.Conn{writer, reader} {

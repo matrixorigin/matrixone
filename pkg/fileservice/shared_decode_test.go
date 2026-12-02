@@ -542,7 +542,7 @@ func waitForSharedDecodeFillParticipants(t *testing.T, r *decodedReadRegistry, w
 	for {
 		r.mu.Lock()
 		for _, generation := range r.fills {
-			if generation.participants >= want {
+			if int(generation.participants) >= want {
 				r.mu.Unlock()
 				return
 			}

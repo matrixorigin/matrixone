@@ -29,8 +29,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 type tableSpace struct {
@@ -354,7 +355,7 @@ func (space *tableSpace) prepareApplyObjectStats(stats objectio.ObjectStats) (er
 
 	if shouldCreateNewObj() {
 		// another site to SetLevel is in committing merge task
-		if stats.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		if stats.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 			stats.SetLevel(1)
 		}
 		if catalog.CheckMergeTrace(space.table.entry.ID) {
@@ -520,7 +521,7 @@ func (space *tableSpace) Rows() (n uint32) {
 	return space.node.Rows()
 }
 
-func (space *tableSpace) GetByFilter(filter *handle.Filter) (id *common.ID, offset uint32, err error) {
+func (space *tableSpace) GetByFilter(filter *handle.Filter) (id *model.ID, offset uint32, err error) {
 	if !space.table.GetLocalSchema(space.isTombstone).HasPK() {
 		id = space.table.entry.AsCommonID()
 		rid := filter.Val.(types.Rowid)

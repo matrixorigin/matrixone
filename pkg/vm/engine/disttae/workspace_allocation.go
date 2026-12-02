@@ -54,11 +54,10 @@ func (txn *Transaction) workspaceAllocationWithLimit(limit uint64) (*mpool.MPool
 	if txn.workspaceView != nil {
 		return txn.workspaceView, nil
 	}
-	parent, err := txn.proc.GetExecutionResourceBudget()
-	if err != nil {
-		return nil, err
-	}
-	generation, err := parent.OpenIndependentGeneration()
+	// The workspace only charges memory. txn.proc carries just the SHARED file
+	// service, so asking for a spill-capable budget here would look up LOCAL in
+	// vain, and report an error, once per writing transaction.
+	generation, err := txn.proc.OpenIndependentMemoryGeneration()
 	if err != nil {
 		return nil, err
 	}

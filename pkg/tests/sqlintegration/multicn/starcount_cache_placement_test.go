@@ -42,6 +42,7 @@ import (
 func TestStarCountSealedBlocksAndCachePlacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), 3*time.Minute)
 	defer cancel()
+	require.NoError(t, embed.CloseBaseClusterTests())
 	cacheRoot := t.TempDir()
 	var fixtureDataDir string
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(ctx), embed.WithPreStart(func(svc embed.ServiceOperator) {
