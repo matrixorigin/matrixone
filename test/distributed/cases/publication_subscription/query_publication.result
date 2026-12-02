@@ -467,17 +467,40 @@ execute cached_query;
 4
 alter table query_sales.orders drop column status;
 alter table query_sales.orders add column status varchar(12);
+drop table query_sales.paid_orders;
+create table query_sales.paid_orders(physical_only int primary key, newly_added int);
+insert into query_sales.paid_orders values (901, NULL);
 create snapshot query_publication_invalid_snapshot for database query_sales;
-insert into query_sales.orders values (10,10,6,'kept after rollback','paid');
+insert into query_sales.orders values (10,10,6,'after invalid snapshot','paid');
 restore database query_sales{snapshot='query_publication_invalid_snapshot'};
-invalid input: cannot restore query publication paid_orders: source identity or schema changed
 select count(*) from query_sales.orders where id = 10;
 ➤ count(*)[-5,64,0]  𝄀
-1
+0
+select physical_only from query_sales.paid_orders;
+➤ physical_only[4,32,0]  𝄀
+901
+select pub_name, scope_kind, account_list
+from mo_catalog.mo_pubs where account_id = 0
+and pub_name in ('paid_orders','order_projection') order by pub_name;
+➤ pub_name[12,-1,0]  ¦  scope_kind[-6,8,0]  ¦  account_list[12,0,0]  𝄀
+order_projection  ¦  1  ¦  query_reader  𝄀
+paid_orders  ¦  1  ¦  query_reader,query_reader_two
 drop snapshot query_publication_invalid_snapshot;
 execute cached_query;
 invalid input: query publication result paid_orders is unavailable
+select * from query_sub_star.order_projection;
+invalid input: query publication result order_projection is unavailable
+create database query_sub_direct from sys publication projected_orders;
+select first_id from query_sub_direct.projected_orders order by first_id;
+➤ first_id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+drop database query_sub_direct;
 deallocate prepare cached_query;
+select order_id from query_sub_two.paid_orders order by order_id;
+invalid input: query publication result paid_orders is unavailable
 alter publication paid_orders account drop query_reader;
 alter publication paid_orders database query_sales table orders;
 not supported: altering the source of a query publication

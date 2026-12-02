@@ -369,6 +369,39 @@ func TestQueryPublicationAuthorArithmeticSignature(t *testing.T) {
 	require.True(t, QueryPublicationContractMatches(definition, rebound, true))
 }
 
+func TestQueryPublicationAuthorTableNameCaseInJoin(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	ctx.objects["rates"] = &ObjectRef{Obj: 9031, SchemaName: "sales", ObjName: "Rates"}
+	ctx.tables["rates"] = &TableDef{
+		TblId: 9031, DbId: 70, Name: "Rates", TableType: catalog.SystemOrdinaryRel,
+		Cols:          []*ColDef{{Name: "id", Typ: ctx.tables["terms"].Cols[0].Typ, Primary: true}},
+		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Name2ColIndex: map[string]int32{"id": 0},
+	}
+	// The compiler context uses the reader's default mode, but the definition
+	// must bind every reference using its frozen author mode.
+	require.Equal(t, int64(1), ctx.GetLowerCaseTableNames())
+	build := func(sql string) (*pubsub.QueryPublicationDefinition, error) {
+		stmt, err := mysql.ParseOne(t.Context(), sql, 0)
+		require.NoError(t, err)
+		defer stmt.Free()
+		return BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), ctx.meta, 0, "", 4)
+	}
+	definition, err := build("select terms.id as id from terms join Rates on terms.id = Rates.id")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), definition.LowerCaseTableNames)
+	encoded, err := json.Marshal(definition)
+	require.NoError(t, err)
+	ctx.meta.QueryDefinition = string(encoded)
+	p := planQueryPublicationForTest(t, ctx, "select id from sub.export")
+	require.Len(t, p.GetQuery().GetQueryPublicationReferences(), 1)
+	require.Equal(t, []string{"id"}, p.GetQuery().GetHeadings())
+
+	_, err = build("select terms.id as id from terms join Rates on terms.id = rates.id")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	require.ErrorContains(t, err, "missing FROM-clause entry for table 'rates'")
+}
+
 func TestQueryPublicationComparisonTimestampDomain(t *testing.T) {
 	ts := GetColExpr(Type{Id: int32(types.T_timestamp)}, 0, 0)
 	datetime := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 1)

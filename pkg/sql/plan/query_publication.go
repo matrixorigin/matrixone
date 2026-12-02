@@ -73,15 +73,16 @@ type queryPublicationBoundary struct {
 }
 
 type queryPublicationBinding struct {
-	meta         *SubscriptionMeta
-	snapshot     *Snapshot
-	ref          uint32
-	sqlMode      string
-	divPrecision int32
-	tables       map[string]*pubsub.QueryPublicationSource
-	scans        map[int32]*pb.Node
-	selectList   tree.SelectExprs
-	nullExtended map[int32]bool
+	meta                *SubscriptionMeta
+	snapshot            *Snapshot
+	ref                 uint32
+	lowerCaseTableNames int64
+	sqlMode             string
+	divPrecision        int32
+	tables              map[string]*pubsub.QueryPublicationSource
+	scans               map[int32]*pb.Node
+	selectList          tree.SelectExprs
+	nullExtended        map[int32]bool
 }
 
 func ValidateQueryPublicationSelect(stmt *tree.Select) bool {
@@ -243,16 +244,11 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "query publication SELECT")
 	}
 	binding := &queryPublicationBinding{
-		meta: meta, snapshot: snapshot, ref: ref, sqlMode: mode, divPrecision: divPrecision,
+		meta: meta, snapshot: snapshot, ref: ref, lowerCaseTableNames: lower, sqlMode: mode, divPrecision: divPrecision,
 		tables:       make(map[string]*pubsub.QueryPublicationSource),
 		scans:        make(map[int32]*pb.Node),
 		nullExtended: make(map[int32]bool),
 	}
-	ctx := NewBindContext(builder, nil)
-	ctx.queryPublication = true
-	ctx.defaultDatabase = meta.DbName
-	ctx.lower = lower
-	ctx.cteName = meta.Name
 	previousBinding, previousForUpdate := builder.queryPublication, builder.isForUpdate
 	builder.queryPublication, builder.isForUpdate = binding, false
 	previousCompatibility := builder.mysqlCompatible
@@ -261,6 +257,9 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		builder.queryPublication, builder.isForUpdate = previousBinding, previousForUpdate
 		builder.mysqlCompatible = previousCompatibility
 	}()
+	ctx := NewBindContext(builder, nil)
+	ctx.defaultDatabase = meta.DbName
+	ctx.cteName = meta.Name
 	start := len(builder.qry.Nodes)
 	node, err := builder.bindSelect(stmt, ctx, false)
 	if err != nil {

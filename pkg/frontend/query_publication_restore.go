@@ -296,22 +296,82 @@ func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, 
 	state.recreated[queryPublicationRestoreTarget{source: source, target: target, db: tbl.dbName, table: tbl.tblName}] = relation.GetTableID(targetCtx)
 }
 
+// queryPublicationRestoreSourceMatches checks the frozen table identity at the
+// catalog point selected by resolve. Missing catalog objects other than the
+// requested source are read failures, not proof that the source was dropped.
+func queryPublicationRestoreSourceMatches(
+	ctx context.Context,
+	dbName string,
+	source *pubsub.QueryPublicationSource,
+	matchPhysical bool,
+	resolve func(string) (*plan.ObjectRef, *plan.TableDef, error),
+) (bool, error) {
+	obj, table, err := resolve(source.Name)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) &&
+			err.Error() == moerr.NewNoSuchTableNoCtx(dbName, source.Name).Error() {
+			return false, nil
+		}
+		return false, err
+	}
+	if obj == nil || obj.Obj == 0 || table == nil || table.TblId != uint64(obj.Obj) {
+		return false, moerr.NewInvalidInput(ctx, "invalid query publication source identity")
+	}
+	return source.LogicalID == plan2.QueryPublicationLogicalID(table) && (!matchPhysical || source.PhysicalID == uint64(obj.Obj)), nil
+}
+
+// verifyHistoricalQueryPublicationSources recognizes durable invalidation without
+// binding the query. DROP can also leave a frozen identity that no longer
+// matches the historical source. Return that dependency so replay can ensure
+// it still cannot bind in the restored database.
+func verifyHistoricalQueryPublicationSources(
+	ctx context.Context,
+	dbName string,
+	definition *pubsub.QueryPublicationDefinition,
+	resolve func(string) (*plan.ObjectRef, *plan.TableDef, error),
+) (invalid bool, lost *pubsub.QueryPublicationSource, err error) {
+	for _, source := range definition.Sources {
+		if source.PhysicalID == 0 {
+			return false, nil, moerr.NewInvalidInput(ctx, "invalid query publication source identity")
+		}
+		invalid = invalid || source.LogicalID == pubsub.InvalidQueryPublicationTable ||
+			slices.ContainsFunc(source.Columns, func(col pubsub.QueryPublicationColumn) bool {
+				return col.Sequence == pubsub.InvalidQueryPublicationColumn
+			})
+	}
+	if invalid {
+		return true, nil, nil
+	}
+
+	for i := range definition.Sources {
+		source := &definition.Sources[i]
+		matches, err := queryPublicationRestoreSourceMatches(ctx, dbName, source, true, resolve)
+		if err != nil {
+			return false, nil, err
+		}
+		if !matches && lost == nil {
+			lost = source
+		}
+	}
+	return lost != nil, lost, nil
+}
+
 func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64) error {
 	fail := func() error {
 		return moerr.NewInvalidInputf(ctx, "cannot restore query publication %s: source identity or schema changed", pub.PubName)
 	}
 	state := queryPublicationRestoreState(ctx)
 	back, ok := unwrapBackgroundExec(bh).(*backExec)
-	if state == nil || !ok || ts <= 0 {
+	if state == nil || !ok || ts <= 0 || pub.DbId == 0 {
 		return fail()
 	}
 	definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
 	if err != nil {
-		return fail()
+		return err
 	}
 	selectStmt, err := plan2.ParseQueryPublicationSelect(ctx, definition)
 	if err != nil {
-		return fail()
+		return err
 	}
 	defer selectStmt.Free()
 	target, err := defines.GetAccountId(ctx)
@@ -322,42 +382,72 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
 	historicalMeta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(pub.PubAccountId), QueryDatabaseId: pub.DbId}
 	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
-	historical, err := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, historicalMeta, snapshot, definition)
-	if err != nil || !plan2.QueryPublicationContractMatches(definition, historical, true) {
-		return fail()
-	}
-	handler := back.backSes.GetTxnHandler()
-	db, err := handler.GetStorage().Database(ctx, pub.DbName, handler.GetTxn())
+	invalid, lost, err := verifyHistoricalQueryPublicationSources(ctx, pub.DbName, definition, func(name string) (*plan.ObjectRef, *plan.TableDef, error) {
+		return tcc.ResolveQueryPublicationSource(historicalMeta, name, snapshot)
+	})
 	if err != nil {
-		return fail()
+		return err
 	}
-	dbID, err := strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
-	if err != nil || dbID == pub.DbId {
-		return fail()
-	}
-	meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}
-	targetSelect, err := plan2.ParseQueryPublicationSelect(ctx, definition)
-	if err != nil {
-		return fail()
-	}
-	defer targetSelect.Free()
-	restored, err := plan2.RebindQueryPublicationDefinition(tcc, targetSelect, meta, nil, definition)
-	if err != nil || !plan2.QueryPublicationContractMatches(definition, restored, false) {
-		return fail()
-	}
-	for _, relation := range restored.Sources {
-		key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: relation.Name}
-		if relation.PhysicalID == 0 || state.recreated[key] != relation.PhysicalID {
+	if !invalid {
+		historical, err := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, historicalMeta, snapshot, definition)
+		if err != nil {
+			return err
+		}
+		if !plan2.QueryPublicationContractMatches(definition, historical, true) {
 			return fail()
 		}
 	}
-	restored.Version, restored.ID = definition.Version, definition.ID
-	// Keep the already frozen SQL. Only the proved physical binding changes.
-	restored.SQL = definition.SQL
+
+	handler := back.backSes.GetTxnHandler()
+	db, err := handler.GetStorage().Database(ctx, pub.DbName, handler.GetTxn())
+	if err != nil {
+		return err
+	}
+	dbID, err := strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
+	if err != nil || dbID == 0 || dbID == pub.DbId {
+		return fail()
+	}
+	meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}
+	if lost != nil {
+		// Keep the frozen definition unchanged. Adding an invalidation marker
+		// could exceed the catalog limit. Require the stale logical identity to
+		// fail even for readers that do not compare the physical table ID.
+		matches, err := queryPublicationRestoreSourceMatches(ctx, pub.DbName, lost, false, func(name string) (*plan.ObjectRef, *plan.TableDef, error) {
+			return tcc.ResolveQueryPublicationSource(meta, name, nil)
+		})
+		if err != nil {
+			return err
+		}
+		if matches {
+			return fail()
+		}
+	}
+	if !invalid {
+		targetSelect, err := plan2.ParseQueryPublicationSelect(ctx, definition)
+		if err != nil {
+			return err
+		}
+		defer targetSelect.Free()
+		restored, err := plan2.RebindQueryPublicationDefinition(tcc, targetSelect, meta, nil, definition)
+		if err != nil {
+			return err
+		}
+		if !plan2.QueryPublicationContractMatches(definition, restored, false) {
+			return fail()
+		}
+		for _, relation := range restored.Sources {
+			key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: relation.Name}
+			if relation.PhysicalID == 0 || state.recreated[key] != relation.PhysicalID {
+				return fail()
+			}
+		}
+		restored.Version, restored.ID = definition.Version, definition.ID
+		// Keep the already frozen SQL. Only the proved physical binding changes.
+		restored.SQL = definition.SQL
+		definition = restored
+	}
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
-	err = createPublicationWithTableSelection(ctx, bh, statement, false, restored)
-	statement.Query = nil
-	return err
+	return createPublicationWithTableSelection(ctx, bh, statement, false, definition)
 }

@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -923,4 +924,179 @@ func TestPITRRestoreReservesPhysicalPublicationRecipients(t *testing.T) {
 		"select account_id from mo_catalog.mo_account where account_id in (2) for share",
 		pubsub.QueryPublicationPublisherLockSQL(4),
 	}, backend.executedSQLs)
+}
+
+func TestVerifyHistoricalQueryPublicationSources(t *testing.T) {
+	readErr := fmt.Errorf("history read failed")
+	catalogErr := moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_tables")
+	current := &plan.TableDef{TblId: 11, LogicalId: 10}
+	replacement := &plan.TableDef{TblId: 21, LogicalId: 20}
+	const validSequence uint32 = 3
+	for _, test := range []struct {
+		name             string
+		logicalID        uint64
+		physicalID       uint64
+		sequence         uint32
+		withoutColumns   bool
+		table            *plan.TableDef
+		lookupErr        error
+		secondLookupErr  error
+		wantLookups      []string
+		wantInvalid      bool
+		wantLost         bool
+		wantError        error
+		wantInvalidInput bool
+	}{
+		{
+			name: "unchanged", logicalID: 10, physicalID: 11, sequence: validSequence,
+			table: current, wantLookups: []string{"first", "second"},
+		},
+		{
+			name: "persisted column marker", logicalID: 10, physicalID: 11,
+			sequence: pubsub.InvalidQueryPublicationColumn, wantInvalid: true,
+		},
+		{
+			name: "persisted table marker", logicalID: pubsub.InvalidQueryPublicationTable, physicalID: 11,
+			withoutColumns: true, wantInvalid: true,
+		},
+		{
+			name: "dropped table", logicalID: 10, physicalID: 11, withoutColumns: true,
+			lookupErr: moerr.NewNoSuchTableNoCtx("db", "first"), wantLookups: []string{"first", "second"},
+			wantInvalid: true, wantLost: true,
+		},
+		{
+			name: "same name replacement", logicalID: 10, physicalID: 11, sequence: validSequence,
+			table: replacement, wantLookups: []string{"first", "second"}, wantInvalid: true, wantLost: true,
+		},
+		{
+			name: "physical identity changed", logicalID: 10, physicalID: 9, sequence: validSequence,
+			table: current, wantLookups: []string{"first", "second"}, wantInvalid: true, wantLost: true,
+		},
+		{
+			name: "read error after established drift", logicalID: 10, physicalID: 11, sequence: validSequence,
+			table: replacement, secondLookupErr: readErr, wantLookups: []string{"first", "second"}, wantError: readErr,
+		},
+		{
+			name: "catalog table missing", logicalID: 10, physicalID: 11, sequence: validSequence,
+			lookupErr: catalogErr, wantLookups: []string{"first"}, wantError: catalogErr,
+		},
+		{
+			name: "incomplete historical source", logicalID: 10, physicalID: 11, sequence: validSequence,
+			wantLookups: []string{"first"}, wantInvalidInput: true,
+		},
+		{
+			name: "corrupt frozen physical identity", logicalID: 10, sequence: validSequence,
+			wantInvalidInput: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first := pubsub.QueryPublicationSource{
+				Name: "first", LogicalID: test.logicalID, PhysicalID: test.physicalID,
+			}
+			if !test.withoutColumns {
+				first.Columns = []pubsub.QueryPublicationColumn{{Name: "a", Sequence: test.sequence}}
+			}
+			second := pubsub.QueryPublicationSource{Name: "second", LogicalID: 30, PhysicalID: 31}
+			def := &pubsub.QueryPublicationDefinition{
+				ID: "fddc9123-3f05-4c09-a397-39dfa4413731", SQL: "select 1 from first join second on true",
+				Sources: []pubsub.QueryPublicationSource{first, second},
+			}
+			want := *def
+			want.Sources = []pubsub.QueryPublicationSource{first, second}
+			want.Sources[0].Columns = slices.Clone(first.Columns)
+			var lookups []string
+			invalid, lost, err := verifyHistoricalQueryPublicationSources(t.Context(), "db", def, func(name string) (*plan.ObjectRef, *plan.TableDef, error) {
+				lookups = append(lookups, name)
+				if name == second.Name {
+					return &plan.ObjectRef{Obj: 31}, &plan.TableDef{TblId: 31, LogicalId: 30}, test.secondLookupErr
+				}
+				if test.table == nil {
+					return nil, nil, test.lookupErr
+				}
+				return &plan.ObjectRef{Obj: int64(test.table.TblId)}, test.table, test.lookupErr
+			})
+			switch {
+			case test.wantInvalidInput:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+			case test.wantError != nil:
+				require.ErrorIs(t, err, test.wantError)
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, test.wantInvalid, invalid)
+			if test.wantLost {
+				require.NotNil(t, lost)
+				require.Equal(t, first, *lost)
+			} else {
+				require.Nil(t, lost)
+			}
+			require.Equal(t, test.wantLookups, lookups)
+			require.Equal(t, want, *def)
+		})
+	}
+}
+
+func TestQueryPublicationRestoreDefinitionAtCatalogLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		projection string
+		withColumn bool
+	}{
+		{name: "source without columns", projection: "1 as a"},
+		{name: "referenced column", projection: "a", withColumn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			column := pubsub.QueryPublicationColumn{Name: "a", Type: plan.Type{Id: int32(types.T_int64)}}
+			def := pubsub.QueryPublicationDefinition{
+				Version: pubsub.QueryPublicationVersion,
+				ID:      "fddc9123-3f05-4c09-a397-39dfa4413731",
+				Sources: []pubsub.QueryPublicationSource{{Name: "src", LogicalID: 10, PhysicalID: 11}},
+				Columns: []pubsub.QueryPublicationColumn{column},
+			}
+			if tc.withColumn {
+				def.Sources[0].Columns = []pubsub.QueryPublicationColumn{column}
+			}
+			format := "select " + tc.projection + " from src where '%s' is not null"
+			def.SQL = fmt.Sprintf(format, "")
+			raw, err := json.Marshal(def)
+			require.NoError(t, err)
+			def.SQL = fmt.Sprintf(format, strings.Repeat("x", pubsub.MaxQueryPublicationDefinitionBytes-len(raw)))
+			raw, err = json.Marshal(def)
+			require.NoError(t, err)
+			require.Len(t, raw, pubsub.MaxQueryPublicationDefinitionBytes)
+
+			frozen, err := pubsub.DecodeQueryPublication(string(raw))
+			require.NoError(t, err)
+			stmt, err := plan2.ParseQueryPublicationSelect(t.Context(), frozen)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			invalid, lost, err := verifyHistoricalQueryPublicationSources(t.Context(), "db", frozen, func(name string) (*plan.ObjectRef, *plan.TableDef, error) {
+				return nil, nil, moerr.NewNoSuchTableNoCtx("db", name)
+			})
+			require.NoError(t, err)
+			require.True(t, invalid)
+			require.NotNil(t, lost)
+
+			// Only a different logical ID keeps the replay unavailable for
+			// readers that compare logical identity without the physical ID.
+			lookup := func(logicalID uint64) func(string) (*plan.ObjectRef, *plan.TableDef, error) {
+				return func(string) (*plan.ObjectRef, *plan.TableDef, error) {
+					return &plan.ObjectRef{Obj: 31}, &plan.TableDef{TblId: 31, LogicalId: logicalID}, nil
+				}
+			}
+			matches, err := queryPublicationRestoreSourceMatches(t.Context(), "db", lost, false, lookup(30))
+			require.NoError(t, err)
+			require.False(t, matches)
+			matches, err = queryPublicationRestoreSourceMatches(t.Context(), "db", lost, false, lookup(lost.LogicalID))
+			require.NoError(t, err)
+			require.True(t, matches)
+
+			replayed, err := json.Marshal(frozen)
+			require.NoError(t, err)
+			require.Equal(t, raw, replayed)
+			_, err = pubsub.DecodeQueryPublication(string(replayed))
+			require.NoError(t, err)
+		})
+	}
 }

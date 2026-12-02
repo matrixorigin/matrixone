@@ -3076,6 +3076,32 @@ func Test_restoreViews(t *testing.T) {
 	})
 }
 
+func TestSortRestoreViewDependenciesKeepsCallerDatabase(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	t.Cleanup(ses.Close)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	compCtx := ses.GetTxnCompileCtx()
+	compCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+	key := genKey("restored", "v")
+	viewMap := map[string]*tableInfo{
+		key: {dbName: "restored", tblName: "v", createSql: "create view v as select 1"},
+	}
+
+	ses.SetDatabaseName("caller")
+	views, err := sortRestoreViewDependencies(ctx, ses, nil, viewMap)
+	require.NoError(t, err)
+	require.Equal(t, []string{key}, views)
+	require.Equal(t, "caller", compCtx.DefaultDatabase())
+	require.Equal(t, "caller", ses.GetDatabaseName())
+
+	ses.SetDatabaseName("")
+	viewMap[key].createSql = "create view v"
+	_, err = sortRestoreViewDependencies(ctx, ses, nil, viewMap)
+	require.Error(t, err)
+	require.Empty(t, compCtx.DefaultDatabase())
+	require.Empty(t, ses.GetDatabaseName())
+}
+
 func Test_restoreViewsSkipMissingDependency(t *testing.T) {
 	convey.Convey("restoreViews skips missing dependency for clone", t, func() {
 		ctrl := gomock.NewController(t)

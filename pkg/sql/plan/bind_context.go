@@ -130,7 +130,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		boundViews:     make(map[[2]string]*tree.CreateView),
 	}
 
-	if builder != nil {
+	if bc.queryPublication {
+		bc.lower = builder.queryPublication.lowerCaseTableNames
+	} else if builder != nil {
 		bc.lower = builder.compCtx.GetLowerCaseTableNames()
 	}
 

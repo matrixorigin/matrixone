@@ -298,16 +298,31 @@ restore database query_sales{snapshot='query_publication_snapshot'};
 execute cached_query;
 -- @session
 
+-- 快照中既有持久化的列失效标记，也有形状相同但身份不同的同名表。
 alter table query_sales.orders drop column status;
 alter table query_sales.orders add column status varchar(12);
+drop table query_sales.paid_orders;
+create table query_sales.paid_orders(physical_only int primary key, newly_added int);
+insert into query_sales.paid_orders values (901, NULL);
 create snapshot query_publication_invalid_snapshot for database query_sales;
-insert into query_sales.orders values (10,10,6,'kept after rollback','paid');
+insert into query_sales.orders values (10,10,6,'after invalid snapshot','paid');
 restore database query_sales{snapshot='query_publication_invalid_snapshot'};
 select count(*) from query_sales.orders where id = 10;
+select physical_only from query_sales.paid_orders;
+select pub_name, scope_kind, account_list
+    from mo_catalog.mo_pubs where account_id = 0
+    and pub_name in ('paid_orders','order_projection') order by pub_name;
 drop snapshot query_publication_invalid_snapshot;
 -- @session:id=1&user=query_reader:admin&password=111
 execute cached_query;
+select * from query_sub_star.order_projection;
+create database query_sub_direct from sys publication projected_orders;
+select first_id from query_sub_direct.projected_orders order by first_id;
+drop database query_sub_direct;
 deallocate prepare cached_query;
+-- @session
+-- @session:id=2&user=query_reader_two:admin&password=111
+select order_id from query_sub_two.paid_orders order by order_id;
 -- @session
 
 alter publication paid_orders account drop query_reader;
