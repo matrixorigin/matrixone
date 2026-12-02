@@ -564,6 +564,7 @@ func TestODKUActionsInvalidMetadata(t *testing.T) {
 		"wrong rowid":               func(c *plan.OdkuActionCtx) { c.OldColumns[3].Typ.Id = int32(types.T_int64) },
 		"assignment image":          func(c *plan.OdkuActionCtx) { c.UpdateColumns[0] = 4 },
 		"update phase overflow":     func(c *plan.OdkuActionCtx) { c.ChangeCheckAssignmentCount = ^uint32(0) },
+		"input check overflow":      func(c *plan.OdkuActionCtx) { c.InputCheckCount = uint32(len(c.UpdateChecks)) + 1 },
 		"automatic phase overflow":  func(c *plan.OdkuActionCtx) { c.AutoUpdateAssignmentCount = 2 },
 		"invalid change column":     func(c *plan.OdkuActionCtx) { c.ChangeCheckColumns[0] = 9 },
 		"physical flag layout":      func(c *plan.OdkuActionCtx) { c.PhysicalChangedColumn = 99 },

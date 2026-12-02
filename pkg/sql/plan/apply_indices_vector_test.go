@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -390,14 +391,24 @@ func TestGetDistRangeFromFiltersKeepsTightestBound(t *testing.T) {
 		if !nonLitFirst {
 			input = []*plan.Expr{good, bad}
 		}
+		original := append([]*plan.Expr(nil), input...)
 		remaining, distRange := builder.getDistRangeFromFilters(
 			input, partPos, "l2_distance", vecLitArg,
 		)
+		require.Equal(t, original, input, "a declined rewrite still needs the original WHERE")
 		require.Equal(t, []*plan.Expr{bad}, remaining) // non-literal kept as residual
 		require.Equal(t, plan.BoundType_EXCLUSIVE, distRange.UpperBoundType)
 		v, ok := plan.GetLiteralFloat64(distRange.UpperBound)
 		require.True(t, ok)
 		require.InDelta(t, 1.1, v, 1e-6)
+	}
+	for _, op := range []string{"<", ">="} {
+		for _, v := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
+			filter := makeDistFnFilter(op, "l2_distance", scanTag, partPos, vecVal, f32Lit(v))
+			remaining, dr := builder.getDistRangeFromFilters([]*plan.Expr{filter}, partPos, "l2_distance", vecLitArg)
+			require.Nil(t, dr)
+			require.Same(t, filter, remaining[0])
+		}
 	}
 }
 

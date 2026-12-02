@@ -138,7 +138,6 @@ func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
 		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{99, 4, 1}, []bool{false, false, true}),
 	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3, 4, 0}, []bool{false, false, true}), CastSetIndexValueToIndex)
 
-	require.Equal(t, uint64(7), setMemberBitmap("x,y,z"))
 	require.False(t, statementIgnore(nil))
 }
 

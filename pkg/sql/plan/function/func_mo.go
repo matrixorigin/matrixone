@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1170,6 +1171,7 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	}
 	rs := vector.MustFunctionResult[types.Enum](result)
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	paramKind := ivecs[1].GetPrepareParamKind()
 	ignore := statementIgnore(proc)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
@@ -1180,8 +1182,22 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 		var ordinal types.Enum
 		if !null {
 			var err error
-			ordinal, err = target.parse(functionUtil.QuickBytesToStr(value), ignore)
-			if err != nil {
+			input := functionUtil.QuickBytesToStr(value)
+			if paramKind != vector.PrepareParamNone {
+				number, parseErr := preparedEnumSetNumber(input, paramKind)
+				if parseErr != nil || number > types.MaxEnumLen {
+					err = moerr.NewOutOfRangeNoCtx("ENUM", input)
+				} else {
+					members, _, domainErr := target.domain.get(i)
+					if domainErr != nil {
+						return domainErr
+					}
+					ordinal, err = members.ParseValue(uint16(number))
+				}
+			} else {
+				ordinal, err = target.parse(input, ignore)
+			}
+			if err != nil && !ignore {
 				return err
 			}
 		}
@@ -1366,6 +1382,9 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setValues := vector.GenerateFunctionStrParameter(ivecs[1])
+	paramKind := ivecs[1].GetPrepareParamKind()
+	ignore := statementIgnore(proc)
+	parseNumeric := setNumericParser(ignore)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
@@ -1377,17 +1396,35 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 			continue
 		}
 
-		index, err := types.ParseSet(functionUtil.QuickBytesToStr(typeSet), functionUtil.QuickBytesToStr(setValue))
+		definition := functionUtil.QuickBytesToStr(typeSet)
+		input := functionUtil.QuickBytesToStr(setValue)
+		if paramKind != vector.PrepareParamNone {
+			bits, err := preparedEnumSetNumber(input, paramKind)
+			if err != nil {
+				if !ignore {
+					return moerr.NewOutOfRangeNoCtx("SET", input)
+				}
+				bits = 0
+			}
+			bits, err = parseNumeric(definition, bits)
+			if err != nil {
+				return err
+			}
+			if err := rs.Append(bits, false); err != nil {
+				return err
+			}
+			continue
+		}
+		index, err := types.ParseSet(definition, input)
 		if err != nil {
-			if !statementIgnore(proc) {
+			if !ignore {
 				return err
 			}
 			// INSERT IGNORE retains the valid SET members and drops invalid
 			// members, matching MySQL's partial-value adjustment.
 			index = 0
-			setDef := functionUtil.QuickBytesToStr(typeSet)
-			for _, member := range strings.Split(functionUtil.QuickBytesToStr(setValue), ",") {
-				memberBits, memberErr := types.ParseSet(setDef, member)
+			for _, member := range strings.Split(input, ",") {
+				memberBits, memberErr := types.ParseSet(definition, member)
 				if memberErr == nil {
 					index |= memberBits
 				}
@@ -1400,19 +1437,48 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	return nil
 }
 
+// ENUM and SET use the signed integer value of floating-point and decimal
+// assignments. Signed integers keep their bits so SET can mask them under IGNORE.
+func preparedEnumSetNumber(input string, kind vector.PrepareParamKind) (uint64, error) {
+	switch kind {
+	case vector.PrepareParamInteger:
+		number, _, err := preparedIntegerToBit(input, 64)
+		return number, err
+	case vector.PrepareParamBoolean:
+		number, _, err := preparedBooleanToBit(input)
+		return number, err
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32, vector.PrepareParamDecimal:
+		// MySQL's ENUM and SET assignment converts DECIMAL through DOUBLE
+		// before truncating, including rounding at the binary64 boundary.
+		number, err := parsePreparedFloat(input, kind)
+		if err != nil {
+			return 0, err
+		}
+		const signedLimit = 1 << 63
+		switch {
+		case math.IsNaN(number):
+			return 0, moerr.NewInvalidInputNoCtxf("invalid numeric ENUM or SET assignment %q", input)
+		case number >= signedLimit:
+			return math.MaxInt64, nil
+		case number <= -signedLimit:
+			return signedLimit, nil
+		default:
+			return uint64(int64(number)), nil
+		}
+	default:
+		return 0, moerr.NewInvalidInputNoCtx("unsupported numeric ENUM or SET parameter kind")
+	}
+}
+
 func statementIgnore(proc *process.Process) bool {
 	return proc != nil && proc.GetStmtProfile() != nil && proc.GetStmtProfile().GetStatementIgnore()
 }
 
-func setMemberBitmap(definition string) uint64 {
-	var bitmap uint64
-	for bit := uint(0); bit < 64; bit++ {
-		member := uint64(1) << bit
-		if _, err := types.ParseSetValue(definition, member); err == nil {
-			bitmap |= member
-		}
+func setNumericParser(ignore bool) func(string, uint64) (uint64, error) {
+	if ignore {
+		return types.MaskSetValue
 	}
-	return bitmap
+	return types.ParseSetValue
 }
 
 // set("a","b","c") -> CastSetIndexValueToIndex(3) -> 3
@@ -1420,6 +1486,7 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setIndexValues := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
+	parseNumeric := setNumericParser(statementIgnore(proc))
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
@@ -1431,13 +1498,9 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 			continue
 		}
 
-		index, err := types.ParseSetValue(functionUtil.QuickBytesToStr(typeSet), setIndexValue)
+		index, err := parseNumeric(functionUtil.QuickBytesToStr(typeSet), setIndexValue)
 		if err != nil {
-			if !statementIgnore(proc) {
-				return err
-			}
-			// Numeric SET input keeps only bits represented by declared members.
-			index = setIndexValue & setMemberBitmap(functionUtil.QuickBytesToStr(typeSet))
+			return err
 		}
 		if err = rs.Append(index, false); err != nil {
 			return err

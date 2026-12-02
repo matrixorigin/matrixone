@@ -858,10 +858,23 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
-	// The reader cannot enforce the entries query's exact membership residual.
+	// The reader ranks before the table scan evaluates residual predicates.
+	// Keep the SQL sort/limit (and the real distance expression) if any
+	// qualifying row could be displaced by a row rejected after ranking.
 	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil {
 		return
 	}
+	filters := scanNode.FilterList
+	if args := orderFunc.GetF().Args; len(args) == 2 && len(filters) != 0 && len(scanNode.BindingTags) == 1 {
+		if part := args[0].GetCol(); part != nil {
+			// The vector reader skips NULL entries before ranking.
+			filters, _ = removeIvfCandidateImpliedNotNullFilter(filters, scanNode.BindingTags[0], part.ColPos)
+		}
+	}
+	if !ivfEntriesTopFiltersSupported(scanNode, filters) {
+		return
+	}
+	scanNode.FilterList = filters
 
 	scanNode.IndexReaderParam = &plan.IndexReaderParam{
 		OrderBy: []*plan.OrderBySpec{
@@ -896,6 +909,37 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	}
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
+}
+
+func ivfEntriesTopFiltersSupported(scan *plan.Node, filters []*plan.Expr) bool {
+	if len(scan.RuntimeFilterProbeList) != 0 {
+		return false
+	}
+	if len(filters) == 0 {
+		return true
+	}
+	// Normal centroid selection folds to a prefix probe on the physical
+	// composite key. Unlike an INCLUDE column, this is a reader PK filter.
+	if len(filters) != 1 || len(scan.BindingTags) != 1 {
+		return false
+	}
+	f := filters[0].GetF()
+	if len(f.GetArgs()) != 2 {
+		return false
+	}
+	col := f.Args[0].GetCol()
+	pk, ok := scan.TableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
+	if !ok || col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos != pk {
+		return false
+	}
+	switch f.GetFunc().GetObjName() {
+	case "prefix_eq":
+		return f.Args[1].GetLit() != nil && !f.Args[1].GetLit().Isnull
+	case "prefix_in":
+		return f.Args[1].GetVec() != nil
+	default:
+		return false
+	}
 }
 
 func applyIvfReaderParamToEntriesScan(scanNode *plan.Node, readerParam *plan.IndexReaderParam) {

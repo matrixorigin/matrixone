@@ -901,6 +901,38 @@ func TestPushdownVectorIndexTopToTableScanKeepsSupportedLimit(t *testing.T) {
 	require.NotNil(t, projNode.ProjectList[0].GetCol())
 }
 
+func TestVectorEntriesTopRequiresQualifiedRows(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		filters  []string
+		wantPush bool
+	}{
+		{"unfiltered", nil, true},
+		{"centroid prefix", []string{"prefix"}, true},
+		{"included column only", []string{"business"}, false},
+		{"centroid and included column", []string{"prefix", "business"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, scan, project := makeVectorTopPushdownBuilder(2)
+			scan.TableDef.Name2ColIndex = map[string]int32{catalog.CPrimaryKeyColName: 0}
+			for _, filter := range tc.filters {
+				op, pos := "prefix_eq", int32(0)
+				if filter == "business" {
+					op, pos = "=", 2
+				}
+				typ := Type{Id: int32(types.T_varchar)}
+				col := GetColExpr(typ, scan.BindingTags[0], pos)
+				expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{col, makePlan2StringConstExprWithType("key")})
+				require.NoError(t, err)
+				scan.FilterList = append(scan.FilterList, expr)
+			}
+			builder.pushdownVectorIndexTopToTableScan(2)
+			require.Equal(t, tc.wantPush, scan.GetIndexReaderParam().GetLimit() != nil)
+			require.Equal(t, tc.wantPush, project.ProjectList[0].GetCol() != nil)
+		})
+	}
+}
+
 func TestPushdownVectorIndexTopToTableScanPropagatesExactPkIvfReaderParam(t *testing.T) {
 	scanNode := &plan.Node{
 		NodeType: plan.Node_TABLE_SCAN,

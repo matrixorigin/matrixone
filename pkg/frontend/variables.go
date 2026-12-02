@@ -4321,7 +4321,9 @@ func prepareParamKindFromType(oid types.T) vector.PrepareParamKind {
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_year:
 		return vector.PrepareParamInteger
-	case types.T_float32, types.T_float64:
+	case types.T_float32:
+		return vector.PrepareParamFloat32
+	case types.T_float64:
 		return vector.PrepareParamFloat
 	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
 		return vector.PrepareParamDecimal
@@ -4336,7 +4338,9 @@ func prepareParamKindFromValue(value any) vector.PrepareParamKind {
 	switch value.(type) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, types.MoYear:
 		return vector.PrepareParamInteger
-	case float32, float64:
+	case float32:
+		return vector.PrepareParamFloat32
+	case float64:
 		return vector.PrepareParamFloat
 	case types.Decimal64, types.Decimal128, types.Decimal256:
 		return vector.PrepareParamDecimal
