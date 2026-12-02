@@ -386,6 +386,32 @@ func TestParseObjectsToMergeTasks(t *testing.T) {
 			errContains: "invalid num",
 		},
 		{
+			name:        "largest object number",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_65535"},
+			expectCount: 1,
+		},
+		{
+			name:        "number above uint16",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_65536"},
+			expectError: true,
+			errContains: "invalid num",
+		},
+		{
+			name:        "negative number",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_-1"},
+			expectError: true,
+			errContains: "invalid num",
+		},
+		{
+			name: "duplicate object with different spelling",
+			objects: []string{
+				"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_1",
+				"018F27B6-C6E1-7BEF-A1E8-0F639DDEDEEF_00001",
+			},
+			expectError: true,
+			errContains: "duplicate object",
+		},
+		{
 			name:        "empty objects",
 			objects:     []string{},
 			expectError: false,
@@ -404,6 +430,7 @@ func TestParseObjectsToMergeTasks(t *testing.T) {
 			if tt.expectError {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errContains)
+				require.Nil(t, result)
 			} else {
 				require.NoError(t, err)
 				require.Len(t, result, tt.expectCount)

@@ -597,6 +597,7 @@ func (arg *mergeTriggerArg) Run() error {
 
 func (arg *mergeTriggerArg) parseObjectsToMergeTasks() ([]objectio.ObjectStats, error) {
 	objStats := make([]objectio.ObjectStats, 0, len(arg.objects))
+	seen := make(map[objectio.ObjectId]struct{}, len(arg.objects))
 
 	for _, objStr := range arg.objects {
 		objStr = strings.TrimSpace(objStr)
@@ -610,12 +611,17 @@ func (arg *mergeTriggerArg) parseObjectsToMergeTasks() ([]objectio.ObjectStats, 
 			return nil, moerr.NewInvalidInputNoCtxf("invalid uuid in object name %s: %v", objStr, err)
 		}
 
-		num, err := strconv.Atoi(parts[1])
+		num, err := strconv.ParseUint(parts[1], 10, 16)
 		if err != nil {
 			return nil, moerr.NewInvalidInputNoCtxf("invalid num in object name %s: %v", objStr, err)
 		}
 
 		objectName := objectio.BuildObjectName(&uuid, uint16(num))
+		id := *objectName.ObjectId()
+		if _, ok := seen[id]; ok {
+			return nil, moerr.NewInvalidInputNoCtxf("duplicate object in merge request: %s", objStr)
+		}
+		seen[id] = struct{}{}
 		obj := objectio.NewObjectStats()
 		objectio.SetObjectStatsObjectName(obj, objectName)
 		objStats = append(objStats, *obj)
