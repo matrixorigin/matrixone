@@ -65,12 +65,14 @@ func TestBindJSONSearchContract(t *testing.T) {
 	_, err = BindFuncExprImplByPlanExpr(ctx, "json_search", withNullEscape)
 	require.NoError(t, err)
 
-	_, err = BindFuncExprImplByPlanExpr(ctx, "json_search", []*planpb.Expr{
-		makePlan2StringConstExprWithType(`{"a":"x"}`),
+	bound, err = BindFuncExprImplByPlanExpr(ctx, "json_search", []*planpb.Expr{
+		makeJSONSearchStringNullExpr(),
 		makePlan2Int64ConstExprWithType(1),
 		makePlan2StringConstExprWithType("x"),
 	})
-	require.Error(t, err)
+	require.NoError(t, err)
+	// The executor validates the mode only after examining the document.
+	require.Equal(t, int32(types.T_int64), bound.GetF().Args[1].Typ.Id)
 }
 
 func TestBindJSONSearchEscapeMustBeConstant(t *testing.T) {
