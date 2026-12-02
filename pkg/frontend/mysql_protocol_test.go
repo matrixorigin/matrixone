@@ -2716,6 +2716,27 @@ func TestPreparedSetBinaryProtocolReportsAndReplacesParameters(t *testing.T) {
 	require.True(t, proc.GetPrepareParams().GetNulls().Contains(1))
 }
 
+func TestPreparedExecutePreservesFloatValues(t *testing.T) {
+	protocol, proc, stmt := newBinaryPrepareProtocolTestCase(t, "select ?, ?")
+	defer stmt.Close()
+
+	packet := []byte{
+		0, 1, 0, 0, 0, // flags and iteration count
+		0, 1, // null bitmap and new parameter types
+		byte(defines.MYSQL_TYPE_FLOAT), 0,
+		byte(defines.MYSQL_TYPE_DOUBLE), 0,
+	}
+	packet = binary.LittleEndian.AppendUint32(packet, math.Float32bits(100000008))
+	packet = binary.LittleEndian.AppendUint64(packet, math.Float64bits(100000010))
+	require.NoError(t, protocol.ParseExecuteData(context.Background(), proc, stmt, packet, 0))
+
+	for i, want := range []float64{100000008, 100000010} {
+		got, err := strconv.ParseFloat(stmt.params.GetStringAt(i), 64)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}
+
 func FuzzParseExecuteData(f *testing.F) {
 	ctx := context.TODO()
 	proc := testutil.NewProcess(f)

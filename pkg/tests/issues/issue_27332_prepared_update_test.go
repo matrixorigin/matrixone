@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,11 +134,12 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 					stmt, err := conn.PrepareContext(ctx, update)
 					require.NoError(t, err)
 					defer stmt.Close()
+					execPrepared := stmt.ExecContext
 					execute = func(e, b, s any, n int, begin bool) error {
 						if begin {
 							mustExec(t, ctx, conn, "begin")
 						}
-						_, err := stmt.ExecContext(ctx, e, b, s, n, 2)
+						_, err := execPrepared(ctx, e, b, s, n, 2)
 						return err
 					}
 				}
@@ -155,6 +157,10 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 				require.NoError(t, execute(2.9, 2.9, 2.9, 32, false))
 				require.Equal(t, want, readRows(t))
 				if protocol == "text" {
+					edge := decimalLiteral("cast(1.9999999999999999 as decimal(17,16))")
+					require.NoError(t, execute(edge, edge, edge, 32, false))
+					require.Equal(t, want, readRows(t))
+
 					v := decimalLiteral("2.90")
 					require.NoError(t, execute(v, v, v, 32, false))
 					require.Equal(t, want, readRows(t))
@@ -190,8 +196,9 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 					stmt, err := conn.PrepareContext(ctx, ignore)
 					require.NoError(t, err)
 					defer stmt.Close()
+					execPrepared := stmt.ExecContext
 					executeIgnore = func(mask int) {
-						_, err := stmt.ExecContext(ctx, mask, 2)
+						_, err := execPrepared(ctx, mask, 2)
 						require.NoError(t, err)
 					}
 				}
@@ -201,5 +208,43 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 				require.Equal(t, wantRows("z", 3, "a", 2, "y,2", 6, 35), readRows(t))
 			})
 		}
+
+		members := make([]string, 64)
+		for i := range members {
+			members[i] = fmt.Sprintf("'m%d'", i)
+		}
+		mustExec(t, ctx, conn, "create table wide_set (v set("+strings.Join(members, ",")+"))")
+		mustExec(t, ctx, conn, "insert into wide_set values ('m0')")
+		const wideUpdate = "update wide_set set v=?"
+		assertBitmap := func(want uint64) {
+			t.Helper()
+			var got uint64
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(v as unsigned) from wide_set").Scan(&got))
+			require.Equal(t, want, got)
+		}
+
+		mustExec(t, ctx, conn, "prepare wide from '"+wideUpdate+"'")
+		defer mustExec(t, ctx, conn, "deallocate prepare wide")
+		for _, tc := range []struct {
+			value string
+			want  uint64
+		}{
+			{"cast(100000008 as float)", 100000008},
+			{"cast(100000010 as double)", 100000010},
+			{"cast(9007199254740993.0 as decimal(17,1))", 9007199254740992},
+			{"cast(9223372036854775806.9 as decimal(20,1))", 9223372036854775807},
+			{"cast(9223372036854775808.0 as decimal(20,1))", 9223372036854775807},
+		} {
+			mustExec(t, ctx, conn, "set @bitmap="+tc.value)
+			mustExec(t, ctx, conn, "execute wide using @bitmap")
+			assertBitmap(tc.want)
+		}
+
+		stmt, err := conn.PrepareContext(ctx, wideUpdate)
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx, float64(100000010))
+		require.NoError(t, err)
+		assertBitmap(100000010)
 	})
 }

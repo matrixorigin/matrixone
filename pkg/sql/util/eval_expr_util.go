@@ -138,20 +138,25 @@ func GenVectorByVarValueWithAllocation(
 func AppendAnyToStringVector(proc *process.Process, val any, vec *vector.Vector) error {
 	if val == nil {
 		return vector.AppendBytes(vec, []byte{}, true, proc.Mp())
-	} else {
-		strVal := getVal(val)
-		return vector.AppendBytes(vec, []byte(strVal), false, proc.Mp())
 	}
+	return vector.AppendBytes(vec, []byte(preparedParamText(val)), false, proc.Mp())
 }
 
 func SetAnyToStringVector(proc *process.Process, val any, vec *vector.Vector, idx int) error {
 	if val == nil {
 		vec.GetNulls().Set(uint64(idx))
 		return nil
-	} else {
-		strVal := getVal(val)
-		return vector.SetBytesAt(vec, idx, []byte(strVal), proc.Mp())
 	}
+	return vector.SetBytesAt(vec, idx, []byte(preparedParamText(val)), proc.Mp())
+}
+
+func preparedParamText(val any) string {
+	if v, ok := val.(float32); ok {
+		// FLOAT and DOUBLE share a transport kind and are decoded as
+		// binary64. Widen the value before formatting to keep it exact.
+		return strconv.FormatFloat(float64(v), 'g', -1, 64)
+	}
+	return getVal(val)
 }
 
 func SetBytesToAnyVector(ctx context.Context, val string, row int,
