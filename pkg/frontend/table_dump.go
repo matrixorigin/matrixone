@@ -2740,9 +2740,9 @@ func matchReleasedNumericTableDumpSchema(
 	ctx context.Context, def *plan.TableDef, manifest *tableDumpManifest,
 	resolve sqlplan.LegacyTinyTextTableResolver, mode string,
 ) (tableDumpSchemaMatch, error) {
-	hasDate := false
+	hasAdditionalNativeColumn := false
 	for _, col := range def.Cols {
-		// Both release fingerprints omit text collation metadata. Admit
+		// Released v1 fingerprints omit text collation metadata. Admit
 		// only native layouts verified against the release writer.
 		if col == nil {
 			return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("released numeric table dump has an invalid target column")
@@ -2755,9 +2755,15 @@ func matchReleasedNumericTableDumpSchema(
 			oid == types.T_float32 || oid == types.T_float64 || (col.Hidden && oid == types.T_Rowid)) {
 			continue
 		}
-		if !col.Hidden && col.Typ.Enumvalues == "" && oid == types.T_date {
-			hasDate = true
-			continue
+		if !col.Hidden && col.Typ.Enumvalues == "" {
+			// These physical v1 domains have native scalar and key encodings.
+			// Keep the release whitelist explicit as new types are added.
+			switch oid {
+			case types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
+				types.T_bool, types.T_uuid, types.T_binary, types.T_varbinary:
+				hasAdditionalNativeColumn = true
+				continue
+			}
 		}
 		// Composite keys pack the declared native components into a hidden
 		// VARCHAR. The fingerprint checks the visible types and key order;
@@ -2767,12 +2773,12 @@ func matchReleasedNumericTableDumpSchema(
 			pk != nil && pk.PkeyColName == col.Name && pk.CompPkeyCol != nil && len(pk.Names) > 1 {
 			continue
 		}
-		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires numeric columns or native DATE columns")
+		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires numeric columns or compatible native columns")
 	}
 	legacyCharset := def.DefaultCharset == uint32(types.CharsetLegacy)
-	independent := (hasDate || legacyCharset) && tableDumpV1CollationIndependent(def)
-	if hasDate && !independent {
-		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires a collation-independent DATE layout")
+	independent := (hasAdditionalNativeColumn || legacyCharset) && tableDumpV1CollationIndependent(def)
+	if hasAdditionalNativeColumn && !independent {
+		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires a collation-independent schema")
 	}
 	if legacyCharset && independent {
 		// The release fingerprint omits the table charset, including for a
@@ -3010,13 +3016,23 @@ func tableDumpUsesLegacyIndexVisibility(stored, reconciled *plan.TableDef) bool 
 	return false
 }
 
+func isVerifiedTableDumpRelease(release string) bool {
+	switch release {
+	case "v4.2.0", "v4.2.1", "v4.2.2", "v4.2.3", "v4.2.4",
+		"v4.2.5", "v4.2.6", "v4.2.7", "v4.2.8", "v4.2.9":
+		return true
+	default:
+		return false
+	}
+}
+
 func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (err error) {
 	var checksum string
 	verifiedRelease := stmt.Source != nil
 	if verifiedRelease {
 		checksum = stmt.Source.Checksum
-		if (stmt.Source.Release != "v4.2.8" && stmt.Source.Release != "v4.2.9") || !validTableDumpSHA256(checksum) {
-			return moerr.NewInvalidInputNoCtx("LOAD TABLE requires v4.2.8 or v4.2.9 and a SHA-256 manifest checksum")
+		if !isVerifiedTableDumpRelease(stmt.Source.Release) || !validTableDumpSHA256(checksum) {
+			return moerr.NewInvalidInputNoCtx("LOAD TABLE requires a supported v4.2 GA release and a SHA-256 manifest checksum")
 		}
 	}
 	dbName, tableName, rel, err := getTableForDump(ctx, ses, stmt.Table)

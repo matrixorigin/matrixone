@@ -166,8 +166,8 @@ func TestLoadReleasedBitCountArithmeticArchives(t *testing.T) {
 				load := "load table t from '" + archive + "'"
 				_, err = s.conn.ExecContext(s.ctx, load)
 				require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
-				_, err = s.conn.ExecContext(s.ctx, load+" with release 'v4.2.7' checksum '"+tc.checksum+"'")
-				require.ErrorContains(t, err, "requires v4.2.8 or v4.2.9")
+				_, err = s.conn.ExecContext(s.ctx, load+" with release 'v4.1.9' checksum '"+tc.checksum+"'")
+				require.ErrorContains(t, err, "requires a supported v4.2 GA release")
 				s.scalar("select count(*) from t", "0")
 				s.exec(load + " with release '" + tc.release + "' checksum '" + tc.checksum + "'")
 				s.scalar(firstRow, "1:4:2")

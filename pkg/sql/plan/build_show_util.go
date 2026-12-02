@@ -139,8 +139,8 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 	return constructCreateTableSQLForDumpHash(tableDef, false)
 }
 
-// ConstructCreateTableSQLForReleasedNumericDumpHash uses the common numeric
-// fingerprint of v4.2.8 and v4.2.9. Its caller verifies v1 provenance.
+// ConstructCreateTableSQLForReleasedNumericDumpHash renders the common
+// v4.2 GA fingerprint for native layouts. Its caller verifies v1 provenance.
 func ConstructCreateTableSQLForReleasedNumericDumpHash(tableDef *plan.TableDef) (string, error) {
 	if effectiveTableCharsetForShowCreate(tableDef) != uint32(types.CharsetUTF8) {
 		return "", moerr.NewInvalidInputNoCtx("released numeric table dump requires the default table collation")
