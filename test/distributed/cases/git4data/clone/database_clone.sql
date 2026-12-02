@@ -608,3 +608,34 @@ drop database if exists db0_copy_1;
 drop database if exists db1;
 drop publication if exists sys_pub;
 drop database if exists db2;
+
+-- Mode 2 keeps the catalog spelling even when clone matching folds case.
+set @clone_saved_case_mode = @@global.lower_case_table_names;
+set global lower_case_table_names = 2;
+-- @session:id=6&user=sys:dump&password=111
+select @@lower_case_table_names as active_case_mode;
+create database clone_case_src;
+create table clone_case_src.t(n int);
+insert into clone_case_src.t values (7);
+create procedure clone_case_src.p_case_sql() 'begin use clone_case_src; select n as case_value from t; end';
+create procedure clone_case_src.p_case_starlark(out seen int) language 'starlark'
+$$
+unused, use_err = mo.sql("use clone_case_src")
+rows, err = mo.sql("select n from t")
+out_seen = -1 if use_err != None or err != None else int(rows[0][0])
+$$;
+create database CloneCaseCopy clone clone_case_src;
+update CloneCaseCopy.t set n = 9;
+select count(*) as exact_use_targets from mo_catalog.mo_stored_procedure where db = 'CloneCaseCopy' and locate(cast('use `CloneCaseCopy`' as binary), cast(body as binary)) > 0;
+call clone_case_src.p_case_sql();
+call CloneCaseCopy.p_case_sql();
+call clone_case_src.p_case_starlark(@case_source);
+call CloneCaseCopy.p_case_starlark(@case_copy);
+select @case_source, @case_copy;
+-- @session
+set global lower_case_table_names = 0;
+-- @session:id=7&user=sys:dump&password=111
+drop database if exists CloneCaseCopy;
+drop database if exists clone_case_src;
+-- @session
+set global lower_case_table_names = @clone_saved_case_mode;

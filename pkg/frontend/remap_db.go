@@ -1433,6 +1433,6 @@ func remapUseDatabase(stmt *tree.Use, remap remapDbContext) {
 		return
 	}
 	if target, ok := remap.lookup(stmt.Name.Compare()); ok {
-		stmt.Name = tree.NewCStr(target, remap.lowerCaseTableNames)
+		stmt.Name = tree.NewCStr(target, 0)
 	}
 }

@@ -3540,7 +3540,7 @@ begin_stmt:
 use_stmt:
     USE db_name_ident
     {
-        name := $2
+        name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName($2.Origin()), 0) // Match the catalog spelling of qualified table references.
         secondaryRole := false
         var secondaryRoleType tree.SecondaryRoleType = 0
         var role *tree.Role
