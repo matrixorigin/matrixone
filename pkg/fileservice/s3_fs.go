@@ -923,6 +923,23 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 	return err
 }
 
+// preferMinimalReadOnMiss reports whether a read of vector under ctx that the caches do
+// not hold reads only the range of its entry, not the whole object: one small entry far
+// into its object, read under the default policy by a scan that set WithSmallExtentReads.
+func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
+	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
+		return false
+	}
+	// HDFS rejects a seek past EOF before the full-file path can classify the short read.
+	if _, isHDFS := s.rawStorage.(*HDFS); isHDFS {
+		return false
+	}
+	e := &v.Entries[0]
+	return e.ToCacheData != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
+		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
+}
+
 // Read reads the entries of vector, of which at most one streams. A read that fails, or
 // ends without returning, closes the stream it gave its entry and leaves its slot empty.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
@@ -1235,6 +1252,12 @@ read_disk_cache:
 		}
 	}
 
+	// An eligible read neither starts a whole-object fill nor waits for a merged read; it
+	// reads its range, and a 416 for it is a short object.
+	coldLockRange := s.preferMinimalReadOnMiss(ctx, vector)
+	if coldLockRange {
+		forceMinimalRangeRead = true
+	}
 	if vector.fillStopped && !forcePerEntryRangeRead && !forceMinimalRangeRead {
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
 			forcePerEntryRangeRead = true
@@ -1384,7 +1407,7 @@ read_s3:
 		}
 	}
 	s3ReadStart := time.Now()
-	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead); err != nil {
+	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
 		return err
 	}
 	metric.FSReadDurationS3Read.Observe(time.Since(s3ReadStart).Seconds())
@@ -1470,16 +1493,17 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 // finds to read entry by entry is planned again so. Once a group proved the object
 // readable, a 416 for an entry read alone past its first byte is a short object: a group
 // of several entries proves it from the least offset of its entries, an entry read alone
-// that does not stream from its offset.
-func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart bool) error {
+// that does not stream from its offset. With short416, a 416 for any read is a short
+// object.
+func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart, short416 bool) error {
 	groups := s.planStorage(vector, minimal, apart)
 	if len(groups) == 1 && !groups[0].alone {
 		if vector.streams() {
 			return s.readStream(ctx, vector, false)
 		}
-		err := s.read(ctx, vector, minimal, false)
+		err := s.read(ctx, vector, minimal, short416)
 		if errors.Is(err, errReadApart) {
-			return s.readStorage(ctx, vector, true, true)
+			return s.readStorage(ctx, vector, true, true, short416)
 		}
 		return err
 	}
@@ -1493,14 +1517,14 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}
-		later := g.alone && sub.Entries[0].Offset > validated
+		later := short416 || g.alone && sub.Entries[0].Offset > validated
 		var err error
 		if sub.streams() {
 			err = s.readStream(ctx, sub, later)
 		} else {
 			err = s.read(ctx, sub, g.minimal, later)
 			if errors.Is(err, errReadApart) {
-				err = s.readStorage(ctx, sub, true, true)
+				err = s.readStorage(ctx, sub, true, true, short416)
 			}
 		}
 		for j, i := range g.entries {
@@ -1624,7 +1648,7 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	return nil
 }
 
-func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead, laterSparseRange bool) (err error) {
+func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead, range416IsShortRead bool) (err error) {
 	if vector.allDone() {
 		// all cache hit
 		return nil
@@ -1654,10 +1678,11 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	}
 
 	key := s.pathToKey(path.File)
-	// The earliest range has already succeeded, so a later 416 is a short object, just as
-	// it is for the original envelope read.
+	// With range416IsShortRead, a 416 is a short object: the range of a cold locking read
+	// replaces a whole-object read, a later sparse range an envelope read whose earliest
+	// range succeeded.
 	sparseErr := func(err error) error {
-		if status, ok := objectStorageStatusCode(err); laterSparseRange && ok && status == 416 {
+		if status, ok := objectStorageStatusCode(err); range416IsShortRead && ok && status == 416 {
 			return moerr.NewUnexpectedEOFNoCtx(path.File)
 		}
 		return err

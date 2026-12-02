@@ -47,7 +47,7 @@ func modFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, pro
 
 // ScalarDivisionNeedsRowEvaluation is used only for scalar /, DIV and MOD.
 // Their otherwise constant results must retain the actual evaluation row count
-// when a successful call can produce SELECT diagnostics. Safe nonzero and NULL
+// when a successful call can produce division warnings. Safe nonzero and NULL
 // constants keep the runtime folding fast path. Resolve policy per execution,
 // after prepared parameters have been materialized, rather than at construction.
 func ScalarDivisionNeedsRowEvaluation(parameters []*vector.Vector, proc *process.Process) bool {
@@ -95,7 +95,7 @@ func ScalarDivisionNeedsRowEvaluation(parameters []*vector.Vector, proc *process
 }
 
 // The kernels own values and strict DML errors. Successful scalar arithmetic
-// owns SELECT diagnostics here, including the heterogeneous integer DIV paths.
+// owns the warnings here, including the heterogeneous integer DIV paths.
 // Batches without NULL results do not resolve variables or scan input rows.
 func appendDivisionByZeroWarnings(parameters []*vector.Vector, result *vector.Vector, proc *process.Process, length int) {
 	if length <= 0 || proc == nil || (!result.IsConstNull() && !result.GetNulls().Any()) {

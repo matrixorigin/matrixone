@@ -19,7 +19,6 @@ import (
 	"container/heap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -77,34 +76,24 @@ func (ctr *container) prepareInMemoryMerge(proc *process.Process, fs []*plan.Ord
 		}
 		ctr.orderCols[i] = cols
 	}
-	ctr.generateCompares(fs)
+	if err := ctr.generateCompares(fs); err != nil {
+		return err
+	}
 	ctr.indexList = make([]int64, len(ctr.batchList))
 	ctr.initInMemoryHeap()
 	return nil
 }
 
-func (ctr *container) generateCompares(fs []*plan.OrderBySpec) {
+func (ctr *container) generateCompares(fs []*plan.OrderBySpec) (err error) {
 	if len(ctr.compares) > 0 {
-		return
+		return nil
 	}
 	ctr.orderTypes = make([]types.Type, len(fs))
-	var desc, nullsLast bool
-	ctr.compares = make([]compare.Compare, len(fs))
-	for i := range ctr.compares {
-		desc = fs[i].Flag&plan2.OrderBySpec_DESC != 0
-		if fs[i].Flag&plan2.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if fs[i].Flag&plan2.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		} else {
-			nullsLast = desc
-		}
-
-		exprTyp := fs[i].Expr.Typ
-		typ := types.MustTypeFromPlan(exprTyp)
-		ctr.orderTypes[i] = typ
-		ctr.compares[i] = compare.NewOrder(typ, desc, nullsLast)
+	for i, spec := range fs {
+		ctr.orderTypes[i] = types.MustTypeFromPlan(spec.Expr.Typ)
 	}
+	ctr.compares, err = colexec.NewSQLCompares(fs)
+	return err
 }
 
 func calcFixedRowBytes(vecs []*vector.Vector) int {
@@ -200,22 +189,7 @@ func (h *inMemoryMergeHeap) Pop() any {
 }
 
 func (ctr *container) compareInMemoryRows(left int, leftRow int64, right int, rightRow int64) int {
-	compares := ctr.compares
-	leftCols := ctr.orderCols[left]
-	rightCols := ctr.orderCols[right]
-	if len(compares) == 1 {
-		compares[0].Set(0, leftCols[0])
-		compares[0].Set(1, rightCols[0])
-		return compares[0].Compare(0, 1, leftRow, rightRow)
-	}
-	for k := 0; k < len(compares); k++ {
-		compares[k].Set(0, leftCols[k])
-		compares[k].Set(1, rightCols[k])
-		if r := compares[k].Compare(0, 1, leftRow, rightRow); r != 0 {
-			return r
-		}
-	}
-	return 0
+	return ctr.compares.Compare(ctr.orderKeys[left], leftRow, ctr.orderKeys[right], rightRow)
 }
 
 func (ctr *container) computeInMemoryWinnerChunk(winner int, loser int, budgetChunk int) int {
@@ -236,39 +210,22 @@ func (ctr *container) computeInMemoryWinnerChunk(winner int, loser int, budgetCh
 		limit = maxWinnerChunkRows
 	}
 
-	compares := ctr.compares
-	for k := 0; k < len(compares); k++ {
-		compares[k].Set(0, ctr.orderCols[winner][k])
-		compares[k].Set(1, ctr.orderCols[loser][k])
-	}
+	return ctr.winnerChunk(ctr.orderKeys[winner], start, ctr.orderKeys[loser], loserRow, limit)
+}
 
+// winnerChunk counts the rows of winner from start, which is known to be one,
+// that sort no later than row loserRow of loser, up to limit.
+func (ctr *container) winnerChunk(winner []vector.SQLColumn, start int64, loser []vector.SQLColumn, loserRow int64, limit int) int {
 	chunk := 1
-	if len(compares) == 1 {
-		cmp := compares[0]
-		for chunk < limit {
-			nextRow := start + int64(chunk)
-			if cmp.Compare(0, 1, nextRow, loserRow) <= 0 {
-				chunk++
-			} else {
-				break
-			}
+	if len(ctr.compares) == 1 {
+		compare, winnerCol, loserCol := ctr.compares[0], winner[0], loser[0]
+		for chunk < limit && compare(winnerCol, start+int64(chunk), loserCol, loserRow) <= 0 {
+			chunk++
 		}
 		return chunk
 	}
-	for chunk < limit {
-		nextRow := start + int64(chunk)
-		ordered := true
-		for k := 0; k < len(compares); k++ {
-			if r := compares[k].Compare(0, 1, nextRow, loserRow); r != 0 {
-				ordered = r < 0
-				break
-			}
-		}
-		if ordered {
-			chunk++
-		} else {
-			break
-		}
+	for chunk < limit && ctr.compares.Compare(winner, start+int64(chunk), loser, loserRow) <= 0 {
+		chunk++
 	}
 	return chunk
 }
@@ -283,11 +240,13 @@ func (ctr *container) initInMemoryHeap() {
 	for i := range ctr.inMemoryHeapPos {
 		ctr.inMemoryHeapPos[i] = -1
 	}
+	ctr.orderKeys = make([][]vector.SQLColumn, len(ctr.batchList))
 	items := make([]int, 0, len(ctr.batchList))
 	for i := range ctr.batchList {
 		if ctr.batchList[i] == nil {
 			continue
 		}
+		ctr.orderKeys[i] = vector.AppendSQLColumns(nil, ctr.orderCols[i]...)
 		ctr.inMemoryHeapPos[i] = len(items)
 		items = append(items, i)
 	}
@@ -310,6 +269,7 @@ func (ctr *container) removeInMemoryBatch(proc *process.Process, index int) erro
 	ctr.spillMemUsage -= int64(bat.Allocated())
 	if ctr.inMemoryHeap != nil {
 		heap.Remove(ctr.inMemoryHeap, ctr.inMemoryHeapPos[index])
+		ctr.orderKeys[index] = nil
 	}
 	freeOrderColumns(proc.GetMPool(), bat, cols)
 	bat.Clean(ctr.residentMP(proc))
@@ -613,7 +573,9 @@ func (mergeOrder *MergeOrder) Call(
 
 			orderCols, evalErr := ctr.evaluateOrderColumns(proc, input.Batch)
 			if evalErr != nil && mpool.IsRetryableAllocationCapacity(evalErr) && len(ctr.batchList) > 0 {
-				ctr.generateCompares(mergeOrder.OrderBySpecs)
+				if err = ctr.generateCompares(mergeOrder.OrderBySpecs); err != nil {
+					return vm.CancelResult, err
+				}
 				if err = ctr.spillCachedRuns(proc, analyzer); err != nil {
 					return vm.CancelResult, err
 				}
@@ -625,7 +587,11 @@ func (mergeOrder *MergeOrder) Call(
 
 			if ctr.shouldSpill(int64(input.Batch.Allocated())) || len(ctr.batchList) >= maxResidentBatches {
 				if !ctr.spilling {
-					ctr.generateCompares(mergeOrder.OrderBySpecs)
+					if err = ctr.generateCompares(mergeOrder.OrderBySpecs); err != nil {
+						freeOrderColumns(proc.Mp(), input.Batch, orderCols)
+						cleanOwned(input.Batch)
+						return vm.CancelResult, err
+					}
 					if err = ctr.spillCachedRuns(proc, analyzer); err != nil {
 						freeOrderColumns(proc.Mp(), input.Batch, orderCols)
 						cleanOwned(input.Batch)
@@ -658,7 +624,10 @@ func (mergeOrder *MergeOrder) Call(
 				retained,
 			)
 			if err != nil && mpool.IsRetryableAllocationCapacity(err) {
-				ctr.generateCompares(mergeOrder.OrderBySpecs)
+				if err := ctr.generateCompares(mergeOrder.OrderBySpecs); err != nil {
+					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
+					return vm.CancelResult, err
+				}
 				if spillErr := ctr.spillCachedRuns(proc, analyzer); spillErr != nil {
 					freeOrderColumns(proc.Mp(), input.Batch, orderCols)
 					return vm.CancelResult, spillErr

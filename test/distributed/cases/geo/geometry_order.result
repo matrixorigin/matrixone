@@ -1,0 +1,108 @@
+drop database if exists geometry_order;
+create database geometry_order;
+use geometry_order;
+create table g(a int, g geometry32);
+insert into g select result, st_geomfromtext(concat('POINT(', result, ' ', result % 7, ')')) from generate_series(1, 20000) t;
+select a, st_astext(g) from g order by a desc limit 3;
+➤ a[4,32,0]  ¦  st_astext(g)[12,65535,0]  𝄀
+20000  ¦  POINT(20000 1)  𝄀
+19999  ¦  POINT(19999 0)  𝄀
+19998  ¦  POINT(19998 6)
+select a, st_astext(g) from g order by a % 10, a limit 2;
+➤ a[4,32,0]  ¦  st_astext(g)[12,65535,0]  𝄀
+10  ¦  POINT(10 3)  𝄀
+20  ¦  POINT(20 6)
+select count(*) from (select g from g order by g limit 5) t;
+➤ count(*)[-5,64,0]  𝄀
+5
+create table p(v int, g geometry, g32 geometry32);
+insert into p values
+(5, st_geomfromtext('POINT(2 2)'), st_geomfromtext('POINT(2 2)')),
+(10, st_geomfromtext('POINT(1 1)'), st_geomfromtext('POINT(1 1)')),
+(20, st_geomfromtext('POINT(1 1)'), st_geomfromtext('POINT(1 1)')),
+(30, st_geomfromtext('POINT(2 2)'), st_geomfromtext('POINT(2 2)')),
+(40, null, null),
+(50, st_geomfromtext('POINT(1 1)'), st_geomfromtext('POINT(1 1)'));
+select v, count(*) over (partition by g) c from p order by v;
+➤ v[4,32,0]  ¦  c[-5,64,0]  𝄀
+5  ¦  2  𝄀
+10  ¦  3  𝄀
+20  ¦  3  𝄀
+30  ¦  2  𝄀
+40  ¦  1  𝄀
+50  ¦  3
+select v, count(*) over (partition by g32) c from p order by v;
+➤ v[4,32,0]  ¦  c[-5,64,0]  𝄀
+5  ¦  2  𝄀
+10  ¦  3  𝄀
+20  ¦  3  𝄀
+30  ¦  2  𝄀
+40  ¦  1  𝄀
+50  ¦  3
+select v, row_number() over (partition by g order by v desc) c from p order by v;
+➤ v[4,32,0]  ¦  c[-5,64,0]  𝄀
+5  ¦  2  𝄀
+10  ¦  3  𝄀
+20  ¦  2  𝄀
+30  ¦  1  𝄀
+40  ¦  1  𝄀
+50  ¦  1
+select v, row_number() over (partition by g32 order by v desc) c from p order by v;
+➤ v[4,32,0]  ¦  c[-5,64,0]  𝄀
+5  ¦  2  𝄀
+10  ¦  3  𝄀
+20  ¦  2  𝄀
+30  ¦  1  𝄀
+40  ¦  1  𝄀
+50  ¦  1
+select v, count(*) over (partition by g, v % 4) c from p order by v;
+➤ v[4,32,0]  ¦  c[-5,64,0]  𝄀
+5  ¦  1  𝄀
+10  ¦  2  𝄀
+20  ¦  1  𝄀
+30  ¦  1  𝄀
+40  ¦  1  𝄀
+50  ¦  2
+select * from (select v, row_number() over (partition by g32 order by v) r from p) t where r <= 1 order by v;
+➤ v[4,32,0]  ¦  r[-5,64,0]  𝄀
+5  ¦  1  𝄀
+10  ¦  1  𝄀
+40  ¦  1
+select v, dense_rank() over (order by g) r from p order by v;
+➤ v[4,32,0]  ¦  r[-5,64,0]  𝄀
+5  ¦  2  𝄀
+10  ¦  3  𝄀
+20  ¦  3  𝄀
+30  ¦  2  𝄀
+40  ¦  1  𝄀
+50  ¦  3
+select v, st_astext(g) from p order by g, v desc;
+➤ v[4,32,0]  ¦  st_astext(g)[12,65535,0]  𝄀
+40  ¦  null  𝄀
+30  ¦  POINT(2 2)  𝄀
+5  ¦  POINT(2 2)  𝄀
+50  ¦  POINT(1 1)  𝄀
+20  ¦  POINT(1 1)  𝄀
+10  ¦  POINT(1 1)
+select v, st_astext(g32) from p order by g32 desc, v;
+➤ v[4,32,0]  ¦  st_astext(g32)[12,65535,0]  𝄀
+10  ¦  POINT(1 1)  𝄀
+20  ¦  POINT(1 1)  𝄀
+50  ¦  POINT(1 1)  𝄀
+5  ¦  POINT(2 2)  𝄀
+30  ¦  POINT(2 2)  𝄀
+40  ¦  null
+select v, st_astext(g32) from p order by g32, v limit 4;
+➤ v[4,32,0]  ¦  st_astext(g32)[12,65535,0]  𝄀
+40  ¦  null  𝄀
+5  ¦  POINT(2 2)  𝄀
+30  ¦  POINT(2 2)  𝄀
+10  ¦  POINT(1 1)
+create table o(id int, g geometry32);
+insert into o values (1, st_geomfromtext('POINT(1 1)')), (2, st_geomfromtext('POINT(2 2)')), (3, null);
+select o.id, (select p.v from p where p.g32 = o.g order by p.v desc limit 1) x from o order by o.id;
+➤ id[4,32,0]  ¦  x[4,32,0]  𝄀
+1  ¦  50  𝄀
+2  ¦  30  𝄀
+3  ¦  null
+drop database geometry_order;

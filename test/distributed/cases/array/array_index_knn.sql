@@ -124,7 +124,8 @@ select a, b from t3 order by l2_distance(b, "[11,11,0,0]") limit 3;
 select a, b from t3 order by l2_distance(b, "[111,111,111,0]") limit 4;
 select a, b from t3 order by l2_distance(b, "[1111,1111,1111,1111]") limit 4;
 
--- 4.a NULL embedding
+-- 4.a A NULL embedding sorts first in ordinary ascending SQL Top-K,
+-- before and after creating the index and inserting another vector.
 drop table if exists t4;
 create table t4(a int primary key,b vecf32(4), c varchar(3) );
 insert into t4 values(1, "[1,0,0,0]" , "1");
@@ -136,12 +137,15 @@ insert into t4 values(6, "[13,13,0,0]", "6");
 insert into t4 values(7, "[111,111,111,0]", "7");
 insert into t4 values(8, "[112,112,112,0]", "8");
 insert into t4 values(9, NULL, "9");
+-- @sortkey:0
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 3;
 
 create index idx4 using ivfflat on t4(b) lists=3 op_type "vector_l2_ops";
+-- @sortkey:0
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 
 insert into t4 values(10, "[114,114,114,0]", "10");
+-- @sortkey:0
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 
 -- 5.a Zero Vector

@@ -629,7 +629,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							finish, err := fs.prepareSharedDecode(v)
 							require.NoError(t, err)
 							require.NotNil(t, finish)
-							err = fs.readStorage(ctx, v, true, true)
+							err = fs.readStorage(ctx, v, true, true, false)
 							finish()
 							require.NoError(t, err)
 						} else {

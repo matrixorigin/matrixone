@@ -175,6 +175,95 @@ func TestAlterCheckGeneratedNames(t *testing.T) {
 	}
 }
 
+func TestAlterCheckKeepsReleasedNameProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name, symbol     string
+		surviving, added uint32
+	}{
+		{"anonymous", "", 2, 3},
+		{"explicit lookalike", "constraint __mo_chk_2 ", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v >= 0), "+tc.symbol+"check(v < 100))")
+			source := mock.ctxt.tables["check_t"]
+			// v4.2.9 stored the same spelling for both declarations.
+			for i, check := range source.Checks {
+				check.Name = LegacyGeneratedCheckName(uint32(i + 1))
+				check.GeneratedNameOrdinal = 0
+			}
+			p, err := runOneStmt(mock, t, "alter table check_t drop check __mo_chk_1, add check(v < 200)")
+			require.NoError(t, err)
+			checks := p.GetDdl().GetAlterTable().CopyTableDef.Checks
+			require.Len(t, checks, 2)
+			require.Equal(t, "__mo_chk_2", checks[0].Name)
+			require.Equal(t, tc.surviving, checks[0].GeneratedNameOrdinal)
+			require.Equal(t, AutoCheckConstraintName("check_t", int(tc.added)), checks[1].Name)
+			require.Equal(t, tc.added, checks[1].GeneratedNameOrdinal)
+			require.Zero(t, source.Checks[1].GeneratedNameOrdinal)
+		})
+	}
+}
+
+func TestRecoverCheckOrdinalsAfterReleasedRename(t *testing.T) {
+	// The release stored the same name for an anonymous column CHECK and for
+	// an explicitly named table CHECK at the corresponding position.
+	const columns = "v int check(v > 0), constraint __mo_chk_2 check(v < 10)"
+	def := &planpb.TableDef{
+		DbName: "db", Name: "live",
+		Checks: []*planpb.CheckDef{
+			{Name: "__mo_chk_1", OriginSql: "`v` > 0"},
+			{Name: "__mo_chk_2", OriginSql: "`v` < 10"},
+		},
+	}
+	def.Createsql = "create table db.original (" + columns + ")"
+	recovered := RecoverGeneratedCheckOrdinals(t.Context(), def)
+	require.Equal(t, uint32(1), recovered.Checks[0].GeneratedNameOrdinal)
+	require.Same(t, def.Checks[1], recovered.Checks[1])
+	require.Zero(t, def.Checks[0].GeneratedNameOrdinal)
+	// The reader of an archive manifest still requires the named source.
+	require.Nil(t, TableCheckDeclarationNames(t.Context(), def.Createsql, "db", "live"))
+
+	for _, ddl := range []string{
+		"create table other.original (" + columns + ")",
+		"create table original (v int check(v > 0))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 20))",
+		"create table original (v int check(v > 0), constraint named check(v < 10))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 10) not enforced)",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			live := *def
+			live.Createsql = ddl
+			require.Same(t, &live, RecoverGeneratedCheckOrdinals(t.Context(), &live))
+		})
+	}
+}
+
+func TestInplaceRenameKeepsReleasedCheckOrdinals(t *testing.T) {
+	for _, actions := range []string{
+		"rename column v to amount, rename to renamed",
+		"rename to renamed, rename column v to amount",
+	} {
+		t.Run(actions, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v > 0), constraint __mo_chk_2 check(v < 10))")
+			source := mock.ctxt.tables["check_t"]
+			source.Checks[0].Name = "__mo_chk_1"
+			source.Checks[0].GeneratedNameOrdinal = 0
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+actions)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, planpb.AlterTable_INPLACE, alter.GetAlgorithmType())
+			checks := alter.GetCopyTableDef().GetChecks()
+			require.Len(t, checks, 2)
+			require.Equal(t, uint32(1), checks[0].GeneratedNameOrdinal)
+			require.Zero(t, checks[1].GeneratedNameOrdinal)
+			require.Contains(t, checks[0].OriginSql, "amount")
+			require.Contains(t, checks[1].OriginSql, "amount")
+			require.Zero(t, source.Checks[0].GeneratedNameOrdinal)
+		})
+	}
+}
+
 func TestAlterCheckRejectsInvalidActions(t *testing.T) {
 	for _, test := range []struct{ clause, want string }{
 		{"add constraint ck check(v>0)", "duplicate check constraint"},

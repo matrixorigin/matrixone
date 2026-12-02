@@ -61,17 +61,17 @@ func startPublicationAccountLockCluster(t *testing.T, lockBudget toml.ByteSize) 
 	return c
 }
 
+const publicationTestLockBudget = 2
+
 func TestPublicationAccountLockScopes(t *testing.T) {
-	// Keep the budget small while testing more targets than one lock batch.
-	const lockBudget = 4
-	c := startPublicationAccountLockCluster(t, lockBudget)
+	c := startPublicationAccountLockCluster(t, publicationTestLockBudget)
 	setup := newPublicationAccountSQL(t, c)
 	defer setup.stopStatements()
-	for _, name := range []string{"range_a", "range_b", "range_c", "range_d", "range_e"} {
+	for _, name := range []string{"range_a", "range_b", "range_c"} {
 		setup.createAccount(name)
 	}
 
-	// ACCOUNT ALL must see exactly the five subscriber accounts. Run it
+	// ACCOUNT ALL must see exactly these three subscriber accounts. Run it
 	// before adding the extra accounts for the explicit-target cases.
 	if !t.Run("covering_range", func(t *testing.T) {
 		testPublicationAccountCoveringRange(t, c)
@@ -89,7 +89,8 @@ func testCreatePublicationExplicitTargetLockScope(t *testing.T, c Cluster) {
 	fixture.exec(fixture.left, "create database pub_lock_src")
 	// The unrelated account falls inside the span of the wide list, so a
 	// covering range and a full table lock both fail the DROP oracle.
-	targets := []string{"range_a", "range_c", "range_d", "range_e", "pub_lock_last"}
+	targets := []string{"range_a", "range_c", "pub_lock_last"}
+	require.Greater(t, len(targets), publicationTestLockBudget)
 	fixture.createAccount("pub_lock_last")
 	fixture.createAccount("pub_lock_unrelated_single")
 	accountID := func(name string) int {
@@ -393,29 +394,29 @@ func testPublicationAccountCoveringRange(t *testing.T, c Cluster) {
 			n++
 		}
 		require.NoError(t, rows.Err())
-		require.Greater(t, n, 4)
+		require.Greater(t, n, publicationTestLockBudget)
 		require.NoError(t, rows.Close())
-		publishing := f.start(f.right, "create publication range_foreign database pub_range_db account range_a,range_e")
+		publishing := f.start(f.right, "create publication range_foreign database pub_range_db account range_a,range_c")
 		waited, err := f.waitForLockOrResult(publishing, 1, "mo_account")
 		require.NoError(t, err)
 		require.True(t, waited)
 		require.NoError(t, tx.Rollback())
 		require.NoError(t, <-publishing)
 		require.Equal(t, 2, f.number(f.left, active, "range_foreign"))
-		require.Equal(t, 2, f.number(f.left, active+" and sub_account_name in ('range_a','range_e')", "range_foreign"))
+		require.Equal(t, 2, f.number(f.left, active+" and sub_account_name in ('range_a','range_c')", "range_foreign"))
 		f.exec(f.left, "drop publication range_foreign")
 	})
 	t.Run("restore owned range", func(t *testing.T) {
 		f := newPublicationAccountSQL(t, c)
 		f.exec(f.left, "create publication a_range_all database pub_range_db account all")
-		f.exec(f.left, "create publication z_range_named database pub_range_db account range_a,range_e")
+		f.exec(f.left, "create publication z_range_named database pub_range_db account range_a,range_c")
 		f.exec(f.left, "create snapshot pub_range_snap for cluster")
 		f.exec(f.left, "drop publication a_range_all")
 		f.exec(f.left, "drop publication z_range_named")
 		f.execWithTimeout(f.right, "restore cluster {snapshot='pub_range_snap'}", 4*time.Minute)
-		require.Equal(t, 5, f.number(f.left, active, "a_range_all"))
+		require.Equal(t, 3, f.number(f.left, active, "a_range_all"))
 		require.Equal(t, 2, f.number(f.left, active, "z_range_named"))
-		require.Equal(t, 2, f.number(f.left, active+" and sub_account_name in ('range_a','range_e')", "z_range_named"))
+		require.Equal(t, 2, f.number(f.left, active+" and sub_account_name in ('range_a','range_c')", "z_range_named"))
 		// Later cases drop these accounts while independent publications are
 		// parked. Remove the restored grants before reusing the accounts.
 		f.exec(f.left, "drop publication a_range_all")

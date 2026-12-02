@@ -22,7 +22,6 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,11 +34,7 @@ func openViewDescriptionDB(t *testing.T, port int64, user string) *sql.DB {
 }
 
 func TestViewDescriptionTwoCN(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	cluster := startPrivateMultiCNCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cn0, err := cluster.GetCNService(0)

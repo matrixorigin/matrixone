@@ -1346,7 +1346,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		delCtx.tableDef = actionTableDef
 		delCtx.sourceStep = actionStep
 		delCtx.rowIdPos = int(tableDef.Name2ColIndex[catalog.Row_ID])
-		delCtx.allDelTableIDs = map[uint64]struct{}{tableDef.TblId: {}}
 		delCtx.skipTargetDelete = true
 		err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
 		putDmlPlanCtx(delCtx)

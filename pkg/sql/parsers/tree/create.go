@@ -2676,6 +2676,8 @@ type CheckIndex struct {
 	Expr             Expr
 	Enforced         bool
 	ConstraintSymbol string
+	// Set when ALTER assigns an anonymous name before binding the final schema.
+	GeneratedNameOrdinal uint32
 }
 
 func (node *CheckIndex) Format(ctx *FmtCtx) {

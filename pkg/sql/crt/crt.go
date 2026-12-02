@@ -66,7 +66,11 @@ func GetIOReadCloser(proc *process.Process, param *tree.ExternParam, data string
 
 	// local data, only used in load local ...,
 	if param.Local {
-		return io.NopCloser(proc.GetLoadLocalReader()), nil
+		reader := proc.GetLoadLocalReader()
+		if reader == nil {
+			return nil, moerr.NewInternalError(proc.Ctx, "LOAD DATA LOCAL requires an active client upload")
+		}
+		return io.NopCloser(reader), nil
 	}
 
 	param.Ctx = process.SQLFileAccessContext(proc.Ctx, proc)

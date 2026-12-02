@@ -976,13 +976,15 @@ const (
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
 	FK_IGNORE_CHECK          = 637
+	MO_IVF_EXACT_RANKABLE    = 638
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 638
+	FUNCTION_END_NUMBER = 639
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
+	"mo_ivf_exact_rankable":         MO_IVF_EXACT_RANKABLE,
 	"mo_assert_snapshot_after":      MO_ASSERT_SNAPSHOT_AFTER,
 	"__mo_temporal_datetime_bound":  TEMPORAL_DATETIME_BOUND,
 	"__mo_temporal_timestamp_bound": TEMPORAL_TIMESTAMP_BOUND,
