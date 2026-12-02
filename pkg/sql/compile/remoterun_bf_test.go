@@ -50,6 +50,7 @@ func TestMembershipFilterSourcePropagation(t *testing.T) {
 		Proc: proc,
 		DataSource: &Source{
 			node: &plan.Node{
+				IndexReaderParam: partitionedIndexReaderParam(&plan.IndexReaderParam{SkipNaN: true}, 2, 1),
 				TableDef: &plan.TableDef{
 					TableType: catalog.SystemSI_IVFFLAT_TblType_Entries,
 				},
@@ -74,6 +75,8 @@ func TestMembershipFilterSourcePropagation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, decodedScope.DataSource)
 	require.Equal(t, expectedBF, decodedScope.DataSource.MembershipFilterBytes, "Decoded Source should have the membership filter")
+	require.True(t, decodedScope.DataSource.IndexReaderParam.GetSkipNaN())
+	require.EqualValues(t, 1, decodedScope.DataSource.IndexReaderParam.GetPartitionCnIdx())
 }
 
 func TestMembershipFilterSourceDirectPropagation(t *testing.T) {

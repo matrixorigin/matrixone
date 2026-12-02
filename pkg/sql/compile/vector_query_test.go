@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -238,13 +237,13 @@ func TestVectorQueryReaderClone(t *testing.T) {
 }
 
 func TestVectorQueryExecutionBoundary(t *testing.T) {
-	require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(t.Context(), plan2.ExecTypeAP_MULTICN, nil))
+	require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(plan2.ExecTypeAP_MULTICN, nil))
 	q := &plan.Query{Nodes: []*plan.Node{nil, {NodeType: plan.Node_TABLE_SCAN}}}
-	require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(t.Context(), plan2.ExecTypeAP_MULTICN, q))
+	require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(plan2.ExecTypeAP_MULTICN, q))
 	q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_VECTOR_QUERY_TOP})
-	require.Equal(t, plan2.ExecTypeAP_ONECN, vectorQueryExecType(t.Context(), plan2.ExecTypeAP_MULTICN, q))
-	require.Equal(t, plan2.ExecTypeTP, vectorQueryExecType(t.Context(), plan2.ExecTypeTP, q), "TP is already local and must remain prepare-cache eligible")
-	require.Equal(t, plan2.ExecTypeAP_ONECN, vectorQueryExecType(t.Context(), plan2.ExecTypeAP_ONECN, q))
+	require.Equal(t, plan2.ExecTypeAP_ONECN, vectorQueryExecType(plan2.ExecTypeAP_MULTICN, q))
+	require.Equal(t, plan2.ExecTypeTP, vectorQueryExecType(plan2.ExecTypeTP, q), "TP is already local and must remain prepare-cache eligible")
+	require.Equal(t, plan2.ExecTypeAP_ONECN, vectorQueryExecType(plan2.ExecTypeAP_ONECN, q))
 	for _, id := range []int32{0, 1, 42} {
 		require.Less(t, vectorQuerySourceKey(&plan.Node{VectorQuerySourceId: id}), int32(0))
 	}
@@ -253,14 +252,10 @@ func TestVectorQueryExecutionBoundary(t *testing.T) {
 	require.Error(t, (&Scope{PreScopes: []*Scope{s}}).holdAnyCannotRemoteOperator())
 }
 
-func TestIntegerSetSearchStaysOnTheCompilingCN(t *testing.T) {
-	inner := context.WithValue(t.Context(), defines.IvfIntegerSetSearch{}, true)
-	for _, original := range []plan2.ExecType{plan2.ExecTypeTP, plan2.ExecTypeAP_ONECN, plan2.ExecTypeAP_MULTICN} {
-		got := vectorQueryExecType(inner, original, &plan.Query{})
-		require.NotEqual(t, plan2.ExecTypeAP_MULTICN, got)
+func TestEntriesScansRemainEligibleForDistributedExecution(t *testing.T) {
+	entries := &plan.Query{Nodes: []*plan.Node{{NodeType: plan.Node_TABLE_SCAN}}}
+	for _, skipNaN := range []bool{false, true} {
+		entries.Nodes[0].IndexReaderParam = &plan.IndexReaderParam{SkipNaN: skipNaN}
+		require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(plan2.ExecTypeAP_MULTICN, entries))
 	}
-	// Ordinary entries reads, including exact key queries using the original
-	// overload, remain eligible for distributed execution.
-	legacy := context.WithValue(t.Context(), defines.IvfExactSearch{}, true)
-	require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(legacy, plan2.ExecTypeAP_MULTICN, &plan.Query{}))
 }

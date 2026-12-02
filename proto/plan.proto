@@ -737,6 +737,8 @@ message IndexReaderParam {
   DistRange dist_range = 4;
   int32 partition_cn_cnt = 5;
   int32 partition_cn_idx = 6;
+  // A finite L2 predicate disqualifies NaN scores before per-block Top-K.
+  bool skip_nan = 7 [(gogoproto.customname) = "SkipNaN"];
 }
 
 message Node {

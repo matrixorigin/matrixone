@@ -352,7 +352,7 @@ func TestSqlProcessServiceAndAccount(t *testing.T) {
 	require.Equal(t, uint32(42), acc)
 }
 
-func TestIvfIntegerSetSearchScopesLocalExecutionToTheInnerStatement(t *testing.T) {
+func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
@@ -368,7 +368,6 @@ func TestIvfIntegerSetSearchScopesLocalExecutionToTheInnerStatement(t *testing.T
 	var native bool
 	capture := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
 		calls++
-		require.Equal(t, true, ctx.Value(defines.IvfIntegerSetSearch{}))
 		require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
 		if native {
 			require.Equal(t, true, ctx.Value(defines.IvfCandidateSearch{}))
@@ -402,7 +401,6 @@ func TestIvfIntegerSetSearchScopesLocalExecutionToTheInnerStatement(t *testing.T
 		_, err = RunIvfCandidateSearch(caller, "SELECT 1", keys)
 		require.NoError(t, err)
 		require.Nil(t, caller.GetContext().Value(defines.IvfCandidateSearch{}))
-		require.Nil(t, caller.GetContext().Value(defines.IvfIntegerSetSearch{}))
 		require.Equal(t, []byte("outer"), caller.IvfMembershipFilter)
 	}
 	require.Equal(t, 4, calls)

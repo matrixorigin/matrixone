@@ -897,6 +897,7 @@ func TestPushdownVectorIndexTopToTableScanKeepsSupportedLimit(t *testing.T) {
 	builder.pushdownVectorIndexTopToTableScan(2)
 
 	require.NotNil(t, scanNode.IndexReaderParam)
+	require.False(t, scanNode.IndexReaderParam.SkipNaN)
 	require.Equal(t, uint64(8), scanNode.IndexReaderParam.Limit.GetLit().GetU64Val())
 	require.NotNil(t, projNode.ProjectList[0].GetCol())
 }
@@ -1019,12 +1020,18 @@ func TestIvfCandidateTopKeepsOnlyConservativeBlockPruning(t *testing.T) {
 		proc.Ctx = context.WithValue(proc.Ctx, defines.IvfCandidateSearch{}, true)
 		builder.compCtx = &fixedProcessCompilerContext{MockCompilerContext: NewMockCompilerContext(true), proc: proc}
 		scan.TableDef.Cols = []*plan.ColDef{{Name: tc.column}}
+		scan.TableDef.Name2ColIndex = map[string]int32{tc.column: 0}
+		needle := makePlan2StringConstExprWithType("key")
+		if tc.function == "prefix_in" {
+			needle = &plan.Expr{Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1}}}
+		}
 		prefix := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: tc.function},
-			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}}}}}}
+			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}}, needle}}}}
 		scan.FilterList = []*plan.Expr{prefix}
 		scan.BlockFilterList = []*plan.Expr{prefix}
 		builder.pushdownVectorIndexTopToTableScan(2)
 		require.Equal(t, tc.wantNative, scan.IndexReaderParam != nil)
+		require.Equal(t, tc.wantNative, scan.IndexReaderParam.GetSkipNaN())
 		require.Equal(t, tc.wantNative, len(scan.FilterList) == 0)
 		require.Equal(t, []*plan.Expr{prefix}, scan.BlockFilterList)
 	}
