@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/format"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -134,7 +133,7 @@ func formatIntegerPrecision(ivecs []*vector.Vector, result vector.FunctionResult
 				// #30217: MySQL warns (1649) on a NULL locale, then falls
 				// back to en_US.
 				appendLocaleUnknownWarning(proc, "NULL")
-			case format.IsValidLocale(functionUtil.QuickBytesToStr(value)):
+			case isValidLocale(functionUtil.QuickBytesToStr(value)):
 				localeValue = string(value)
 			default:
 				appendLocaleUnknownWarning(proc, functionUtil.QuickBytesToStr(value))
@@ -145,9 +144,9 @@ func formatIntegerPrecision(ivecs []*vector.Vector, result vector.FunctionResult
 		scale := strconv.FormatInt(max(int64(0), min(digits, int64(30))), 10)
 		var formatted string
 		if exact {
-			formatted, err = format.GetNumberFormatExact(number, scale, localeValue)
+			formatted, err = getNumberFormatExact(number, scale, localeValue)
 		} else {
-			formatted, err = format.GetNumberFormat(number, scale, localeValue)
+			formatted, err = getNumberFormat(number, scale, localeValue)
 		}
 		if err != nil {
 			return err

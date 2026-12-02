@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
 
@@ -125,7 +126,7 @@ type fixedSlice struct {
 	sp     *fixedSlicePool
 	atomic struct {
 		len atomic.Uint32
-		ref atomic.Int32
+		ref refs.Count
 	}
 }
 
@@ -169,31 +170,19 @@ func (s *fixedSlice) cap() int {
 }
 
 func (s *fixedSlice) initRef() {
-	if !s.atomic.ref.CompareAndSwap(0, 1) {
+	if s.atomic.ref.Load() != 0 {
 		panic("BUG: invalid initial ref count")
 	}
+	s.atomic.ref.Store(1)
 }
 
 func (s *fixedSlice) tryRef() bool {
-	for {
-		v := s.atomic.ref.Load()
-		if v <= 0 {
-			return false
-		}
-		if s.atomic.ref.CompareAndSwap(v, v+1) {
-			return true
-		}
-	}
+	return s.atomic.ref.TryRetain()
 }
 
 func (s *fixedSlice) unref() {
-	n := s.atomic.ref.Add(-1)
-	if n == 0 {
+	if s.atomic.ref.Release() {
 		s.close()
-		return
-	}
-	if n < 0 {
-		panic("BUG: invalid ref count")
 	}
 }
 

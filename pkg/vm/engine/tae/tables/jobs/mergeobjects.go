@@ -34,12 +34,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/txnentries"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -88,10 +90,43 @@ func NewMergeObjectsTask(
 	rt *dbutils.Runtime,
 	targetObjSize uint32,
 	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, false)
+}
+
+// NewMergeObjectsTaskExact rejects the entire named-object request if any
+// input disappeared before the transaction task was created.
+func NewMergeObjectsTaskExact(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, true)
+}
+
+func newMergeObjectsTask(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool,
+	requireComplete bool) (task *mergeObjectsTask, err error) {
 	objs := mergedObjs
 	mergedObjs = make([]*catalog.ObjectEntry, 0, len(objs))
 	for _, obj := range objs {
-		if obj.HasDropIntent() {
+		if requireComplete {
+			if obj == nil {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			// A drop installs a new version; the captured entry may remain active.
+			current, lookupErr := obj.GetTable().GetObjectByID(obj.ID(), isTombstone)
+			if lookupErr != nil || current == nil || current.HasDropIntent() {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			obj = current
+		} else if obj.HasDropIntent() {
 			continue
 		}
 		mergedObjs = append(mergedObjs, obj)
@@ -271,7 +306,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	} else {
 		err = obj.HybridScan(
@@ -279,7 +314,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			&data,
 			uint16(task.nMergedBlk[objIdx]),
 			task.idxs,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		)
 	}
 	if err != nil {
@@ -294,7 +329,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 			objectID := rowID.BorrowObjectID()
 			obj, err := task.tableEntry.GetObjectByID(objectID, false)
 			if err != nil || canPruneTombstoneTarget(obj, mergeStartTS) {
-				data.Delete(row, common.MergeAllocator)
+				data.Delete(row, engine.MergeAllocator)
 				return nil
 			}
 			return nil
@@ -480,7 +515,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		logutil.Warn(
 			"[MERGE-SLOW-SCHED]",
 			zap.String("task", task.Name()),
-			common.AnyField("duration", time.Since(task.createAt)),
+			zap.Any("duration", time.Since(task.createAt)),
 		)
 	}
 
@@ -545,7 +580,7 @@ func HandleMergeEntryInTxn(
 
 	mergedObjs := make([]*catalog.ObjectEntry, 0, len(entry.MergedObjs))
 	createdObjs = make([]*catalog.ObjectEntry, 0, len(entry.CreatedObjs))
-	ids := make([]*common.ID, 0, len(entry.MergedObjs)*2)
+	ids := make([]*model.ID, 0, len(entry.MergedObjs)*2)
 
 	// drop merged blocks and objects
 	for _, item := range entry.MergedObjs {
@@ -576,7 +611,7 @@ func HandleMergeEntryInTxn(
 		objstats := objectio.NewObjectStatsWithObjectID(objID, false, sorted, false)
 		err := objectio.SetObjectStats(objstats, &stats)
 		// another site to SetLevel is in commiting append in table space
-		if entry.Level > 0 || objstats.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		if entry.Level > 0 || objstats.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 			// for layzer > 0, bump up level
 			// for layzer 0, only bump up level when the produced object's origin size > 90MB
 			if entry.Level < 7 {

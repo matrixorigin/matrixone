@@ -44,6 +44,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/externalwrite"
@@ -2696,6 +2697,34 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
+// CREATE groups indexes by kind, while ALTER appends them in statement order.
+// Partition routing pairs hidden relations by position in SchemaExtra.IndexTables.
+func alignPartitionIndexTables(ctx context.Context, child *plan.CreateTable, parentIndexes []*plan.IndexDef) error {
+	indexes := child.TableDef.Indexes
+	if len(indexes) != len(parentIndexes) || len(indexes) != len(child.IndexTables) {
+		return moerr.NewInternalError(ctx, "partition and parent have different numbers of index tables")
+	}
+	type indexPart struct{ name, role string }
+	type physicalIndex struct {
+		index *plan.IndexDef
+		table *TableDef
+	}
+	parts := make(map[indexPart]physicalIndex, len(indexes))
+	for i, index := range indexes {
+		parts[indexPart{index.IndexName, index.IndexAlgoTableType}] = physicalIndex{index, child.IndexTables[i]}
+	}
+	for i, index := range parentIndexes {
+		key := indexPart{index.IndexName, index.IndexAlgoTableType}
+		part, ok := parts[key]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "partition is missing parent index %q component %q", key.name, key.role)
+		}
+		indexes[i], child.IndexTables[i] = part.index, part.table
+		delete(parts, key)
+	}
+	return nil
+}
+
 // preserveChecksForCreateLike installs deep copies of the source table's
 // structured CHECK metadata after the LIKE table skeleton has been rebuilt.
 // OriginSql is formatted for the source table's creation SQL mode, so it must
@@ -3014,11 +3043,15 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// MySQL regenerates CHECK constraint names for CREATE TABLE LIKE; copied
-		// names would collide in (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) and let
-		// metadata joins attribute the source table's expression to the target.
-		//
-		if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+		parentID, partitionLike := ctx.GetContext().Value(partitionservice.LikeParentIDKey{}).(uint64)
+		if partitionLike {
+			if tableDef.TblId != parentID || !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "partition LIKE source %s.%s does not match parent %d", dbName, tblName, parentID)
+			}
+			// A physical child shares its parent's CHECK names and has no partitions of its own.
+			tableDef.Partition = nil
+		} else if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+			// Public LIKE regenerates CHECK names to avoid schema-wide name collisions.
 			renameCheckConstraintsForClone(tableDef)
 		}
 
@@ -3075,6 +3108,11 @@ func buildCreateTable(
 			// Reattaching the pre-rewrite tableDef here would undo that choice
 			// for data-branch clones and recreate schema-wide name collisions.
 			preserveChecksForCreateLike(p, likeSkeletonDef)
+			if partitionLike {
+				if err := alignPartitionIndexTables(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes); err != nil {
+					return nil, err
+				}
+			}
 			return p, nil
 		}
 

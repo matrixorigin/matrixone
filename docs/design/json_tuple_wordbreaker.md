@@ -285,7 +285,7 @@ rewrite must obey.
 case-insensitive collation as a source of false negatives. It is not: MO
 compares `varchar` by bytes, with no collation-aware comparison in the eval
 path (no case-folding or collation handling in the comparison operators or
-`pkg/vectorize`). Byte equality in the index is exactly the SQL semantics, so
+`pkg/sql/plan/function`). Byte equality in the index is exactly the SQL semantics, so
 no restriction is needed and none is imposed.
 
 **Type family — the one real trap left.** A JSON number `3.14` is indexed as a

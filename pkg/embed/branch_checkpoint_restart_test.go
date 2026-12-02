@@ -321,6 +321,7 @@ func assertDiskGCReclaimsProbe(
 	db *sql.DB,
 	c Cluster,
 	sc branchRestartScenario,
+	alreadyObservedObjects ...string,
 ) {
 	t.Helper()
 
@@ -359,6 +360,8 @@ func assertDiskGCReclaimsProbe(
 
 	_, err := db.ExecContext(ctx, fmt.Sprintf("drop table %s", probeTable))
 	require.NoError(t, err)
+
+	objectNames = append(objectNames, alreadyObservedObjects...)
 
 	_, err = db.ExecContext(ctx, "select mo_ctl('dn','globalcheckpoint','')")
 	require.NoError(t, err)

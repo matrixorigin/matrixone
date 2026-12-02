@@ -22,6 +22,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -145,7 +146,7 @@ func TestORLikeSubjectReuseInvocation(t *testing.T) {
 			root, ok := executor.(*memoRootExpressionExecutor)
 			require.True(t, ok, "eligible expression must have an OR-local owner")
 			require.Len(t, root.states, 1)
-			require.Equal(t, 3, root.states[0].refs)
+			require.Equal(t, refs.LockedCount(3), root.states[0].refs)
 			or := root.executor.(*FunctionExpressionExecutor)
 			for _, leaf := range or.parameterExecutor {
 				ref := leaf.(*FunctionExpressionExecutor).parameterExecutor[0].(*memoExpressionExecutor)

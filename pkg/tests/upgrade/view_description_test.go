@@ -766,11 +766,8 @@ func TestViewDescriptionSubscription(t *testing.T) {
 			}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).
 				WithAccountID(tenantID).WithWaitCommittedLogApplied())
 		}
-		defer func() {
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			require.NoError(t, replaceColumns(restoreCtx, sysview.InformationSchemaColumnsDDL))
-		}()
+		// This test owns the subscriber. Dropping the account also removes its
+		// COLUMNS view on failure, while the fixture quarantines failed scenarios.
 		require.NoError(t, replaceColumns(ctx, sysview.InformationSchemaColumnsV58DDL()))
 		var legacyColumn string
 		require.NoError(t, subscriber.QueryRowContext(ctx,

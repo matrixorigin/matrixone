@@ -436,3 +436,25 @@ func TestPartitionJSONValueIdentity(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(sv, []byte("1.0"), false, mp))
 	require.Equal(t, []int64{0, 1}, run(sv, 2))
 }
+
+// Types without a case of their own are partitioned by their SQL order.
+func TestPartitionGeometry(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, oid := range []types.T{types.T_geometry, types.T_geometry32} {
+		v := vector.NewVec(oid.ToType(), mp)
+		for _, val := range []string{"a", "a", "", "", "b"} {
+			require.NoError(t, vector.AppendBytes(v, []byte(val), val == "", mp))
+		}
+		sels, diffs := []int64{2, 3, 0, 1, 4}, make([]bool, 5)
+		require.Equal(t, []int64{0, 2, 4}, Partition(sels, diffs, nil, v))
+		// boundaries of an earlier key stay
+		require.Equal(t, []int64{0, 2, 3, 4}, PartitionForOrder(sels, []bool{true, false, false, true, false}, nil, v))
+		require.Empty(t, Partition(nil, nil, nil, v))
+		v.Free(mp)
+	}
+	require.Zero(t, mp.CurrNB())
+
+	tuple := vector.NewVec(types.Type{Oid: types.T_tuple, Size: types.VarlenaSize}, mp)
+	tuple.SetLength(1)
+	require.Panics(t, func() { Partition([]int64{0}, make([]bool, 1), nil, tuple) })
+}

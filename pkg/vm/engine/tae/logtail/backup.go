@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
@@ -102,7 +101,7 @@ func visibleAppendableRows(
 		abortVec = bat.Vecs[abortPos]
 	}
 	rowCount := bat.Vecs[objectio.TombstoneAttr_Rowid_Idx].Length()
-	if err = visible.InitWithSize(int64(rowCount), common.DebugAllocator); err != nil {
+	if err = visible.InitWithSize(int64(rowCount), engine.DebugAllocator); err != nil {
 		return err
 	}
 	for row := range rowCount {
@@ -129,13 +128,13 @@ func visibleAppendableRows(
 // removeRowRange removes rows [start, end) of bat.
 func removeRowRange(bat *batch.Batch, start, end int) error {
 	var rows bitmap.Bitmap
-	rows.Init(common.DebugAllocator)
+	rows.Init(engine.DebugAllocator)
 	defer rows.Free()
-	if err := rows.InitWithSize(int64(end), common.DebugAllocator); err != nil {
+	if err := rows.InitWithSize(int64(end), engine.DebugAllocator); err != nil {
 		return err
 	}
 	rows.AddRange(uint64(start), uint64(end))
-	return bat.ShrinkByMask(&rows, true, 0, common.DebugAllocator)
+	return bat.ShrinkByMask(&rows, true, 0, engine.DebugAllocator)
 }
 
 func validateBackupTombstoneBatch(
@@ -327,7 +326,7 @@ func GetTombstonesByBlockId(
 			// Shrink the tombstone batch, Because the rowid in the tombstone is no longer needed after apply,
 			// it cannot be written to disk
 			if needShrink {
-				if err := oData.data[idx].OwnReadOnlyVectors(common.DebugAllocator); err != nil {
+				if err := oData.data[idx].OwnReadOnlyVectors(engine.DebugAllocator); err != nil {
 					return false, err
 				}
 				if err := removeRowRange(oData.data[idx], start, end); err != nil {
@@ -349,7 +348,7 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 	deletedRows = objectio.GetNoReuseBitmap()
 	// The visible rows of each appendable tombstone block, reused per block.
 	var visible bitmap.Bitmap
-	visible.Init(common.DebugAllocator)
+	visible.Init(engine.DebugAllocator)
 	defer visible.Free()
 	if len(d.tombstones) > 0 {
 		if err = buildDS(
@@ -372,21 +371,21 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 					if !tombstone.GetCNCreated() {
 						layout, err := loadSpecialColumnLayout(ctx, d.fs, location)
 						if err != nil {
-							bat.Clean(common.DebugAllocator)
+							bat.Clean(engine.DebugAllocator)
 							return false, err
 						}
 						if err := visibleAppendableRows(ctx, bat, layout, &d.ts, &visible); err != nil {
-							bat.Clean(common.DebugAllocator)
+							bat.Clean(engine.DebugAllocator)
 							return false, err
 						}
 						if visible.Count() != bat.Vecs[0].Length() {
 							// The loaded columns reference the cache; shrink owned copies.
-							if err := bat.OwnReadOnlyVectors(common.DebugAllocator); err != nil {
-								bat.Clean(common.DebugAllocator)
+							if err := bat.OwnReadOnlyVectors(engine.DebugAllocator); err != nil {
+								bat.Clean(engine.DebugAllocator)
 								return false, err
 							}
-							if err := bat.ShrinkByMask(&visible, false, 0, common.DebugAllocator); err != nil {
-								bat.Clean(common.DebugAllocator)
+							if err := bat.ShrinkByMask(&visible, false, 0, engine.DebugAllocator); err != nil {
+								bat.Clean(engine.DebugAllocator)
 								return false, err
 							}
 						}
@@ -438,7 +437,7 @@ func GetCheckpointReader(
 		return nil, context.Cause(ctx)
 	default:
 	}
-	reader := NewCKPReader(version, location, common.CheckpointAllocator, fs)
+	reader := NewCKPReader(version, location, engine.CheckpointAllocator, fs)
 	if err := reader.ReadMeta(ctx); err != nil {
 		return nil, err
 	}
@@ -492,34 +491,34 @@ func trimTombstoneData(
 		}
 		layout, err := loadSpecialColumnLayout(ctx, fs, location)
 		if err != nil {
-			bat.Clean(common.DebugAllocator)
+			bat.Clean(engine.DebugAllocator)
 			return err
 		}
 		var visible bitmap.Bitmap
-		visible.Init(common.DebugAllocator)
+		visible.Init(engine.DebugAllocator)
 		err = visibleAppendableRows(ctx, bat, layout, &ts, &visible)
 		if err != nil {
 			visible.Free()
-			bat.Clean(common.DebugAllocator)
+			bat.Clean(engine.DebugAllocator)
 			return err
 		}
 		if visible.Count() != bat.Vecs[0].Length() {
 			// The loaded columns reference the cache; shrink owned copies.
-			if err := bat.OwnReadOnlyVectors(common.DebugAllocator); err != nil {
+			if err := bat.OwnReadOnlyVectors(engine.DebugAllocator); err != nil {
 				visible.Free()
-				bat.Clean(common.DebugAllocator)
+				bat.Clean(engine.DebugAllocator)
 				return err
 			}
-			if err := bat.ShrinkByMask(&visible, false, 0, common.DebugAllocator); err != nil {
+			if err := bat.ShrinkByMask(&visible, false, 0, engine.DebugAllocator); err != nil {
 				visible.Free()
-				bat.Clean(common.DebugAllocator)
+				bat.Clean(engine.DebugAllocator)
 				return err
 			}
 		}
 		visible.Free()
 		canonical, err := canonicalizeBackupTombstone(ctx, bat, layout)
 		if err != nil {
-			bat.Clean(common.DebugAllocator)
+			bat.Clean(engine.DebugAllocator)
 			return err
 		}
 		bat = canonical
@@ -555,7 +554,7 @@ func canonicalizeBackupTombstone(
 			pos == int(commitPos) {
 			continue
 		}
-		vec.Free(common.DebugAllocator)
+		vec.Free(engine.DebugAllocator)
 	}
 	data.Vecs = nil
 	data.SetRowCount(0)
@@ -711,15 +710,15 @@ func ReWriteCheckpointAndBlockFromKey(
 	lastCkpData *CKPReader,
 	version uint32, ts types.TS,
 ) (location, checkpointLocation objectio.Location, files []string, err error) {
-	logutil.Info("[Start]", common.OperationField("ReWrite Checkpoint"),
-		common.OperandField(loc.String()),
-		common.OperandField(ts.ToString()))
+	logutil.Info("[Start]", zap.String("operation", "ReWrite Checkpoint"),
+		zap.Any("operand", loc.String()),
+		zap.Any("operand", ts.ToString()))
 	phaseNumber := 0
 	defer func() {
 		if err != nil {
-			logutil.Error("[DoneWithErr]", common.OperationField("ReWrite Checkpoint"),
-				common.AnyField("error", err),
-				common.AnyField("phase", phaseNumber),
+			logutil.Error("[DoneWithErr]", zap.String("operation", "ReWrite Checkpoint"),
+				zap.Any("error", err),
+				zap.Any("phase", phaseNumber),
 			)
 		}
 	}()
@@ -742,7 +741,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				released[objectData] = struct{}{}
 				for _, bat := range objectData.data {
 					if bat != nil {
-						bat.Clean(common.DebugAllocator)
+						bat.Clean(engine.DebugAllocator)
 					}
 				}
 				objectData.data = nil
@@ -918,7 +917,7 @@ func ReWriteCheckpointAndBlockFromKey(
 
 			// Sorting rewrites the columns in place; read-only cache columns
 			// are copied into the pool the batch is read and freed with.
-			if err = objectData.data[0].OwnReadOnlyVectors(common.DebugAllocator); err != nil {
+			if err = objectData.data[0].OwnReadOnlyVectors(engine.DebugAllocator); err != nil {
 				return err
 			}
 			sortData := batch.NewBatchWithDeletesOf(objectData.data[0])
@@ -961,7 +960,7 @@ func ReWriteCheckpointAndBlockFromKey(
 		func(oData *objData, writer *ioutil.BlockWriter) (bool, error) {
 			ds := NewBackupDeltaLocDataSource(ctx, fs, ts, dsTombstone)
 			blk := oData.stats.ConstructBlockInfo(uint16(0))
-			bat, sortKey, err := blockio.BlockDataReadBackup(ctx, &blk, ds, nil, ts, fs, common.DebugAllocator)
+			bat, sortKey, err := blockio.BlockDataReadBackup(ctx, &blk, ds, nil, ts, fs, engine.DebugAllocator)
 			if err != nil {
 				return true, err
 			}
@@ -969,7 +968,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				logutil.Info("[Data Empty] ReWrite Checkpoint",
 					zap.String("object", oData.stats.ObjectName().String()),
 					zap.Uint64("tid", oData.tid))
-				bat.Clean(common.DebugAllocator)
+				bat.Clean(engine.DebugAllocator)
 				return true, nil
 			}
 			oData.sortKey = sortKey
@@ -992,7 +991,7 @@ func ReWriteCheckpointAndBlockFromKey(
 			resultPos := 0
 			for pos, vec := range oData.data[0].Vecs {
 				if _, special := specialPositions[uint16(pos)]; special {
-					vec.Free(common.DebugAllocator)
+					vec.Free(engine.DebugAllocator)
 					continue
 				}
 				result.Vecs[resultPos] = vec
@@ -1033,7 +1032,7 @@ func ReWriteCheckpointAndBlockFromKey(
 	phaseNumber = 5
 
 	dataSinker := ckputil.NewDataSinker(
-		common.CheckpointAllocator, dstFs, ioutil.WithMemorySizeThreshold(DefaultCheckpointSize))
+		engine.CheckpointAllocator, dstFs, ioutil.WithMemorySizeThreshold(DefaultCheckpointSize))
 	transferred := false
 	defer func() {
 		var cleanupErr error
@@ -1081,7 +1080,7 @@ func ReWriteCheckpointAndBlockFromKey(
 					rowID types.Rowid,
 				) error {
 					if objectType2 == objectType {
-						if err := appendValToBatch(account, dbid, tid, objectType2, objectStats, create, delete, encoder, newMeta, common.CheckpointAllocator); err != nil {
+						if err := appendValToBatch(account, dbid, tid, objectType2, objectStats, create, delete, encoder, newMeta, engine.CheckpointAllocator); err != nil {
 							return err
 						}
 						if insertObjData[i] != nil {
@@ -1091,13 +1090,13 @@ func ReWriteCheckpointAndBlockFromKey(
 									return err
 								}
 							} else {
-								if err := appendValToBatch(account, dbid, tid, objectType2, objectStats, create, delete, encoder, newMeta, common.CheckpointAllocator); err != nil {
+								if err := appendValToBatch(account, dbid, tid, objectType2, objectStats, create, delete, encoder, newMeta, engine.CheckpointAllocator); err != nil {
 									return err
 								}
 								row := newMeta.RowCount() - 1
 								objectio.WithSorted()(insertObjData[i].stats)
 								if err := vector.UpdateAny(
-									newMeta.Vecs[ckputil.TableObjectsAttr_ID_Idx], row, insertObjData[i].stats[:], false, common.CheckpointAllocator,
+									newMeta.Vecs[ckputil.TableObjectsAttr_ID_Idx], row, insertObjData[i].stats[:], false, engine.CheckpointAllocator,
 								); err != nil {
 									return err
 								}
@@ -1146,7 +1145,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				rowID types.Rowid,
 			) error {
 				return appendValToBatch(
-					account, dbid, tid, objectType, objectStats, create, delete, encoder, dest, common.CheckpointAllocator,
+					account, dbid, tid, objectType, objectStats, create, delete, encoder, dest, engine.CheckpointAllocator,
 				)
 			},
 		); err != nil {
@@ -1156,7 +1155,7 @@ func ReWriteCheckpointAndBlockFromKey(
 			return nil, nil, nil, err
 		}
 	}
-	newData := NewCheckpointDataWithSinker(dataSinker, common.CheckpointAllocator)
+	newData := NewCheckpointDataWithSinker(dataSinker, engine.CheckpointAllocator)
 	location, checkpointFiles, err := newData.Sync(
 		ctx, dstFs,
 	)
@@ -1164,9 +1163,9 @@ func ReWriteCheckpointAndBlockFromKey(
 		return nil, nil, nil, err
 	}
 	logutil.Info("[Done]",
-		common.AnyField("checkpoint", location.String()),
-		common.OperationField("ReWrite Checkpoint"),
-		common.AnyField("new object", checkpointFiles))
+		zap.Any("checkpoint", location.String()),
+		zap.String("operation", "ReWrite Checkpoint"),
+		zap.Any("new object", checkpointFiles))
 	files = append(files, checkpointFiles...)
 	files = append(files, location.Name().String())
 	transferred = true

@@ -29,8 +29,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 type tableSpace struct {
@@ -98,7 +99,7 @@ func (space *tableSpace) ReapplyFrozen() (err error) {
 		// the allocator's handle point back to an older object.
 		patchHandle := tableData.GetHandle(space.isTombstone)
 		driver := patchHandle.SetAppender(&info.dest)
-		err = driver.ApplyAppendAt(bat, info.destOff, space.table.store.txn)
+		err = driver.ApplyAppendAt(bat, info.destOff, space.node.appendSourceSchema())
 		driver.Close()
 		bat.Close()
 		if err != nil {
@@ -167,7 +168,7 @@ func (space *tableSpace) ApplyAppend() (err error) {
 		ctx := space.appends[space.applied]
 		bat, _ := ctx.node.Window(ctx.start, ctx.start+ctx.count)
 		if err = ctx.driver.ApplyAppendAt(
-			bat, ctx.dest, space.table.store.txn); err != nil {
+			bat, ctx.dest, ctx.node.appendSourceSchema()); err != nil {
 			bat.Close()
 			return
 		}
@@ -354,7 +355,7 @@ func (space *tableSpace) prepareApplyObjectStats(stats objectio.ObjectStats) (er
 
 	if shouldCreateNewObj() {
 		// another site to SetLevel is in committing merge task
-		if stats.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		if stats.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 			stats.SetLevel(1)
 		}
 		if catalog.CheckMergeTrace(space.table.entry.ID) {
@@ -520,7 +521,7 @@ func (space *tableSpace) Rows() (n uint32) {
 	return space.node.Rows()
 }
 
-func (space *tableSpace) GetByFilter(filter *handle.Filter) (id *common.ID, offset uint32, err error) {
+func (space *tableSpace) GetByFilter(filter *handle.Filter) (id *model.ID, offset uint32, err error) {
 	if !space.table.GetLocalSchema(space.isTombstone).HasPK() {
 		id = space.table.entry.AsCommonID()
 		rid := filter.Val.(types.Rowid)
