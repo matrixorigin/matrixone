@@ -34,9 +34,6 @@ func (sc *StatsInfo) Merge(newInfo *StatsInfo) {
 	}
 	// TODO: do not handle ShuffleRange for now.
 	// sc.ShuffleRangeMap = nil
-	// Prefix frequencies describe one population. Discard them when
-	// combining independently collected table stats.
-	sc.IndexPrefixes = nil
 	sc.NdvMap = mergeMaps(sc.NdvMap, newInfo.NdvMap)
 	sc.MinValMap = mergeMaps(sc.MinValMap, newInfo.MinValMap)
 	sc.MaxValMap = mergeMaps(sc.MaxValMap, newInfo.MaxValMap)

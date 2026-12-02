@@ -29,8 +29,6 @@ type pointSampleTestContext struct {
 	sample func(uint64, uint64, int, [][]engine.IndexPointKey) (engine.IndexPointSample, bool)
 }
 
-func (c pointSampleTestContext) GetStatsCache() *StatsCache { return nil }
-
 func (c pointSampleTestContext) SamplePointIndexMatches(db, table uint64, rows int, keys [][]engine.IndexPointKey) (engine.IndexPointSample, bool) {
 	return c.sample(db, table, rows, keys)
 }

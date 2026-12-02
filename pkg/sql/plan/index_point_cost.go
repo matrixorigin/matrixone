@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -186,9 +185,13 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 	if builder.compCtx == nil {
 		return -1
 	}
-	if w := builder.getStatsInfoByTableID(node.TableDef.TblId); w != nil && len(w.stats.GetIndexPrefixes()) > 0 {
-		if winner := builder.analyzedPointWinner(node, group, columnNames, w.stats.GetIndexPrefixes()); winner >= 0 {
-			return winner
+	if reader, ok := builder.compCtx.(interface {
+		IndexPrefixStats(table *plan.TableDef) engine.IndexPrefixFrequencies
+	}); ok {
+		if frequencies := reader.IndexPrefixStats(node.TableDef); len(frequencies) != 0 {
+			if winner := builder.analyzedPointWinner(node, group, columnNames, frequencies); winner >= 0 {
+				return winner
+			}
 		}
 	}
 	if node.Stats.TableCnt > 32*objectio.BlockMaxRows {
@@ -230,7 +233,7 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 
 // Rank only a complete set of measurements from the same ANALYZE. Encode
 // literals with the same serial_full function used when collecting the keys.
-func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexPointAccess, names [engine.MaxPointSampleColumns]string, stats map[string]*statsinfo.IndexPrefixStats) int {
+func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexPointAccess, names [engine.MaxPointSampleColumns]string, stats engine.IndexPrefixFrequencies) int {
 	var args [engine.MaxPointSampleColumns]*plan.Expr
 	var cols [engine.MaxPointSampleColumns]string
 	var intervals [engine.MaxPointSampleCandidates]indexPointInterval
@@ -241,7 +244,7 @@ func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexP
 			args[j] = node.FilterList[pos].GetF().Args[1]
 		}
 		dist := stats[strings.Join(cols[:n], "\x00")]
-		if dist == nil || float64(dist.Rows) != node.Stats.TableCnt {
+		if dist == nil || dist.Rows == 0 {
 			return -1
 		}
 		var hash uint64

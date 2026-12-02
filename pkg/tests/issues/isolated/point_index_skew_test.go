@@ -121,24 +121,46 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	reader, err := db.Conn(ctx)
 	require.NoError(t, err)
 	defer reader.Close()
-	for _, tc := range []struct {
-		pred, idx string
-		hits      int
-	}{
-		{"a=1 and b=1 and c=101", "ix_ab", 30},
-		{"a=1 and d=1 and c=101", "ix_c", 300},
-		{"a=0 and d=0 and c=9999", "ix_ad", 3000},
-	} {
-		q := " from point_correlation.t where " + tc.pred
-		got, err := testutils.QueryText(ctx, reader, "explain analyze select *"+q+" order by payload,id limit 1")
+	checkPlan := func(conn *sql.Conn, pred, idx string, scanned, matches int) {
+		t.Helper()
+		q := " from point_correlation.t where " + pred
+		got, err := testutils.QueryText(ctx, conn, "explain analyze select *"+q+" order by payload,id limit 1")
 		require.NoError(t, err)
-		// The index scan produces the candidate keys. The base scan can
-		// stop earlier once the top row is known.
-		requireScanInputRows(t, got, "Index Table Scan on t."+tc.idx, tc.hits)
-		var hits int
-		require.NoError(t, reader.QueryRowContext(ctx, "select count(*)"+q).Scan(&hits))
-		require.Equal(t, tc.hits, hits)
+		requireScanInputRows(t, got, "Index Table Scan on t."+idx, scanned)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*)"+q).Scan(&count))
+		require.Equal(t, matches, count)
 	}
+	exec := func(sql string) {
+		t.Helper()
+		_, err := writer.ExecContext(ctx, sql)
+		require.NoError(t, err)
+	}
+	const first = "a=1 and d=1 and c=101"
+	const second = "a=11 and d=11 and c=111"
+	checkPlan(reader, "a=1 and b=1 and c=101", "ix_ab", 30, 30)
+	checkPlan(reader, first, "ix_c", 300, 300)
+	checkPlan(reader, "a=0 and d=0 and c=9999", "ix_ad", 3000, 3000)
+
+	// The writer sees its own new distribution. A concurrent reader still
+	// sees the committed one, including after the writer rolls back.
+	const update = "update point_correlation.t set c=101 where a<10 and c<>101"
+	exec("begin")
+	exec(update)
+	checkPlan(writer, first, "ix_ad", 3000, 3000)
+	checkPlan(reader, first, "ix_c", 300, 300)
+	exec("rollback")
+	checkPlan(writer, first, "ix_c", 300, 300)
+
+	exec(update)
+	checkPlan(reader, first, "ix_ad", 3000, 3000)
+
+	// The approximate table count can lag an append. A full ANALYZE still
+	// measures the new population, and already connected readers can use it.
+	exec("insert into point_correlation.t select 300000+result,99,99,99,101,result from generate_series(1,12000)g")
+	exec("analyze table point_correlation.t")
+	checkPlan(reader, first, "ix_ad", 3000, 3000)
+	checkPlan(reader, second, "ix_c", 300, 300)
 }
 
 func requireScanInputRows(t *testing.T, explained, scan string, rows int) {

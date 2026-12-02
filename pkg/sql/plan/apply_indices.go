@@ -2249,6 +2249,9 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 			prepared, err := builder.prepareIndexJoin(indexes[access.index], node, EqualIndexCondition, access.filters, scanSnapshot)
 			propagateKeySetControlError(builder.GetContext(), err)
 			if err == nil && prepared != nil {
+				// The override was proven for this snapshot, including its workspace.
+				// Reusing the physical plan would bypass that check on the next query.
+				node.NotCacheable = true
 				retID, _ := builder.publishIndexJoin(prepared, node, EqualIndexCondition, access.filters)
 				return retID
 			}

@@ -18,23 +18,72 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-func publishAnalyzePrefixes(ses *Session, ctx context.Context, table *plan.TableDef, visible int, prefixes []plan2.AnalyzeIndexPrefix, result *MysqlResultSet) error {
+type indexPrefixStatsStore interface {
+	SetIndexPrefixStats(context.Context, timestamp.Timestamp, *plan.TableDef, engine.IndexPrefixFrequencies)
+	IndexPrefixStats(context.Context, client.TxnOperator, *plan.TableDef) engine.IndexPrefixFrequencies
+}
+
+func indexPrefixStore(th *TxnHandler) indexPrefixStatsStore {
+	store := th.GetStorage()
+	if wrapped, ok := store.(*engine.EntireEngine); ok {
+		store = wrapped.Engine
+	}
+	s, _ := store.(indexPrefixStatsStore)
+	return s
+}
+
+func (tcc *TxnCompilerContext) IndexPrefixStats(table *plan.TableDef) engine.IndexPrefixFrequencies {
+	th := tcc.GetTxnHandler()
+	if s := indexPrefixStore(th); s != nil {
+		return s.IndexPrefixStats(tcc.GetContext(), th.GetTxn(), table)
+	}
+	return nil
+}
+
+type analyzeIndexMeasurement struct {
+	table    *plan.TableDef
+	prefixes []plan2.AnalyzeIndexPrefix
+	visible  int
+	snapshot timestamp.Timestamp
+}
+
+// Capture the transaction that produced the aggregate row before it commits.
+// The derived SELECT resolves its table independently of the outer ANALYZE.
+func (m *analyzeIndexMeasurement) capture(execCtx *ExecCtx) {
+	m.snapshot = timestamp.Timestamp{}
+	var scanned *plan.TableDef
+	for _, n := range execCtx.cw.Plan().GetQuery().GetNodes() {
+		if n.NodeType != plan.Node_TABLE_SCAN {
+			continue
+		}
+		if scanned != nil || n.TableDef.GetTblId() != m.table.TblId || n.TableDef.GetVersion() != m.table.Version {
+			return
+		}
+		scanned = n.TableDef
+	}
+	if scanned != nil {
+		m.snapshot = currentTxnSnapshotTSForProcess(execCtx.proc)
+	}
+}
+
+func (m *analyzeIndexMeasurement) publish(ses *Session, ctx context.Context, result *MysqlResultSet) error {
 	if result == nil || len(result.Data) != 1 {
 		return moerr.NewInternalError(ctx, "missing ANALYZE aggregate result")
 	}
-	if len(result.Columns) != visible+len(prefixes) || len(result.Data[0]) != len(result.Columns) {
+	if len(result.Columns) != m.visible+len(m.prefixes) || len(result.Data[0]) != len(result.Columns) {
 		return moerr.NewInternalError(ctx, "unexpected ANALYZE result shape")
 	}
-	measured := make(map[string]*pb.IndexPrefixStats, len(prefixes))
-	for i, p := range prefixes {
-		raw, err := result.GetString(ctx, 0, uint64(visible+i))
+	measured := make(engine.IndexPrefixFrequencies, len(m.prefixes))
+	for i, p := range m.prefixes {
+		raw, err := result.GetString(ctx, 0, uint64(m.visible+i))
 		if err != nil {
 			return err
 		}
@@ -47,25 +96,13 @@ func publishAnalyzePrefixes(ses *Session, ctx context.Context, table *plan.Table
 		}
 		measured[p.Key] = &dist
 	}
-	result.Columns = result.Columns[:visible]
-	clear(result.Data[0][visible:])
-	result.Data[0] = result.Data[0][:visible]
-	store := ses.GetTxnHandler().GetStorage()
-	if wrapped, ok := store.(*engine.EntireEngine); ok {
-		store = wrapped.Engine
-	}
-	publisher, ok := store.(interface {
-		SetIndexPrefixStats(pb.StatsInfoKey, *pb.StatsInfo, map[string]*pb.IndexPrefixStats) *pb.StatsInfo
-	})
-	account, err := defines.GetAccountId(ctx)
-	if !ok || err != nil {
-		return nil
-	}
-	cache := ses.GetStatsCache()
-	current := cache.Get(table.TblId)
-	key := pb.StatsInfoKey{AccId: account, DatabaseID: table.DbId, TableID: table.TblId, DbName: table.DbName, TableName: table.Name}
-	if published := publisher.SetIndexPrefixStats(key, current.GetStats(), measured); published != nil {
-		cache.Set(table.TblId, published)
+	result.Columns = result.Columns[:m.visible]
+	clear(result.Data[0][m.visible:])
+	result.Data[0] = result.Data[0][:m.visible]
+	if !m.snapshot.IsEmpty() {
+		if store := indexPrefixStore(ses.GetTxnHandler()); store != nil {
+			store.SetIndexPrefixStats(ctx, m.snapshot, m.table, measured)
+		}
 	}
 	return nil
 }

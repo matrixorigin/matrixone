@@ -3499,7 +3499,7 @@ func TestExecuteAnalyzeDerivedQueryRestoresResponderOnError(t *testing.T) {
 	ses.ReplaceResponser(live)
 	outerExecCtx := &ExecCtx{reqCtx: context.Background(), ses: ses}
 
-	_, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select from")
+	_, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select from", analyzeIndexMeasurement{})
 	require.Error(t, err)
 	require.Same(t, live, ses.GetResponser())
 	require.Same(t, outerExecCtx, ses.GetTxnCompileCtx().execCtx)
@@ -3543,7 +3543,7 @@ func TestExecuteAnalyzeDerivedQueryRestoresResponderOnSuccess(t *testing.T) {
 	ses.txnHandler.txnOp = txnOperator
 	ses.txnHandler.txnCtx = outerExecCtx.reqCtx
 
-	result, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select 1")
+	result, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select 1", analyzeIndexMeasurement{})
 	require.NoError(t, err)
 	require.True(t, observedDerivedSource, "derived execution must exercise the provenance assertion")
 	require.NotNil(t, result)
@@ -3621,7 +3621,7 @@ func TestExecuteAnalyzeDerivedQueryPreservesResponderProperties(t *testing.T) {
 	ses.txnHandler.txnOp = txnOperator
 	ses.txnHandler.txnCtx = outerExecCtx.reqCtx
 
-	_, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select 1")
+	_, err := executeAnalyzeDerivedQuery(ses, outerExecCtx, "select 1", analyzeIndexMeasurement{})
 	require.NoError(t, err)
 	require.Equal(t, uint64(24659), ses.proc.Base.SessionInfo.ConnectionID)
 	require.Same(t, live, ses.GetResponser())

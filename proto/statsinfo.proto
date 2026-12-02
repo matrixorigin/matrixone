@@ -65,8 +65,6 @@ message StatsInfo {
   int64 ApproxObjectNumber = 10;
   double TableCnt = 11;
   string TableName = 12;
-  // Measured equality-prefix distributions, replaced with the table statistics.
-  map<string, IndexPrefixStats> IndexPrefixes = 14;
   reserved 13;
 //  int64 TimeSecond = 13;
 }

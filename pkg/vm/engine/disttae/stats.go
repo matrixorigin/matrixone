@@ -324,31 +324,6 @@ func (gs *GlobalStats) keyExists(key pb.StatsInfoKey) bool {
 	return ok
 }
 
-// SetIndexPrefixStats attaches a completed ANALYZE to the same immutable table
-// stats used by its scan. A concurrent refresh, removal, or differing visible
-// row count makes this optional observation obsolete. The next ordinary table
-// stats refresh replaces these distributions along with the other estimates.
-func (e *Engine) SetIndexPrefixStats(key pb.StatsInfoKey, expected *pb.StatsInfo, prefixes map[string]*pb.IndexPrefixStats) *pb.StatsInfo {
-	if expected == nil || len(prefixes) == 0 {
-		return nil
-	}
-	gs := e.globalStats
-	gs.mu.Lock()
-	defer gs.mu.Unlock()
-	if gs.mu.statsInfoMap[key] != expected {
-		return nil
-	}
-	for _, dist := range prefixes {
-		if dist.GetRows() == 0 || float64(dist.Rows) != expected.TableCnt {
-			return nil
-		}
-	}
-	next := *expected
-	next.IndexPrefixes = prefixes
-	gs.mu.statsInfoMap[key] = &next
-	return &next
-}
-
 // RemoveTid removes all statsInfoMap entries for the given table ID.
 // Called from cleanMemoryTableWithTable (1+ hour after unsubscribe/drop)
 // to prevent unbounded map growth. Safe because no queries target a

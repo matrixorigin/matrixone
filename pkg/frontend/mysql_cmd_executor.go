@@ -1330,8 +1330,7 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 	results := make([]ExecResult, 0, len(stmt.Entries))
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
-		var table *plan.TableDef
-		var prefixes []plan2.AnalyzeIndexPrefix
+		var measurement analyzeIndexMeasurement
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
 			// call below may have left it pointing at a closed tempExecCtx
@@ -1343,7 +1342,6 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if err != nil {
 				return err
 			}
-			table = def
 			for _, col := range def.Cols {
 				if !col.Hidden {
 					cols = append(cols, tree.Identifier(col.GetOriginCaseName()))
@@ -1356,19 +1354,14 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			_, hinted := leadingHintContent(execCtx.sqlOfStmt)
 			if !execCtx.rewriteEnabled && !hinted && obj != nil && obj.PubInfo == nil && obj.SubscriptionName == "" && entry.Table.AtTsExpr == nil &&
 				!ses.GetTxnHandler().InMultiStmtTransactionMode() && currentProtocolVersion(execCtx.proc) >= defines.MORPCVersion13 {
-				prefixes = plan2.AnalyzeIndexPrefixes(def)
+				measurement = analyzeIndexMeasurement{table: def, prefixes: plan2.AnalyzeIndexPrefixes(def), visible: len(cols)}
 			}
 		}
-		sql := buildAnalyzeDerivedSQL(entry, cols, prefixes...)
+		sql := buildAnalyzeDerivedSQL(entry, cols, measurement.prefixes...)
 		sql = inheritAnalyzeRewriteHint(execCtx.sqlOfStmt, sql)
-		result, err := executeAnalyzeDerivedQuery(ses, execCtx, sql)
+		result, err := executeAnalyzeDerivedQuery(ses, execCtx, sql, measurement)
 		if err != nil {
 			return err
-		}
-		if len(prefixes) > 0 {
-			if err := publishAnalyzePrefixes(ses, execCtx.reqCtx, table, len(cols), prefixes, result); err != nil {
-				return err
-			}
 		}
 		results = append(results, result)
 	}
@@ -1384,14 +1377,15 @@ func inheritAnalyzeRewriteHint(outerSQL, derivedSQL string) string {
 	return "/*+" + content + "*/ " + derivedSQL
 }
 
-func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string) (*MysqlResultSet, error) {
+func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string, measurement analyzeIndexMeasurement) (*MysqlResultSet, error) {
 	liveResponder := ses.GetResponser()
 	proto := &analyzeDerivedProtocol{
 		internalProtocol: &internalProtocol{
 			result:      &internalExecResult{},
 			stashResult: true,
 		},
-		live: liveResponder,
+		live:        liveResponder,
+		measurement: measurement,
 	}
 	ses.ReplaceResponser(&analyzeDerivedResponder{
 		MysqlResp: NewMysqlResp(proto),
@@ -1422,14 +1416,28 @@ func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string)
 	if err := doComQuery(ses, &tempExecCtx, derivedInput); err != nil {
 		return nil, err
 	}
-	return proto.swapOutResult().resultSet, nil
+	result := proto.swapOutResult().resultSet
+	if len(proto.measurement.prefixes) > 0 {
+		if err := proto.measurement.publish(ses, outerExecCtx.reqCtx, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // analyzeDerivedProtocol keeps the internal protocol's output sink while exposing
 // the live connection properties to code executing the derived statement.
 type analyzeDerivedProtocol struct {
 	*internalProtocol
-	live Responser
+	live        Responser
+	measurement analyzeIndexMeasurement
+}
+
+func (p *analyzeDerivedProtocol) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat *batch.Batch) error {
+	if len(p.measurement.prefixes) > 0 && bat.RowCount() > 0 {
+		p.measurement.capture(execCtx)
+	}
+	return p.internalProtocol.Write(execCtx, crs, bat)
 }
 
 var _ MysqlRrWr = (*analyzeDerivedProtocol)(nil)
