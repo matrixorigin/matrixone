@@ -1,4 +1,5 @@
 drop publication if exists paid_orders;
+drop publication if exists projected_orders;
 drop publication if exists order_projection;
 drop publication if exists query_legacy_control;
 drop publication if exists query_set_projection;
@@ -12,7 +13,7 @@ create account query_reader admin_name 'admin' identified by '111';
 create account query_reader_two admin_name 'admin' identified by '111';
 
 create database query_sales;
-create table query_sales.orders(id int primary key, customer_id int, status varchar(12), amount int, private_note varchar(30));
+create table query_sales.orders(id int primary key, customer_id int, status varchar(12), amount int, private_note varchar(30), key orders_amount(amount));
 create table query_sales.customers(id int primary key, region varchar(10));
 create table query_sales.paid_orders(physical_only int primary key);
 insert into query_sales.orders values (1,10,'paid',12,'first'),(2,20,'due',0,'hidden'),(3,30,'paid',4,'unmatched');
@@ -75,10 +76,21 @@ select id from query_sales.orders
 create publication paid_orders database query_sales query
     (select o.id as order_id, c.region, c.id as matched_customer, o.amount from orders o left join query_sales.customers c
         on o.customer_id = c.id where o.status = 'paid') account query_reader, query_reader_two;
+create publication projected_orders database query_sales query
+    (select id as first_id, id as second_id, amount from orders) account query_reader;
+select p.second_id as id, p.amount + 1 as adjusted
+    from (select id as first_id, id as second_id, amount from query_sales.orders) p
+    where p.amount >= 4 and p.first_id <= 3 order by id limit 2;
+select p.order_id, m.label, p.region
+    from (select o.id as order_id, c.region, o.amount from query_sales.orders o left join query_sales.customers c
+        on o.customer_id = c.id where o.status = 'paid') p
+    left join (select 1 as id, 'a' as label union all select 1, 'b') m on p.order_id = m.id
+    where p.amount >= 4 order by p.order_id, m.label;
 create table query_sales.copy_keep(unused int, id int not null, enabled int not null);
 insert into query_sales.copy_keep values (9,1,1),(8,2,0);
 create publication query_copy_keep database query_sales query
     (select id from copy_keep where enabled = 1) account query_reader;
+select id from (select id from query_sales.copy_keep where enabled = 1) p where p.id >= 1 order by id;
 create table query_sales.copy_replace(id int not null, marker int not null, padding int);
 insert into query_sales.copy_replace values (3,4,5);
 create publication query_copy_replace database query_sales query
@@ -106,6 +118,7 @@ show publication coverage query_legacy_control;
 create snapshot query_publication_physical_table for table query_sales paid_orders from sys publication paid_orders;
 create snapshot query_publication_physical_db for database query_sales from sys publication paid_orders;
 create database query_sub from sys publication paid_orders;
+create database query_sub_direct from sys publication projected_orders;
 create database query_sub_star from sys publication order_projection;
 create database query_sub_legacy from sys publication query_legacy_control;
 create database query_sub_set from sys publication query_set_projection;
@@ -116,12 +129,23 @@ select data_type, column_type, srs_id from information_schema.columns
     where table_schema = 'query_sub_geo' and table_name = 'query_geo_projection' and column_name = 'location';
 
 select * from query_sub_copy_keep.query_copy_keep;
+select p.id from query_sub_copy_keep.query_copy_keep p where p.id >= 1 order by id;
 select * from query_sub_copy_replace.query_copy_replace;
 select flag, named_flags, nullable_flag, nullable_flags, empty_label, hex(raw_payload) from query_sub_set.query_set_projection;
 desc query_sub_set.query_set_projection;
 select column_name, data_type, column_type, character_maximum_length, is_nullable from information_schema.columns
     where table_schema = 'query_sub_set' order by ordinal_position;
 select * from query_sub.paid_orders order by order_id;
+select p.second_id as id, p.amount + 1 as adjusted
+    from query_sub_direct.projected_orders p
+    where p.amount >= 4 and p.first_id <= 3 order by id limit 2;
+select p.order_id, m.label, p.region
+    from query_sub.paid_orders p
+    left join (select 1 as id, 'a' as label union all select 1, 'b') m on p.order_id = m.id
+    where p.amount >= 4 order by p.order_id, m.label;
+select p.second_id from query_sub_direct.projected_orders p where p.amount = 12;
+drop database query_sub_direct;
+
 select order_id from query_sub.paid_orders
     where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
 with orders as (select 99 as id)
@@ -283,6 +307,7 @@ drop database query_local;
 -- @session
 drop publication paid_orders;
 drop publication order_projection;
+drop publication projected_orders;
 drop publication query_set_projection;
 drop publication query_geo_projection;
 drop database query_sales;

@@ -2704,21 +2704,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			newProjList = append(newProjList, expr)
 		}
 
-		if output := node.QueryPublicationOutput; output != nil {
-			names := make([]string, len(neededProj))
-			var metadata []*plan.QueryPublicationColumnMetadata
-			if len(output.ColumnMetadata) == len(output.ColumnNames) {
-				metadata = make([]*plan.QueryPublicationColumnMetadata, len(neededProj))
-			}
-			for i, position := range neededProj {
-				names[i] = output.ColumnNames[position]
-				if metadata != nil {
-					metadata[i] = output.ColumnMetadata[position]
-				}
-			}
-			output.ColumnNames, output.ColumnMetadata = names, metadata
-		}
-
 		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
@@ -3202,7 +3187,7 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -3279,7 +3264,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT || node.QueryPublicationOutput != nil {
+	if node.NodeType != plan.Node_PROJECT {
 		return nodeID
 	}
 	childNodeID := node.Children[0]
@@ -3305,6 +3290,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.skipStats = builder.canSkipStats()
 		builder.rewriteDistinctToAGG(rootID)
 		builder.rewriteEffectlessAggToProject(rootID)
+		builder.retainQueryPublicationProjections(rootID)
 		rootID = builder.optimizeFilters(rootID, deferredPoints)
 		builder.pushdownLimitToTableScan(rootID)
 
@@ -3384,7 +3370,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
+		builder.queryPublicationJoinRewritesDone = true
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		builder.queryPublicationJoinRewritesDone = false
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.deduplicateBlockFilters(rootID)
 		builder.forceJoinOnOneCN(rootID, false)

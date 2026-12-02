@@ -186,10 +186,11 @@ message QueryPublicationReference {
   repeated string origin_views = 7;
 }
 
-message QueryPublicationOutput {
-  uint32 reference = 1;
-  repeated string column_names = 2;
-  repeated QueryPublicationColumnMetadata column_metadata = 3;
+message QueryPublicationResultColumn {
+  uint32 position = 1;
+  uint32 reference = 2;
+  string name = 3;
+  QueryPublicationColumnMetadata metadata = 4;
 }
 
 message QueryPublicationColumnMetadata {
@@ -1039,7 +1040,7 @@ message Node {
 
   // Tags 98 and 99 are used by update bookkeeping on 4.2.
   uint32 query_publication_ref = 200;
-  QueryPublicationOutput query_publication_output = 201;
+  reserved 201; // Former per-node publication output descriptions.
   bool query_publication_barrier = 202;
 }
 
@@ -1476,6 +1477,7 @@ message Query {
 
   repeated QueryPublicationReference query_publication_references = 27;
   bool has_query_publication_metadata = 28;
+  repeated QueryPublicationResultColumn query_publication_result_columns = 29;
 }
 
 message TransationControl {

@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -34,10 +35,30 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type queryPublicationResolver interface {
 	ResolveQueryPublicationSource(*SubscriptionMeta, string, *Snapshot) (*ObjectRef, *TableDef, error)
+}
+
+type queryPublicationPrepareParamsKey struct{}
+
+type queryPublicationPrepareParams struct {
+	proc        *process.Process
+	castIsTotal map[types.T]bool
+}
+
+// WithQueryPublicationPrepareParams exposes only the arguments for the current
+// EXECUTE while a QUERY publication is rebound.
+func WithQueryPublicationPrepareParams(ctx context.Context, proc *process.Process) context.Context {
+	return context.WithValue(ctx, queryPublicationPrepareParamsKey{}, &queryPublicationPrepareParams{proc: proc})
+}
+
+type queryPublicationBoundary struct {
+	total              bool
+	keepForJoinRewrite bool
 }
 
 type queryPublicationBinding struct {
@@ -285,29 +306,388 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 	}
 	if ref != 0 {
 		output := builder.qry.Nodes[node]
-		if output.NodeType != pb.Node_PROJECT || len(output.ProjectList) != len(def.Columns) {
+		if output.NodeType != pb.Node_PROJECT || len(output.BindingTags) != 1 || len(output.Children) != 1 || len(output.ProjectList) != len(def.Columns) {
 			return 0, nil, moerr.NewInternalError(builder.GetContext(), "invalid query publication output projection")
 		}
-		descriptors := make([]*pb.QueryPublicationColumnMetadata, len(def.Columns))
-		output.QueryPublicationOutput = &pb.QueryPublicationOutput{
-			Reference: ref, ColumnNames: slices.Clone(ctx.headings), ColumnMetadata: descriptors,
-		}
+		descriptors := make([]*pb.QueryPublicationResultColumn, len(def.Columns))
 		for i, column := range def.Columns {
-			descriptors[i] = &pb.QueryPublicationColumnMetadata{
-				DeclaredType: column.DeclaredType, Charset: column.Charset, Width: column.Type.Width,
+			descriptors[i] = &pb.QueryPublicationResultColumn{
+				Reference: ref, Name: column.Name, Metadata: &pb.QueryPublicationColumnMetadata{
+					DeclaredType: column.DeclaredType, Charset: column.Charset, Width: column.Type.Width,
+				},
 			}
 			output.ProjectList[i].Typ.AutoIncr = false
 			ctx.projects[i].Typ.AutoIncr = false
 			ctx.results[i].Typ.AutoIncr = false
 		}
-		// Keep the boundary outside the whole publisher subtree, including
-		// ON predicates when the SELECT does not have a WHERE.
-		node = builder.appendNode(&pb.Node{
-			NodeType: pb.Node_FILTER, Children: []int32{node}, QueryPublicationBarrier: true,
-			FilterList: []*Expr{MakePlan2BoolConstExprWithType(true)},
-		}, ctx)
+		if builder.queryPublicationOutputs == nil {
+			builder.queryPublicationOutputs = make(map[int32][]*pb.QueryPublicationResultColumn)
+		}
+		builder.queryPublicationOutputs[output.BindingTags[0]] = descriptors
+
+		if !queryPublicationDirectProjection(output, builder.qry.Nodes[output.Children[0]]) {
+			if builder.queryPublicationBoundaries == nil {
+				builder.queryPublicationBoundaries = make(map[int32]queryPublicationBoundary)
+			}
+			builder.queryPublicationBoundaries[output.BindingTags[0]] = queryPublicationBoundary{
+				total: queryPublicationExpressionsAreTotal(builder.qry.Nodes[start:]),
+			}
+		}
 	}
 	return node, def, nil
+}
+
+func queryPublicationDirectProjection(output, source *pb.Node) bool {
+	if source.NodeType != pb.Node_TABLE_SCAN || source.QueryPublicationRef == 0 ||
+		len(source.BindingTags) != 1 || len(source.FilterList) != 0 {
+		return false
+	}
+	for _, expr := range output.ProjectList {
+		if col := expr.GetCol(); col == nil || col.RelPos != source.BindingTags[0] {
+			return false
+		}
+	}
+	return true
+}
+
+// A partial publisher expression keeps its original input relation. A total
+// publisher can accept total subscriber predicates through its public output.
+func queryPublicationExpressionsAreTotal(nodes []*pb.Node) bool {
+	for _, node := range nodes {
+		if !queryPublicationNodeExpressionsAreTotal(node, queryPublicationExprIsTotal) {
+			return false
+		}
+	}
+	return true
+}
+
+func queryPublicationNodeExpressionsAreTotal(node *pb.Node, isTotal func(*Expr) bool) bool {
+	for _, expressions := range [][]*Expr{node.ProjectList, node.FilterList, node.OnList} {
+		for _, expr := range expressions {
+			if !isTotal(expr) {
+				return false
+			}
+		}
+	}
+	// Moving an aggregate below a publication JOIN can feed it rows the JOIN
+	// would discard. SUM and other possibly partial aggregates keep that input.
+	for _, expr := range node.AggList {
+		if !paginationAggregateSafe(expr) {
+			return false
+		}
+		for _, arg := range expr.GetF().Args {
+			if !isTotal(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func queryPublicationExprIsTotal(expr *Expr) bool {
+	return queryPublicationExprIsTotalWithParams(expr, nil)
+}
+
+func (builder *QueryBuilder) queryPublicationExprIsTotal(expr *Expr) bool {
+	params, _ := builder.GetContext().Value(queryPublicationPrepareParamsKey{}).(*queryPublicationPrepareParams)
+	return queryPublicationExprIsTotalWithParams(expr, params)
+}
+
+func queryPublicationExprIsTotalWithParams(expr *Expr, params *queryPublicationPrepareParams) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.GetCol() != nil {
+		return true
+	}
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src == nil
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	overload, exists := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	if !exists || overload.CannotFold() || overload.IsRealTimeRelated() {
+		return false
+	}
+	id, overloadID := function.DecodeOverloadID(fn.Func.Obj)
+	if function.HasExecutionSideEffects(id) {
+		return false
+	}
+	switch id {
+	case function.CAST:
+		if overloadID > 1 {
+			return false
+		}
+		if overloadID == 0 && queryPublicationIntegerParamCastIsTotal(expr, params) {
+			return true
+		}
+		if !paginationCastConversionSafe(expr) && !paginationIntegerLiteralCastSafe(expr) {
+			// Comparison binding may explicitly widen a character literal.
+			if len(fn.Args) != 2 || fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().IsBin ||
+				fn.Args[1].GetT() == nil || !makeTypeByPlan2Expr(expr).Eq(makeTypeByPlan2Expr(fn.Args[1])) {
+				return false
+			}
+			from, to := makeTypeByPlan2Expr(fn.Args[0]), makeTypeByPlan2Expr(expr)
+			if !from.Oid.IsMySQLString() || !to.Oid.IsMySQLString() || !checkNoNeedCast(from, to, fn.Args[0]) {
+				return false
+			}
+		}
+		return queryPublicationExprIsTotalWithParams(fn.Args[0], params)
+	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
+		function.LESS_THAN, function.LESS_EQUAL, function.NULL_SAFE_EQUAL, function.BETWEEN:
+		wantArgs := 2
+		if id == function.BETWEEN {
+			wantArgs = 3
+		}
+		if overloadID != 0 || !hasNonNilFunctionArgs(fn, wantArgs) {
+			return false
+		}
+		domain := makeTypeByPlan2Expr(fn.Args[0])
+		if !queryPublicationComparisonTypeIsTotal(id, domain.Oid) {
+			return false
+		}
+		for _, arg := range fn.Args[1:] {
+			operand := makeTypeByPlan2Expr(arg)
+			if !isNullExpr(arg) && !sameIndexComparisonDomain(domain, operand) &&
+				!(domain.Oid.IsMySQLString() && operand.Oid.IsMySQLString()) &&
+				!(domain.Oid.IsFloat() && domain.Oid == operand.Oid) {
+				return false
+			}
+		}
+	case function.AND, function.OR, function.XOR, function.NOT:
+		for _, arg := range fn.Args {
+			if arg == nil || types.T(arg.Typ.Id) != types.T_bool {
+				return false
+			}
+		}
+	case function.ISNULL, function.ISNOTNULL:
+		if !hasNonNilFunctionArgs(fn, 1) {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, arg := range fn.Args {
+		if !queryPublicationExprIsTotalWithParams(arg, params) {
+			return false
+		}
+	}
+	return true
+}
+
+// A bound parameter is transported as text. Prepare compacts surviving parser
+// ordinals after optimization, so prove the integer conversion for every
+// current argument before moving a cast. Cache the proof by target type.
+func queryPublicationIntegerParamCastIsTotal(expr *Expr, params *queryPublicationPrepareParams) bool {
+	if params == nil {
+		return false
+	}
+	fn := expr.GetF()
+	if !hasNonNilFunctionArgs(fn, 2) || fn.Args[1].GetT() == nil || !makeTypeByPlan2Expr(expr).Eq(makeTypeByPlan2Expr(fn.Args[1])) ||
+		fn.Args[0].GetP() == nil || types.T(fn.Args[0].Typ.Id) != types.T_text {
+		return false
+	}
+	oid := types.T(expr.Typ.Id)
+	if total, cached := params.castIsTotal[oid]; cached {
+		return total
+	}
+	total := params.allArgsFitInteger(oid)
+	if params.castIsTotal == nil {
+		params.castIsTotal = make(map[types.T]bool)
+	}
+	params.castIsTotal[oid] = total
+	return total
+}
+
+func (binding *queryPublicationPrepareParams) allArgsFitInteger(oid types.T) bool {
+	width, signed, ok := integerTypeWidth(oid)
+	if !ok || binding.proc == nil {
+		return false
+	}
+	params := binding.proc.GetPrepareParams()
+	if params == nil || params.Length() == 0 {
+		return false
+	}
+	for pos := range params.Length() {
+		if params.IsNull(uint64(pos)) {
+			continue
+		}
+		raw := params.GetRawBytesAt(pos)
+		if binding.proc.GetPrepareParamIsBin(pos) || len(raw) > 21 {
+			return false
+		}
+		var err error
+		if signed {
+			_, err = strconv.ParseInt(string(raw), 10, width)
+		} else {
+			_, err = strconv.ParseUint(string(raw), 10, width)
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// The scalar executor dispatches on the first operand, including when
+// another operand is NULL. Check its implementations independently of
+// index key compatibility before considering the other argument types.
+func queryPublicationComparisonTypeIsTotal(id int32, oid types.T) bool {
+	switch oid { // typeswitch:partial scalar comparison executors
+	case types.T_bit:
+		return id != function.NOT_EQUAL
+	case types.T_year:
+		return id != function.BETWEEN
+	case types.T_enum:
+		return id == function.EQUAL || id == function.NULL_SAFE_EQUAL
+	case types.T_bool, types.T_uuid, types.T_date, types.T_datetime,
+		types.T_time, types.T_timestamp, types.T_binary, types.T_varbinary, types.T_blob:
+		return true
+	default:
+		return oid.IsInteger() || oid.IsFloat() || oid.IsDecimal() || oid.IsMySQLString()
+	}
+}
+
+func (builder *QueryBuilder) queryPublicationBoundary(node *Node) (queryPublicationBoundary, bool) {
+	if len(builder.queryPublicationBoundaries) == 0 || node.NodeType != pb.Node_PROJECT || len(node.BindingTags) != 1 {
+		return queryPublicationBoundary{}, false
+	}
+	boundary, exists := builder.queryPublicationBoundaries[node.BindingTags[0]]
+	return boundary, exists
+}
+
+func (builder *QueryBuilder) hasPartialQueryPublication(nodeID int32) bool {
+	boundary, exists := builder.queryPublicationBoundary(builder.qry.Nodes[nodeID])
+	return exists && !boundary.total
+}
+
+// A public projection only needs to survive join rewrites when a predicate
+// above it can be moved across relations or a projection can inline a partial
+// expression into such a predicate. Sibling subtrees keep their normal rules.
+func (builder *QueryBuilder) retainQueryPublicationProjections(nodeID int32) []int32 {
+	if len(builder.queryPublicationBoundaries) == 0 {
+		return nil
+	}
+	node := builder.qry.Nodes[nodeID]
+	if _, exists := builder.queryPublicationBoundary(node); exists {
+		return node.BindingTags
+	}
+	var tags []int32
+	for _, child := range node.Children {
+		tags = append(tags, builder.retainQueryPublicationProjections(child)...)
+	}
+	if len(tags) > 0 && !queryPublicationNodeExpressionsAreTotal(node, builder.queryPublicationExprIsTotal) {
+		for _, tag := range tags {
+			boundary := builder.queryPublicationBoundaries[tag]
+			boundary.keepForJoinRewrite = true
+			builder.queryPublicationBoundaries[tag] = boundary
+		}
+	}
+	return tags
+}
+
+func (builder *QueryBuilder) queryPublicationBoundaryBelow(nodeID int32) bool {
+	if len(builder.queryPublicationBoundaries) == 0 {
+		return false
+	}
+	node := builder.qry.Nodes[nodeID]
+	if _, exists := builder.queryPublicationBoundary(node); exists {
+		return true
+	}
+	for _, child := range node.Children {
+		if builder.queryPublicationBoundaryBelow(child) {
+			return true
+		}
+	}
+	return false
+}
+
+func (builder *QueryBuilder) splitPushdownConjunction(expr *Expr, publicationScope bool) []*Expr {
+	if !publicationScope || builder.queryPublicationExprIsTotal(expr) {
+		expr = applyDistributivity(builder.GetContext(), expr)
+	}
+	return splitPlanConjunction(expr)
+}
+
+func (builder *QueryBuilder) deducePushdownFilters(filters, onList []*Expr, publicationScope bool) []*Expr {
+	if publicationScope {
+		var total []*Expr
+		for _, filter := range filters {
+			if builder.queryPublicationExprIsTotal(filter) {
+				total = append(total, filter)
+			}
+		}
+		filters = total
+	}
+	return deduceNewFilterList(filters, onList)
+}
+
+func (builder *QueryBuilder) recordQueryPublicationResultColumns(root int32) {
+	if len(builder.queryPublicationOutputs) == 0 {
+		return
+	}
+	result := builder.qry.Nodes[root]
+	for i, expr := range result.ProjectList {
+		if i >= len(builder.qry.Headings) {
+			break
+		}
+		if origin := builder.boundQueryPublicationColumn(root, expr); origin != nil {
+			column := *origin
+			column.Position = uint32(i)
+			builder.qry.QueryPublicationResultColumns = append(builder.qry.QueryPublicationResultColumns, &column)
+		}
+	}
+}
+
+// Empty-label ENUM reads can use a hidden ordinal to preserve GROUP BY
+// semantics. Keep the public descriptor associated with its display adapter.
+func (builder *QueryBuilder) recordQueryPublicationEnumOrdinal(display, ordinal *Expr) {
+	if len(builder.queryPublicationOutputs) == 0 {
+		return
+	}
+	col := ordinal.GetCol()
+	origin := builder.boundQueryPublicationColumn(int32(len(builder.qry.Nodes)), display)
+	if col == nil || origin == nil {
+		return
+	}
+	if builder.queryPublicationEnumOrdinals == nil {
+		builder.queryPublicationEnumOrdinals = make(map[[2]int32]*pb.QueryPublicationResultColumn)
+	}
+	builder.queryPublicationEnumOrdinals[[2]int32{col.RelPos, col.ColPos}] = origin
+}
+
+// Bound column references still use global binding tags. Resolve the public
+// source before optimization replaces projections or remaps their positions.
+func (builder *QueryBuilder) boundQueryPublicationColumn(nodeID int32, expr *Expr) *pb.QueryPublicationResultColumn {
+	for expr != nil {
+		col := expr.GetCol()
+		if col == nil {
+			if len(builder.queryPublicationEnumOrdinals) != 0 {
+				if ordinal := enumDisplayColumn(expr).GetCol(); ordinal != nil {
+					return builder.queryPublicationEnumOrdinals[[2]int32{ordinal.RelPos, ordinal.ColPos}]
+				}
+			}
+			break
+		}
+		if col.ColPos < 0 {
+			break
+		}
+		if output := builder.queryPublicationOutputs[col.RelPos]; int(col.ColPos) < len(output) {
+			return output[col.ColPos]
+		}
+		sourceID, ok := builder.tag2NodeID[col.RelPos]
+		if !ok || sourceID >= nodeID {
+			break
+		}
+		source := builder.qry.Nodes[sourceID]
+		if (source.NodeType != pb.Node_PROJECT && source.NodeType != pb.Node_MATERIAL) || int(col.ColPos) >= len(source.ProjectList) {
+			break
+		}
+		nodeID, expr = sourceID, source.ProjectList[col.ColPos]
+	}
+	return nil
 }
 
 func (b *baseBinder) validateQueryPublicationTruthOperand(ctx context.Context, expr *Expr) error {
@@ -409,6 +789,34 @@ func queryPublicationConversionsAreStable(nodes []*pb.Node) bool {
 	return true
 }
 
+// An index is an access path of an admitted table. Open only its registered
+// physical relation in the publisher database and the same scan snapshot.
+func (builder *QueryBuilder) resolveScanIndex(scan *pb.Node, index *IndexDef, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	if scan.QueryPublicationRef == 0 {
+		return builder.compCtx.ResolveIndexTableByRef(scan.ObjRef, index.IndexTableName, snapshot)
+	}
+	resolver, ok := builder.compCtx.(queryPublicationResolver)
+	source := scan.ObjRef
+	if !ok || source.GetPubInfo() == nil || !usableRegularHintIndex(index) || !slices.Contains(scan.TableDef.Indexes, index) ||
+		(!catalog.IsUniqueIndexTable(index.IndexTableName) && !catalog.IsSecondaryIndexTable(index.IndexTableName)) {
+		return nil, nil, nil
+	}
+	meta := &SubscriptionMeta{AccountId: source.PubInfo.TenantId, DbName: source.SchemaName, QueryDatabaseId: scan.TableDef.DbId}
+	obj, def, err := resolver.ResolveQueryPublicationSource(meta, index.IndexTableName, scan.ScanSnapshot)
+	if err != nil {
+		propagateKeySetControlError(builder.GetContext(), err)
+		return nil, nil, nil
+	}
+	if obj.GetPubInfo() == nil || obj.PubInfo.TenantId != meta.AccountId || obj.SchemaName != meta.DbName ||
+		obj.ObjName != index.IndexTableName || obj.Obj <= 0 || def == nil || uint64(obj.Obj) != def.TblId ||
+		def.DbId != meta.QueryDatabaseId || def.Name != index.IndexTableName || def.TableType != catalog.SystemIndexRel ||
+		def.IsTemporary || def.Pkey == nil || len(def.Cols) < 2 || def.Cols[0].GetName() != catalog.IndexTableIndexColName ||
+		def.Cols[1].GetName() != catalog.IndexTablePrimaryColName {
+		return nil, nil, nil
+	}
+	return obj, CloneTableDefForPlan(def, true), nil
+}
+
 func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema, name string) (int32, error) {
 	binding := builder.queryPublication
 	resolver, ok := builder.compCtx.(queryPublicationResolver)
@@ -435,9 +843,10 @@ func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema
 	}
 	def = CloneTableDefForPlan(def, true)
 	def.OriginalName = name
-	// Keep the physical scan tied to the admitted relation. Secondary-index
-	// substitution would introduce an additional catalog object.
-	def.Indexes = nil
+	// Physical substitutions are supported for standard secondary indexes.
+	def.Indexes = slices.DeleteFunc(slices.Clone(def.Indexes), func(index *IndexDef) bool {
+		return !usableRegularHintIndex(index)
+	})
 	tag := builder.genNewBindTag()
 	scan := &pb.Node{
 		NodeType: pb.Node_TABLE_SCAN, ObjRef: obj, TableDef: def, BindingTags: []int32{tag},
@@ -638,7 +1047,7 @@ func QueryPublicationLogicalID(def *TableDef) uint64 {
 
 func queryPublicationBelow(qry *Query, nodeID int32) bool {
 	node := qry.Nodes[nodeID]
-	if node.QueryPublicationBarrier || node.QueryPublicationOutput != nil || node.QueryPublicationRef != 0 {
+	if node.QueryPublicationBarrier || node.QueryPublicationRef != 0 {
 		return true
 	}
 	for _, child := range node.Children {

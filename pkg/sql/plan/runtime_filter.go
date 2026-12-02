@@ -550,7 +550,7 @@ func (builder *QueryBuilder) indexOwnerProbeKeySlot(node, scan *plan.Node) (int,
 }
 
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
-	if builder.qry.Nodes[nodeID].QueryPublicationBarrier {
+	if builder.qry.Nodes[nodeID].QueryPublicationBarrier || builder.hasPartialQueryPublication(nodeID) {
 		return
 	}
 	node := builder.qry.Nodes[nodeID]
@@ -636,7 +636,11 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 
 	var probeExprs, buildExprs []*plan.Expr
 
+	publicationScope := builder.queryPublicationBoundaryBelow(nodeID)
 	for _, expr := range node.OnList {
+		if publicationScope && !builder.queryPublicationExprIsTotal(expr) {
+			return
+		}
 		if isEquiCond(expr, leftTags, rightTags) {
 			args := expr.GetF().Args
 			if !ExprIsZonemappable(builder.GetContext(), args[0]) &&

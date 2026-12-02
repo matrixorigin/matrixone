@@ -13,16 +13,21 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -248,6 +253,44 @@ func TestQueryPublicationEmptyEnumLabelDisplay(t *testing.T) {
 		GetColExpr(Type{Id: int32(types.T_char)}, 1, 0), Type{Id: int32(types.T_varchar), Width: 1}))
 }
 
+func TestQueryPublicationEmptyEnumLabelKeepsResultMetadata(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	members, encoding, err := types.EncodeEnumMembers([]string{""})
+	require.NoError(t, err)
+	declared := Type{Id: int32(types.T_enum), Enumvalues: members, EnumEncoding: encoding, NotNullable: true}
+	table := ctx.tables["terms"]
+	table.Name2ColIndex["empty_label"] = int32(len(table.Cols))
+	table.Cols = append(table.Cols, &ColDef{Name: "empty_label", Seqnum: 2, Typ: declared})
+	freezeQueryPublicationForTest(t, ctx, "select id, empty_label from sales.terms where amount > 2")
+
+	for _, sql := range []string{
+		"select empty_label as label, concat(empty_label, '') as computed from sub.export",
+		"select e as label, concat(e, '') as computed from (select empty_label as e from sub.export) p",
+	} {
+		p := planQueryPublicationForTest(t, ctx, sql)
+		columns := GetResultColumnsFromPlan(p)
+		require.Len(t, columns, 2)
+		require.Equal(t, "label", columns[0].Name)
+		require.Equal(t, "empty_label", columns[0].OriginName)
+		require.Equal(t, "sub", columns[0].DbName)
+		require.Equal(t, "export", columns[0].TblName)
+		resultType := columns[0].GetQueryPublicationMetadata().GetDeclaredType()
+		require.NotNil(t, resultType)
+		require.Equal(t, declared.Id, resultType.Id)
+		require.True(t, sameTypeMemberDomain(&declared, resultType))
+		require.Nil(t, columns[1].QueryPublicationMetadata)
+	}
+
+	grouped := planQueryPublicationForTest(t, ctx, "select empty_label, count(*) from sub.export group by empty_label")
+	var ordinalGroup bool
+	for _, node := range reachableIndexOrderNodes(grouped) {
+		for _, key := range node.GroupBy {
+			ordinalGroup = ordinalGroup || key.Typ.Id == int32(types.T_enum)
+		}
+	}
+	require.True(t, ordinalGroup, "grouping still distinguishes an empty ENUM member from the error ordinal")
+}
+
 func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 	typ := Type{Id: int32(types.T_int32), NotNullable: true}
 	base := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, QueryPublicationRef: 1,
@@ -255,14 +298,19 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 			Cols: []*ColDef{{Name: "private_col", Typ: Type{Id: typ.Id, NotNullable: true, AutoIncr: true}, Primary: true}}}}
 	output := &planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{0},
 		ProjectList: []*Expr{GetColExpr(typ, 0, 0)},
-		QueryPublicationOutput: &planpb.QueryPublicationOutput{
-			Reference: 1, ColumnNames: []string{"exported"}, ColumnMetadata: []*planpb.QueryPublicationColumnMetadata{{Width: 32}},
-		},
 	}
 	outer := &planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{1}, ProjectList: []*Expr{GetColExpr(typ, 0, 0)}}
 	q := &Query{StmtType: planpb.Query_SELECT, Steps: []int32{2}, Nodes: []*planpb.Node{base, output, outer}, Headings: []string{"outer_alias"},
-		QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "local", PublicationName: "public"}}}
-	p := &Plan{Plan: &planpb.Plan_Query{Query: DeepCopyQuery(q)}}
+		QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "local", PublicationName: "public"}},
+		QueryPublicationResultColumns: []*planpb.QueryPublicationResultColumn{{Reference: 1, Name: "exported",
+			Metadata: &planpb.QueryPublicationColumnMetadata{Width: 32}}}}
+	copy := DeepCopyQuery(q)
+	require.NotSame(t, q.QueryPublicationResultColumns[0].Metadata, copy.QueryPublicationResultColumns[0].Metadata)
+	wire, err := copy.Marshal()
+	require.NoError(t, err)
+	var decoded Query
+	require.NoError(t, decoded.Unmarshal(wire))
+	p := &Plan{Plan: &planpb.Plan_Query{Query: &decoded}}
 	cols := GetResultColumnsFromPlan(p)
 	require.Len(t, cols, 1)
 	col := cols[0]
@@ -274,7 +322,6 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 	require.False(t, col.Typ.AutoIncr)
 	require.True(t, col.Typ.NotNullable)
 	require.Equal(t, int32(32), col.GetQueryPublicationMetadata().GetWidth())
-	require.NotSame(t, output.QueryPublicationOutput.ColumnMetadata[0], col.QueryPublicationMetadata)
 
 	// An outer join can null-extend the exported result even though its
 	// original frozen column is NOT NULL.
@@ -455,38 +502,557 @@ func TestQueryPublicationArithmeticExplicitNullOperands(t *testing.T) {
 	require.Len(t, frozen.Sources[0].Columns, 3)
 }
 
+type queryPublicationOptimizerContext struct {
+	queryPublicationTestContext
+	meta       *SubscriptionMeta
+	stats      map[int64]*statsinfo.StatsInfo
+	statsCache *StatsCache
+}
+
+func (ctx queryPublicationOptimizerContext) Stats(obj *ObjectRef, _ *Snapshot) (*statsinfo.StatsInfo, error) {
+	return ctx.stats[obj.GetObj()], nil
+}
+
+func (ctx queryPublicationOptimizerContext) GetStatsCache() *StatsCache {
+	return ctx.statsCache
+}
+
+func (ctx queryPublicationOptimizerContext) GetSubscriptionMeta(dbName string, _ *Snapshot) (*SubscriptionMeta, error) {
+	if dbName == ctx.meta.SubName {
+		return ctx.meta, nil
+	}
+	return nil, nil
+}
+
+func planQueryPublicationForTest(t *testing.T, ctx CompilerContext, sql string) *Plan {
+	t.Helper()
+	return planQueryPublicationForTestWithPrepare(t, ctx, sql, false)
+}
+
+func planQueryPublicationForTestWithPrepare(t *testing.T, ctx CompilerContext, sql string, prepare bool) *Plan {
+	t.Helper()
+	statement, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer statement.Free()
+	plan, err := bindAndOptimizeSelectQuery(planpb.Query_SELECT, ctx, statement.(*tree.Select), prepare, false)
+	require.NoError(t, err)
+	return plan
+}
+
+func newQueryPublicationOptimizerContext(t *testing.T, definition string) queryPublicationOptimizerContext {
+	t.Helper()
+	mock := NewMockOptimizer(false)
+	mock.ctxt.ctx = t.Context()
+	mock.ctxt.dbs["sales"] = true
+	mock.ctxt.dbs["sub"] = true
+	mock.ctxt.GetDatabaseIdFunc = func(string, *Snapshot) (uint64, error) { return 11, nil }
+	typ := Type{Id: int32(types.T_int32), Width: 32, NotNullable: true}
+	mock.ctxt.objects["terms"] = &ObjectRef{Obj: 9030, SchemaName: "sales", ObjName: "terms"}
+	mock.ctxt.tables["terms"] = &TableDef{
+		TblId: 9030, DbId: 70, Name: "terms", TableType: catalog.SystemOrdinaryRel,
+		Cols:          []*ColDef{{Name: "id", Typ: typ, Primary: true}, {Name: "amount", Seqnum: 1, Typ: typ}},
+		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Name2ColIndex: map[string]int32{"id": 0, "amount": 1},
+	}
+	ctx := queryPublicationOptimizerContext{
+		queryPublicationTestContext: queryPublicationTestContext{MockCompilerContext: &mock.ctxt},
+		meta:                        &SubscriptionMeta{DbName: "sales", SubName: "sub", Name: "export", QueryDatabaseId: 70},
+	}
+	freezeQueryPublicationForTest(t, ctx, definition)
+	return ctx
+}
+
+func freezeQueryPublicationForTest(t *testing.T, ctx queryPublicationOptimizerContext, definition string) {
+	t.Helper()
+	statement, err := mysql.ParseOne(t.Context(), definition, 1)
+	require.NoError(t, err)
+	defer statement.Free()
+	frozen, err := BuildQueryPublicationDefinition(ctx, statement.(*tree.Select), ctx.meta, 1, "", 4)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(frozen)
+	require.NoError(t, err)
+	ctx.meta.QueryDefinition = string(encoded)
+}
+
+func TestQueryPublicationPreparedIntegerPredicateUsesCurrentArgument(t *testing.T) {
+	const sql = "select id from sub.export where id = ?"
+	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+	proc := ctx.GetProcess()
+
+	assertPlacement := func(t *testing.T, wantScan bool) {
+		t.Helper()
+		p := planQueryPublicationForTestWithPrepare(t, ctx, sql, true)
+		var found, inScan bool
+		for _, node := range reachableIndexOrderNodes(p) {
+			for _, filter := range node.FilterList {
+				walkQueryPublicationExpr(filter, func(expr *Expr) {
+					if expr.GetP() != nil {
+						found = true
+						inScan = inScan || node.QueryPublicationRef != 0
+					}
+				})
+			}
+		}
+		require.True(t, found)
+		require.Equal(t, wantScan, inScan)
+	}
+	t.Run("not bound at prepare", func(t *testing.T) {
+		assertPlacement(t, false)
+	})
+
+	for _, tc := range []struct {
+		name, raw string
+		null      bool
+		wantScan  bool
+	}{
+		{"first execute", "65537", false, true},
+		{"invalid text", "invalid", false, false},
+		{"integer overflow", "2147483648", false, false},
+		{"NULL parameter", "", true, true},
+		{"later execute with another key", "65538", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := vector.NewVec(types.T_text.ToType())
+			defer args.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(args, []byte(tc.raw), tc.null, proc.Mp()))
+			proc.SetPrepareParams(args)
+			defer proc.SetPrepareParams(nil)
+			ctx.SetContext(WithQueryPublicationPrepareParams(t.Context(), proc))
+			defer ctx.SetContext(t.Context())
+			assertPlacement(t, tc.wantScan)
+		})
+	}
+}
+
+func TestQueryPublicationPreparedPredicateWithPrunedParameter(t *testing.T) {
+	const sql = "select p.id from (select id, ? as unused from sub.export where id = ?) p where p.id >= ?"
+	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+	proc := ctx.GetProcess()
+	for _, test := range []struct {
+		name    string
+		first   string
+		null    bool
+		wantKey bool
+	}{
+		{"valid and invalid", "invalid", false, false},
+		{"valid and out of range", "2147483648", false, false},
+		{"valid and NULL", "", true, true},
+		{"two valid integers", "8", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := vector.NewVec(types.T_text.ToType())
+			defer args.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(args, []byte(test.first), test.null, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(args, []byte("7"), false, proc.Mp()))
+			proc.SetPrepareParams(args)
+			defer proc.SetPrepareParams(nil)
+			ctx.SetContext(WithQueryPublicationPrepareParams(t.Context(), proc))
+			defer ctx.SetContext(t.Context())
+
+			p := planQueryPublicationForTestWithPrepare(t, ctx, sql, true)
+			var onScan bool
+			ordinals := map[int32]bool{}
+			for _, node := range reachableIndexOrderNodes(p) {
+				for _, filter := range node.FilterList {
+					walkQueryPublicationExpr(filter, func(expr *Expr) {
+						if param := expr.GetP(); param != nil {
+							ordinals[param.Pos] = true
+							onScan = onScan || node.QueryPublicationRef != 0
+						}
+					})
+				}
+			}
+			require.Equal(t, map[int32]bool{2: true, 3: true}, ordinals)
+			require.Equal(t, test.wantKey, onScan)
+			_, types, err := ResetPreparePlan(ctx, p)
+			require.NoError(t, err)
+			require.Len(t, types, 2)
+		})
+	}
+}
+
+func TestQueryPublicationComparisonTotality(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		id       int32
+		domain   types.T
+		nullOnly bool
+		want     bool
+	}{
+		{"integer equality", function.EQUAL, types.T_int32, false, true},
+		{"integer with NULL", function.EQUAL, types.T_int32, true, true},
+		{"BIT equality", function.EQUAL, types.T_bit, false, true},
+		{"BIT inequality", function.NOT_EQUAL, types.T_bit, false, false},
+		{"BIT inequality with NULL", function.NOT_EQUAL, types.T_bit, true, false},
+		{"YEAR ordering", function.LESS_THAN, types.T_year, false, true},
+		{"YEAR BETWEEN", function.BETWEEN, types.T_year, false, false},
+		{"YEAR BETWEEN with NULL", function.BETWEEN, types.T_year, true, false},
+		{"unproved domain with NULL", function.EQUAL, types.T_json, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := Type{Id: int32(tc.domain)}
+			right := GetColExpr(typ, 0, 1)
+			if tc.nullOnly {
+				right = &Expr{Typ: Type{Id: int32(types.T_any)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}}}
+			}
+			args := []*Expr{GetColExpr(typ, 0, 0), right}
+			if tc.id == function.BETWEEN {
+				args = append(args, right)
+			}
+			expr := &Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &ObjectRef{Obj: function.EncodeOverloadID(tc.id, 0)}, Args: args,
+			}}}
+			require.Equal(t, tc.want, queryPublicationExprIsTotal(expr))
+		})
+	}
+}
+
+func TestQueryPublicationDirectProjectionUsesDerivedTablePredicateRules(t *testing.T) {
+	definition := "select id as first_id, id as second_id, amount from sales.terms"
+	ctx := newQueryPublicationOptimizerContext(t, definition)
+	for _, tc := range []struct {
+		name, outer    string
+		wantScanFilter bool
+	}{
+		{"non-key equality", "select p.second_id from %s p where p.amount = 8", true},
+		{"range on expression", "select p.second_id from %s p where p.amount + p.first_id >= 8", true},
+		{"outer filter stays above limit", "select k.second_id from (select p.second_id, p.amount from %s p order by p.second_id limit 3) k where k.amount = 8", false},
+		{"LEFT JOIN retains preserved rows", "select p.second_id from %s p left join sales.terms t on t.id = p.first_id and p.amount = 8", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, source := range []string{"sub.export", "(" + definition + ")"} {
+				p := planQueryPublicationForTest(t, ctx, strings.Replace(tc.outer, "%s", source, 1))
+				q := p.GetQuery()
+				var hasFilter bool
+				var walk func(int32)
+				walk = func(id int32) {
+					node := q.Nodes[id]
+					require.False(t, node.QueryPublicationBarrier)
+					if node.NodeType == planpb.Node_TABLE_SCAN && node.GetObjRef().GetObjName() == "terms" &&
+						(source != "sub.export" || node.QueryPublicationRef != 0) && len(node.FilterList) != 0 {
+						hasFilter = true
+					}
+					for _, child := range node.Children {
+						walk(child)
+					}
+				}
+				walk(q.Steps[len(q.Steps)-1])
+				require.Equal(t, tc.wantScanFilter, hasFilter, source)
+			}
+		})
+	}
+}
+
+func TestQueryPublicationFilteredScanPushesTotalPredicates(t *testing.T) {
+	const definition = "select id, amount from sales.terms where amount > 2"
+	ctx := newQueryPublicationOptimizerContext(t, definition)
+	for _, tc := range []struct {
+		name, condition  string
+		wantScanFilters  int
+		residualFunction string
+	}{
+		{"primary key point", "p.id = 9", 2, ""},
+		{"primary key range", "p.id <= 9", 2, ""},
+		{"non-key equality", "p.amount = 8", 2, ""},
+		{"non-key range", "p.amount > 4", 2, ""},
+		{"mixed conjunction", "p.id = 9 and json_extract(if(p.amount = 0, 'invalid json', '{\"x\": 1}'), '$.x') is not null", 2, "json_extract"},
+		{"unsafe disjunction", "(p.id = 9 and p.amount + p.id >= 8) or (p.id = 9 and p.amount + p.id <= 0)", 1, "or"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sources = []string{"sub.export"}
+			if tc.residualFunction == "" {
+				sources = append(sources, "("+definition+")")
+			}
+			for _, source := range sources {
+				q := planQueryPublicationForTest(t, ctx, "select p.id from "+source+" p where "+tc.condition).GetQuery()
+				var scan *Node
+				var residual bool
+				for node := q.Nodes[q.Steps[len(q.Steps)-1]]; ; node = q.Nodes[node.Children[0]] {
+					require.False(t, node.QueryPublicationBarrier)
+					if node.NodeType == planpb.Node_TABLE_SCAN {
+						scan = node
+						break
+					}
+					residual = residual || queryPublicationTestContainsFunction(node.FilterList, tc.residualFunction)
+					require.Len(t, node.Children, 1)
+				}
+				require.Len(t, scan.FilterList, tc.wantScanFilters, source)
+				require.False(t, queryPublicationTestContainsFunction(scan.FilterList, tc.residualFunction))
+				require.Equal(t, tc.residualFunction != "", residual)
+			}
+		})
+	}
+}
+
+func queryPublicationTestContainsFunction(exprs []*Expr, name string) bool {
+	found := false
+	if name != "" {
+		for _, expr := range exprs {
+			walkQueryPublicationExpr(expr, func(e *Expr) {
+				found = found || e.GetF().GetFunc().GetObjName() == name
+			})
+		}
+	}
+	return found
+}
+
+func TestQueryPublicationJoinKeepsPartialPredicatesAbovePublisherRows(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id, amount from terms where amount > 2")
+	q := planQueryPublicationForTest(t, ctx, "select p.id from sub.export p join sales.terms l on p.id = l.id "+
+		"and json_extract(if(p.amount = l.amount, 'invalid json', '{\"x\": 1}'), '$.x') is not null "+
+		"where p.id <= 9").GetQuery()
+	var walk func(int32) (bool, bool)
+	walk = func(id int32) (publisherScan, partialFilter bool) {
+		node := q.Nodes[id]
+		require.False(t, node.QueryPublicationBarrier)
+		for _, child := range node.Children {
+			fromPublisher, childFilter := walk(child)
+			publisherScan = publisherScan || fromPublisher
+			partialFilter = partialFilter || childFilter
+		}
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.QueryPublicationRef != 0 {
+			require.Len(t, node.FilterList, 2)
+			require.False(t, queryPublicationTestContainsFunction(node.FilterList, "json_extract"))
+			publisherScan = true
+		}
+		if queryPublicationTestContainsFunction(node.FilterList, "json_extract") ||
+			queryPublicationTestContainsFunction(node.OnList, "json_extract") {
+			require.True(t, publisherScan)
+			partialFilter = true
+		}
+		return
+	}
+	publisherScan, partialFilter := walk(q.Steps[len(q.Steps)-1])
+	require.True(t, publisherScan)
+	require.True(t, partialFilter)
+}
+
+func TestQueryPublicationPartialPublisherProjectionKeepsItsInput(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id, 10 div amount as score from terms where amount > 2")
+	q := planQueryPublicationForTest(t, ctx, "select p.score from sub.export p where p.id = 9").GetQuery()
+	var sawSubscriberFilter, sawProjection, sawPublisherFilter bool
+	for node := q.Nodes[q.Steps[len(q.Steps)-1]]; ; node = q.Nodes[node.Children[0]] {
+		require.False(t, node.QueryPublicationBarrier)
+		if queryPublicationTestContainsFunction(node.FilterList, "=") {
+			require.False(t, sawProjection)
+			sawSubscriberFilter = true
+		}
+		if queryPublicationTestContainsFunction(node.ProjectList, "div") {
+			require.True(t, sawSubscriberFilter)
+			sawProjection = true
+		}
+		if queryPublicationTestContainsFunction(node.FilterList, ">") {
+			require.True(t, sawProjection)
+			sawPublisherFilter = true
+		}
+		if node.NodeType == planpb.Node_TABLE_SCAN {
+			require.NotZero(t, node.QueryPublicationRef)
+			break
+		}
+		require.Len(t, node.Children, 1)
+	}
+	require.True(t, sawSubscriberFilter && sawProjection && sawPublisherFilter)
+}
+
 func TestQueryPublicationOriginSurvivesTransparentWindowOutput(t *testing.T) {
-	textType := Type{Id: int32(types.T_varchar), Width: 6, NotNullable: true}
-	rowNumber := Type{Id: int32(types.T_int64), NotNullable: true}
-	declared := &Type{Id: int32(types.T_enum), Enumvalues: "ready,paused"}
-	metadata := &planpb.QueryPublicationColumnMetadata{DeclaredType: declared, Charset: 3}
-	export := &Node{
-		NodeType:    planpb.Node_PROJECT,
-		ProjectList: []*Expr{GetColExpr(textType, 0, 0)},
-		QueryPublicationOutput: &planpb.QueryPublicationOutput{
-			Reference: 1, ColumnNames: []string{"status"}, ColumnMetadata: []*planpb.QueryPublicationColumnMetadata{metadata},
-		},
-	}
-	partition := &Node{NodeType: planpb.Node_PARTITION, Children: []int32{0}, ProjectList: []*Expr{GetColExpr(textType, 0, 0)}}
-	window := &Node{
-		NodeType: planpb.Node_WINDOW, Children: []int32{1},
-		ProjectList: []*Expr{GetColExpr(textType, 0, 0), GetColExpr(rowNumber, -1, 0)},
-	}
-	outer := &Node{
-		NodeType: planpb.Node_PROJECT, Children: []int32{2},
-		ProjectList: []*Expr{GetColExpr(rowNumber, 0, 1), GetColExpr(textType, 0, 0)},
-	}
-	plan := &Plan{Plan: &planpb.Plan_Query{Query: &Query{
-		StmtType: planpb.Query_SELECT, Steps: []int32{3}, Headings: []string{"rn", "s"},
-		Nodes:                      []*Node{export, partition, window, outer},
-		QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "sub", PublicationName: "export"}},
-	}}}
-	columns := GetResultColumnsFromPlan(plan)
-	require.Len(t, columns, 2)
+	ctx := newQueryPublicationOptimizerContext(t, "select id as first_id, id as second_id, amount from terms")
+	p := planQueryPublicationForTest(t, ctx, "select row_number() over(order by s.x) as rn, s.x, s.y as aliased, "+
+		"s.x + 1 as computed, l.id as local_id from sales.terms l left join "+
+		"(select first_id as x, second_id as y from sub.export) s on l.id = s.x")
+	columns := GetResultColumnsFromPlan(p)
+	require.Len(t, columns, 5)
+	require.Len(t, p.GetQuery().QueryPublicationResultColumns, 2)
 	require.Nil(t, columns[0].QueryPublicationMetadata)
-	require.Empty(t, columns[0].DbName)
-	require.Equal(t, "status", columns[1].OriginName)
-	require.Equal(t, "sub", columns[1].DbName)
-	require.Equal(t, "export", columns[1].TblName)
-	require.Equal(t, metadata, columns[1].QueryPublicationMetadata)
+	require.Nil(t, columns[3].QueryPublicationMetadata)
+	require.Nil(t, columns[4].QueryPublicationMetadata)
+	for i, name := range []string{"first_id", "second_id"} {
+		col := columns[i+1]
+		require.Equal(t, name, col.OriginName)
+		require.Equal(t, "sub", col.DbName)
+		require.Equal(t, "export", col.TblName)
+		require.False(t, col.Typ.NotNullable)
+	}
+	require.Equal(t, "aliased", columns[2].Name)
+}
+
+func addQueryPublicationTestIndex(ctx queryPublicationOptimizerContext) *IndexDef {
+	table := ctx.tables["terms"]
+	index := &IndexDef{
+		IndexName: "amount_key", IndexTableName: catalog.UniqueIndexTableNamePrefix + "amount",
+		TableExist: true, Unique: true, Parts: []string{"amount"},
+	}
+	table.Indexes = []*IndexDef{index}
+	ctx.objects["terms"].PubInfo = &planpb.PubInfo{TenantId: 7}
+	ctx.objects[index.IndexTableName] = &ObjectRef{Obj: 9031, SchemaName: "sales", ObjName: index.IndexTableName, PubInfo: &planpb.PubInfo{TenantId: 7}}
+	ctx.tables[index.IndexTableName] = &TableDef{
+		TblId: 9031, DbId: 70, Name: index.IndexTableName, TableType: catalog.SystemIndexRel,
+		Pkey: &planpb.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName, Names: []string{catalog.IndexTableIndexColName}},
+		Cols: []*ColDef{
+			{Name: catalog.IndexTableIndexColName, Typ: table.Cols[1].Typ, Primary: true},
+			{Name: catalog.IndexTablePrimaryColName, Typ: table.Cols[0].Typ, Seqnum: 1},
+		},
+		Name2ColIndex: map[string]int32{catalog.IndexTableIndexColName: 0, catalog.IndexTablePrimaryColName: 1},
+	}
+	ctx.meta.AccountId = 7
+	return index
+}
+
+func TestQueryPublicationFilteredScanUsesPublisherIndex(t *testing.T) {
+	const definition = "select id, amount from sales.terms where id > 2"
+	ctx := newQueryPublicationOptimizerContext(t, definition)
+	index := addQueryPublicationTestIndex(ctx)
+	for _, source := range []string{"sub.export", "(" + definition + ")"} {
+		q := planQueryPublicationForTest(t, ctx, "select p.id from "+source+" p where p.amount = 8").GetQuery()
+		var base, indexed *Node
+		var walk func(int32)
+		walk = func(id int32) {
+			node := q.Nodes[id]
+			require.False(t, node.QueryPublicationBarrier)
+			if node.NodeType == planpb.Node_TABLE_SCAN {
+				switch node.GetObjRef().GetObj() {
+				case 9030:
+					base = node
+				case 9031:
+					indexed = node
+				}
+			}
+			for _, child := range node.Children {
+				walk(child)
+			}
+		}
+		walk(q.Steps[len(q.Steps)-1])
+		require.NotNil(t, base, source)
+		require.NotNil(t, indexed, source)
+		require.Equal(t, index.IndexName, indexed.IndexScanInfo.IndexName)
+		require.Equal(t, int32(7), base.GetObjRef().GetPubInfo().GetTenantId())
+		require.Equal(t, int32(7), indexed.GetObjRef().GetPubInfo().GetTenantId())
+		require.True(t, queryPublicationTestContainsFunction(indexed.FilterList, "="))
+		require.True(t, queryPublicationTestContainsFunction(base.FilterList, ">"))
+		require.Equal(t, base.QueryPublicationRef, indexed.QueryPublicationRef)
+		require.Equal(t, source == "sub.export", indexed.QueryPublicationRef != 0)
+	}
+}
+
+func TestQueryPublicationSafeJoinUsesPublisherProbeIndex(t *testing.T) {
+	const definition = "select id, amount from sales.terms where id > 2"
+	ctx := newQueryPublicationOptimizerContext(t, definition)
+	index := addQueryPublicationTestIndex(ctx)
+	const buildID = 9032
+	typ := ctx.tables["terms"].Cols[0].Typ
+	ctx.objects["probe_keys"] = &ObjectRef{Obj: buildID, SchemaName: "sales", ObjName: "probe_keys"}
+	ctx.tables["probe_keys"] = &TableDef{
+		TblId: buildID, DbId: 70, Name: "probe_keys", TableType: catalog.SystemOrdinaryRel,
+		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Cols:          []*ColDef{{Name: "id", Typ: typ, Primary: true}, {Name: "enabled", Typ: typ, Seqnum: 1}},
+		Name2ColIndex: map[string]int32{"id": 0, "enabled": 1},
+	}
+	ctx.stats = map[int64]*statsinfo.StatsInfo{
+		9030:    {TableCnt: 100000, BlockNumber: 13, NdvMap: map[string]float64{"id": 100000, "amount": 100000}},
+		buildID: {TableCnt: 1000, BlockNumber: 1, NdvMap: map[string]float64{"id": 1000, "enabled": 1000}},
+	}
+	for _, tc := range []struct{ name, source string }{
+		{"publication", "sub.export"}, {"derived", "(" + definition + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := planQueryPublicationForTest(t, ctx, "select p.id from "+tc.source+" p join sales.probe_keys k on p.amount = k.id where k.enabled = 1")
+			var probe *Node
+			for _, node := range reachableIndexOrderNodes(p) {
+				if node.GetObjRef().GetObjName() == index.IndexTableName && len(node.RuntimeFilterProbeList) != 0 {
+					probe = node
+					break
+				}
+			}
+			if probe == nil {
+				for _, node := range reachableIndexOrderNodes(p) {
+					t.Logf("node=%d type=%s obj=%s publication=%d children=%v filter=%v on=%v stats=%v",
+						node.NodeId, node.NodeType, node.GetObjRef().GetObjName(), node.QueryPublicationRef,
+						node.Children, node.FilterList, node.OnList, node.Stats)
+				}
+			}
+			require.NotNil(t, probe)
+			require.Equal(t, tc.name == "publication", probe.QueryPublicationRef != 0)
+		})
+	}
+
+	t.Run("local sibling predicate deduction", func(t *testing.T) {
+		const localQuery = "select l.id from sales.terms l join sales.probe_keys k on l.id = k.id where abs(l.id) = 1 limit 10"
+		for _, sql := range []string{localQuery, "select s.id from sub.export p join (" + localQuery + ") s on p.id = s.id"} {
+			p := planQueryPublicationForTest(t, ctx, sql)
+			var localBuildFilter bool
+			for _, node := range reachableIndexOrderNodes(p) {
+				if node.GetObjRef().GetObjName() == "probe_keys" && node.QueryPublicationRef == 0 {
+					localBuildFilter = queryPublicationTestContainsFunction(node.FilterList, "abs")
+				}
+			}
+			require.True(t, localBuildFilter, sql)
+		}
+	})
+}
+
+func TestQueryPublicationAggregateKeepsPublicationJoinInput(t *testing.T) {
+	const definition = "select a.amount from sales.terms a join sales.terms b on a.amount = b.amount"
+	ctx := newQueryPublicationOptimizerContext(t, definition)
+	stats := &statsinfo.StatsInfo{
+		TableCnt: 1000, BlockNumber: 1, NdvMap: map[string]float64{"id": 1000, "amount": 10},
+		SizeMap: map[string]uint64{"id": 4000, "amount": 4000},
+	}
+	ctx.stats = map[int64]*statsinfo.StatsInfo{9030: stats}
+	ctx.statsCache = NewStatsCache()
+	ctx.statsCache.Set(9030, stats)
+
+	for _, test := range []struct {
+		name, source string
+		wantEarlySum bool
+	}{
+		{"publication", "sub.export", false},
+		{"derived", "(" + definition + ")", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			q := planQueryPublicationForTest(t, ctx, "select sum(p.amount) from "+test.source+" p").GetQuery()
+			var earlySum, resultSum, hasJoin bool
+			var walk func(int32, bool)
+			walk = func(id int32, belowJoin bool) {
+				node := q.Nodes[id]
+				if queryPublicationTestContainsFunction(node.AggList, "sum") {
+					earlySum = earlySum || belowJoin
+					resultSum = resultSum || !belowJoin
+				}
+				hasJoin = hasJoin || node.NodeType == planpb.Node_JOIN
+				for _, child := range node.Children {
+					walk(child, belowJoin || node.NodeType == planpb.Node_JOIN)
+				}
+			}
+			walk(q.Steps[len(q.Steps)-1], false)
+			require.True(t, hasJoin)
+			require.True(t, resultSum)
+			require.Equal(t, test.wantEarlySum, earlySum)
+		})
+	}
+}
+
+func TestQueryPublicationIndexUsesRegisteredPublisherRelation(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+	index := addQueryPublicationTestIndex(ctx)
+	table := ctx.tables["terms"]
+	scan := &planpb.Node{
+		ObjRef:   &ObjectRef{Obj: 9030, SchemaName: "sales", ObjName: "terms", PubInfo: &planpb.PubInfo{TenantId: 7}},
+		TableDef: table, QueryPublicationRef: 1,
+	}
+	ref, def, err := builder.resolveScanIndex(scan, index, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(9031), ref.GetObj())
+	require.Equal(t, uint64(9031), def.GetTblId())
+
+	unregistered := *index
+	ref, def, err = builder.resolveScanIndex(scan, &unregistered, nil)
+	require.NoError(t, err)
+	require.Nil(t, ref)
+	require.Nil(t, def)
+
+	ctx.objects[index.IndexTableName].PubInfo.TenantId = 8
+	ref, def, err = builder.resolveScanIndex(scan, index, nil)
+	require.NoError(t, err)
+	require.Nil(t, ref)
+	require.Nil(t, def)
 }

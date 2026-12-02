@@ -59,6 +59,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	if err != nil {
 		return nil, err
 	}
+	builder.recordQueryPublicationResultColumns(rootId)
 	builder.skipStats = skipStats
 	rootId = builder.reuseMultiReferenceCTEs(rootId)
 	ctx.SetViews(bindCtx.views)
@@ -766,15 +767,18 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					columns[idx].DbName = col.DbName
 				}
 			}
-
-			if len(query.QueryPublicationReferences) != 0 {
-				if ref, name, metadata := queryPublicationResultColumn(query, lastNode, expr.GetCol()); ref != nil {
-					columns[idx].DbName, columns[idx].TblName, columns[idx].OriginName = ref.SubscriptionName, ref.PublicationName, name
-					columns[idx].Typ.AutoIncr = false
-					columns[idx].QueryPublicationMetadata = metadata
-				}
+		}
+		for _, result := range query.QueryPublicationResultColumns {
+			if result == nil || int(result.Position) >= len(columns) ||
+				result.Reference == 0 || int(result.Reference) > len(query.QueryPublicationReferences) {
+				continue
 			}
-
+			column := columns[result.Position]
+			ref := query.QueryPublicationReferences[result.Reference-1]
+			column.DbName, column.TblName, column.OriginName = ref.SubscriptionName, ref.PublicationName, result.Name
+			column.Typ.AutoIncr = false
+			column.Typ.Table = ""
+			column.QueryPublicationMetadata = result.Metadata
 		}
 
 		return columns
@@ -819,39 +823,4 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 		}
 	}
 	return nil
-}
-
-func queryPublicationResultColumn(query *Query, node *plan.Node, col *plan.ColRef) (*plan.QueryPublicationReference, string, *plan.QueryPublicationColumnMetadata) {
-	if node == nil || col == nil || node.QueryPublicationRef != 0 {
-		return nil, "", nil
-	}
-	columnIndex := int(col.ColPos)
-	switch node.NodeType {
-	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_JOIN,
-		plan.Node_WINDOW, plan.Node_PARTITION, plan.Node_MATERIAL, plan.Node_LOCK_OP, plan.Node_APPLY:
-	case plan.Node_SAMPLE:
-		// SAMPLE's direct child columns follow its group and sampled slots.
-		columnIndex -= len(node.GroupBy) + len(node.AggList)
-	default:
-		return nil, "", nil
-	}
-	childIndex := int(col.RelPos)
-	if childIndex < 0 || childIndex >= len(node.Children) {
-		return nil, "", nil
-	}
-	child := query.Nodes[node.Children[childIndex]]
-	if columnIndex < 0 || columnIndex >= len(child.ProjectList) {
-		return nil, "", nil
-	}
-	if output := child.QueryPublicationOutput; output != nil {
-		if output.Reference == 0 || int(output.Reference) > len(query.QueryPublicationReferences) || columnIndex >= len(output.ColumnNames) {
-			return nil, "", nil
-		}
-		var meta *plan.QueryPublicationColumnMetadata
-		if columnIndex < len(output.ColumnMetadata) {
-			meta = output.ColumnMetadata[columnIndex]
-		}
-		return query.QueryPublicationReferences[output.Reference-1], output.ColumnNames[columnIndex], meta
-	}
-	return queryPublicationResultColumn(query, child, child.ProjectList[columnIndex].GetCol())
 }

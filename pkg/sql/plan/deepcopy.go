@@ -242,21 +242,9 @@ func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
 }
 
 func DeepCopyNode(node *plan.Node) *plan.Node {
-	var output *plan.QueryPublicationOutput
-	if node.QueryPublicationOutput != nil {
-		output = &plan.QueryPublicationOutput{
-			Reference: node.QueryPublicationOutput.Reference, ColumnNames: slices.Clone(node.QueryPublicationOutput.ColumnNames),
-			ColumnMetadata: make([]*plan.QueryPublicationColumnMetadata, len(node.QueryPublicationOutput.ColumnMetadata)),
-		}
-		for i, metadata := range node.QueryPublicationOutput.ColumnMetadata {
-			output.ColumnMetadata[i] = deepCopyQueryPublicationColumnMetadata(metadata)
-		}
-	}
-
 	newNode := &Node{
 		QueryPublicationRef:     node.QueryPublicationRef,
 		QueryPublicationBarrier: node.QueryPublicationBarrier,
-		QueryPublicationOutput:  output,
 		NodeType:                node.NodeType,
 		NodeId:                  node.NodeId,
 		ExtraOptions:            node.ExtraOptions,
@@ -725,9 +713,18 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			}
 		}
 	}
+	resultColumns := slices.Clone(qry.QueryPublicationResultColumns)
+	for i, result := range resultColumns {
+		if result != nil {
+			column := *result
+			column.Metadata = deepCopyQueryPublicationColumnMetadata(result.Metadata)
+			resultColumns[i] = &column
+		}
+	}
 	newQry := &plan.Query{
-		QueryPublicationReferences:  refs,
-		HasQueryPublicationMetadata: qry.HasQueryPublicationMetadata,
+		QueryPublicationReferences:    refs,
+		QueryPublicationResultColumns: resultColumns,
+		HasQueryPublicationMetadata:   qry.HasQueryPublicationMetadata,
 
 		StmtType:            qry.StmtType,
 		Steps:               qry.Steps,
