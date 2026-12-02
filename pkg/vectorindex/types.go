@@ -302,6 +302,8 @@ type RuntimeConfig struct {
 	// IncludeResult and SearchCursor can be mutated by Search and observed by
 	// the caller. Value fields such as SearchRoundLimit and BucketExpandStep are
 	// copied into Search and do not propagate caller-visible mutations back out.
+	L2UpperBoundType        plan.BoundType
+	L2UpperBound            float64
 	RequestedIncludeColumns []string
 	PushdownFilterSQL       string
 	IncludeResult           *IvfIncludeResult

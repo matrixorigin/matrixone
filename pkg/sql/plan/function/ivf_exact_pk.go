@@ -15,6 +15,7 @@
 package function
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -25,6 +26,9 @@ import (
 func checkIvfExactPKIn(_ []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 2 && inputs[1].IsVarlen() && isIvfExactKeyType(inputs[0].Oid) {
 		return newCheckResultWithSuccess(0)
+	}
+	if len(inputs) == 3 && docfilter.SupportsBitset(inputs[0]) && inputs[1].IsVarlen() && inputs[2].Oid == types.T_int64 {
+		return newCheckResultWithSuccess(1)
 	}
 	return newCheckResultWithFailure(failedFunctionParametersWrong)
 }
@@ -125,4 +129,41 @@ func newIVFKeySet[K comparable](keys *vector.Vector, get func(*vector.Vector, in
 		_, ok := set[get(v, row)]
 		return ok
 	}
+}
+
+func newIvfIntegerSetIn() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+	var filter docfilter.MembershipFilter
+	eval := func(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+		probe, data, keyType := args[0], args[1], args[2]
+		if filter == nil {
+			if !data.IsConst() || data.IsConstNull() || !keyType.IsConst() || keyType.IsConstNull() ||
+				vector.GetFixedAtNoTypeCheck[int64](keyType, 0) != int64(probe.GetType().Oid) {
+				return moerr.NewInvalidInput(proc.Ctx, "IVF integer set has an incompatible parameter or primary-key type")
+			}
+			var err error
+			filter, err = docfilter.NewOwnedIntegerSet(data.GetBytesAt(0), docfilter.AdmissionForService(proc.GetService()))
+			if err != nil {
+				return err
+			}
+		}
+		hits := filter.TestVector(probe, nil)
+		if len(hits) != length {
+			return moerr.NewInternalError(proc.Ctx, "IVF integer set returned an invalid row count")
+		}
+		out := vector.MustFunctionResult[bool](result)
+		for _, hit := range hits {
+			if err := out.Append(hit != 0, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	release := func() error {
+		if filter != nil {
+			filter.Free()
+			filter = nil
+		}
+		return nil
+	}
+	return eval, release, release, nil
 }

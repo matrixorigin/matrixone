@@ -31,7 +31,7 @@ const maxIvfKeyLiteralBytes = 128 << 10
 func (b *baseBinder) bindIvfExactPkIn(args []tree.Expr, depth int32) (*Expr, error) {
 	ctx := b.GetContext()
 	internal, _ := ctx.Value(defines.IvfExactSearch{}).(bool)
-	if !internal || len(args) != 2 {
+	if !internal || (len(args) != 2 && len(args) != 3) {
 		return nil, moerr.NewNotSupported(ctx, defines.IvfExactPkInName)
 	}
 	param, ok := args[1].(*tree.ParamExpr)
@@ -41,6 +41,11 @@ func (b *baseBinder) bindIvfExactPkIn(args []tree.Expr, depth int32) (*Expr, err
 	expr, err := b.bindFuncExprImplByAstExpr(defines.IvfExactPkInName, args, depth)
 	if err != nil {
 		return nil, err
+	}
+	// The third argument identifies the source integer type of a serialized
+	// exact docfilter. This overload consumes a complete set of any cardinality.
+	if len(args) == 3 {
+		return expr, nil
 	}
 	col := expr.GetF().Args[0]
 	typ := makeTypeByPlan2Type(col.Typ)

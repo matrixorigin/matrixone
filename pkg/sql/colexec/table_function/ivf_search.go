@@ -615,6 +615,8 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 		Limit:                   rtLimit,
 		Probe:                   uint(u.tblcfg.Nprobe),
 		OrigFuncName:            u.tblcfg.OrigFuncName,
+		L2UpperBoundType:        plan.BoundType(u.tblcfg.UpperBoundType),
+		L2UpperBound:            u.tblcfg.UpperBound,
 		BackgroundQueries:       make([]*plan.Query, 1),
 		RuntimeFilterData:       u.runtimeFilterData,
 		RequestedIncludeColumns: requestedIncludeColumns,
