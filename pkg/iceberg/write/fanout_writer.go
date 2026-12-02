@@ -55,6 +55,14 @@ type DataFileOutputAborter interface {
 	Abort() error
 }
 
+// DataFileOutputMetadata lets a sink account for the frozen metadata of a
+// nonempty file. PrepareDataFile runs before publication and may reject it.
+// DataFilePublished runs only after Close succeeds and does no I/O.
+type DataFileOutputMetadata interface {
+	PrepareDataFile(api.DataFile) error
+	DataFilePublished()
+}
+
 type FanoutWriterConfig struct {
 	ParquetOptions      ParquetOptions
 	Schema              api.Schema
@@ -364,6 +372,10 @@ func (w *FanoutParquetDataWriter) closeActive(ctx context.Context, key string) e
 	} else {
 		w.activeSize -= size
 	}
+	metadata, accountsForMetadata := active.sink.(DataFileOutputMetadata)
+	if writerErr == nil && file.RecordCount > 0 && accountsForMetadata {
+		writerErr = metadata.PrepareDataFile(file)
+	}
 	if writerErr != nil {
 		cleanupErr := abortDataFileSink(active.sink, active.location)
 		if _, canAbort := active.sink.(DataFileOutputAborter); !canAbort || cleanupErr != nil {
@@ -377,6 +389,9 @@ func (w *FanoutParquetDataWriter) closeActive(ctx context.Context, key string) e
 		return api.WrapError(api.ErrObjectIO, "Iceberg fanout writer failed to close data file", map[string]string{"location": api.RedactPath(active.location)}, closeErr)
 	}
 	if file.RecordCount > 0 {
+		if accountsForMetadata {
+			metadata.DataFilePublished()
+		}
 		w.files = append(w.files, file)
 	}
 	return nil

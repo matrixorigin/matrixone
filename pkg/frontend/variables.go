@@ -3978,6 +3978,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType("experimental_ivf_index"),
 		Default:           int8(0),
 	},
+	"local_csv_workers": {
+		Name:              "local_csv_workers",
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("local_csv_workers", 0, 16, false),
+		Default:           int64(0),
+	},
 	"experimental_parquet_load_parallel": {
 		Name:              "experimental_parquet_load_parallel",
 		Scope:             ScopeSession,
