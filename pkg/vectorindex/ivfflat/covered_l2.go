@@ -25,14 +25,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
+var runIvfCandidateSearch = sqlexec.RunIvfCandidateSearch
 var runIvfIntegerSetSearch = sqlexec.RunIvfIntegerSetSearch
 
 // searchCoveredL2 receives the complete scalar PK domain from a covering
@@ -89,6 +93,28 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 			}
 			condition = fmt.Sprintf(" AND %s IN (%s)", sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(values, ","))
 		}
+		if ordered && fetch <= keycodec.KeyChunkRows && sqlproc.IndexReaderParam.GetDistRange() == nil &&
+			sqlproc.IndexReaderParam.GetPartitionCnCnt() <= 1 && metric.MetricType(idxcfg.Ivfflat.Metric) == metric.Metric_L2sqDistance &&
+			!gpumode.EffectiveGpuMode(sqlproc.GetResolveVariableFunc()) && keys.Rows() > keycodec.SmallMembershipKeyRows {
+			version := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version)
+			list := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id)
+			sql := fmt.Sprintf("SELECT %s, %s AS vec_dist, %s, %s, %s FROM %s WHERE %s = %d%s ORDER BY vec_dist LIMIT %d",
+				pk, score, version, list, sqlquote.Ident(catalog.CPrimaryKeyColName), sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable), version, idx.Version, condition, fetch)
+			res, err := runIvfCandidateSearch(sqlproc, sql, set)
+			if err != nil {
+				return nil, nil, err
+			}
+			count, ok, err := certifyCoveredL2(res.Batches, set, sqlproc, keys.Type().Oid, idx.Version, centroids, rt)
+			if err != nil || !ok {
+				res.Close()
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
+				return ids[:count], distances[:count], nil
+			}
+		}
 		orderBy := ""
 		if ordered {
 			orderBy = " ORDER BY vec_dist"
@@ -136,4 +162,51 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	}
 	count := min(limit, uint(len(ids)))
 	return ids[:count], distances[:count], nil
+}
+
+// certifyCoveredL2 accepts a prefix only when the native Top-K is also a
+// Top-K of the requested domain. Nonnegative squared scores are monotone in
+// source L2, so the first score outside the bound ends the qualifying prefix.
+// The float32 CPU L2 kernel rounds the square root back to float32; ranking
+// and displayed distance still use the original squared score and sqrt64.
+func certifyCoveredL2(batches []*batch.Batch, set []byte, proc *sqlexec.SqlProcess, pkType types.T,
+	version int64, centroids []int64, rt vectorindex.RuntimeConfig) (int, bool, error) {
+	filter, err := docfilter.NewWithMemoryAdmission(set, docfilter.AdmissionForService(proc.GetService()))
+	if err != nil {
+		return 0, false, err
+	}
+	defer filter.Free()
+	allowed := make(map[int64]bool, len(centroids))
+	for _, id := range centroids {
+		allowed[id] = true
+	}
+	count := 0
+	for _, bat := range batches {
+		if len(bat.Vecs) != 5 || bat.Vecs[0].GetType().Oid != pkType || bat.Vecs[1].GetType().Oid != types.T_float64 ||
+			bat.Vecs[2].GetType().Oid != types.T_int64 || bat.Vecs[3].GetType().Oid != types.T_int64 {
+			return 0, false, nil
+		}
+		hits := filter.TestVector(bat.Vecs[0], nil)
+		if len(hits) != bat.RowCount() {
+			return 0, false, nil
+		}
+		for i, hit := range hits {
+			row := uint64(i)
+			squared := vector.GetFixedAtNoTypeCheck[float64](bat.Vecs[1], i)
+			if bat.Vecs[1].IsNull(row) || math.IsNaN(squared) || squared < 0 {
+				return 0, false, nil
+			}
+			source := float64(float32(math.Sqrt(squared)))
+			if source > rt.L2UpperBound || source == rt.L2UpperBound && rt.L2UpperBoundType == plan.BoundType_EXCLUSIVE {
+				return count, true, nil
+			}
+			if hit == 0 || bat.Vecs[0].IsNull(row) || bat.Vecs[2].IsNull(row) || bat.Vecs[3].IsNull(row) ||
+				vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[2], i) != version ||
+				(centroids != nil && !allowed[vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[3], i)]) {
+				return 0, false, nil
+			}
+			count++
+		}
+	}
+	return count, true, nil
 }

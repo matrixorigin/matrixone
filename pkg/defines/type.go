@@ -310,6 +310,10 @@ type IvfExactSearch struct{}
 // Older CNs cannot execute that overload during a rolling upgrade.
 type IvfIntegerSetSearch struct{}
 
+// IvfCandidateSearch marks a private entries Top-K whose candidates are
+// checked against their version, lists, exact key set and source L2 bound.
+type IvfCandidateSearch struct{}
+
 const IvfExactPkInName = "_ivf_exact_pk_in"
 
 // RemoteRunContext marks a pipeline executing through remote-run RPC.

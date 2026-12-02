@@ -181,6 +181,17 @@ func RunIvfIntegerSetSearch(sqlproc *SqlProcess, sql string, keys []byte) (execu
 	return runSQL(ctx, &scoped, sql, stmt)
 }
 
+// RunIvfCandidateSearch uses the entries bitmap for reader pruning and allows
+// native score Top-K. The caller verifies the complete candidate certificate.
+func RunIvfCandidateSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
+	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfIntegerSetSearch{}, true)
+	ctx = context.WithValue(ctx, defines.IvfCandidateSearch{}, true)
+	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, keys)
+	scoped := *sqlproc
+	scoped.IvfMembershipFilter = keys
+	return runSQL(ctx, &scoped, sql, scoped.StatementOption())
+}
+
 func runSQL(ctx context.Context, sqlproc *SqlProcess, sql string, stmt executor.StatementOption) (executor.Result, error) {
 	if sqlproc.Proc != nil {
 		proc := sqlproc.Proc

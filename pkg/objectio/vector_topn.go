@@ -18,11 +18,13 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -105,12 +107,18 @@ func TopNVector(
 		return nil, nil, err
 	}
 
+	boundedCandidates := ctx.Value(defines.IvfCandidateSearch{}) != nil
 	for _, row := range selectRows {
 		dist64, err := distOf(vecCol.GetBytesAt(int(row)))
 		if err != nil {
 			return nil, nil, err
 		}
 
+		// A NaN cannot satisfy a finite L2 upper bound and must not
+		// displace a qualifying finite score from the candidate heap.
+		if boundedCandidates && math.IsNaN(dist64) {
+			continue
+		}
 		if orderByLimit.LowerBoundType == plan.BoundType_INCLUSIVE {
 			if dist64 < orderByLimit.LowerBound {
 				continue
