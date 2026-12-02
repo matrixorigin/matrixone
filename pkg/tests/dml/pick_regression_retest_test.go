@@ -16,7 +16,6 @@ package dml
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -28,30 +27,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 )
 
-func openRetestSQLDB(t *testing.T, c embed.Cluster) *sql.DB {
-	t.Helper()
-
-	cn1, err := c.GetCNService(0)
-	require.NoError(t, err)
-
-	port := cn1.GetServiceConfig().CN.Frontend.Port
-	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-	db, err := sql.Open("mysql", dsn)
-	require.NoError(t, err)
-	return db
-}
-
 func TestDataBranchPickRetestCompositePKChunkProbe(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
 
-		db := openRetestSQLDB(t, c)
-		defer db.Close()
+		db, _ := openBranchTestDatabase(t, c)
 		execSQLDB(t, ctx, db, "set role moadmin")
-
-		_, cleanup := pickDB(t, ctx, db)
-		defer cleanup()
 
 		execSQLDB(t, ctx, db, "create table base (k1 int, k2 int, val bigint, primary key (k1, k2))")
 		baseRows := dataBranchScaleRows(1000000, int(objectio.BlockMaxRows)*4)
@@ -96,12 +78,8 @@ func TestDataBranchPickRetestNoPKSubqueryFakePK(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
-		db := openRetestSQLDB(t, c)
-		defer db.Close()
+		db, _ := openBranchTestDatabase(t, c)
 		execSQLDB(t, ctx, db, "set role moadmin")
-
-		_, cleanup := pickDB(t, ctx, db)
-		defer cleanup()
 
 		execSQLDB(t, ctx, db, "create table base (id int, payload varchar(32))")
 		execSQLDB(t, ctx, db, "insert into base values (1, 'one'), (2, 'two'), (3, 'three')")
@@ -128,12 +106,8 @@ func TestDataBranchPickRetestDatePKLiteral(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
-		db := openRetestSQLDB(t, c)
-		defer db.Close()
+		db, _ := openBranchTestDatabase(t, c)
 		execSQLDB(t, ctx, db, "set role moadmin")
-
-		_, cleanup := pickDB(t, ctx, db)
-		defer cleanup()
 
 		execSQLDB(t, ctx, db, "create table base (d date primary key, v int)")
 		execSQLDB(t, ctx, db, "insert into base values ('2025-01-01', 10), ('2025-01-02', 20)")
