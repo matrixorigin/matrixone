@@ -184,7 +184,7 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 			idx := &IvfflatSearchIndex[float32]{QuantMul: tc.quantMul, QuantAdd: tc.quantAdd}
 			wantExpr := tc.decoder + "('" + tc.payload + "')"
 
-			roundSQL, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, []int64{1, 2}, 7, []string{"payload"}, "", 5)
+			roundSQL, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, []int64{1, 2}, 7, []string{"payload"}, "", nil, 5)
 			require.NoError(t, err)
 			require.Contains(t, roundSQL, wantExpr)
 			require.NotContains(t, roundSQL, "vecf32_from_base64")
@@ -196,7 +196,7 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
 	idxcfg.Ivfflat.VectorType = int32(types.T_array_float64)
 	idx64 := &IvfflatSearchIndex[float64]{}
-	f64SQL, err := idx64.buildSearchRoundSQL(idxcfg, tblcfg, []float64{1, 2}, []int64{1}, 7, nil, "", 2)
+	f64SQL, err := idx64.buildSearchRoundSQL(idxcfg, tblcfg, []float64{1, 2}, []int64{1}, 7, nil, "", nil, 2)
 	require.NoError(t, err)
 	require.Contains(t, f64SQL, "vecf64_from_base64")
 

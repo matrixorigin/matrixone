@@ -145,7 +145,12 @@ constraint violation: Check constraint 'update_bounds' is violated
 select * from update_check where id = 2;
 id    a    b
 2    2    3
-insert into update_check values (2, 100, 0) on duplicate key update a = 3;
+insert into update_check values (9, 1, 2), (2, 100, 0) on duplicate key update a = 3;
+constraint violation: Check constraint 'update_bounds' is violated
+select * from update_check where id in (2, 9) order by id;
+id    a    b
+2    2    3
+insert into update_check values (2, 1, 2) on duplicate key update a = 3;
 select * from update_check where id = 2;
 id    a    b
 2    3    3
@@ -242,7 +247,7 @@ create table check_fold_signed_zero(
 id int primary key, x double, s int, constraint ck_s check(s < 2)
 );
 insert into check_fold_signed_zero values (1, 0, 0);
-insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 2)
+insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 0)
 on duplicate key update x = if(values(s) = 1, cast('-0' as double), x),
 s = if(values(s) = 1, s, if(serial_full(x) = serial_full(cast('-0' as double)), 1, 2));
 select count(*) as retained_negative_zero from check_fold_signed_zero
@@ -256,11 +261,11 @@ g tinyint generated always as(if(m = '2000-01-01 00:00:00', 0, if(x = 7, 256, 1)
 constraint ck_zero check(serial_full(x) <> serial_full(cast('-0' as double)))
 );
 insert into check_fold_image(id, x) values (1, 0), (2, 7);
-insert into check_fold_image(id, x) values (3, 5), (1, cast('-0' as double)), (1, 0)
-on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (3, 5), (1, 4), (1, 0)
+on duplicate key update x = if(values(x) = 4, cast('-0' as double), values(x));
 constraint violation: Check constraint 'ck_zero' is violated
-insert into check_fold_image(id, x) values (4, 0), (4, cast('-0' as double)), (4, 0)
-on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (4, 0), (4, 4), (4, 0)
+on duplicate key update x = if(values(x) = 4, cast('-0' as double), values(x));
 constraint violation: Check constraint 'ck_zero' is violated
 insert into check_fold_image(id, x) values (1, cast('-0' as double)) on duplicate key update x = values(x);
 constraint violation: Check constraint 'ck_zero' is violated
@@ -284,6 +289,15 @@ constraint violation: Check constraint '__mo_chk_1' is violated
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
 id    x    v    g
 1    1    0    2
+insert into check_fold_generated_key(id, x, v) values (2, 2, 0);
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (1, 1, 0), (3, 3, -1) on duplicate key update x = 2;
+Duplicate entry '4' for key 'g'
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (3, 3, -1), (1, 1, 0) on duplicate key update x = 2;
+constraint violation: Check constraint '__mo_chk_1' is violated
+select id, x, v, g from check_fold_generated_key order by id;
+id    x    v    g
+1    1    0    2
+2    2    0    4
 create table fold_generated_key_only(
 id int primary key, x int, v int,
 g int generated always as(x * 2) stored, unique key ug(g)

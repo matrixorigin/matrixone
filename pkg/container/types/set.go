@@ -81,6 +81,15 @@ func ParseSetValue(setStr string, bits uint64) (uint64, error) {
 	return descriptor.parseValue(bits)
 }
 
+// MaskSetValue removes bits that are outside the declared SET domain.
+func MaskSetValue(setStr string, bits uint64) (uint64, error) {
+	descriptor, err := getSetDescriptor(setStr)
+	if err != nil {
+		return 0, err
+	}
+	return bits & descriptor.validBitmap, nil
+}
+
 func ParseSetIndex(setStr string, bits uint64) (string, error) {
 	descriptor, err := getSetDescriptor(setStr)
 	if err != nil {

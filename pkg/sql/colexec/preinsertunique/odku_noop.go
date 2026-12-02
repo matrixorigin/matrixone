@@ -29,7 +29,7 @@ import (
 // directNoopOrdinal is a preparation-time proof, not layout validation. Every
 // unknown shape keeps the normal action path. No RHS is evaluated here.
 func directNoopOrdinal(c *plan.OdkuActionCtx, a *odkuActions) int32 {
-	if !a.staticKeys || c.PhysicalChangedColumn != 0 || c.AutoUpdateAssignmentCount != 0 ||
+	if !a.staticKeys || c.InputCheckCount != 0 || c.PhysicalChangedColumn != 0 || c.AutoUpdateAssignmentCount != 0 ||
 		int(c.ChangeCheckAssignmentCount) != len(c.UpdateExprs) || len(c.UpdateExprs) != len(c.UpdateColumns) ||
 		len(a.assignments) != len(c.UpdateExprs) || !odkueval.DirectNotNullChecks(a.updateChecks, c.InputColumns) {
 		return -1
