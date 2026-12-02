@@ -26,13 +26,8 @@ import (
 // is a union of such tuple domains. Unknown predicates add no constraint.
 // This only refines an estimate, never a runtime bound or a semantic rewrite.
 func (builder *QueryBuilder) cteConstrainedGroupingRows(root int32) (float64, bool) {
-	return (cteReuseProof{QueryBuilder: builder}).cteConstrainedGroupingRows(root)
-}
-
-func (builder cteReuseProof) cteConstrainedGroupingRows(root int32) (float64, bool) {
 	node := builder.qry.Nodes[root]
-	for len(node.Children) == 1 && (node.NodeType == planpb.Node_PROJECT ||
-		builder.rankWindows && (node.NodeType == planpb.Node_WINDOW || node.NodeType == planpb.Node_PARTITION)) {
+	for node.NodeType == planpb.Node_PROJECT && len(node.Children) == 1 {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	if node.NodeType != planpb.Node_AGG || len(node.Children) != 1 ||
@@ -55,7 +50,7 @@ func (builder cteReuseProof) cteConstrainedGroupingRows(root int32) (float64, bo
 		if _, exists := keys[key]; exists {
 			continue
 		}
-		ndv := getExprNdv(group, builder.QueryBuilder)
+		ndv := getExprNdv(group, builder)
 		if !finitePositive(ndv) {
 			return 0, false
 		}

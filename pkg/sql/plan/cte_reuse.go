@@ -69,56 +69,7 @@ func (builder *QueryBuilder) reuseMultiReferenceCTEs(rootID int32) int32 {
 	return rootID
 }
 
-// cteReuseProof is local to one admission, never shared by other CTEs.
-// Rank/decimal-window totality and its cardinality bound are permitted only
-// on the prevalidated unary path above a shared grouped input.
-type cteReuseProof struct {
-	*QueryBuilder
-	rankWindows bool
-}
-
 func (builder *QueryBuilder) reusableCTEProducer(
-	cteRef *CTERef,
-	rootID int32,
-) (int32, map[int32]bool, bool) {
-	return (cteReuseProof{QueryBuilder: builder}).reusableCTEProducer(cteRef, rootID)
-}
-
-func (builder *QueryBuilder) cteProducerEvaluationIsTotal(
-	rootID, nodeID int32,
-	ctx *BindContext,
-	seen map[int32]bool,
-) bool {
-	return (cteReuseProof{QueryBuilder: builder}).cteProducerEvaluationIsTotal(rootID, nodeID, ctx, seen)
-}
-
-func (builder *QueryBuilder) cteOutputDemandPreservesEvaluation(
-	rootID int32,
-	occurrences []cteOccurrence,
-	rowDomainExact bool,
-) bool {
-	return (cteReuseProof{QueryBuilder: builder}).cteOutputDemandPreservesEvaluation(rootID, occurrences, rowDomainExact)
-}
-
-func (builder *QueryBuilder) cteExprIsTotal(
-	rootID int32,
-	expr *planpb.Expr,
-	ctx *BindContext,
-	visiting map[[2]int32]bool,
-) bool {
-	return (cteReuseProof{QueryBuilder: builder}).cteExprIsTotal(rootID, expr, ctx, visiting)
-}
-
-func (builder *QueryBuilder) cteAggregateIsTotal(
-	rootID int32,
-	expr *planpb.Expr,
-	ctx *BindContext,
-	visiting map[[2]int32]bool,
-) bool {
-	return (cteReuseProof{QueryBuilder: builder}).cteAggregateIsTotal(rootID, expr, ctx, visiting)
-}
-
-func (builder cteReuseProof) reusableCTEProducer(
 	cteRef *CTERef,
 	rootID int32,
 ) (int32, map[int32]bool, bool) {
@@ -189,14 +140,14 @@ func (builder cteReuseProof) reusableCTEProducer(
 		}, first.ctx)
 	}
 
-	ReCalcNodeStats(producerRootID, builder.QueryBuilder, true, false, true)
+	ReCalcNodeStats(producerRootID, builder, true, false, true)
 	stats := builder.qry.Nodes[producerRootID].Stats
 	producerCost := builder.cteProducerCost(producerRootID, make(map[int32]bool))
 	if stats != nil && !cteReuseIsProfitable(producerCost, stats.Outcnt, float64(len(cteRef.occurrences))) &&
 		builder.cteHasUncostedScan(producerRootID, make(map[int32]bool)) {
 		// Reuse runs before ordinary scan costing. Do not reject expensive
 		// producers solely from the binder's placeholder scan cardinalities.
-		ReCalcNodeStats(producerRootID, builder.QueryBuilder, true, true, true)
+		ReCalcNodeStats(producerRootID, builder, true, true, true)
 		stats = builder.qry.Nodes[producerRootID].Stats
 		producerCost = builder.cteProducerCost(producerRootID, make(map[int32]bool))
 	}
@@ -256,7 +207,7 @@ func (builder cteReuseProof) reusableCTEProducer(
 // the producer is proved total and side-effect free. This deliberately checks
 // more than the final demanded columns: grouping keys, HAVING, join conditions
 // and intermediate expressions can all have a smaller legacy row domain.
-func (builder cteReuseProof) cteProducerEvaluationIsTotal(
+func (builder *QueryBuilder) cteProducerEvaluationIsTotal(
 	rootID, nodeID int32,
 	ctx *BindContext,
 	seen map[int32]bool,
@@ -477,7 +428,7 @@ func (builder *QueryBuilder) cteRequiredOutputColumns(
 // producer expands either the consumer set or the row domain on which a
 // fallible output is evaluated. Determinism is insufficient: a cast can be
 // deterministic and still fail on rows excluded by one consumer's predicate.
-func (builder cteReuseProof) cteOutputDemandPreservesEvaluation(
+func (builder *QueryBuilder) cteOutputDemandPreservesEvaluation(
 	rootID int32,
 	occurrences []cteOccurrence,
 	rowDomainExact bool,
@@ -505,7 +456,7 @@ func (builder cteReuseProof) cteOutputDemandPreservesEvaluation(
 	return true
 }
 
-func (builder cteReuseProof) cteOutputColumnIsTotal(occurrence cteOccurrence, colPos int32) bool {
+func (builder *QueryBuilder) cteOutputColumnIsTotal(occurrence cteOccurrence, colPos int32) bool {
 	return builder.cteColumnIsTotal(
 		occurrence.rootID,
 		occurrence.rootTag,
@@ -515,7 +466,7 @@ func (builder cteReuseProof) cteOutputColumnIsTotal(occurrence cteOccurrence, co
 	)
 }
 
-func (builder cteReuseProof) cteColumnIsTotal(
+func (builder *QueryBuilder) cteColumnIsTotal(
 	rootID, tag, colPos int32,
 	ctx *BindContext,
 	visiting map[[2]int32]bool,
@@ -526,9 +477,6 @@ func (builder cteReuseProof) cteColumnIsTotal(
 	}
 	visiting[ref] = true
 	defer delete(visiting, ref)
-	if builder.rankWindows && ctx != nil && tag == ctx.windowTag && colPos >= 0 && int(colPos) < len(ctx.windows) {
-		return builder.cteExprIsTotal(rootID, ctx.windows[colPos], ctx, visiting)
-	}
 
 	nodeID, tagPos, ok := builder.findCTEBindingOwner(rootID, tag, make(map[int32]bool))
 	if !ok {
@@ -584,7 +532,7 @@ func (builder *QueryBuilder) findCTEBindingOwner(
 	return 0, 0, false
 }
 
-func (builder cteReuseProof) cteExprIsTotal(
+func (builder *QueryBuilder) cteExprIsTotal(
 	rootID int32,
 	expr *planpb.Expr,
 	ctx *BindContext,
@@ -598,9 +546,6 @@ func (builder cteReuseProof) cteExprIsTotal(
 	}
 	if expr.GetLit() != nil || expr.GetP() != nil {
 		return true
-	}
-	if w := expr.GetW(); w != nil {
-		return builder.rankWindows && builder.groupedRankWindowIsTotal(rootID, expr, w, ctx, visiting)
 	}
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
@@ -651,7 +596,7 @@ func (builder cteReuseProof) cteExprIsTotal(
 	}
 }
 
-func (builder cteReuseProof) cteAggregateIsTotal(
+func (builder *QueryBuilder) cteAggregateIsTotal(
 	rootID int32,
 	expr *planpb.Expr,
 	ctx *BindContext,
