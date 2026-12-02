@@ -67,9 +67,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/lengthutf8"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 	"github.com/matrixorigin/matrixone/pkg/version"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -83,13 +80,13 @@ func AbsUInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 
 func AbsInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[int64, int64](ivecs, result, proc, length, func(v int64) (int64, error) {
-		return momath.AbsSigned[int64](v)
+		return absSigned[int64](v)
 	})
 }
 
 func AbsFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[float64, float64](ivecs, result, proc, length, func(v float64) (float64, error) {
-		return momath.AbsSigned[float64](v)
+		return absSigned[float64](v)
 	})
 }
 
@@ -213,7 +210,7 @@ func SignDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 func AbsArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToBytesWithErrorCheck(ivecs, result, proc, length, func(in []byte) ([]byte, error) {
 		_in := types.BytesToArray[T](in)
-		_out, err := moarray.Abs(_in)
+		_out, err := arrayAbs(_in)
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +270,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 			} else {
 				outArrayF32 = outArrayF32[:len(inArrayF32)]
 			}
-			err := moarray.NormalizeL2(inArrayF32, outArrayF32)
+			err := arrayNormalizeL2(inArrayF32, outArrayF32)
 			if err == nil {
 				err = rs.AppendBytes(types.ArrayToBytes[float32](outArrayF32), false)
 			}
@@ -296,7 +293,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 			} else {
 				outArrayF64 = outArrayF64[:len(inArrayF64)]
 			}
-			err := moarray.NormalizeL2(inArrayF64, outArrayF64)
+			err := arrayNormalizeL2(inArrayF64, outArrayF64)
 			if err == nil {
 				err = rs.AppendBytes(types.ArrayToBytes[float64](outArrayF64), false)
 			}
@@ -341,7 +338,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 func appendNormalizedNarrowArray[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
 	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
 	out := make([]float32, len(in))
-	if err := moarray.NormalizeL2(in, out); err != nil {
+	if err := arrayNormalizeL2(in, out); err != nil {
 		return err
 	}
 	return rs.AppendBytes(types.ArrayToBytes[T](types.FromFloat32Array[T](out)), false)
@@ -356,7 +353,7 @@ func appendNormalizedNarrowArray[T types.ArrayElement](rs *vector.FunctionResult
 func appendNormalizedIntArrayAsFloat32[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
 	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
 	out := make([]float32, len(in))
-	if err := moarray.NormalizeL2(in, out); err != nil {
+	if err := arrayNormalizeL2(in, out); err != nil {
 		return err
 	}
 	return rs.AppendBytes(types.ArrayToBytes[float32](out), false)
@@ -365,14 +362,14 @@ func appendNormalizedIntArrayAsFloat32[T types.ArrayElement](rs *vector.Function
 func L1NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
 		_in := types.BytesToArray[T](in)
-		return moarray.L1Norm(_in)
+		return arrayL1Norm(_in)
 	})
 }
 
 func L2NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (out float64, err error) {
 		_in := types.BytesToArray[T](in)
-		return moarray.L2Norm(_in)
+		return arrayL2Norm(_in)
 	})
 }
 
@@ -380,7 +377,7 @@ func L2NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.Func
 // values, which hold every element exactly.
 func L1NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.L1Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arrayL1Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -388,7 +385,7 @@ func L1NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vect
 // values.
 func L2NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.L2Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arrayL2Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -396,7 +393,7 @@ func L2NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vect
 // float32 values.
 func SummationNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.Summation(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arraySummation(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -411,7 +408,7 @@ func SummationArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.F
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (out float64, err error) {
 		_in := types.BytesToArray[T](in)
 
-		return moarray.Summation[T](_in)
+		return arraySummation[T](_in)
 	})
 }
 
@@ -431,9 +428,9 @@ func SubVectorWith2Args[T types.ArrayElement](ivecs []*vector.Vector, result vec
 		} else {
 			var r []T
 			if s > 0 {
-				r = moarray.SubArrayFromLeft[T](types.BytesToArray[T](v), s-1)
+				r = subArrayFromLeft[T](types.BytesToArray[T](v), s-1)
 			} else if s < 0 {
-				r = moarray.SubArrayFromRight[T](types.BytesToArray[T](v), -s)
+				r = subArrayFromRight[T](types.BytesToArray[T](v), -s)
 			} else {
 				r = []T{}
 			}
@@ -463,9 +460,9 @@ func SubVectorWith3Args[T types.ArrayElement](ivecs []*vector.Vector, result vec
 		} else {
 			var r []T
 			if s > 0 {
-				r = moarray.SubArrayFromLeftWithLength[T](types.BytesToArray[T](in), s-1, l)
+				r = subArrayFromLeftWithLength[T](types.BytesToArray[T](in), s-1, l)
 			} else if s < 0 {
-				r = moarray.SubArrayFromRightWithLength[T](types.BytesToArray[T](in), -s, l)
+				r = subArrayFromRightWithLength[T](types.BytesToArray[T](in), -s, l)
 			} else {
 				r = []T{}
 			}
@@ -9747,10 +9744,6 @@ func LengthUTF8(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 	}
 	return opUnaryBytesToFixedByStringDomain[int64](
 		ivecs, result, proc, length, strLengthUTF8Int64, strLengthBinaryInt64)
-}
-
-func strLengthUTF8(xs []byte) uint64 {
-	return lengthutf8.CountUTF8CodePoints(xs)
 }
 
 func strLengthUTF8Int64(xs []byte) int64 {

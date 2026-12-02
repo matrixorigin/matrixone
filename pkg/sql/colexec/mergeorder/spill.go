@@ -363,10 +363,9 @@ func (ctr *container) canAppendToActiveRun(incomingOrderCols []*vector.Vector) b
 	if !ctr.spillTailReady {
 		return true
 	}
-	for k := 0; k < len(ctr.compares); k++ {
-		ctr.compares[k].Set(0, ctr.spillTailCols[k])
-		ctr.compares[k].Set(1, incomingOrderCols[k])
-		if r := ctr.compares[k].Compare(0, 1, 0, 0); r != 0 {
+	for k, compare := range ctr.compares {
+		tail, incoming := vector.NewSQLColumn(ctr.spillTailCols[k]), vector.NewSQLColumn(incomingOrderCols[k])
+		if r := compare(tail, 0, incoming, 0); r != 0 {
 			return r < 0
 		}
 	}
@@ -699,22 +698,7 @@ func (ctr *container) compareSpillReaders(i, j int) int {
 }
 
 func (ctr *container) compareSpillReaderRows(left *spillRunReader, leftRow int64, right *spillRunReader, rightRow int64) int {
-	leftCols := left.orderCols
-	rightCols := right.orderCols
-	compares := ctr.compares
-	if len(compares) == 1 {
-		compares[0].Set(0, leftCols[0])
-		compares[0].Set(1, rightCols[0])
-		return compares[0].Compare(0, 1, leftRow, rightRow)
-	}
-	for k := 0; k < len(compares); k++ {
-		compares[k].Set(0, leftCols[k])
-		compares[k].Set(1, rightCols[k])
-		if r := compares[k].Compare(0, 1, leftRow, rightRow); r != 0 {
-			return r
-		}
-	}
-	return 0
+	return ctr.compares.Compare(left.orderKeys, leftRow, right.orderKeys, rightRow)
 }
 
 func (ctr *container) computeWinnerChunk(root *spillRunReader, second *spillRunReader, budgetChunk int) int {
@@ -733,42 +717,7 @@ func (ctr *container) computeWinnerChunk(root *spillRunReader, second *spillRunR
 		limit = maxWinnerChunkRows
 	}
 
-	compares := ctr.compares
-	for k := 0; k < len(compares); k++ {
-		compares[k].Set(0, root.orderCols[k])
-		compares[k].Set(1, second.orderCols[k])
-	}
-
-	chunk := 1
-	secondRow := second.rowIdx
-	if len(compares) == 1 {
-		cmp := compares[0]
-		for chunk < limit {
-			nextRow := root.rowIdx + int64(chunk)
-			if cmp.Compare(0, 1, nextRow, secondRow) <= 0 {
-				chunk++
-			} else {
-				break
-			}
-		}
-		return chunk
-	}
-	for chunk < limit {
-		nextRow := root.rowIdx + int64(chunk)
-		ordered := true
-		for k := 0; k < len(compares); k++ {
-			if r := compares[k].Compare(0, 1, nextRow, secondRow); r != 0 {
-				ordered = r < 0
-				break
-			}
-		}
-		if ordered {
-			chunk++
-		} else {
-			break
-		}
-	}
-	return chunk
+	return ctr.winnerChunk(root.orderKeys, root.rowIdx, second.orderKeys, second.rowIdx, limit)
 }
 
 func (ctr *container) Len() int {
@@ -1177,7 +1126,9 @@ func (ctr *container) prepareSpillFinalMerge(proc *process.Process, fs []*plan.O
 	if len(ctr.spillRuns) == 0 {
 		return nil
 	}
-	ctr.generateCompares(fs)
+	if err := ctr.generateCompares(fs); err != nil {
+		return err
+	}
 	if err := ctr.reduceSpillRuns(proc, analyzer); err != nil {
 		return err
 	}

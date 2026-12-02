@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package moarray
+package function
 
 import (
 	"math"
@@ -36,20 +36,20 @@ func TestSQLDistancesRejectNonFiniteResults(t *testing.T) {
 		fn   func() (float64, error)
 	}{
 		{"inner_product f32", func() (float64, error) {
-			return InnerProduct[float32]([]float32{1e20, 1e20}, []float32{1e20, -1e20})
+			return arrayInnerProduct[float32]([]float32{1e20, 1e20}, []float32{1e20, -1e20})
 		}},
 		{"inner_product f64", func() (float64, error) {
-			return InnerProduct[float64]([]float64{1e200, 1e200}, []float64{1e200, -1e200})
+			return arrayInnerProduct[float64]([]float64{1e200, 1e200}, []float64{1e200, -1e200})
 		}},
 		{"l2_distance_sq f32", func() (float64, error) {
-			return L2DistanceSq[float32]([]float32{0, 0}, []float32{3e19, 3e19})
+			return arrayL2DistanceSq[float32]([]float32{0, 0}, []float32{3e19, 3e19})
 		}},
 		{"l2_distance f32", func() (float64, error) {
-			return L2Distance[float32]([]float32{0, 0}, []float32{3e19, 3e19})
+			return arrayL2Distance[float32]([]float32{0, 0}, []float32{3e19, 3e19})
 		}},
 		{"l1_distance f32", func() (float64, error) {
 			big := []float32{math.MaxFloat32, math.MaxFloat32, math.MaxFloat32, math.MaxFloat32}
-			return L1Distance[float32](big, make([]float32, 4))
+			return arrayL1Distance[float32](big, make([]float32, 4))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,10 +67,10 @@ func TestSQLDistancesRejectNonFiniteResults(t *testing.T) {
 		fn   func() (float64, error)
 		want float64
 	}{
-		{"l2sq", func() (float64, error) { return L2DistanceSq[float32](a, b) }, 25},
-		{"l2", func() (float64, error) { return L2Distance[float32](a, b) }, 5},
-		{"l1", func() (float64, error) { return L1Distance[float32](a, b) }, 7},
-		{"ip", func() (float64, error) { return InnerProduct[float32](a, b) }, -25},
+		{"l2sq", func() (float64, error) { return arrayL2DistanceSq[float32](a, b) }, 25},
+		{"l2", func() (float64, error) { return arrayL2Distance[float32](a, b) }, 5},
+		{"l1", func() (float64, error) { return arrayL1Distance[float32](a, b) }, 7},
+		{"ip", func() (float64, error) { return arrayInnerProduct[float32](a, b) }, -25},
 	} {
 		t.Run("ordinary "+tc.name, func(t *testing.T) {
 			got, err := tc.fn()
@@ -80,19 +80,19 @@ func TestSQLDistancesRejectNonFiniteResults(t *testing.T) {
 	}
 }
 
-// Summation adds in float64 and rejects a total that left that domain: finite elements can still
+// arraySummation adds in float64 and rejects a total that left that domain: finite elements can still
 // sum past it, and +Inf is not a sum.
 func TestSummationRejectsOverflow(t *testing.T) {
-	_, err := Summation[float64]([]float64{1e308, 1e308, -1e308, -1e308})
+	_, err := arraySummation[float64]([]float64{1e308, 1e308, -1e308, -1e308})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "overflows the element domain")
 
 	// the mathematical total of that input is 0, which is exactly why the +Inf must not be returned
-	got, err := Summation[float64]([]float64{1, 2, 3, -4})
+	got, err := arraySummation[float64]([]float64{1, 2, 3, -4})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, got)
 
-	got, err = Summation[float32]([]float32{0.5, 0.25})
+	got, err = arraySummation[float32]([]float32{0.5, 0.25})
 	require.NoError(t, err)
 	require.EqualValues(t, 0.75, got)
 }
@@ -102,35 +102,35 @@ func TestSummationRejectsOverflow(t *testing.T) {
 // the norm is accumulated in float64. VECF64 norms keep their existing (float64-domain) behavior.
 func TestF32NormAccumulatesInDouble(t *testing.T) {
 	// Norms past the float32 range (max ~3.4e38) but well within float64: finite double, no error.
-	got, err := L1Norm[float32]([]float32{2e38, 2e38}) // ~4e38 > float32 max
+	got, err := arrayL1Norm[float32]([]float32{2e38, 2e38}) // ~4e38 > float32 max
 	require.NoError(t, err)
 	require.False(t, math.IsInf(got, 0))
 	require.InEpsilon(t, 4e38, got, 1e-6)
 
-	got, err = L2Norm[float32]([]float32{2.5e38, 2.5e38}) // ~3.54e38 > float32 max
+	got, err = arrayL2Norm[float32]([]float32{2.5e38, 2.5e38}) // ~3.54e38 > float32 max
 	require.NoError(t, err)
 	require.False(t, math.IsInf(got, 0))
 	require.InEpsilon(t, 2.5e38*math.Sqrt2, got, 1e-6)
 
 	// The reviewer's control: a single 1e20 element has a finite L2 norm (l2_distance to origin
 	// separately errors on the float32-squared intermediate; the norm does not share that contract).
-	got, err = L2Norm[float32]([]float32{1e20, 0})
+	got, err = arrayL2Norm[float32]([]float32{1e20, 0})
 	require.NoError(t, err)
 	require.InEpsilon(t, 1e20, got, 1e-6)
 
 	// Ordinary VECF32 norms are exact.
-	got, err = L2Norm[float32]([]float32{3, 4})
+	got, err = arrayL2Norm[float32]([]float32{3, 4})
 	require.NoError(t, err)
 	require.EqualValues(t, 5, got)
-	got, err = L1Norm[float32]([]float32{3, -4})
+	got, err = arrayL1Norm[float32]([]float32{3, -4})
 	require.NoError(t, err)
 	require.EqualValues(t, 7, got)
 
 	// VECF64 norms are computed in the float64 domain and stay finite here (f64 is unchanged).
-	got, err = L2Norm[float64]([]float64{1e300, 1e300})
+	got, err = arrayL2Norm[float64]([]float64{1e300, 1e300})
 	require.NoError(t, err)
 	require.False(t, math.IsInf(got, 0))
-	got, err = L1Norm[float64]([]float64{1e300, 1e300})
+	got, err = arrayL1Norm[float64]([]float64{1e300, 1e300})
 	require.NoError(t, err)
 	require.False(t, math.IsInf(got, 0))
 }
@@ -147,12 +147,12 @@ func BenchmarkF32Norm(b *testing.B) {
 		var sink float64
 		b.Run("L1/"+strconv.Itoa(n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				sink, _ = L1Norm[float32](v)
+				sink, _ = arrayL1Norm[float32](v)
 			}
 		})
 		b.Run("L2/"+strconv.Itoa(n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				sink, _ = L2Norm[float32](v)
+				sink, _ = arrayL2Norm[float32](v)
 			}
 		})
 		_ = sink

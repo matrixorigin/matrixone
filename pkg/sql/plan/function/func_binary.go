@@ -48,8 +48,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/format"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
@@ -6683,7 +6681,7 @@ func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			val, err := format.GetNumberFormat(string(v1), string(v2), "en_US")
+			val, err := getNumberFormat(string(v1), string(v2), "en_US")
 			if err != nil {
 				return err
 			}
@@ -6815,14 +6813,14 @@ func FormatWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 		} else {
 			if null3 {
 				appendLocaleUnknownWarning(proc, "NULL")
-				val, err = format.GetNumberFormat(string(v1), string(v2), "en_US")
+				val, err = getNumberFormat(string(v1), string(v2), "en_US")
 			} else {
 				locale := functionUtil.QuickBytesToStr(v3)
-				if !format.IsValidLocale(locale) {
+				if !isValidLocale(locale) {
 					appendLocaleUnknownWarning(proc, locale)
 					locale = "en_US"
 				}
-				val, err = format.GetNumberFormat(string(v1), string(v2), locale)
+				val, err = getNumberFormat(string(v1), string(v2), locale)
 			}
 			if err != nil {
 				return err
@@ -6868,7 +6866,7 @@ func formatWithNumericFirst(
 			switch {
 			case nullLocale:
 				appendLocaleUnknownWarning(proc, "NULL")
-			case format.IsValidLocale(string(localeBytes)):
+			case isValidLocale(string(localeBytes)):
 				localeValue = string(localeBytes)
 			default:
 				appendLocaleUnknownWarning(proc, functionUtil.QuickBytesToStr(localeBytes))
@@ -6877,9 +6875,9 @@ func formatWithNumericFirst(
 
 		var formatted string
 		if exact {
-			formatted, err = format.GetNumberFormatExact(number, string(scaleValue), localeValue)
+			formatted, err = getNumberFormatExact(number, string(scaleValue), localeValue)
 		} else {
-			formatted, err = format.GetNumberFormat(number, string(scaleValue), localeValue)
+			formatted, err = getNumberFormat(number, string(scaleValue), localeValue)
 		}
 		if err != nil {
 			return err
@@ -10418,7 +10416,7 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	// Precision: the result is materialized as []float32 (metric.PairwiseDistance* is
 	// float32-out by construction), which is the domain the scalar path answers in for float32
 	// elements. The two are not guaranteed bit-identical for Metric_L2Distance: this path
-	// resolves L2DistanceSq[float32] and takes the root, while the scalar moarray.L2Distance
+	// resolves L2DistanceSq[float32] and takes the root, while the scalar arrayL2Distance
 	// calls metric.L2Distance[T]; both sum in float32, in an order that can differ, so a
 	// result can differ by one float32 ULP, the rounding this domain already carries. For float64 the resolver
 	// wraps the kernel in a float64->float32 cast: `l1_distance(vecf64_col, '[16777217]')`
@@ -10508,7 +10506,7 @@ func InnerProductArray[T types.RealNumbers](ivecs []*vector.Vector, result vecto
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.InnerProduct[T](_v1, _v2)
+		return arrayInnerProduct[T](_v1, _v2)
 	})
 }
 
@@ -10522,7 +10520,7 @@ func CosineSimilarityArray[T types.RealNumbers](ivecs []*vector.Vector, result v
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.CosineSimilarity[T](_v1, _v2)
+		return arrayCosineSimilarity[T](_v1, _v2)
 	})
 }
 
@@ -10540,7 +10538,7 @@ func L2DistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L2Distance[T](_v1, _v2)
+		return arrayL2Distance[T](_v1, _v2)
 	})
 }
 
@@ -10563,7 +10561,7 @@ func L1DistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L1Distance[T](_v1, _v2)
+		return arrayL1Distance[T](_v1, _v2)
 	})
 }
 
@@ -14805,7 +14803,7 @@ func L2DistanceSqArray[T types.RealNumbers](ivecs []*vector.Vector, result vecto
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L2DistanceSq[T](_v1, _v2)
+		return arrayL2DistanceSq[T](_v1, _v2)
 	})
 }
 
@@ -14823,7 +14821,7 @@ func CosineDistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vec
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.CosineDistance[T](_v1, _v2)
+		return arrayCosineDistance[T](_v1, _v2)
 	})
 }
 
@@ -14859,13 +14857,13 @@ func arrayDistanceNarrow[T types.ArrayElement](
 		// The narrow kernels accumulate in float32 and return a raw non-finite value
 		// when the magnitude overflows the element domain (they do not check -- see
 		// metric/metric_nonfinite_contract_test.go). This per-row consumer boundary is
-		// where that is rejected, matching moarray's f32/f64 scalar path (#29496).
+		// where that is rejected, matching the f32/f64 scalar path (#29496).
 		return metric.CheckFiniteDist(d, metric.MetricWhat(m))
 	})
 }
 
 // arrayDistanceViaF32 is retained only for cosine_similarity, whose float32
-// downcast corner-case handling (see moarray.CosineSimilarity) has no integer-
+// downcast corner-case handling (see arrayCosineSimilarity) has no integer-
 // kernel equivalent. Operands are upcast to []float32 and run through the f32
 // kernel.
 func arrayDistanceViaF32[T types.ArrayElement](
@@ -14899,7 +14897,7 @@ func CosineDistanceArrayViaF32[T types.ArrayElement](ivecs []*vector.Vector, res
 }
 
 func CosineSimilarityArrayViaF32[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return arrayDistanceViaF32[T](ivecs, result, proc, length, moarray.CosineSimilarity[float32])
+	return arrayDistanceViaF32[T](ivecs, result, proc, length, arrayCosineSimilarity[float32])
 }
 
 func castBinaryArrayToInt(array []uint8) int64 {

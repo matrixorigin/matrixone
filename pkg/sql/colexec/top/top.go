@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -399,23 +398,21 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 		}
 
 		if ctr.spilling {
-			ctr.cmps = newSpillComparators(ctr.bat.Vecs, ap.Fs)
+			ctr.batPoses = keyPositions(len(ctr.poses))
 		} else {
-			// Resident comparators share physical vector slots. Populate the map
-			// backwards so the first ORDER BY specification owns each slot.
-			first := make(map[int32]int, len(ctr.poses))
-			for i := len(ctr.poses) - 1; i >= 0; i-- {
-				first[ctr.poses[i]] = i
-			}
-			for i, vec := range bat.Vecs {
-				var flag plan.OrderBySpec_OrderByFlag
-				if key, ok := first[int32(i)]; ok {
-					flag = ap.Fs[key].Flag
-				}
-				ctr.cmps = append(ctr.cmps, newOrderComparator(*vec.GetType(), flag))
-			}
+			ctr.batPoses = slices.Clone(ctr.poses)
 		}
+		for i, pos := range ctr.poses {
+			desc, nullsLast := colexec.OrderFlags(ap.Fs[i].Flag)
+			cmp, err := vector.NewSQLCompare(*bat.Vecs[pos].GetType(), desc, nullsLast)
+			if err != nil {
+				return err
+			}
+			ctr.cmps = append(ctr.cmps, cmp)
+		}
+		ctr.setRetainedKeys()
 	}
+	ctr.setInputKeys(bat)
 
 	start, err := ctr.verifiedBatchSuffix(bat, proc)
 	if err != nil {
@@ -425,26 +422,19 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 		return ctr.processBatchSpillFrom(ap.ctr.limit, bat, start, proc, analyzer)
 	}
 	if ctr.boundedResident {
-		return ctr.processBatchResident(bat, start, ap.Fs, proc, analyzer)
+		return ctr.processBatchResident(bat, start, proc, analyzer)
 	}
 	return ctr.processBatch(ap.ctr.limit, bat, start, proc)
 }
 
-func newOrderComparator(typ types.Type, flag plan.OrderBySpec_OrderByFlag) compare.Compare {
-	desc := flag&plan.OrderBySpec_DESC != 0
-	nullsLast := flag&plan.OrderBySpec_NULLS_FIRST == 0 &&
-		(flag&plan.OrderBySpec_NULLS_LAST != 0 || desc)
-	return compare.NewOrder(typ, desc, nullsLast)
-}
-
-// Spill owns a separate vector and mutable comparator for every logical key,
-// even when several keys refer to the same input column.
-func newSpillComparators(keys []*vector.Vector, fs []*plan.OrderBySpec) []compare.Compare {
-	cmps := make([]compare.Compare, len(keys))
-	for i, vec := range keys {
-		cmps[i] = newOrderComparator(*vec.GetType(), fs[i].Flag)
+// keyPositions are the batch columns of n ORDER BY keys when the batch holds
+// exactly the keys.
+func keyPositions(n int) []int32 {
+	poses := make([]int32, n)
+	for i := range poses {
+		poses[i] = int32(i)
 	}
-	return cmps
+	return poses
 }
 
 // verifiedBatchSuffix discards a prefix only after proving the whole batch is
@@ -459,18 +449,9 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 	for _, pos := range ctr.poses {
 		vec := bat.Vecs[pos]
 		// Float-array and JSON numeric comparisons are not transitive for all
-		// values. Binding a constant fixed vector also expands it to batch size.
-		// Keep these keys on the ordinary path without speculative bindings.
-		if vec.IsConst() || vec.GetType().Oid.IsArray() || vec.GetType().Oid == types.T_json {
+		// values. Keep these keys on the ordinary path.
+		if vec.GetType().Oid.IsArray() || vec.GetType().Oid == types.T_json {
 			return 0, nil
-		}
-	}
-	for i, pos := range ctr.poses {
-		vec := bat.Vecs[pos]
-		if ctr.spilling {
-			ctr.cmps[i].Set(1, vec)
-		} else {
-			ctr.cmps[pos].Set(1, vec)
 		}
 	}
 	// Avoid a verification pass when the sample shows no progress beyond the
@@ -478,8 +459,8 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 	// still improve the heap and must be processed there.
 	middle := rows / 2
 	if uint64(middle) < ctr.limit ||
-		ctr.compare(1, 1, int64(middle), int64(ctr.limit-1)) >= 0 ||
-		ctr.compare(1, 1, int64(rows-1), int64(middle)) > 0 {
+		ctr.compareInputRows(int64(middle), int64(ctr.limit-1)) >= 0 ||
+		ctr.compareInputRows(int64(rows-1), int64(middle)) > 0 {
 		return 0, nil
 	}
 	if err, canceled := vm.CancelCheck(proc); canceled {
@@ -491,7 +472,7 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 				return 0, err
 			}
 		}
-		if ctr.compare(1, 1, int64(row-1), int64(row)) < 0 {
+		if ctr.compareInputRows(int64(row-1), int64(row)) < 0 {
 			return 0, nil
 		}
 	}
@@ -532,16 +513,14 @@ func (ctr *container) compactResident(proc *process.Process) error {
 	ctr.bat.Clean(ctr.batPool(proc))
 	ctr.bat, next = next, nil
 	ctr.batMP = retainedMP
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
+	ctr.setRetainedKeys()
 	return nil
 }
 
 // startResidentSpill transfers only surviving rows. The pending input row has
 // not been mutated or consumed, so the caller resumes it exactly once. On any
 // failure the query aborts and Reset/Free still owns all published resources.
-func (ctr *container) startResidentSpill(fs []*plan.OrderBySpec, proc *process.Process, analyzer process.Analyzer) error {
+func (ctr *container) startResidentSpill(proc *process.Process, analyzer process.Analyzer) error {
 	retainedMP, err := ctr.retainedMP(proc)
 	if err != nil {
 		return err
@@ -579,26 +558,20 @@ func (ctr *container) startResidentSpill(fs []*plan.OrderBySpec, proc *process.P
 		}
 	}
 	keys.SetRowCount(rows)
-	cmps := newSpillComparators(keys.Vecs, fs)
-	for i, cmp := range cmps {
-		cmp.Set(0, keys.Vecs[i])
-	}
 	ctr.bat.Clean(ctr.batPool(proc))
 	ctr.bat, keys = keys, nil
 	ctr.batMP = retainedMP
-	ctr.cmps = cmps
+	ctr.batPoses = keyPositions(len(ctr.poses))
+	ctr.setRetainedKeys()
 	ctr.spilling = true
 	ctr.residentBytes = 0
 	return nil
 }
 
-func (ctr *container) processBatchResident(bat *batch.Batch, start int, fs []*plan.OrderBySpec, proc *process.Process, analyzer process.Analyzer) error {
+func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *process.Process, analyzer process.Analyzer) error {
 	retainedMP, err := ctr.retainedMP(proc)
 	if err != nil {
 		return err
-	}
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
 	}
 	window := ctr.residentWindow()
 	full := uint64(len(ctr.sels)) == ctr.limit
@@ -610,7 +583,7 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, fs []*pl
 				return err
 			}
 			end := min(row+evalSpillChunkSize, bat.RowCount())
-			for row < end && ctr.compare(1, 0, int64(row), ctr.sels[0]) >= 0 {
+			for row < end && ctr.compareInput(int64(row), ctr.sels[0]) >= 0 {
 				row++
 			}
 			if row == end {
@@ -640,7 +613,7 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, fs []*pl
 				}
 				ctr.residentBytes = live
 			} else {
-				if err := ctr.startResidentSpill(fs, proc, analyzer); err != nil {
+				if err := ctr.startResidentSpill(proc, analyzer); err != nil {
 					return err
 				}
 				return ctr.processBatchSpillFrom(ctr.limit, bat, row, proc, analyzer)
@@ -660,12 +633,12 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, fs []*pl
 			ctr.sels[position] = int64(position)
 			ctr.bat.AddRowCount(1)
 			if uint64(len(ctr.sels)) == ctr.limit {
-				ctr.sort()
+				heap.Init(ctr)
 				full = true
 			}
 		} else {
-			for i, cmp := range ctr.cmps {
-				if err := copyCompareRow(cmp, bat.Vecs[i], int64(row), ctr.sels[0], retainedMP, proc); err != nil {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], int64(row), retainedMP); err != nil {
 					return err
 				}
 			}
@@ -717,7 +690,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -726,14 +699,11 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 	}
 
 	// bat is still have items
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
-	}
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
-			for i, cmp := range ctr.cmps {
-				if err := copyCompareRow(cmp, bat.Vecs[i], rowIdx, ctr.sels[0], retainedMP, proc); err != nil {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -947,7 +917,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -956,12 +926,9 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 	}
 
 	// heap is full, compare and replace
-	for idx, pos := range ctr.poses {
-		ctr.cmps[idx].Set(1, bat.Vecs[pos])
-	}
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
 			if record.size == 0 {
 				record, err = ctr.spillBatch(bat, proc, analyzer)
 				if err != nil {
@@ -972,8 +939,8 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 			if err != nil {
 				return err
 			}
-			for idx := range ctr.cmps {
-				if err := copyCompareRow(ctr.cmps[idx], bat.Vecs[ctr.poses[idx]], rowIdx, ctr.sels[0], retainedMP, proc); err != nil {
+			for idx, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[ctr.poses[idx]], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -1022,10 +989,7 @@ func (ctr *container) eval(limit uint64, n int, proc *process.Process, result *v
 
 func (ctr *container) evalInMemory(limit uint64, n int, proc *process.Process, result *vm.CallResult) error {
 	if uint64(len(ctr.sels)) < limit {
-		ctr.sort()
-	}
-	for i, cmp := range ctr.cmps {
-		ctr.bat.Vecs[i] = cmp.Vector()
+		heap.Init(ctr)
 	}
 	ordered := ctr.sels[:len(ctr.sels)]
 	for range len(ordered) {
@@ -1105,7 +1069,7 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 	// needed for ordered references.
 	if !ctr.spillOrdered {
 		if uint64(len(ctr.sels)) < limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 		ordered := ctr.sels[:len(ctr.sels)]
 		for i := range len(ordered) {
@@ -1274,14 +1238,6 @@ func (ctr *container) releaseSelectionState(proc *process.Process) {
 	ctr.rowRefs = nil
 }
 
-// do sort work for heap, and result order will be set in container.sels
-func (ctr *container) sort() {
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
-	heap.Init(ctr)
-}
-
 func (top *Top) updateTopValueZM() bool {
 	v, ok := top.getTopValue()
 	if !ok {
@@ -1312,12 +1268,7 @@ func (top *Top) getTopValue() ([]byte, bool) {
 	}
 	x := int(top.ctr.sels[0])
 	ctr := &top.ctr
-	var vec *vector.Vector
-	if ctr.spilling {
-		vec = ctr.cmps[0].Vector()
-	} else {
-		vec = ctr.cmps[ctr.poses[0]].Vector()
-	}
+	vec := ctr.bat.Vecs[ctr.batPoses[0]]
 	if vec.IsNull(uint64(x)) {
 		// A NULL heap root has no comparable key, and its raw slot bytes
 		// are not a pruning bound. Publish nothing and let every reader
