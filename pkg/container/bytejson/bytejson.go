@@ -487,8 +487,13 @@ func (e MySQLOpaqueEncoder) Append(dst, payload []byte) ([]byte, error) {
 	if size > math.MaxInt-oldLen {
 		return dst, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
 	}
-	dst = slices.Grow(dst, size)
-	dst = dst[:oldLen+size]
+	if dst == nil {
+		// Allocate the final buffer directly. Race-instrumented slices.Grow
+		// can also allocate the zero-filled source used to grow a nil slice.
+		dst = make([]byte, size)
+	} else {
+		dst = slices.Grow(dst, size)[:oldLen+size]
+	}
 	dst[oldLen] = byte(TpCodeBlob)
 	pos := oldLen + 1
 	pos += binary.PutUvarint(dst[pos:], uint64(textLen))
