@@ -117,9 +117,9 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 	}()
 	exec("use " + schema)
 	exec("set experimental_ivf_index=1")
-	exec("create table docs(id bigint primary key, category int not null, v vecf32(2))")
+	exec("create table docs(id bigint primary key, category int not null, eligible int not null, v vecf32(2))")
 	// Train two well-separated centroids without any matching rows.
-	exec("insert into docs select result+100,0,if(result<=128,'[0,0]','[100,0]') from generate_series(1,256,1) g")
+	exec("insert into docs select result+100,0,0,if(result<=128,'[0,0]','[100,0]') from generate_series(1,256,1) g")
 	exec("create index idx using ivfflat on docs(v) lists=2 op_type 'vector_l2_ops' include(category)")
 	entries := scalar("select distinct i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname='docs' and i.name='idx' and i.algo_table_type='entries'")
 	target := schema + "." + entries
@@ -168,14 +168,14 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 
 	// Match in both lists. The first list must have persisted matches on
 	// both owners, and the second list must have a row that a retry could add.
-	exec("insert into docs values (1000,1,'[100,0]')")
+	exec("insert into docs values (1000,1,1,'[100,0]')")
 	flushOwner(1)
-	exec("insert into docs values (1,1,'[1,0]')")
+	exec("insert into docs values (1,1,1,'[1,0]')")
 	firstOwner := flushOwner(1)
 	want := []string{"1"}
 	split := false
 	for id := 2; id <= 33; id++ {
-		exec(fmt.Sprintf("insert into docs values (%d,1,'[%d,0]')", id, id))
+		exec(fmt.Sprintf("insert into docs values (%d,1,1,'[%d,0]')", id, id))
 		want = append(want, strconv.Itoa(id))
 		if flushOwner(1) != firstOwner {
 			split = true
@@ -184,27 +184,49 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 	}
 	require.True(t, split, "the initial list must have matching objects on both CNs")
 
+	// Keep the uncovered predicate above the small-domain exact-search cutoff
+	// without changing the initial list's expected page.
+	exec("insert into docs select result+1000,0,1,'[100,0]' from generate_series(1,101,1) g")
+	flushOwner(0)
+	// Persist the base-table rows so row-fetch costing sees the qualifying data.
+	scalar("select mo_ctl('dn','flush',?)", schema+".docs")
+	require.Equal(t, strconv.Itoa(len(want)+102), scalar("select count(*) from docs where eligible=1"))
+
 	oldForce := plan.GetForceScanOnMultiCN()
 	plan.SetForceScanOnMultiCN(true)
 	defer plan.SetForceScanOnMultiCN(oldForce)
 	checkPages := func(t *testing.T, workers int) {
 		t.Helper()
-		for _, page := range []struct {
-			name  string
-			limit int
+		for _, filter := range []struct {
+			name                string
+			predicate           string
+			requireVectorFilter bool
 		}{
-			{name: "full", limit: len(want)},
-			{name: "short", limit: len(want) + 1},
+			{name: "include", predicate: "category=1"},
+			{name: "membership", predicate: "eligible=1", requireVectorFilter: true},
 		} {
-			t.Run(page.name, func(t *testing.T) {
-				statement := fmt.Sprintf("select id from docs where category=1 order by l2_distance(v,'[0,0]') limit %d by rank with option 'mode=pre', 'nprobe=1'", page.limit)
-				require.Equal(t, want, query(t, statement))
-				explain := strings.Join(query(t, "explain analyze "+statement), "\n")
-				require.Contains(t, explain, fmt.Sprintf("Vector Index Execution: search_count=1 readers=%d ", workers))
-				require.Contains(t, explain, "NProbe: 1,")
-				if workers == 2 {
-					physical := strings.Join(query(t, "explain phyplan analyze "+statement), "\n")
-					require.Contains(t, physical, peerAddress)
+			t.Run(filter.name, func(t *testing.T) {
+				for _, page := range []struct {
+					name  string
+					limit int
+				}{
+					{name: "full", limit: len(want)},
+					{name: "short", limit: len(want) + 1},
+				} {
+					t.Run(page.name, func(t *testing.T) {
+						statement := fmt.Sprintf("select id from docs where %s order by l2_distance(v,'[0,0]') limit %d by rank with option 'mode=pre', 'nprobe=1'", filter.predicate, page.limit)
+						require.Equal(t, want, query(t, statement))
+						explain := strings.Join(query(t, "explain analyze "+statement), "\n")
+						require.Contains(t, explain, fmt.Sprintf("Vector Index Execution: search_count=1 readers=%d ", workers))
+						require.Regexp(t, `NProbe: 1\b`, explain)
+						if filter.requireVectorFilter {
+							require.Regexp(t, `Vector Index Scan on idx[^\n]*\n[^\n]*Analyze:[^\n]*\n[ \t]*Runtime Filter Probe:`, explain)
+						}
+						if workers == 2 {
+							physical := strings.Join(query(t, "explain phyplan analyze "+statement), "\n")
+							require.Contains(t, physical, peerAddress)
+						}
+					})
 				}
 			})
 		}
