@@ -28,105 +28,39 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
 
 func TestDataBranchPick(t *testing.T) {
-	embed.RunBaseClusterTests(t,
-		func(c embed.Cluster) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*360)
-			defer cancel()
-
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
-
-			port := cn1.GetServiceConfig().CN.Frontend.Port
-			dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-			sqlDB, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
-			defer sqlDB.Close()
-
-			t.Log("pick specific rows by PK value list")
-			runPickByKeyValues(t, ctx, sqlDB)
-
-			t.Log("pick all rows (no KEYS clause)")
-			runPickAll(t, ctx, sqlDB)
-
-			t.Log("pick with DELETE propagation")
-			runPickWithDelete(t, ctx, sqlDB)
-
-			t.Log("pick conflict SKIP")
-			runPickConflictSkip(t, ctx, sqlDB)
-
-			t.Log("pick conflict ACCEPT")
-			runPickConflictAccept(t, ctx, sqlDB)
-
-			t.Log("pick conflict FAIL")
-			runPickConflictFail(t, ctx, sqlDB)
-
-			t.Log("pick update/update conflict SKIP")
-			runPickConflictSkipUpdateUpdate(t, ctx, sqlDB)
-
-			t.Log("pick update/update conflict ACCEPT")
-			runPickConflictAcceptUpdateUpdate(t, ctx, sqlDB)
-
-			t.Log("pick update/update conflict FAIL")
-			runPickConflictFailUpdateUpdate(t, ctx, sqlDB)
-
-			t.Log("pick update/delete conflict SKIP")
-			runPickConflictSkipUpdateDelete(t, ctx, sqlDB)
-
-			t.Log("pick update/delete conflict ACCEPT")
-			runPickConflictAcceptUpdateDelete(t, ctx, sqlDB)
-
-			t.Log("pick update/delete conflict FAIL")
-			runPickConflictFailUpdateDelete(t, ctx, sqlDB)
-
-			t.Log("pick delete/update conflict SKIP")
-			runPickConflictSkipDeleteUpdate(t, ctx, sqlDB)
-
-			t.Log("pick delete/update conflict ACCEPT")
-			runPickConflictAcceptDeleteUpdate(t, ctx, sqlDB)
-
-			t.Log("pick delete/update conflict FAIL")
-			runPickConflictFailDeleteUpdate(t, ctx, sqlDB)
-
-			t.Log("pick with subquery KEYS")
-			runPickSubqueryKeys(t, ctx, sqlDB)
-
-			t.Log("pick with subquery key coercion")
-			runPickSubqueryKeyCoercion(t, ctx, sqlDB)
-
-			t.Log("pick subquery rejects NULL keys")
-			runPickSubqueryRejectsNullKey(t, ctx, sqlDB)
-
-			t.Log("pick subquery rejects invalid key coercion")
-			runPickSubqueryRejectsInvalidCoercion(t, ctx, sqlDB)
-
-			t.Log("large-scale pick (1000 rows, pick 50)")
-			runPickLargeScale(t, ctx, sqlDB)
-
-			t.Log("pick with varchar primary key")
-			runPickVarcharPK(t, ctx, sqlDB)
-
-			t.Log("pick varchar delete/update conflict handles escaped keys on LCA path")
-			runPickVarcharPKLCAEscapedDeleteUpdate(t, ctx, sqlDB)
-
-			t.Log("pick consecutive: two picks from same source")
-			runPickConsecutive(t, ctx, sqlDB)
-
-			t.Log("pick into table with pre-existing non-overlapping data")
-			runPickIntoExistingData(t, ctx, sqlDB)
-
-			t.Log("pick with mixed INSERT + UPDATE + DELETE in source")
-			runPickMixedOperations(t, ctx, sqlDB)
-
-			t.Log("pick rejects destination snapshots")
-			runPickRejectDstSnapshot(t, ctx, sqlDB)
-
-			t.Log("pick rejects explicit transactions")
-			runPickRejectExplicitTransaction(t, ctx, sqlDB)
-		})
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+		defer cancel()
+		for _, tc := range []struct {
+			name string
+			run  func(*testing.T, context.Context, *sql.DB)
+		}{
+			{"selected_keys", runPickByKeyValues},
+			{"all_keys", runPickAll},
+			{"propagate_delete", runPickWithDelete},
+			{"conflicts", runPickConflicts},
+			{"subquery_keys", runPickSubqueryKeys},
+			{"key_coercion", runPickSubqueryKeyCoercion},
+			{"reject_null_key", runPickSubqueryRejectsNullKey},
+			{"reject_invalid_coercion", runPickSubqueryRejectsInvalidCoercion},
+			{"large_source", runPickLargeScale},
+			{"varchar_pk", runPickVarcharPK},
+			{"escaped_varchar_lca", runPickVarcharPKLCAEscapedDeleteUpdate},
+			{"consecutive", runPickConsecutive},
+			{"existing_destination", runPickIntoExistingData},
+			{"mixed_operations", runPickMixedOperations},
+			{"reject_destination_snapshot", runPickRejectDstSnapshot},
+			{"reject_explicit_transaction", runPickRejectExplicitTransaction},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, _ := openBranchTestDatabase(t, c)
+				tc.run(t, ctx, db)
+			})
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -201,18 +135,6 @@ func execExpectError(t *testing.T, ctx context.Context, db *sql.DB, stmt string)
 	return err.Error()
 }
 
-// pickDB creates a unique database and returns (dbName, cleanup).
-func pickDB(t *testing.T, ctx context.Context, db *sql.DB) (string, func()) {
-	t.Helper()
-	dbName := testutils.GetDatabaseName(t)
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
-	return dbName, func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}
-}
-
 // ---------------------------------------------------------------------------
 // test cases
 // ---------------------------------------------------------------------------
@@ -222,9 +144,6 @@ func runPickByKeyValues(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20),(3,30)")
@@ -250,9 +169,6 @@ func runPickAll(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b varchar(32))")
 	execSQLDB(t, ctx, db, "insert into base values (1,'one'),(2,'two')")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -273,9 +189,6 @@ func runPickWithDelete(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20),(3,30),(4,40),(5,50)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -291,288 +204,52 @@ func runPickWithDelete(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	require.Equal(t, []int{1, 3, 5, 6}, pks)
 }
 
-// runPickConflictSkip: overlapping INSERT, SKIP keeps dst value.
-func runPickConflictSkip(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runPickConflicts(t *testing.T, ctx context.Context, db *sql.DB) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
+	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20),(4,40),(5,50)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	// Both branches insert key 3 with different values
 	execSQLDB(t, ctx, db, "insert into src values (3,300)")
-	execSQLDB(t, ctx, db, "insert into dst values (3,999)")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(3) when conflict skip")
-
-	// dst should keep its own value (999) for key 3
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=3").Scan(&b))
-	require.Equal(t, 999, b)
-}
-
-// runPickConflictAccept: overlapping INSERT, ACCEPT takes src value.
-func runPickConflictAccept(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "insert into src values (3,300)")
-	execSQLDB(t, ctx, db, "insert into dst values (3,999)")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(3) when conflict accept")
-
-	// dst should accept src's value (300) for key 3
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=3").Scan(&b))
-	require.Equal(t, 300, b)
-}
-
-// runPickConflictFail: overlapping INSERT, FAIL raises error.
-func runPickConflictFail(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "insert into src values (3,300)")
-	execSQLDB(t, ctx, db, "insert into dst values (3,999)")
-
-	errMsg := execExpectError(t, ctx, db,
-		"data branch pick src into dst keys(3) when conflict fail")
-	require.Contains(t, strings.ToLower(errMsg), "conflict")
-
-	// dst should still have its original value (unchanged since FAIL aborts)
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=3").Scan(&b))
-	require.Equal(t, 999, b)
-}
-
-func runPickConflictSkipUpdateUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict skip")
-
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=1").Scan(&b))
-	require.Equal(t, 999, b)
-}
-
-func runPickConflictAcceptUpdateUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict accept")
-
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=1").Scan(&b))
-	require.Equal(t, 111, b)
-}
-
-func runPickConflictFailUpdateUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	errMsg := execExpectError(t, ctx, db,
-		"data branch pick src into dst keys(1) when conflict fail")
-	require.Contains(t, strings.ToLower(errMsg), "conflict")
-
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=1").Scan(&b))
-	require.Equal(t, 999, b)
-}
-
-// runPickConflictSkipUpdateDelete: src updates a row while dst deletes it.
-func runPickConflictSkipUpdateDelete(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "delete from dst where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict skip")
-
-	require.Equal(t, 0, queryRowCount(t, ctx, db, "select count(*) from dst where a=1"))
-}
-
-func runPickConflictAcceptUpdateDelete(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "delete from dst where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict accept")
-
-	require.Equal(t, 1, queryRowCount(t, ctx, db, "select count(*) from dst where a=1 and b=111"))
-}
-
-// runPickConflictFailUpdateDelete: update/delete conflicts must not degrade to ACCEPT.
-func runPickConflictFailUpdateDelete(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "update src set b=111 where a=1")
-	execSQLDB(t, ctx, db, "delete from dst where a=1")
-
-	errMsg := execExpectError(t, ctx, db,
-		"data branch pick src into dst keys(1) when conflict fail")
-	require.Contains(t, strings.ToLower(errMsg), "conflict")
-	require.Equal(t, 0, queryRowCount(t, ctx, db, "select count(*) from dst where a=1"))
-}
-
-func runPickConflictSkipDeleteUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "delete from src where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict skip")
-
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=1").Scan(&b))
-	require.Equal(t, 999, b)
-}
-
-func runPickConflictAcceptDeleteUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "delete from src where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	execSQLDB(t, ctx, db, "data branch pick src into dst keys(1) when conflict accept")
-
-	require.Equal(t, 0, queryRowCount(t, ctx, db, "select count(*) from dst where a=1"))
-}
-
-func runPickConflictFailDeleteUpdate(t *testing.T, parentCtx context.Context, db *sql.DB) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
-	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
-	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
-	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20)")
-	execSQLDB(t, ctx, db, "data branch create table src from base")
-	execSQLDB(t, ctx, db, "data branch create table dst from base")
-
-	execSQLDB(t, ctx, db, "delete from src where a=1")
-	execSQLDB(t, ctx, db, "update dst set b=999 where a=1")
-
-	errMsg := execExpectError(t, ctx, db,
-		"data branch pick src into dst keys(1) when conflict fail")
-	require.Contains(t, strings.ToLower(errMsg), "conflict")
-
-	var b int
-	require.NoError(t, db.QueryRowContext(ctx, "select b from dst where a=1").Scan(&b))
-	require.Equal(t, 999, b)
+	execSQLDB(t, ctx, db, "update src set b=111 where a in (1,4)")
+	execSQLDB(t, ctx, db, "delete from src where a=5")
+
+	// Each key has its own conflict. Only the selected key may change.
+	for _, policy := range []string{"skip", "accept", "fail"} {
+		t.Run(policy, func(t *testing.T) {
+			dst := "dst_" + policy
+			execSQLDB(t, ctx, db, "data branch create table "+dst+" from base")
+			execSQLDB(t, ctx, db, "insert into "+dst+" values (3,999)")
+			execSQLDB(t, ctx, db, "update "+dst+" set b=999 where a in (1,5)")
+			execSQLDB(t, ctx, db, "delete from "+dst+" where a=4")
+			for _, tc := range []struct {
+				name                 string
+				key                  int
+				dstValues, srcValues []int
+			}{
+				{"insert_insert", 3, []int{999}, []int{300}},
+				{"update_update", 1, []int{999}, []int{111}},
+				{"update_delete", 4, nil, []int{111}},
+				{"delete_update", 5, []int{999}, nil},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					otherKeys := fmt.Sprintf("select a,b from %s where a<>%d order by a", dst, tc.key)
+					before := queryStringRows(t, ctx, db, otherKeys)
+					pick := fmt.Sprintf("data branch pick src into %s keys(%d) when conflict %s", dst, tc.key, policy)
+					if policy == "fail" {
+						require.Contains(t, strings.ToLower(execExpectError(t, ctx, db, pick)), "conflict")
+					} else {
+						execSQLDB(t, ctx, db, pick)
+					}
+					want := tc.dstValues
+					if policy == "accept" {
+						want = tc.srcValues
+					}
+					require.Equal(t, want, queryIntColumn(t, ctx, db, fmt.Sprintf("select b from %s where a=%d", dst, tc.key)))
+					require.Equal(t, before, queryStringRows(t, ctx, db, otherKeys))
+				})
+			}
+		})
+	}
 }
 
 // runPickSubqueryKeys: use a SELECT subquery to specify which PKs to pick.
@@ -580,9 +257,6 @@ func runPickSubqueryKeys(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10),(2,20),(3,30)")
@@ -612,9 +286,6 @@ func runPickSubqueryKeyCoercion(t *testing.T, parentCtx context.Context, db *sql
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a bigint primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
@@ -646,9 +317,6 @@ func runPickSubqueryRejectsNullKey(t *testing.T, parentCtx context.Context, db *
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -666,9 +334,6 @@ func runPickSubqueryRejectsInvalidCoercion(t *testing.T, parentCtx context.Conte
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
@@ -688,9 +353,6 @@ func runPickLargeScale(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 120*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b varchar(64))")
 
@@ -732,9 +394,6 @@ func runPickVarcharPK(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (name varchar(64) primary key, score int)")
 	execSQLDB(t, ctx, db, "insert into base values ('alice',85),('bob',90)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -754,9 +413,6 @@ func runPickVarcharPKLCAEscapedDeleteUpdate(t *testing.T, parentCtx context.Cont
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (name varchar(64) primary key, score int)")
 	execSQLDB(t, ctx, db,
@@ -780,9 +436,6 @@ func runPickConsecutive(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -805,9 +458,6 @@ func runPickIntoExistingData(t *testing.T, parentCtx context.Context, db *sql.DB
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -829,9 +479,6 @@ func runPickMixedOperations(t *testing.T, parentCtx context.Context, db *sql.DB)
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
-
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
 
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int, c varchar(32))")
 	execSQLDB(t, ctx, db, "insert into base values (1,10,'x'),(2,20,'y'),(3,30,'z'),(4,40,'w'),(5,50,'v')")
@@ -873,9 +520,6 @@ func runPickRejectDstSnapshot(t *testing.T, parentCtx context.Context, db *sql.D
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
@@ -892,18 +536,17 @@ func runPickRejectExplicitTransaction(t *testing.T, parentCtx context.Context, d
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancel()
 
-	_, cleanup := pickDB(t, ctx, db)
-	defer cleanup()
-
 	execSQLDB(t, ctx, db, "create table base (a int primary key, b int)")
 	execSQLDB(t, ctx, db, "insert into base values (1,10)")
 	execSQLDB(t, ctx, db, "data branch create table src from base")
 	execSQLDB(t, ctx, db, "insert into src values (2,20)")
 
-	execSQLDB(t, ctx, db, "begin")
-	errMsg := execExpectError(t, ctx, db, "data branch pick src into base keys(2)")
-	require.Contains(t, strings.ToLower(errMsg), "data branch merge/pick is not supported in transactions")
-	execSQLDB(t, ctx, db, "rollback")
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "data branch pick src into base keys(2)")
+	require.ErrorContains(t, err, dataBranchMergePickTxnError)
+	require.NoError(t, tx.Rollback())
 
 	require.Equal(t, []int{1}, queryIntColumn(t, ctx, db, "select a from base order by a"))
 }

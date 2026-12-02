@@ -52,17 +52,23 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 		}()
 		_, err = conn.ExecContext(ctx, "use `"+name+"`")
 		require.NoError(t, err)
-		reset := func(t *testing.T) {
-			for _, q := range []string{
-				"drop table if exists t", "drop table if exists u",
-				"create table t(id int primary key,k int,v int not null,unique key uk_k(k))",
-				"create table u(id int primary key,v int not null)",
-				"insert into t values (1,10,1000),(2,20,2000),(3,30,3000)",
-				"insert into u values (1,100)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
+		execSQL := func(t *testing.T, statements ...string) {
+			t.Helper()
+			for _, stmt := range statements {
+				_, err := conn.ExecContext(ctx, stmt)
+				require.NoError(t, err, stmt)
 			}
+		}
+		execSQL(t, "create table t(id int primary key,k int,v int not null,unique key uk_k(k))",
+			"create table u(id int primary key,v int not null)")
+		resetT := func(t *testing.T) {
+			t.Helper()
+			execSQL(t, "delete from t", "insert into t values (1,10,1000),(2,20,2000),(3,30,3000)")
+		}
+		resetTU := func(t *testing.T) {
+			t.Helper()
+			resetT(t)
+			execSQL(t, "delete from u", "insert into u values (1,100)")
 		}
 		read := func(t *testing.T, q string, cols int) []string {
 			rows, e := conn.QueryContext(ctx, q)
@@ -86,7 +92,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			return out
 		}
 		t.Run("single_alias_control", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.v=y.v+1")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -95,7 +101,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,2001", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("distinct_targets_control", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			res, e := conn.ExecContext(ctx, "update t x join u on x.id=u.id set x.v=111,u.v=222")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -105,10 +111,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,222"}, read(t, "select id,v from u", 2))
 		})
 		t.Run("no_secondary_index", func(t *testing.T) {
-			for _, q := range []string{"drop table if exists plain_t", "create table plain_t(id int primary key,v int)", "insert into plain_t values(1,10),(2,20)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table plain_t(id int primary key,v int)",
+				"insert into plain_t values(1,10),(2,20)",
+			)
 			res, e := conn.ExecContext(ctx, "update plain_t x join plain_t y on x.id=1 and y.id=2 set x.v=11,y.v=21")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -117,10 +123,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,11", "2,21"}, read(t, "select id,v from plain_t order by id", 2))
 		})
 		t.Run("no_declared_primary_key", func(t *testing.T) {
-			for _, q := range []string{"create table no_pk(v int)", "insert into no_pk values(1),(1)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table no_pk(v int)",
+				"insert into no_pk values(1),(1)",
+			)
 			res, e := conn.ExecContext(ctx, "update no_pk x join no_pk y on x.v=y.v set x.v=2,y.v=3")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -129,7 +135,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"2"}, read(t, "select count(*) from no_pk where v=3", 1))
 		})
 		t.Run("absent_repeated_role", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x left join t y on y.id=999 set x.v=x.v+1,y.v=999 where x.id=1")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -138,10 +144,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,1001", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("generated_default_is_not_a_second_target", func(t *testing.T) {
-			for _, q := range []string{"drop table if exists gen_t", "create table gen_t(id int primary key,a int,g int generated always as (a*2) stored)", "insert into gen_t(id,a) values(1,3),(2,5)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table gen_t(id int primary key,a int,g int generated always as (a*2) stored)",
+				"insert into gen_t(id,a) values(1,3),(2,5)",
+			)
 			res, e := conn.ExecContext(ctx, "update gen_t x join gen_t y on x.id=1 and y.id=2 set x.g=default,y.a=7")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -150,7 +156,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,3,6", "2,7,14"}, read(t, "select id,a,g from gen_t order by id", 3))
 		})
 		t.Run("two_alias_swap", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.k=20,y.k=10")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -160,7 +166,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,20,1000", "2,10,2000"}, read(t, "select id,k,v from t force index(uk_k) where k in (10,20) order by id", 3))
 		})
 		t.Run("correlated_rhs", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.k=(select u.v from u where u.id=x.id),y.k=10")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -169,13 +175,13 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,100,1000", "2,10,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("same_row_two_roles", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			_, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=1 set x.k=40,y.k=50")
 			require.NoError(t, e)
 			require.Equal(t, []string{"1,50,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("same_row_multiple_columns", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=1 set x.k=40,x.v=111,y.k=50,y.v=222")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -184,7 +190,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,50,222", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("three_alias_same_row", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=1 join t z on z.id=1 set x.k=40,y.k=50,z.k=60")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -193,7 +199,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,60,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("fanout_keeps_one_nullable_tuple", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			_, e := conn.ExecContext(ctx, "insert into u values(2,200)")
 			require.NoError(t, e)
 			_, e = conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 join u on u.id in (1,2) set x.k=case when u.id=1 then null else 33 end,x.v=case when u.id=1 then 222 else 333 end,y.v=y.v+1")
@@ -202,17 +208,17 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"2,20,2001"}, read(t, "select id,k,v from t where id=2", 3))
 		})
 		t.Run("on_update_keeps_old_key", func(t *testing.T) {
-			reset(t)
-			_, e := conn.ExecContext(ctx, "alter table t add column ts timestamp default '2000-01-01 00:00:00' on update current_timestamp")
+			execSQL(t, "create table ts_t like t", "insert into ts_t values (1,10,1000),(2,20,2000),(3,30,3000)")
+			_, e := conn.ExecContext(ctx, "alter table ts_t add column ts timestamp default '2000-01-01 00:00:00' on update current_timestamp")
 			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.k=40,y.v=222")
+			_, e = conn.ExecContext(ctx, "update ts_t x join ts_t y on x.id=1 and y.id=2 set x.k=40,y.v=222")
 			require.NoError(t, e)
-			require.Equal(t, []string{"2"}, read(t, "select count(*) from t where id in (1,2) and ts>'2000-01-01 00:00:00'", 1))
-			require.Equal(t, []string{"1,40,1000"}, read(t, "select id,k,v from t force index(uk_k) where k=40", 3))
-			require.Empty(t, read(t, "select id,k from t force index(uk_k) where k=10", 2))
+			require.Equal(t, []string{"2"}, read(t, "select count(*) from ts_t where id in (1,2) and ts>'2000-01-01 00:00:00'", 1))
+			require.Equal(t, []string{"1,40,1000"}, read(t, "select id,k,v from ts_t force index(uk_k) where k=40", 3))
+			require.Empty(t, read(t, "select id,k from ts_t force index(uk_k) where k=10", 2))
 		})
 		t.Run("two_alias_duplicate", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			_, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.k=40,y.k=40")
 			var duplicate *mysql.MySQLError
 			require.ErrorAs(t, e, &duplicate)
@@ -221,7 +227,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Empty(t, read(t, "select id,k from t force index(uk_k) where k=40 order by id", 2))
 		})
 		t.Run("ignore_same_key_one_wins", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 set x.k=40,y.k=40")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -230,14 +236,14 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,40,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("ignore_key_vacancy_order", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 set x.k=20,y.k=40")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
 			require.NoError(t, e)
 			require.EqualValues(t, 1, n)
 			require.Equal(t, []string{"1,10,1000", "2,40,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
-			reset(t)
+			resetT(t)
 			res, e = conn.ExecContext(ctx, "update ignore t x join t y on x.id=2 and y.id=1 set x.k=40,y.k=20")
 			require.NoError(t, e)
 			n, e = res.RowsAffected()
@@ -246,7 +252,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,20,1000", "2,40,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("ignore_all_rejected_preserves_rows", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			rowids := func() []string {
 				rows, e := conn.QueryContext(ctx, "select __mo_rowid from t order by id")
 				require.NoError(t, e)
@@ -270,7 +276,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("ignore_null_keys", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 set x.k=null,y.k=null")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -279,7 +285,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"2"}, read(t, "select count(*) from t where k is null", 1))
 		})
 		t.Run("ignore_mixed_target", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=40,y.k=40,u.v=u.v+1")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -289,33 +295,29 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,101"}, read(t, "select id,v from u order by id", 2))
 		})
 		t.Run("ignore_independent_unique", func(t *testing.T) {
-			reset(t)
-			for _, q := range []string{"insert into u values (2,200)", "alter table u add unique key uk_u_v(v)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
-			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=40,y.k=40,u.v=200")
+			resetT(t)
+			execSQL(t, "create table u_unique like u",
+				"insert into u_unique values(1,100),(2,200)", "alter table u_unique add unique key uk_u_v(v)")
+			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u_unique u on u.id=x.id set x.k=40,y.k=40,u.v=200")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
 			require.NoError(t, e)
 			require.EqualValues(t, 1, n)
 			require.Equal(t, []string{"1,40,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
-			require.Equal(t, []string{"1,100", "2,200"}, read(t, "select id,v from u order by id", 2))
-			require.Equal(t, []string{"2,200"}, read(t, "select id,v from u force index(uk_u_v) where v=200", 2))
+			require.Equal(t, []string{"1,100", "2,200"}, read(t, "select id,v from u_unique order by id", 2))
+			require.Equal(t, []string{"2,200"}, read(t, "select id,v from u_unique force index(uk_u_v) where v=200", 2))
 		})
 		t.Run("ignore_independent_generated_unique", func(t *testing.T) {
-			reset(t)
-			for _, q := range []string{"insert into u values (2,200)", "alter table u add column g int generated always as (v*2) stored", "alter table u add unique key uk_u_g(g)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
-			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=40,y.k=40,u.v=200")
+			resetT(t)
+			execSQL(t, "create table u_generated like u",
+				"insert into u_generated values(1,100),(2,200)", "alter table u_generated add column g int generated always as (v*2) stored", "alter table u_generated add unique key uk_u_g(g)")
+			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u_generated u on u.id=x.id set x.k=40,y.k=40,u.v=200")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
 			require.NoError(t, e)
 			require.EqualValues(t, 1, n)
-			require.Equal(t, []string{"1,100,200", "2,200,400"}, read(t, "select id,v,g from u order by id", 3))
-			require.Equal(t, []string{"2,200,400"}, read(t, "select id,v,g from u force index(uk_u_g) where g=400", 3))
+			require.Equal(t, []string{"1,100,200", "2,200,400"}, read(t, "select id,v,g from u_generated order by id", 3))
+			require.Equal(t, []string{"2,200,400"}, read(t, "select id,v,g from u_generated force index(uk_u_g) where g=400", 3))
 		})
 		t.Run("auto_increment_key_boundary", func(t *testing.T) {
 			_, e := conn.ExecContext(ctx, "drop table if exists auto_t")
@@ -337,29 +339,25 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.NoError(t, e)
 		})
 		t.Run("independent_check_ignore", func(t *testing.T) {
-			reset(t)
-			_, e := conn.ExecContext(ctx, "drop table u")
-			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "create table u(id int primary key,v int not null,constraint ck_u check (v<=150))")
-			require.NoError(t, e)
-			_, e = conn.ExecContext(ctx, "insert into u values(1,100)")
-			require.NoError(t, e)
-			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=40,y.k=40,u.v=200")
+			resetT(t)
+			execSQL(t, "create table u_checked(id int primary key,v int not null,constraint ck_u check (v<=150))",
+				"insert into u_checked values(1,100)")
+			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=2 join u_checked u on u.id=x.id set x.k=40,y.k=40,u.v=200")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
 			require.NoError(t, e)
 			require.EqualValues(t, 1, n)
-			require.Equal(t, []string{"1,100"}, read(t, "select id,v from u", 2))
+			require.Equal(t, []string{"1,100"}, read(t, "select id,v from u_checked", 2))
 		})
 		t.Run("window_assignment", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 set x.v=row_number() over (order by y.id), y.v=222")
 			require.ErrorContains(t, e, "window function")
 			require.Nil(t, res)
 			require.Equal(t, []string{"1,10,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("native_window_assignment", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			_, e := conn.ExecContext(ctx, "set session sql_mode = 'MATRIXONE_NATIVE'")
 			require.NoError(t, e)
 			defer func() { _, e := conn.ExecContext(ctx, "set session sql_mode = default"); require.NoError(t, e) }()
@@ -371,7 +369,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,1", "2,20,222", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("top_level_aggregate_is_rejected", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			_, e := conn.ExecContext(ctx, "set session sql_mode = ''")
 			require.NoError(t, e)
 			defer func() { _, e := conn.ExecContext(ctx, "set session sql_mode = default"); require.NoError(t, e) }()
@@ -381,13 +379,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("ignore_multiple_unique_keys_are_atomic", func(t *testing.T) {
-			for _, q := range []string{
+			execSQL(t,
 				"create table cross_rows(id int primary key,u int,v int,payload int,unique key uk_u(u),unique key uk_v(v))",
 				"insert into cross_rows values (1,10,100,0),(2,20,200,0),(3,30,300,0)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			)
 			result, e := conn.ExecContext(ctx, "update ignore cross_rows x join cross_rows y on x.id in (1,2) and y.id=x.id set x.u=500,x.v=if(x.id=1,300,400),y.payload=y.payload+1")
 			require.NoError(t, e)
 			n, e := result.RowsAffected()
@@ -396,10 +391,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,100,1", "2,500,400,1", "3,30,300,0"}, read(t, "select id,u,v,payload from cross_rows order by id", 4))
 		})
 		t.Run("ignore_composite_key_uses_accepted_image", func(t *testing.T) {
-			for _, q := range []string{"create table comp_rows(id int primary key,u int,v int,unique key uv(u,v))", "insert into comp_rows values(1,1,1),(2,2,2),(3,3,3)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table comp_rows(id int primary key,u int,v int,unique key uv(u,v))",
+				"insert into comp_rows values(1,1,1),(2,2,2),(3,3,3)",
+			)
 			res, e := conn.ExecContext(ctx, "update ignore comp_rows x join comp_rows y on x.id=1 and y.id=1 set x.u=2,y.v=2")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -431,7 +426,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.NoError(t, e)
 		})
 		t.Run("ignore_primary_key_conflict_preserves_sibling", func(t *testing.T) {
-			reset(t)
+			resetT(t)
 			res, e := conn.ExecContext(ctx, "update ignore t x join t y on x.id=1 and y.id=1 set x.id=2,y.v=111")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -440,15 +435,12 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,10,111", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("generated_and_check_constraints", func(t *testing.T) {
-			for _, q := range []string{
+			execSQL(t,
 				"create table generated_t(id int primary key,a int,v int,g int generated always as (a*2) stored,unique key uk_g(g))",
 				"insert into generated_t(id,a,v) values(1,10,100),(2,20,200),(3,250,300)",
 				"create table checked_t(id int primary key,a int,b int,constraint ck check(a<=b))",
 				"insert into checked_t values(1,0,0)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			)
 			res, e := conn.ExecContext(ctx, "update ignore generated_t x join generated_t y on x.id=1 and y.id=1 set x.a=250,y.v=600")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -468,14 +460,11 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,0,0"}, read(t, "select id,a,b from checked_t", 3))
 		})
 		t.Run("generated_primary_key_with_sync_fulltext", func(t *testing.T) {
-			for _, q := range []string{
+			execSQL(t,
 				"set experimental_fulltext_index=1",
 				"create table fulltext_t(a bigint,id bigint generated always as(a*2) stored primary key,body text,v int,fulltext fti(body))",
 				"insert into fulltext_t(a,body,v) values(1,'apple fruit',0),(10,'pear other',0)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "set experimental_fulltext_index=0") }()
 			query := "select id,a,v from fulltext_t where match(body) against('apple')"
 			require.Equal(t, []string{"2,1,0"}, read(t, query, 3))
@@ -499,14 +488,12 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"4,2,3"}, read(t, "select id,a,v from generated_pk_t force index(k) where k=10", 3))
 		})
 		t.Run("foreign_key_boundary", func(t *testing.T) {
-			for _, q := range []string{
+			execSQL(t,
 				"create table parent_t(id int primary key,k int unique)",
 				"create table child_t(id int primary key,pid int,v int,constraint fk_child foreign key(pid) references parent_t(k) on update restrict)",
-				"insert into parent_t values(1,1)", "insert into child_t values(1,1,0)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+				"insert into parent_t values(1,1)",
+				"insert into child_t values(1,1,0)",
+			)
 			_, e := conn.ExecContext(ctx, "update ignore child_t x join child_t y on x.id=1 and y.id=1 set x.pid=999,y.v=7")
 			require.ErrorContains(t, e, "foreign-key")
 			require.Equal(t, []string{"1,1,0"}, read(t, "select id,pid,v from child_t", 3))
@@ -540,26 +527,23 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,999,2"}, read(t, "select id,pid,v from self_t", 3))
 		})
 		t.Run("partitioned_target_boundary", func(t *testing.T) {
-			for _, q := range []string{
+			execSQL(t,
 				"create table part_t(id int primary key,v int,key iv(v)) partition by range(id) (partition p0 values less than(10),partition p1 values less than(100))",
 				"insert into part_t values(1,100),(11,1100)",
-			} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			)
 			_, e := conn.ExecContext(ctx, "update part_t x join part_t y on x.id=1 and y.id=11 set x.v=101,y.v=1101")
 			require.ErrorContains(t, e, "partitioned table")
 			require.Equal(t, []string{"1,100", "11,1100"}, read(t, "select id,v from part_t order by id", 2))
-			reset(t)
+			resetT(t)
 			_, e = conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 join part_t p on p.id=1 set x.v=p.v,y.v=p.v+1")
 			require.NoError(t, e)
 			require.Equal(t, []string{"1,10,100", "2,20,101", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("composite_primary_key", func(t *testing.T) {
-			for _, q := range []string{"create table cp(a int,b int,k int unique,v int,primary key(a,b))", "insert into cp values(1,1,10,100),(2,2,20,200),(3,3,30,300)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table cp(a int,b int,k int unique,v int,primary key(a,b))",
+				"insert into cp values(1,1,10,100),(2,2,20,200),(3,3,30,300)",
+			)
 			res, e := conn.ExecContext(ctx, "update ignore cp x join cp y on x.a=1 and x.b=1 and y.a=1 and y.b=1 set x.a=2,y.b=2")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -569,10 +553,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"2,1,10"}, read(t, "select a,b,k from cp force index(k) where k=10", 3))
 		})
 		t.Run("enum_set_index_storage", func(t *testing.T) {
-			for _, q := range []string{"create table special_t(id int primary key,e enum('x','y'),s set('','a'),v int,key ix(e),key iset(s))", "insert into special_t values(1,'x',1,0),(2,'y',2,0)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table special_t(id int primary key,e enum('x','y'),s set('','a'),v int,key ix(e),key iset(s))",
+				"insert into special_t values(1,'x',1,0),(2,'y',2,0)",
+			)
 			indexes := make([]string, 0, 2)
 			for _, index := range []string{"ix", "iset"} {
 				var internal string
@@ -593,10 +577,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			}
 		})
 		t.Run("prefix_unique_index", func(t *testing.T) {
-			for _, q := range []string{"create table prefix_t(id int primary key,u varchar(30),v int,unique key uk(u(3)))", "insert into prefix_t values(1,'aaaa',10),(2,'bbbb',20)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table prefix_t(id int primary key,u varchar(30),v int,unique key uk(u(3)))",
+				"insert into prefix_t values(1,'aaaa',10),(2,'bbbb',20)",
+			)
 			var index string
 			require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='prefix_t') and name='uk' limit 1", name).Scan(&index))
 			require.Regexp(t, `^__mo_index_unique_[a-z0-9-]+$`, index)
@@ -621,10 +605,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"0"}, read(t, "select count(*) from `"+index+"` where __mo_index_pri_col=2 and __mo_index_idx_col='bbb'", 1))
 		})
 		t.Run("not_null_checked_per_accepted_role", func(t *testing.T) {
-			for _, q := range []string{"create table notnull_t(id int primary key,k int unique,v int not null,w int)", "insert into notnull_t values(1,10,10,100),(2,20,20,200)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table notnull_t(id int primary key,k int unique,v int not null,w int)",
+				"insert into notnull_t values(1,10,10,100),(2,20,20,200)",
+			)
 			const rows = "select id,k,v,w from notnull_t order by id"
 			values := []string{"if(x.w=100,null,2)", "null"}
 			for _, value := range values {
@@ -646,10 +630,12 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			}
 		})
 		t.Run("strict_temporal_checks_and_prepared_mode", func(t *testing.T) {
-			for _, q := range []string{"set session sql_mode=''", "create table temporal_t(id int primary key,d date,v date,payload int)", "insert into temporal_t values(1,'2001-01-01','0000-00-00',0)", "set session sql_mode=default"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"set session sql_mode=''",
+				"create table temporal_t(id int primary key,d date,v date,payload int)",
+				"insert into temporal_t values(1,'2001-01-01','0000-00-00',0)",
+				"set session sql_mode=default",
+			)
 			defer func() { _, _ = conn.ExecContext(context.Background(), "set session sql_mode=default") }()
 			stmt, e := conn.PrepareContext(ctx, "update temporal_t x join temporal_t y on x.id=1 and y.id=1 set x.d=x.v,y.d='2003-01-01',y.v='2003-01-01'")
 			require.NoError(t, e)
@@ -680,10 +666,10 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Zero(t, payload)
 		})
 		t.Run("auto_increment_non_primary_boundary", func(t *testing.T) {
-			for _, q := range []string{"create table auto_other(id int primary key,a int auto_increment unique,v int)", "insert into auto_other(id,a,v) values(1,100,1),(2,200,2)"} {
-				_, e := conn.ExecContext(ctx, q)
-				require.NoError(t, e, q)
-			}
+			execSQL(t,
+				"create table auto_other(id int primary key,a int auto_increment unique,v int)",
+				"insert into auto_other(id,a,v) values(1,100,1),(2,200,2)",
+			)
 			_, e := conn.ExecContext(ctx, "update ignore auto_other x join auto_other y on x.id=1 and y.id=2 set x.a=if(x.v=1,null,2),y.v=3")
 			require.ErrorContains(t, e, "auto-increment column")
 			require.Equal(t, []string{"1,100,1", "2,200,2"}, read(t, "select id,a,v from auto_other order by id", 3))
@@ -695,7 +681,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,100,10", "2,200,20"}, read(t, "select id,a,v from auto_other order by id", 3))
 		})
 		t.Run("mixed_target_success", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=20,y.k=10,u.v=u.v+1")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()
@@ -705,14 +691,14 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.Equal(t, []string{"1,101"}, read(t, "select id,v from u order by id", 2))
 		})
 		t.Run("mixed_target_duplicate_rolls_back_u", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			_, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 join u on u.id=x.id set x.k=40,y.k=40,u.v=u.v+1")
 			require.Error(t, e)
 			require.Equal(t, []string{"1,10,1000", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 			require.Equal(t, []string{"1,100"}, read(t, "select id,v from u order by id", 2))
 		})
 		t.Run("mixed_outer_absence", func(t *testing.T) {
-			reset(t)
+			resetTU(t)
 			res, e := conn.ExecContext(ctx, "update t x join t y on x.id=1 and y.id=2 left join u on u.id=999 set x.k=20,y.k=10,u.v=u.v+1")
 			require.NoError(t, e)
 			n, e := res.RowsAffected()

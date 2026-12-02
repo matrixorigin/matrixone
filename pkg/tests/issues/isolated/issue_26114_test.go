@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -30,10 +29,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func runIssue26114ClusterTest(t *testing.T, fn func(embed.Cluster)) {
+func execIssue26114SQLRequire(t *testing.T, ctx context.Context, db *sql.DB, statement string) {
 	t.Helper()
+	_, err := db.ExecContext(ctx, statement)
+	require.NoErrorf(t, err, "exec failed: %s", statement)
+}
+
+func TestIssue26114CrossAccountBranchQuota(t *testing.T) {
 	cluster, err := embed.StartTestCluster(
-		embed.WithCNCount(1),
+		embed.WithCNCount(1), embed.WithDataPath(t.TempDir()),
 		embed.WithPreStart(func(service embed.ServiceOperator) {
 			if service.ServiceType() != metadata.ServiceType_CN {
 				return
@@ -49,69 +53,48 @@ func runIssue26114ClusterTest(t *testing.T, fn func(embed.Cluster)) {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	fn(cluster)
-}
 
-func execIssue26114SQLRequire(t *testing.T, ctx context.Context, db *sql.DB, statement string) {
-	t.Helper()
-	_, err := db.ExecContext(ctx, statement)
-	require.NoErrorf(t, err, "exec failed: %s", statement)
-}
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	port := cn.GetServiceConfig().CN.Frontend.Port
+	sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+	require.NoError(t, err)
+	defer sysDB.Close()
+	sysDB.SetMaxOpenConns(4)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	execIssue26114SQLRequire(t, ctx, sysDB, "set role moadmin")
+	execIssue26114SQLRequire(t, ctx, sysDB, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
+	const (
+		sourceDB      = "issue_26114_source"
+		tableSnapshot = "issue_26114_table_sp"
+		targetDB      = "issue_26114_target_db"
+	)
+	execIssue26114SQLRequire(t, ctx, sysDB, "create database `"+sourceDB+"`")
+	execIssue26114SQLRequire(t, ctx, sysDB, "create table `"+sourceDB+"`.`base` (id int primary key)")
+	execIssue26114SQLRequire(t, ctx, sysDB, "insert into `"+sourceDB+"`.`base` values (1)")
+	execIssue26114SQLRequire(t, ctx, sysDB, "create snapshot "+tableSnapshot+" for table `"+sourceDB+"` `base`")
+	newTenant := func(t *testing.T, ctx context.Context, name string, limit int) (int32, *sql.DB) {
+		t.Helper()
+		id := testutils.CreateAccount(t, cluster, name, "111")
+		execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf("select mo_feature_limit_upsert(%d, 'branch', '', %d)", id, limit))
+		tenant, err := sql.Open("mysql", fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", name, port))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, tenant.Close()) })
+		execIssue26114SQLRequire(t, ctx, tenant, "create database `"+targetDB+"`")
+		return id, tenant
+	}
 
-func execIssue26114SQLMaybe(ctx context.Context, db *sql.DB, statement string) {
-	_, _ = db.ExecContext(ctx, statement)
-}
-
-func TestIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(t *testing.T) {
-	runIssue26114ClusterTest(t, func(c embed.Cluster) {
-		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	t.Run("TargetQuotaAndOwnership", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
-		defer sysDB.Close()
-		sysDB.SetMaxOpenConns(4)
-		execIssue26114SQLRequire(t, ctx, sysDB, "set role moadmin")
-
 		const (
 			accountName   = "issue_26114_target"
-			targetDB      = "issue_26114_target_db"
-			sourceDB      = "issue_26114_source"
 			dbSource      = "issue_26114_db_source"
 			dbDestination = "issue_26114_db_destination"
-			tableSnapshot = "issue_26114_table_sp"
 			dbSnapshot    = "issue_26114_db_sp"
 		)
-		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop snapshot if exists "+tableSnapshot)
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop snapshot if exists "+dbSnapshot)
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop database if exists `"+sourceDB+"`")
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop database if exists `"+dbSource+"`")
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop account if exists "+accountName)
-		}()
-
-		execIssue26114SQLMaybe(ctx, sysDB, "drop account if exists "+accountName)
-		accountID := testutils.CreateAccount(t, c, accountName, "111")
-		execIssue26114SQLRequire(t, ctx, sysDB, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
-		execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf(
-			"select mo_feature_limit_upsert(%d, 'branch', '', 0)", accountID))
-
-		tenantDB, err := sql.Open("mysql", fmt.Sprintf(
-			"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-		require.NoError(t, err)
-		defer tenantDB.Close()
-		execIssue26114SQLRequire(t, ctx, tenantDB, "create database `"+targetDB+"`")
-
-		execIssue26114SQLRequire(t, ctx, sysDB, "create database `"+sourceDB+"`")
-		execIssue26114SQLRequire(t, ctx, sysDB, "create table `"+sourceDB+"`.`base` (id int primary key)")
-		execIssue26114SQLRequire(t, ctx, sysDB, "insert into `"+sourceDB+"`.`base` values (1)")
-		execIssue26114SQLRequire(t, ctx, sysDB, "create snapshot "+tableSnapshot+" for table `"+sourceDB+"` `base`")
-
+		accountID, tenantDB := newTenant(t, ctx, accountName, 0)
 		execIssue26114SQLRequire(t, ctx, sysDB, "create database `"+dbSource+"`")
 		execIssue26114SQLRequire(t, ctx, sysDB, "create table `"+dbSource+"`.`t1` (id int primary key)")
 		execIssue26114SQLRequire(t, ctx, sysDB, "create table `"+dbSource+"`.`t2` (id int primary key)")
@@ -119,7 +102,7 @@ func TestIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(t *testing.T) {
 		execIssue26114SQLRequire(t, ctx, sysDB, "insert into `"+dbSource+"`.`t2` values (2)")
 		execIssue26114SQLRequire(t, ctx, sysDB, "create snapshot "+dbSnapshot+" for database `"+dbSource+"`")
 
-		_, err = sysDB.ExecContext(ctx, "data branch create table `"+targetDB+"`.`blocked` from `"+
+		_, err := sysDB.ExecContext(ctx, "data branch create table `"+targetDB+"`.`blocked` from `"+
 			sourceDB+"`.`base`{snapshot='"+tableSnapshot+"'} to account "+accountName)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "has disabled for account "+accountName)
@@ -150,19 +133,14 @@ func TestIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(t *testing.T) {
 			}(tableName)
 		}
 		close(start)
-		succeeded := 0
-		rejected := 0
+		var rejected []error
 		for range 2 {
-			createErr := <-results
-			if createErr == nil {
-				succeeded++
-				continue
+			if err := <-results; err != nil {
+				rejected = append(rejected, err)
 			}
-			require.True(t, strings.Contains(createErr.Error(), "has reached the limit of 1"), createErr)
-			rejected++
 		}
-		require.Equal(t, 1, succeeded)
-		require.Equal(t, 1, rejected)
+		require.Len(t, rejected, 1, "exactly one of the two concurrent creates must commit")
+		require.ErrorContains(t, rejected[0], "has reached the limit of 1")
 		require.NoError(t, tenantDB.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_tables where reldatabase = '"+targetDB+"' and relname in ('race_one', 'race_two')").Scan(&count))
 		require.Equal(t, 1, count)
@@ -179,54 +157,14 @@ func TestIssue26114CrossAccountBranchUsesTargetQuotaAndOwnership(t *testing.T) {
 				"where t.account_id = %d and b.creator = %d and b.table_deleted = false", accountID, accountID)).Scan(&count))
 		require.Equal(t, 4, count)
 	})
-}
 
-func TestIssue26114LegacyCrossAccountMetadataCountsTowardTargetQuota(t *testing.T) {
-	runIssue26114ClusterTest(t, func(c embed.Cluster) {
-		ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	t.Run("LegacyMetadataCountsTowardTargetQuota", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		port := cn.GetServiceConfig().CN.Frontend.Port
-		sysDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
-		defer sysDB.Close()
-		execIssue26114SQLRequire(t, ctx, sysDB, "set role moadmin")
-
-		const (
-			accountName = "issue_26114_legacy_target"
-			targetDB    = "issue_26114_legacy_dst"
-			sourceDB    = "issue_26114_legacy_src"
-			snapshot    = "issue_26114_legacy_sp"
-		)
-		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop snapshot if exists "+snapshot)
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop database if exists `"+sourceDB+"`")
-			execIssue26114SQLMaybe(cleanupCtx, sysDB, "drop account if exists "+accountName)
-		}()
-
-		execIssue26114SQLMaybe(ctx, sysDB, "drop account if exists "+accountName)
-		accountID := testutils.CreateAccount(t, c, accountName, "111")
-		execIssue26114SQLRequire(t, ctx, sysDB, "select mo_feature_registry_upsert('branch', 'Branch feature', '{\"allowed_scope\":[]}', true)")
-		execIssue26114SQLRequire(t, ctx, sysDB, fmt.Sprintf(
-			"select mo_feature_limit_upsert(%d, 'branch', '', -1)", accountID))
-
-		tenantDB, err := sql.Open("mysql", fmt.Sprintf(
-			"%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))
-		require.NoError(t, err)
-		defer tenantDB.Close()
-		execIssue26114SQLRequire(t, ctx, tenantDB, "create database `"+targetDB+"`")
-
-		execIssue26114SQLRequire(t, ctx, sysDB, "create database `"+sourceDB+"`")
-		execIssue26114SQLRequire(t, ctx, sysDB, "create table `"+sourceDB+"`.`base` (id int primary key)")
-		execIssue26114SQLRequire(t, ctx, sysDB, "insert into `"+sourceDB+"`.`base` values (1)")
-		execIssue26114SQLRequire(t, ctx, sysDB, "create snapshot "+snapshot+" for table `"+sourceDB+"` `base`")
-
+		const accountName = "issue_26114_legacy_target"
+		accountID, tenantDB := newTenant(t, ctx, accountName, -1)
 		execIssue26114SQLRequire(t, ctx, sysDB, "data branch create table `"+targetDB+"`.`legacy` from `"+
-			sourceDB+"`.`base`{snapshot='"+snapshot+"'} to account "+accountName)
+			sourceDB+"`.`base`{snapshot='"+tableSnapshot+"'} to account "+accountName)
 
 		var legacyTableID uint64
 		require.NoError(t, tenantDB.QueryRowContext(ctx,
@@ -243,7 +181,7 @@ func TestIssue26114LegacyCrossAccountMetadataCountsTowardTargetQuota(t *testing.
 			"select mo_feature_limit_upsert(%d, 'branch', '', 1)", accountID))
 
 		_, err = sysDB.ExecContext(ctx, "data branch create table `"+targetDB+"`.`should_reject` from `"+
-			sourceDB+"`.`base`{snapshot='"+snapshot+"'} to account "+accountName)
+			sourceDB+"`.`base`{snapshot='"+tableSnapshot+"'} to account "+accountName)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "has reached the limit of 1")
 
