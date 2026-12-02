@@ -523,8 +523,7 @@ func searchPlanReader[T types.RealNumbers](
 	// A multi-round scan, and an iterative membership search on one reader, widen in the
 	// rounds of IterativeSearch; readers that share a generation across partitions search
 	// once.
-	widen := hasFirstRound || r.opts.BucketExpandStep > 0 || r.opts.ExpandShortPage ||
-		(r.opts.Iterative && r.widensMembership())
+	widen := hasFirstRound || r.opts.BucketExpandStep > 0 || (r.opts.Iterative && r.widensMembership())
 	policy := IterativeSearch{}
 	stats := searchplugin.SearchStats{Lists: uint64(idxcfg.Ivfflat.Lists)}
 	round := searchplugin.Round{ITopK: uint64(limit), NProbe: uint64(max(uint32(1), r.opts.InitialProbeCount))}
@@ -538,11 +537,6 @@ func searchPlanReader[T types.RealNumbers](
 			}
 		}
 		round = policy.StartRound(r.spec, r.req, stats)
-	}
-	// PRE only needs the SQL window, even when a round fetches extra candidates.
-	widenRequest := r.req
-	if r.opts.ExpandShortPage && widenRequest.ResultLimit != 0 {
-		widenRequest.CandidateBudget = min(widenRequest.CandidateBudget, widenRequest.ResultLimit)
 	}
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
@@ -592,7 +586,7 @@ func searchPlanReader[T types.RealNumbers](
 		}
 		stats.Lists = uint64(len(cursor.RankedCentroidIDs))
 		stats.Probed = uint64(cursor.NextBucketOffset + cursor.CurrentBucketCount)
-		next, more := policy.NextRound(r.spec, widenRequest, stats, round, uint64(len(r.keys)))
+		next, more := policy.NextRound(r.spec, r.req, stats, round, uint64(len(r.keys)))
 		if !more {
 			break
 		}
