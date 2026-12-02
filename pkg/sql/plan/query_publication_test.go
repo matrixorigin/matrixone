@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -574,52 +575,122 @@ func freezeQueryPublicationForTest(t *testing.T, ctx queryPublicationOptimizerCo
 	ctx.meta.QueryDefinition = string(encoded)
 }
 
-func TestQueryPublicationPreparedIntegerPredicateUsesCurrentArgument(t *testing.T) {
-	const sql = "select id from sub.export where id = ?"
-	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
-	proc := ctx.GetProcess()
+func newQueryPublicationPrepareForTest(t *testing.T, sql string) *tree.PrepareStmt {
+	t.Helper()
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	return &tree.PrepareStmt{Name: "q", Stmt: stmt}
+}
 
+func bindQueryPublicationPrepareArgsForTest(t *testing.T, ctx CompilerContext, binary []bool, raw ...[]byte) {
+	t.Helper()
+	proc := ctx.GetProcess()
+	args := vector.NewVec(types.T_text.ToType())
+	t.Cleanup(func() { args.Free(proc.Mp()) })
+	for _, value := range raw {
+		require.NoError(t, vector.AppendBytes(args, value, value == nil, proc.Mp()))
+	}
+	proc.SetPrepareParamsWithIsBin(args, binary)
+	t.Cleanup(func() { proc.SetPrepareParams(nil) })
+	previous := ctx.GetContext()
+	ctx.SetContext(WithQueryPublicationPrepareParams(t.Context(), proc))
+	t.Cleanup(func() { ctx.SetContext(previous) })
+}
+
+func queryPublicationFilterParamSlots(p *Plan) (filters, scanFilters map[int32]bool) {
+	filters, scanFilters = make(map[int32]bool), make(map[int32]bool)
+	for _, node := range reachableIndexOrderNodes(p) {
+		for _, filter := range node.FilterList {
+			walkQueryPublicationExpr(filter, func(expr *Expr) {
+				if param := expr.GetP(); param != nil {
+					filters[param.Pos] = true
+					if node.NodeType == planpb.Node_TABLE_SCAN && node.QueryPublicationRef != 0 {
+						scanFilters[param.Pos] = true
+					}
+				}
+			})
+		}
+	}
+	return filters, scanFilters
+}
+
+func TestQueryPublicationPreparedIntegerPredicateUsesCurrentArgument(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+	stmt := newQueryPublicationPrepareForTest(t, "select id from sub.export where id = ?")
 	assertPlacement := func(t *testing.T, wantScan bool) {
 		t.Helper()
-		p := planQueryPublicationForTestWithPrepare(t, ctx, sql, true)
-		var found, inScan bool
-		for _, node := range reachableIndexOrderNodes(p) {
-			for _, filter := range node.FilterList {
-				walkQueryPublicationExpr(filter, func(expr *Expr) {
-					if expr.GetP() != nil {
-						found = true
-						inScan = inScan || node.QueryPublicationRef != 0
-					}
-				})
-			}
-		}
-		require.True(t, found)
-		require.Equal(t, wantScan, inScan)
+		prepared, err := buildPrepare(stmt, ctx)
+		require.NoError(t, err)
+		control := prepared.GetDcl().GetPrepare()
+		require.Len(t, control.GetParamTypes(), 1)
+		filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
+		require.Equal(t, map[int32]bool{0: true}, filters)
+		require.Equal(t, wantScan, scanFilters[0])
 	}
 	t.Run("not bound at prepare", func(t *testing.T) {
 		assertPlacement(t, false)
 	})
-
 	for _, tc := range []struct {
-		name, raw string
-		null      bool
-		wantScan  bool
+		name     string
+		raw      []byte
+		binary   bool
+		wantScan bool
 	}{
-		{"first execute", "65537", false, true},
-		{"invalid text", "invalid", false, false},
-		{"integer overflow", "2147483648", false, false},
-		{"NULL parameter", "", true, true},
-		{"later execute with another key", "65538", false, true},
+		{"first execute", []byte("65537"), false, true},
+		{"invalid text", []byte("invalid"), false, false},
+		{"maximum signed integer", []byte("2147483647"), false, true},
+		{"integer overflow", []byte("2147483648"), false, false},
+		{"binary argument", []byte("65537"), true, false},
+		{"NULL parameter", nil, false, true},
+		{"later execute with another key", []byte("65538"), false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args := vector.NewVec(types.T_text.ToType())
-			defer args.Free(proc.Mp())
-			require.NoError(t, vector.AppendBytes(args, []byte(tc.raw), tc.null, proc.Mp()))
-			proc.SetPrepareParams(args)
-			defer proc.SetPrepareParams(nil)
-			ctx.SetContext(WithQueryPublicationPrepareParams(t.Context(), proc))
-			defer ctx.SetContext(t.Context())
+			bindQueryPublicationPrepareArgsForTest(t, ctx, []bool{tc.binary}, tc.raw)
 			assertPlacement(t, tc.wantScan)
+		})
+	}
+}
+
+func TestQueryPublicationPreparedPredicateWithDisplayParameter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"dense", "select ? as label, id from sub.export where id = ?"},
+		{"pruned", "select ? as label, p.id from (select id, ? as unused from sub.export where id = ?) p"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+			stmt := newQueryPublicationPrepareForTest(t, tc.sql)
+			for _, args := range []struct {
+				name, label, key string
+				wantScan         bool
+			}{
+				{"display text and valid key", "ok", "7", true},
+				{"display text and overflowing key", "ok", "2147483648", false},
+				{"numeric display and malformed key", "42", "invalid", false},
+				{"display text and another valid key", "label", "8", true},
+			} {
+				t.Run(args.name, func(t *testing.T) {
+					bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte(args.label), []byte(args.key))
+					prepared, err := buildPrepare(stmt, ctx)
+					require.NoError(t, err)
+					control := prepared.GetDcl().GetPrepare()
+					require.Len(t, control.GetParamTypes(), 2)
+					filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
+					require.Equal(t, map[int32]bool{1: true}, filters)
+					require.Equal(t, args.wantScan, scanFilters[1])
+
+					query := control.GetPlan().GetQuery()
+					require.Equal(t, []string{"label", "id"}, query.GetHeadings())
+					root := query.Nodes[query.Steps[len(query.Steps)-1]]
+					require.NotEmpty(t, root.GetProjectList())
+					label := root.ProjectList[0].GetP()
+					require.NotNil(t, label)
+					require.Zero(t, label.Pos)
+				})
+			}
 		})
 	}
 }
@@ -627,48 +698,94 @@ func TestQueryPublicationPreparedIntegerPredicateUsesCurrentArgument(t *testing.
 func TestQueryPublicationPreparedPredicateWithPrunedParameter(t *testing.T) {
 	const sql = "select p.id from (select id, ? as unused from sub.export where id = ?) p where p.id >= ?"
 	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
-	proc := ctx.GetProcess()
-	for _, test := range []struct {
-		name    string
-		first   string
-		null    bool
-		wantKey bool
+	stmt := newQueryPublicationPrepareForTest(t, sql)
+	for _, tc := range []struct {
+		name  string
+		args  [][]byte
+		slots map[int32]bool
 	}{
-		{"valid and invalid", "invalid", false, false},
-		{"valid and out of range", "2147483648", false, false},
-		{"valid and NULL", "", true, true},
-		{"two valid integers", "8", false, true},
+		{"invalid key and valid range", [][]byte{[]byte("invalid"), []byte("7")}, map[int32]bool{1: true}},
+		{"valid key and invalid range", [][]byte{[]byte("7"), []byte("2147483648")}, map[int32]bool{0: true}},
+		{"NULL key and valid range", [][]byte{nil, []byte("7")}, map[int32]bool{0: true, 1: true}},
+		{"valid key and valid range", [][]byte{[]byte("8"), []byte("7")}, map[int32]bool{0: true, 1: true}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			args := vector.NewVec(types.T_text.ToType())
-			defer args.Free(proc.Mp())
-			require.NoError(t, vector.AppendBytes(args, []byte(test.first), test.null, proc.Mp()))
-			require.NoError(t, vector.AppendBytes(args, []byte("7"), false, proc.Mp()))
-			proc.SetPrepareParams(args)
-			defer proc.SetPrepareParams(nil)
-			ctx.SetContext(WithQueryPublicationPrepareParams(t.Context(), proc))
-			defer ctx.SetContext(t.Context())
-
-			p := planQueryPublicationForTestWithPrepare(t, ctx, sql, true)
-			var onScan bool
-			ordinals := map[int32]bool{}
-			for _, node := range reachableIndexOrderNodes(p) {
-				for _, filter := range node.FilterList {
-					walkQueryPublicationExpr(filter, func(expr *Expr) {
-						if param := expr.GetP(); param != nil {
-							ordinals[param.Pos] = true
-							onScan = onScan || node.QueryPublicationRef != 0
-						}
-					})
-				}
-			}
-			require.Equal(t, map[int32]bool{2: true, 3: true}, ordinals)
-			require.Equal(t, test.wantKey, onScan)
-			_, types, err := ResetPreparePlan(ctx, p)
+		t.Run(tc.name, func(t *testing.T) {
+			bindQueryPublicationPrepareArgsForTest(t, ctx, nil, tc.args...)
+			prepared, err := buildPrepare(stmt, ctx)
 			require.NoError(t, err)
-			require.Len(t, types, 2)
+			control := prepared.GetDcl().GetPrepare()
+			require.Len(t, control.GetParamTypes(), 2)
+			filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
+			require.Equal(t, map[int32]bool{0: true, 1: true}, filters)
+			require.Equal(t, tc.slots, scanFilters)
 		})
 	}
+}
+
+func TestQueryPublicationPreparedRetryCopiesSampleAndRewrite(t *testing.T) {
+	const rewrite = "select amount + 1 as id from sales.terms"
+	const table = "sub.export"
+	const sql = `/*+ {"rewrites":{"sub.export":"` + rewrite + `"}} */ select sample(id + 1, 2 rows) from sub.export where id = ?`
+	stmt := newQueryPublicationPrepareForTest(t, sql)
+	require.NoError(t, parsers.AddRewriteHintsWithRoleRules(t.Context(), []tree.Statement{stmt.Stmt},
+		sql, "", map[string]string{table: rewrite}, 1, nil))
+	original := stmt.Stmt.(*tree.Select)
+	candidate := cloneTreeNode(original)
+
+	columns := func(selectStmt *tree.Select) tree.Exprs {
+		expr := selectStmt.Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.SampleExpr)
+		columns, isStar := expr.GetColumns()
+		require.False(t, isStar)
+		require.Len(t, columns, 1)
+		return columns
+	}
+	candidateColumns := columns(candidate)
+	candidateColumns[0].(*tree.BinaryExpr).Left = tree.NewUnresolvedColName("qualified_sample")
+	require.Equal(t, "id", columns(original)[0].(*tree.BinaryExpr).Left.(*tree.UnresolvedName).ColName())
+	candidateColumns[0] = tree.NewUnresolvedColName("replaced_sample")
+	require.IsType(t, &tree.BinaryExpr{}, columns(original)[0])
+
+	candidateRewrite := candidate.RewriteOption.Rewrites[table][0]
+	require.Same(t, candidateRewrite, candidate.RewriteOption.RoleRules[table][0])
+	candidateRewrite.Stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.BinaryExpr).Left =
+		tree.NewUnresolvedColName("qualified_rewrite")
+	originalRewrite := original.RewriteOption.Rewrites[table][0].Stmt.(*tree.Select)
+	require.Equal(t, "amount", originalRewrite.Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.BinaryExpr).Left.(*tree.UnresolvedName).ColName())
+	delete(candidate.RewriteOption.Rewrites, table)
+	delete(candidate.RewriteOption.RoleRules, table)
+	require.Contains(t, original.RewriteOption.Rewrites, table)
+	require.Contains(t, original.RewriteOption.RoleRules, table)
+}
+
+func TestQueryPublicationPreparedFallsBackWhenParamCountChanges(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+	stmt := newQueryPublicationPrepareForTest(t, "select id from sub.export where id = ?")
+	bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte("7"), []byte("8"))
+
+	prepared, err := buildPrepare(stmt, ctx)
+	require.NoError(t, err)
+	control := prepared.GetDcl().GetPrepare()
+	require.Len(t, control.GetParamTypes(), 1)
+	filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
+	require.Equal(t, map[int32]bool{0: true}, filters)
+	require.Empty(t, scanFilters)
+}
+
+func TestQueryPublicationPreparedParamProofRechecksCompactedSlots(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+	bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte("128"), []byte("label"), []byte("18446744073709551615"))
+	wider := queryPublicationParamCast{ordinal: 3, target: types.T_int32}
+	narrow := queryPublicationParamCast{ordinal: 3, target: types.T_int8}
+	unsigned := queryPublicationParamCast{ordinal: 4, target: types.T_uint64}
+	proof := &queryPublicationParamProof{used: map[queryPublicationParamCast]struct{}{wider: {}, narrow: {}, unsigned: {}}}
+	require.False(t, proof.retainProven(ctx.GetProcess(), map[int]int{3: 0, 4: 2, 5: 1}))
+	require.Equal(t, map[queryPublicationParamCast]struct{}{wider: {}, unsigned: {}}, proof.used)
+
+	retry := &queryPublicationParamProof{used: map[queryPublicationParamCast]struct{}{wider: {}, unsigned: {}}}
+	require.False(t, retry.retainProven(ctx.GetProcess(), map[int]int{2: 0, 3: 1, 4: 2}))
+	require.Equal(t, map[queryPublicationParamCast]struct{}{unsigned: {}}, retry.used)
+	require.False(t, retry.retainProven(ctx.GetProcess(), map[int]int{2: 0, 3: 1, 5: 2}))
+	require.Empty(t, retry.used)
 }
 
 func TestQueryPublicationComparisonTotality(t *testing.T) {

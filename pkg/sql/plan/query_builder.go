@@ -7638,8 +7638,12 @@ func cloneTreeExpr(astExpr tree.Expr) tree.Expr {
 	if astExpr == nil {
 		return nil
 	}
-	cloned := cloneTreeValue(reflect.ValueOf(astExpr), make(map[treeClonePointer]reflect.Value))
-	return cloned.Interface().(tree.Expr)
+	return cloneTreeNode(astExpr)
+}
+
+func cloneTreeNode[T tree.NodeFormatter](node T) T {
+	cloned := cloneTreeValue(reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
+	return cloned.Interface().(T)
 }
 
 type treeClonePointer struct {
@@ -7682,6 +7686,20 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		result := reflect.New(value.Type()).Elem()
 		result.Set(value)
 		cloneTreeStructFields(result, value, visited)
+		return result
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		key := treeClonePointer{typ: value.Type(), ptr: value.Pointer()}
+		if cloned, ok := visited[key]; ok {
+			return cloned
+		}
+		result := reflect.MakeMapWithSize(value.Type(), value.Len())
+		visited[key] = result
+		for entry := value.MapRange(); entry.Next(); {
+			result.SetMapIndex(entry.Key(), cloneTreeValue(entry.Value(), visited))
+		}
 		return result
 	case reflect.Slice:
 		if value.IsNil() {

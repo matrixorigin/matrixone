@@ -46,8 +46,19 @@ type queryPublicationResolver interface {
 type queryPublicationPrepareParamsKey struct{}
 
 type queryPublicationPrepareParams struct {
-	proc        *process.Process
-	castIsTotal map[types.T]bool
+	proc  *process.Process
+	proof *queryPublicationParamProof
+}
+
+type queryPublicationParamCast struct {
+	ordinal int
+	target  types.T
+}
+
+type queryPublicationParamProof struct {
+	allowed map[queryPublicationParamCast]struct{} // nil admits all eligible casts
+	used    map[queryPublicationParamCast]struct{}
+	scratch []queryPublicationParamCast
 }
 
 // WithQueryPublicationPrepareParams exposes only the arguments for the current
@@ -390,10 +401,21 @@ func queryPublicationExprIsTotal(expr *Expr) bool {
 
 func (builder *QueryBuilder) queryPublicationExprIsTotal(expr *Expr) bool {
 	params, _ := builder.GetContext().Value(queryPublicationPrepareParamsKey{}).(*queryPublicationPrepareParams)
-	return queryPublicationExprIsTotalWithParams(expr, params)
+	if params == nil || params.proof == nil {
+		return queryPublicationExprIsTotal(expr)
+	}
+	proof := params.proof
+	proof.scratch = proof.scratch[:0]
+	if !queryPublicationExprIsTotalWithParams(expr, proof) {
+		return false
+	}
+	for _, cast := range proof.scratch {
+		proof.used[cast] = struct{}{}
+	}
+	return true
 }
 
-func queryPublicationExprIsTotalWithParams(expr *Expr, params *queryPublicationPrepareParams) bool {
+func queryPublicationExprIsTotalWithParams(expr *Expr, proof *queryPublicationParamProof) bool {
 	if expr == nil {
 		return false
 	}
@@ -420,7 +442,7 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, params *queryPublicationP
 		if overloadID > 1 {
 			return false
 		}
-		if overloadID == 0 && queryPublicationIntegerParamCastIsTotal(expr, params) {
+		if overloadID == 0 && proof.assumeIntegerCast(expr) {
 			return true
 		}
 		if !paginationCastConversionSafe(expr) && !paginationIntegerLiteralCastSafe(expr) {
@@ -434,7 +456,7 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, params *queryPublicationP
 				return false
 			}
 		}
-		return queryPublicationExprIsTotalWithParams(fn.Args[0], params)
+		return queryPublicationExprIsTotalWithParams(fn.Args[0], proof)
 	case function.EQUAL, function.NOT_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL,
 		function.LESS_THAN, function.LESS_EQUAL, function.NULL_SAFE_EQUAL, function.BETWEEN:
 		wantArgs := 2
@@ -470,18 +492,17 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, params *queryPublicationP
 		return false
 	}
 	for _, arg := range fn.Args {
-		if !queryPublicationExprIsTotalWithParams(arg, params) {
+		if !queryPublicationExprIsTotalWithParams(arg, proof) {
 			return false
 		}
 	}
 	return true
 }
 
-// A bound parameter is transported as text. Prepare compacts surviving parser
-// ordinals after optimization, so prove the integer conversion for every
-// current argument before moving a cast. Cache the proof by target type.
-func queryPublicationIntegerParamCastIsTotal(expr *Expr, params *queryPublicationPrepareParams) bool {
-	if params == nil {
+// Optimization still sees parser ordinals. Record the cast for validation
+// against the current argument once PREPARE has compacted the final plan.
+func (proof *queryPublicationParamProof) assumeIntegerCast(expr *Expr) bool {
+	if proof == nil {
 		return false
 	}
 	fn := expr.GetF()
@@ -489,46 +510,48 @@ func queryPublicationIntegerParamCastIsTotal(expr *Expr, params *queryPublicatio
 		fn.Args[0].GetP() == nil || types.T(fn.Args[0].Typ.Id) != types.T_text {
 		return false
 	}
-	oid := types.T(expr.Typ.Id)
-	if total, cached := params.castIsTotal[oid]; cached {
-		return total
+	cast := queryPublicationParamCast{ordinal: int(fn.Args[0].GetP().Pos), target: types.T(expr.Typ.Id)}
+	if _, _, integer := integerTypeWidth(cast.target); !integer {
+		return false
 	}
-	total := params.allArgsFitInteger(oid)
-	if params.castIsTotal == nil {
-		params.castIsTotal = make(map[types.T]bool)
+	if _, allowed := proof.allowed[cast]; proof.allowed != nil && !allowed {
+		return false
 	}
-	params.castIsTotal[oid] = total
-	return total
+	proof.scratch = append(proof.scratch, cast)
+	return true
 }
 
-func (binding *queryPublicationPrepareParams) allArgsFitInteger(oid types.T) bool {
+func (proof *queryPublicationParamProof) retainProven(proc *process.Process, slots map[int]int) bool {
+	allProven := true
+	for cast := range proof.used {
+		slot, exists := slots[cast.ordinal]
+		if !exists || !queryPublicationParamFitsInteger(proc, slot, cast.target) {
+			allProven = false
+			delete(proof.used, cast)
+		}
+	}
+	return allProven
+}
+
+func queryPublicationParamFitsInteger(proc *process.Process, slot int, oid types.T) bool {
 	width, signed, ok := integerTypeWidth(oid)
-	if !ok || binding.proc == nil {
+	params := proc.GetPrepareParams()
+	if !ok || params == nil || slot < 0 || slot >= params.Length() {
 		return false
 	}
-	params := binding.proc.GetPrepareParams()
-	if params == nil || params.Length() == 0 {
+	if params.IsNull(uint64(slot)) {
+		return true
+	}
+	raw := params.GetRawBytesAt(slot)
+	if proc.GetPrepareParamIsBin(slot) || len(raw) > 21 {
 		return false
 	}
-	for pos := range params.Length() {
-		if params.IsNull(uint64(pos)) {
-			continue
-		}
-		raw := params.GetRawBytesAt(pos)
-		if binding.proc.GetPrepareParamIsBin(pos) || len(raw) > 21 {
-			return false
-		}
-		var err error
-		if signed {
-			_, err = strconv.ParseInt(string(raw), 10, width)
-		} else {
-			_, err = strconv.ParseUint(string(raw), 10, width)
-		}
-		if err != nil {
-			return false
-		}
+	if signed {
+		_, err := strconv.ParseInt(string(raw), 10, width)
+		return err == nil
 	}
-	return true
+	_, err := strconv.ParseUint(string(raw), 10, width)
+	return err == nil
 }
 
 // The scalar executor dispatches on the first operand, including when

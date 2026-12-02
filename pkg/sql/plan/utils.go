@@ -2669,7 +2669,7 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 }
 
 func ResetPreparePlan(ctx CompilerContext, preparePlan *Plan) ([]*plan.ObjectRef, []int32, error) {
-	return resetPreparePlan(ctx, preparePlan, nil)
+	return resetPreparePlan(ctx, preparePlan, nil, nil)
 }
 
 // NormalizePrepareParamRefs converts the parser's one-based parameter ordinals
@@ -2691,6 +2691,7 @@ func resetPreparePlan(
 	ctx CompilerContext,
 	preparePlan *Plan,
 	transientQuery *Query,
+	paramSlots *map[int]int,
 ) ([]*plan.ObjectRef, []int32, error) {
 	// dcl tcl is not support
 	var schemas []*plan.ObjectRef
@@ -2720,6 +2721,9 @@ func resetPreparePlan(
 
 		getParamRule.SetParamOrder()
 		args := getParamRule.params
+		if paramSlots != nil {
+			*paramSlots = args
+		}
 		querySchemas, err := resolveIndexDependencies(getParamRule)
 		if err != nil {
 			return nil, nil, err
