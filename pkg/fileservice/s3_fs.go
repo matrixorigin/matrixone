@@ -663,7 +663,6 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	var decodeScope *decodedReadScope
 	var decodePrepared bool
 	var fillTicket *decodedFillTicket
-	var fillAttempted bool
 	finishFill := func() {
 		ticket := fillTicket
 		fillTicket = nil
@@ -770,36 +769,58 @@ read_memory_cache:
 	}
 
 read_disk_cache:
+	var beforeFullFileRead func(context.Context, *IOEntry, string) error
 	if !decodePrepared {
 		decodePrepared = true
+		var fillAttempted bool
 		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
 		if err != nil {
 			return err
 		}
-		if fillAttempted {
-			if fillTicket != nil && !fillTicket.leader {
-				if err = fillTicket.wait(ctx, sharedDecodeFillWait); err != nil {
-					finishFill()
-					return err
-				}
+		waitForDiskFill := func(ctx context.Context) error {
+			if err := fillTicket.wait(ctx, sharedDecodeFillWait); err != nil {
+				return err
 			}
-			if err = readCache(ctx, s.memCache, vector); err != nil {
+			if err := readCache(ctx, s.memCache, vector); err != nil {
+				return err
+			}
+			// Release a follower that still needs to read from another cache or storage.
+			if !vector.allDone() && fillTicket != nil && !fillTicket.leader {
 				finishFill()
+			}
+			return nil
+		}
+		if fillAttempted {
+			if err := waitForDiskFill(ctx); err != nil {
 				return err
 			}
 			if vector.allDone() {
 				return nil
 			}
-			if fillTicket != nil && !fillTicket.leader {
-				// This request did not receive an admitted disk-cache fill. Do
-				// not carry its notification participation into remote or S3 IO.
-				finishFill()
+		}
+		if decodeScope != nil && decodeScope.checkFullFileFill {
+			// The full-file update may publish during DiskCache's path wait.
+			// Give the selected range one chance to join before opening the
+			// file. Later disk passes keep their existing fallback behavior.
+			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
+				if entry != &vector.Entries[decodeScope.index] || !s.diskCache.cache.Contains(diskPath) {
+					return nil
+				}
+				ticket, attempted, err := decodeScope.acquireDiskFill(s.memCache)
+				if err != nil {
+					return err
+				}
+				fillTicket = ticket
+				if attempted {
+					return waitForDiskFill(ctx)
+				}
+				return nil
 			}
 		}
 	}
 	if s.diskCache != nil {
 
-		opened, err := s.readDiskCache(ctx, vector, readMode == s3ReadAfterSkippedFill)
+		opened, err := s.readDiskCache(ctx, vector, readMode == s3ReadAfterSkippedFill, beforeFullFileRead)
 		openedFullFile = openedFullFile || opened
 		if err != nil {
 			finishFill()
@@ -1015,7 +1036,12 @@ read_s3:
 	return nil
 }
 
-func (s *S3FS) readDiskCache(ctx context.Context, vector *IOVector, fullFileOnly bool) (openedFullFile bool, err error) {
+func (s *S3FS) readDiskCache(
+	ctx context.Context,
+	vector *IOVector,
+	fullFileOnly bool,
+	beforeFullFileRead func(context.Context, *IOEntry, string) error,
+) (openedFullFile bool, err error) {
 	diskBytes := func() (total int64) {
 		for _, entry := range vector.Entries {
 			if entry.done && entry.fromCache == s.diskCache {
@@ -1028,7 +1054,7 @@ func (s *S3FS) readDiskCache(ctx context.Context, vector *IOVector, fullFileOnly
 	start := time.Now()
 	LogEvent(ctx, str_read_disk_cache_Caches_begin)
 	err = readCacheWith(ctx, s.diskCache, vector, func(cacheCtx context.Context, vector *IOVector) error {
-		opened, err := s.diskCache.read(cacheCtx, vector, fullFileOnly)
+		opened, err := s.diskCache.read(cacheCtx, vector, fullFileOnly, beforeFullFileRead)
 		openedFullFile = opened
 		return err
 	})

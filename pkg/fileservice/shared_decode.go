@@ -95,6 +95,8 @@ type decodedReadLease struct {
 // one guarded S3FS read. It exists only after that read opts into sharing.
 type decodedReadScope struct {
 	registry           *decodedReadRegistry
+	key                decodedReadKey
+	checkFullFileFill  bool
 	vector             *IOVector
 	index              int
 	original           func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error)
@@ -518,6 +520,12 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 	return len(vector.Entries) == 1 && d.cache.Contains(d.pathForIOEntry(path, vector.Entries[0]))
 }
 
+func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (*decodedFillTicket, bool, error) {
+	mayStart := sharedDecodeFillMayStart(m, scope.key.decoded)
+	ticket, err := scope.registry.acquireFill(scope.key, mayStart)
+	return ticket, mayStart || ticket != nil, err
+}
+
 // prepareSharedDecodeForRead is called only after a memory-cache miss. The wrapper
 // shares conversion, not I/O or cache-update outcomes. Its finalizer runs after
 // the enclosing read's deferred cache updates and transfers the ticket to the
@@ -557,19 +565,20 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, 
 		return nil, nil, false, sharedDecodeClosed()
 	}
 	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
+	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData}
 	var fill *decodedFillTicket
 	fillAttempted := false
-	if !vector.Policy.Any(SkipDiskCacheReads) &&
-		sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
-		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		fill, err = s.decodedReads.acquireFill(key, mayStart)
-		fillAttempted = mayStart || fill != nil
-		if err != nil {
-			s.decodedReads.endRead()
-			return nil, nil, false, err
+	if s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheReads) {
+		if sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
+			fill, fillAttempted, err = scope.acquireDiskFill(s.memCache)
+			if err != nil {
+				s.decodedReads.endRead()
+				return nil, nil, false, err
+			}
+		} else {
+			scope.checkFullFileFill = true
 		}
 	}
-	scope := &decodedReadScope{registry: s.decodedReads, vector: vector, index: index, original: entry.ToCacheData}
 	entry.ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		var result fscache.Data
 		var err error
