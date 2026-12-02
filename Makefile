@@ -1595,8 +1595,12 @@ GOLANGCI_LINT_CONCURRENCY ?=
 GOLANGCI_LINT_CONCURRENCY_FLAG := $(if $(strip $(GOLANGCI_LINT_CONCURRENCY)),--concurrency $(strip $(GOLANGCI_LINT_CONCURRENCY)))
 STATIC_CHECK_ENV = $(CGO_OPTS)
 ifneq ($(filter-out 0,$(strip $(GOLANGCI_LINT_CONCURRENCY))),)
+ifeq ($(GITHUB_ACTIONS),true)
+# The analyzers read Go export data. CI can omit DWARF from MatrixOne archives.
+STATIC_CHECK_CI_GCFLAGS := -gcflags=github.com/matrixorigin/matrixone/...=-dwarf=false
+endif
 # The Go subprocesses that build packages have their own concurrency limit.
-STATIC_CHECK_ENV += GOFLAGS="$$(go env GOFLAGS) -p=$(strip $(GOLANGCI_LINT_CONCURRENCY))"
+STATIC_CHECK_ENV += GOFLAGS="$(strip $(STATIC_CHECK_CI_GCFLAGS) $$(go env GOFLAGS) -p=$(strip $(GOLANGCI_LINT_CONCURRENCY)))"
 endif
 STATIC_CHECK_PACKAGES ?= ./...
 STATIC_CHECK_MOLINT = $(STATIC_CHECK_ENV) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)

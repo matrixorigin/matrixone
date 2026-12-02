@@ -190,12 +190,14 @@ test('real Make consumer shares selection, keeps full override, and propagates a
     return { result, commands: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
   }
   const goenv = path.join(dir, 'go.env');
-  fs.writeFileSync(goenv, 'GOFLAGS=-trimpath\n');
+  const savedFlags = '-trimpath -gcflags=all=-l';
+  fs.writeFileSync(goenv, `GOFLAGS=${savedFlags}\n`);
   const first = run({ GOENV: goenv });
   assert.equal(first.result.status, 0, first.result.stderr + first.result.stdout);
   assert.equal(first.commands.length, 2);
-  assert.ok(first.commands[0].startsWith('molint -trimpath -p=1 check -mod=readonly '));
-  assert.ok(first.commands[1].startsWith('lint -trimpath -p=1 run '));
+  const ciFlags = `-gcflags=github.com/matrixorigin/matrixone/...=-dwarf=false ${savedFlags} -p=1`;
+  assert.ok(first.commands[0].startsWith(`molint ${ciFlags} check -mod=readonly `));
+  assert.ok(first.commands[1].startsWith(`lint ${ciFlags} run `));
   assert.match(first.result.stderr, /SCA selection: 3\/8 packages/);
   for (const command of first.commands) assert.ok(command.endsWith('./pkg/a ./pkg/b ./pkg/c'), command);
   assert.ok(first.commands[1].includes('--concurrency 1'));
@@ -233,9 +235,10 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const missingNodeLintFailure = run({ PATH: noNode, FAIL_LINT: '9' });
   assert.notEqual(missingNodeLintFailure.result.status, 0);
   assert.equal(missingNodeLintFailure.commands.length, 2);
-  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false' });
+  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false', GOENV: goenv });
   assert.equal(local.result.status, 0, local.result.stderr);
   assert.match(local.result.stderr, /full graph \(local invocation\)/);
+  assert.ok(local.commands[0].startsWith(`molint ${savedFlags} -p=1 check `));
   assert.ok(local.commands.every(command => command.endsWith('./...')));
   const localEnv = { GITHUB_ACTIONS: 'false' };
   const changed = run(localEnv, ['static-check-changed', `STATIC_CHECK_BASE=${base}`]);
