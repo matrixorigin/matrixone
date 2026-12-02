@@ -403,6 +403,55 @@ func TestLoadReleasedBitCountJSONAndVectorArchives(t *testing.T) {
 	})
 }
 
+func TestLoadReleasedBitCountBytewiseArchives(t *testing.T) {
+	const (
+		indexedChecksum = "a5317e5a4662136909cfdfbe1370e10601bd7abfd809ede3b7dc94091727a546"
+		hotfixChecksum  = "1bcf7ce113f2f4b23493802f6a8c4cac91ce3256b4863a87373d1b133dffca3f"
+		checkChecksum   = "acb14ae91c723b1b2f038694267d7b89939556f4983b1afbecd0841f8d77fcae"
+	)
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_bytewise"))
+	require.NoError(t, err)
+	indexed := filepath.Join(fixtures, "indexed_v428")
+	hotfix := filepath.Join(fixtures, "mixed_hotfix_v421")
+	collated := filepath.Join(fixtures, "text_check_v428")
+	indexedManifest := readBitCountArchive(t, indexed, indexedChecksum)
+	hotfixManifest := readBitCountArchive(t, hotfix, hotfixChecksum)
+	collatedManifest := readBitCountArchive(t, collated, checkChecksum)
+	const bytewise = " COLLATE=utf8mb4_bin"
+
+	withBitCountDumpSession(t, "bit_count_release_bytewise", func(s bitCountDumpSession) {
+		s.exec(indexedManifest.CreateSQL + bytewise)
+		s.exec("load table mixed_indexed from '" + indexed + "' with release 'v4.2.8' checksum '" + indexedChecksum + "'")
+		s.scalar("select concat_ws(':', b, payload='a', payload='A ') from mixed_indexed force index(by_k) where k=1", "1:0:0")
+		s.scalar("select count(*) from mixed_indexed where id=3 and b is null and payload='A ' and payload<>'A'", "1")
+		s.exec("insert into mixed_indexed(id,d,payload,k) values (9,3.9,'A ',9)")
+		s.scalar("select concat_ws(':', b, payload='A ', payload='A') from mixed_indexed force index(by_k) where k=9", "1:1:0")
+
+		s.exec(hotfixManifest.CreateSQL + bytewise)
+		load := "load table mixed from '" + hotfix + "'"
+		_, err := s.conn.ExecContext(s.ctx, load+" with release 'v4.2.1-hotfix-20261104' checksum '"+hotfixChecksum+"'")
+		require.ErrorContains(t, err, "requires a supported v4.2 GA release")
+		s.scalar("select count(*) from mixed", "0")
+		s.exec(load + " with release 'v4.2.1-hotfix-20261103' checksum '" + hotfixChecksum + "'")
+		s.exec("update mixed set d=3.9,payload='a' where id=3")
+		s.scalar("select concat_ws(':', b, payload='A', payload='a') from mixed where id=3", "1:0:1")
+
+		wrong := strings.Replace(hotfixManifest.CreateSQL, "CREATE TABLE mixed ", "CREATE TABLE wrong_collation ", 1)
+		require.NotEqual(t, hotfixManifest.CreateSQL, wrong)
+		s.exec(wrong + " COLLATE=utf8mb4_general_ci")
+		_, err = s.conn.ExecContext(s.ctx, "load table wrong_collation from '"+hotfix+
+			"' with release 'v4.2.1-hotfix-20261103' checksum '"+hotfixChecksum+"'")
+		require.ErrorContains(t, err, "bytewise VARCHAR")
+		s.scalar("select count(*) from wrong_collation", "0")
+
+		s.exec(collatedManifest.CreateSQL + bytewise)
+		_, err = s.conn.ExecContext(s.ctx, "load table text_check from '"+collated+
+			"' with release 'v4.2.8' checksum '"+checkChecksum+"'")
+		require.ErrorContains(t, err, "requires a collation-independent schema")
+		s.scalar("select count(*) from text_check", "0")
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))

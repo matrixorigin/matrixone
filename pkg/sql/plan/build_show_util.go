@@ -139,12 +139,9 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 	return constructCreateTableSQLForDumpHash(tableDef, false)
 }
 
-// ConstructCreateTableSQLForReleasedNumericDumpHash renders the common
-// v4.2 GA fingerprint for native layouts. Its caller verifies v1 provenance.
-func ConstructCreateTableSQLForReleasedNumericDumpHash(tableDef *plan.TableDef) (string, error) {
-	if effectiveTableCharsetForShowCreate(tableDef) != uint32(types.CharsetUTF8) {
-		return "", moerr.NewInvalidInputNoCtx("released numeric table dump requires the default table collation")
-	}
+// ConstructCreateTableSQLForReleasedV1DumpHash renders the v4.2 physical
+// fingerprint. The caller proves the native layout or bytewise text payload.
+func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (string, error) {
 	return constructCreateTableSQLForDumpHash(tableDef, true)
 }
 
@@ -297,7 +294,14 @@ func constructCreateTableSQLWithCommentFormat(
 			typeStr = strings.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
-		appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		// The released writer had no column clause for the proven v1
+		// bytewise VARCHAR. Its replay-safe collation is modern metadata.
+		releasedBytewisePayload := releasedV1Fingerprint && col.Typ.Id == int32(types.T_varchar) &&
+			col.Typ.Charset == uint32(types.CharsetUTF8MB4Bin) &&
+			columnTableCharset == uint32(types.CharsetUTF8MB4Bin)
+		if !releasedBytewisePayload {
+			appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {

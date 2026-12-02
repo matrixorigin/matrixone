@@ -93,10 +93,22 @@ not create a materialization boundary.
 A physical v1 table dump records schema and object checksums. It omits the
 source build and executable expression bindings. Use your source records to
 establish that the archive and affected expressions were authored by a GA
-release from `v4.2.0` through `v4.2.9` or by `v4.2.8-hotfix-20261114`. Obtain
-the SHA-256 of the original `manifest.json` from your verified backup records.
-The checksum identifies the archived bytes. The source records establish
-their provenance.
+release from `v4.2.0` through `v4.2.9` or by one of the verified hotfixes
+listed below. Obtain the SHA-256 of the original `manifest.json` from your
+verified backup records. The checksum identifies the archived bytes. The
+source records establish their provenance.
+
+| GA family | Verified exact hotfix labels |
+| --- | --- |
+| `v4.2.1` | `v4.2.1-hotfix-20260902`, `v4.2.1-hotfix-20260909`, `v4.2.1-hotfix-20260916`, `v4.2.1-hotfix-20261025`, `v4.2.1-hotfix-20261026`, `v4.2.1-hotfix-20261029`, `v4.2.1-hotfix-20261030`, `v4.2.1-hotfix-20261103`, `v4.2.1-hotfix-20261115`, `v4.2.1-hotfix-20261117` |
+| `v4.2.6` | `v4.2.6-hotfix-20261021`, `v4.2.6-hotfix-20261025` |
+| `v4.2.8` | `v4.2.8-hotfix-20261114`, `v4.2.8-hotfix-20261119`, `v4.2.8-hotfix-20261124` |
+
+Use the recorded hotfix label for these archives. The source-only
+`v4.2.1-hotfix-20261104` tag lacks a verified release artifact. The
+`v4.2.8-hotfix-20261126` and `v4.2.8-hotfix-20261127` releases added an explicit
+column charset marker to their v1 fingerprints. For archives outside the
+verified families, recover the original source and re-export a bound dump.
 
 Run as a restore administrator with the exact source release label. The
 target must be empty if it exists. With a verified manifest, LOAD can also
@@ -124,7 +136,13 @@ including BOOLEAN, DATE, TIME, DATETIME, TIMESTAMP, YEAR, UUID, BINARY,
 VARBINARY, JSON, VECF32 and VECF64. Schemas with these additional native
 types must be collation-independent. JSON and vector columns can carry data
 and have a NULL default. Persisted expressions that depend on their
-conversion or comparison are outside the verified scope. Composite primary
+conversion or comparison are outside the verified scope. A verified v1
+archive can also contain a legacy bytewise VARCHAR payload. Create a matching
+empty target with `COLLATE=utf8mb4_bin`, or use a bytewise database default
+when LOAD creates the table. The text columns must retain the revision-zero
+bytewise comparison, including distinctions for trailing spaces. The
+verified text scope covers payload columns with an implicit or direct NULL
+default and independent persisted expressions and keys. Composite primary
 keys must reproduce the released key order and schema fingerprint.
 Secondary indexes also require matching relation fingerprints and object
 checksums. Differences in historical schema rendering can prevent a match,
