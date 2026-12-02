@@ -1355,6 +1355,34 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
+// Estimate the blocks touched by a scan predicate from its Boolean branches.
+// The row selectivity of an entire OR of narrow ranges can be tiny even when
+// each range's bounds intersect most blocks.
+func estimateScanFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, builder *QueryBuilder) float64 {
+	if !ExprIsZonemappable(ctx, expr) {
+		return 1
+	}
+	if fn := expr.GetF(); fn != nil && (fn.Func.ObjName == "and" || fn.Func.ObjName == "or") && len(fn.Args) > 0 && extractColRefInFilter(expr) != nil {
+		blockSel := 0.0
+		if fn.Func.ObjName == "and" {
+			blockSel = 1
+		}
+		for _, arg := range fn.Args {
+			if arg.Selectivity == 0 {
+				estimateExprSelectivity(arg, builder, s)
+			}
+			argSel := estimateScanFilterBlockSelectivity(ctx, arg, tableDef, s, builder)
+			if fn.Func.ObjName == "and" {
+				blockSel = math.Min(blockSel, argSel)
+			} else {
+				blockSel = math.Min(1, blockSel+argSel)
+			}
+		}
+		return blockSel
+	}
+	return estimateFilterBlockSelectivity(ctx, expr, tableDef, s)
+}
+
 // harsh estimate of block selectivity, will improve it in the future
 func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo) float64 {
 	if !ExprIsZonemappable(ctx, expr) {
@@ -2282,7 +2310,7 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		currentBlockSel := 1.0
 		if s != nil {
 			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
-			currentBlockSel = estimateFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s)
+			currentBlockSel = estimateScanFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s, builder)
 			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
 		}
 		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。

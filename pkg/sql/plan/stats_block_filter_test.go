@@ -28,6 +28,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
+	ctx := context.Background()
+	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	col := func(pos int32) *planpb.Expr {
+		return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 1, pos)
+	}
+	bound := func(v int64) *planpb.Expr { return MakePlan2Int64ConstExprWithType(v) }
+	table := &planpb.TableDef{
+		Pkey: &planpb.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+		Cols: []*planpb.ColDef{
+			{Name: "id", Primary: true, Typ: planpb.Type{Id: int32(types.T_int64)}},
+			{Name: "k", Typ: planpb.Type{Id: int32(types.T_int64)}},
+		},
+	}
+	stats := &statsinfo.StatsInfo{BlockNumber: 1200, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"k": {Overlap: 1}}}
+
+	// A rare row interval can still cover many zonemap blocks when the
+	// loaded data is not physically sorted. Each bound may cover many blocks
+	// even when the conjunction matches very few rows.
+	var ranges []*planpb.Expr
+	for i := int64(0); i < 10; i++ {
+		lo := bind(">", col(1), bound(i*10))
+		hi := bind("<", col(1), bound(i*10+5))
+		lo.Selectivity, hi.Selectivity = 0.5, 0.5
+		rangeExpr := bind("and", lo, hi)
+		rangeExpr.Selectivity = 1e-8
+		ranges = append(ranges, rangeExpr)
+	}
+	compound := bind("or", ranges...)
+	compound.Selectivity = 1e-7
+	require.Equal(t, 1.0, estimateScanFilterBlockSelectivity(ctx, compound, table, stats, nil))
+
+	// Ordered point probes still estimate a small union of blocks.
+	a, b := bind("=", col(0), bound(10)), bind("=", col(0), bound(20))
+	a.Selectivity, b.Selectivity = 0.001, 0.001
+	points := bind("or", a, b)
+	points.Selectivity = 0.002
+	require.Less(t, estimateScanFilterBlockSelectivity(ctx, points, table, stats, nil), 1.0)
+	// Mixed-column OR predicates retain the existing scan cost model used by
+	// regular index merge selection.
+	mixed := bind("or", a, bind("=", col(1), bound(20)))
+	mixed.Selectivity = 0.002
+	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats),
+		estimateScanFilterBlockSelectivity(ctx, mixed, table, stats, nil))
+
+	// One simple range retains its existing block estimate.
+	one := bind("between", col(1), bound(10), bound(20))
+	one.Selectivity = 0.5
+	require.Equal(t, 1.0, estimateScanFilterBlockSelectivity(ctx, one, table, stats, nil))
+}
+
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 	ctx := context.Background()
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
@@ -163,7 +218,7 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 				if test.missingStats || test.statsErr {
 					require.Equal(t, DefaultStats(), actual, "准入不能伪造统计")
 				} else {
-					blockSel := estimateFilterBlockSelectivity(ctx, filter, node.TableDef, stats)
+					blockSel := estimateScanFilterBlockSelectivity(ctx, filter, node.TableDef, stats, builder)
 					require.Equal(t, 60000*blockSel, actual.Cost, "不能靠降低估算成本绕过准入")
 				}
 				if test.want {
