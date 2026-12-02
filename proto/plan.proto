@@ -231,9 +231,13 @@ message QueryPublicationReference {
   repeated ViewStep view_path = 6;
 }
 
-message QueryPublicationOutput {
-  uint32 reference = 1;
-  repeated string column_names = 2;
+// Public result identity captured before rewriting the executable plan.
+message QueryPublicationResultColumn {
+  uint32 position = 1;
+  uint32 reference = 2;
+  string name = 3;
+  reserved 4; // Branches with separate protocol type metadata use this field.
+  bool not_nullable = 5;
 }
 
 message IndexScanInfo {
@@ -1425,8 +1429,8 @@ message Node {
   // One-based index into Query.query_publication_references.
   uint32 query_publication_ref = 98;
 
-  // PROJECT only: logical result metadata, aligned with its active projection.
-  QueryPublicationOutput query_publication_output = 99;
+  reserved 99;
+  reserved "query_publication_output";
 }
 
 message SnapshotExtraInfo {
@@ -1983,6 +1987,9 @@ message Query {
 
   // SHOW materializes the current query publication metadata during binding.
   bool has_query_publication_metadata = 28;
+
+  // Sparse list sorted by final SELECT output position.
+  repeated QueryPublicationResultColumn query_publication_result_columns = 29 [(gogoproto.nullable) = false];
 }
 
 message TransationControl {

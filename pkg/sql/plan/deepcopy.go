@@ -358,13 +358,6 @@ func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
 	}
 }
 
-func deepCopyQueryPublicationOutput(output *plan.QueryPublicationOutput) *plan.QueryPublicationOutput {
-	if output == nil {
-		return nil
-	}
-	return &plan.QueryPublicationOutput{Reference: output.Reference, ColumnNames: slices.Clone(output.ColumnNames)}
-}
-
 func DeepCopyNode(node *plan.Node) *plan.Node {
 	newNode := &Node{
 		NodeType:          node.NodeType,
@@ -438,7 +431,6 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		RecursiveUnionDistinct:     node.RecursiveUnionDistinct,
 		FilterIsBarrier:            node.FilterIsBarrier,
 		QueryPublicationRef:        node.QueryPublicationRef,
-		QueryPublicationOutput:     deepCopyQueryPublicationOutput(node.QueryPublicationOutput),
 		PartitionByCount:           node.PartitionByCount,
 		PartitionAlgorithm:         node.PartitionAlgorithm,
 		DedupInputKeysUnique:       node.DedupInputKeysUnique,
@@ -965,6 +957,7 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 		Correlation:                 DeepCopyCorrelation(qry.Correlation),
 		RoutineDependencies:         make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
 	}
+	newQry.QueryPublicationResultColumns = slices.Clone(qry.QueryPublicationResultColumns)
 	if qry.EnumSetResultTypes != nil {
 		newQry.EnumSetResultTypes = make([]plan.Type, len(qry.EnumSetResultTypes))
 		for i := range qry.EnumSetResultTypes {

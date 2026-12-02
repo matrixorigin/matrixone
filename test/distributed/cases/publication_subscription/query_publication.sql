@@ -71,6 +71,20 @@ select id from query_sales.orders
 create publication paid_orders database query_sales query
     (select o.id as order_id, c.region, c.id as matched_customer, o.amount from orders o left join query_sales.customers c
         on o.customer_id = c.id where o.status = 'paid') account query_reader, query_reader_two;
+-- 保持发布 SELECT 和外层查询一致，比较重复匹配、未匹配行及排序后截断。
+select p.order_id, m.label, p.region, p.amount + 1 as adjusted
+    from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+        from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+    left join (select 1 as id, 'a' as label union all select 1, 'b' union all select 1, 'd' union all select 3, 'c') m on p.matched_customer = m.id * 10
+    where p.amount >= 4 order by p.order_id desc, m.label limit 3;
+
+-- 两种表达式分别在隐藏行和公开行上产生非法 JSON。
+select order_id from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+    from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+    where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+select order_id from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+    from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+    where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
 create publication order_projection database query_sales query
     (select paid_orders.* from paid_orders) account query_reader;
 create publication query_legacy_control database query_sales table paid_orders account query_reader;
@@ -104,8 +118,14 @@ desc query_sub_set.query_set_projection;
 select column_name, data_type, column_type, character_maximum_length, is_nullable from information_schema.columns
     where table_schema = 'query_sub_set' order by ordinal_position;
 select * from query_sub.paid_orders order by order_id;
+select p.order_id, m.label, p.region, p.amount + 1 as adjusted
+    from query_sub.paid_orders p
+    left join (select 1 as id, 'a' as label union all select 1, 'b' union all select 1, 'd' union all select 3, 'c') m on p.matched_customer = m.id * 10
+    where p.amount >= 4 order by p.order_id desc, m.label limit 3;
 select order_id from query_sub.paid_orders
     where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+select order_id from query_sub.paid_orders
+    where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
 with orders as (select 99 as id)
 select group_concat(order_id order by order_id) from query_sub.paid_orders;
 select * from query_sub.orders;

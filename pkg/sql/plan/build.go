@@ -1060,6 +1060,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 		// Only BOOLEAN wire metadata consumes expression kind. Keep all other
 		// result types on the existing origin/key path.
 		var kinds *resultColumnKinds
+		publicationOutputs := query.QueryPublicationResultColumns
 		for idx, expr := range lastNode.ProjectList {
 			columns[idx] = &ColDef{
 				Name: query.Headings[idx],
@@ -1090,7 +1091,14 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				}
 			}
 
-			source := findResultColumnSource(query, query.Steps[step], expr)
+			var source *resultColumnSource
+			if len(publicationOutputs) > 0 && publicationOutputs[0].Position == uint32(idx) {
+				source = resultColumnSourceFromQueryPublication(query, publicationOutputs[0])
+				publicationOutputs = publicationOutputs[1:]
+			}
+			if source == nil {
+				source = findResultColumnSource(query, query.Steps[step], expr)
+			}
 			if expr.Typ.Id == int32(types.T_bool) {
 				if source != nil {
 					columns[idx].ResultColumnKind = plan.ResultColumnKind_RESULT_COLUMN_KIND_STORED
@@ -1106,6 +1114,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					columns[idx].TblName = source.tableName
 					columns[idx].DbName = source.dbName
 					columns[idx].Typ.AutoIncr = false
+					columns[idx].Typ.Table = ""
 				}
 				if columns[idx].TblName == "" {
 					columns[idx].TblName = source.tableName
@@ -1118,8 +1127,8 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				columns[idx].Primary = source.primary
 				columns[idx].Unique = source.unique
 				columns[idx].NotNull = source.notNull
-				if source.nullExtended {
-					columns[idx].Typ.NotNullable = false
+				if source.queryPublication || source.nullExtended {
+					columns[idx].Typ.NotNullable = source.notNull
 				} else {
 					columns[idx].Typ.NotNullable = columns[idx].Typ.NotNullable || source.notNull
 				}
@@ -1229,9 +1238,6 @@ func findResultColumnSourceAtNode(
 		return nil
 	}
 
-	if output := node.GetQueryPublicationOutput(); output != nil {
-		return resultColumnSourceFromQueryPublication(query, node, output, ref, preferLocal)
-	}
 	if node.GetQueryPublicationRef() != 0 {
 		// Even a plan path that cannot identify a public projection slot must
 		// not pass through to the publisher's physical key or relation fields.
@@ -1327,30 +1333,17 @@ func findResultColumnSourceAtNode(
 	return found
 }
 
-func resultColumnSourceFromQueryPublication(
-	query *plan.Query, node *plan.Node, output *plan.QueryPublicationOutput, ref *plan.ColRef, preferLocal bool,
-) *resultColumnSource {
-	n := output.Reference
-	if n == 0 || uint64(n) > uint64(len(query.QueryPublicationReferences)) ||
-		len(output.ColumnNames) != len(node.ProjectList) {
+func resultColumnSourceFromQueryPublication(query *plan.Query, output plan.QueryPublicationResultColumn) *resultColumnSource {
+	if output.Reference == 0 || uint64(output.Reference) > uint64(len(query.QueryPublicationReferences)) || output.Name == "" {
 		return nil
 	}
-	source := query.QueryPublicationReferences[n-1]
-	if source == nil {
-		return nil
-	}
-	expr := resultColumnProjectionAtNode(node, ref, preferLocal)
-	position := slices.Index(node.ProjectList, expr)
-	if position < 0 && ref.GetRelPos() == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(node.ProjectList) {
-		position = int(ref.ColPos)
-		expr = node.ProjectList[position]
-	}
-	if position < 0 || expr == nil || output.ColumnNames[position] == "" {
+	reference := query.QueryPublicationReferences[output.Reference-1]
+	if reference == nil {
 		return nil
 	}
 	return &resultColumnSource{
-		dbName: source.SubscriptionName, tableName: source.PublicationName,
-		columnName: output.ColumnNames[position], notNull: expr.Typ.NotNullable, queryPublication: true,
+		dbName: reference.SubscriptionName, tableName: reference.PublicationName,
+		columnName: output.Name, notNull: output.NotNullable, queryPublication: true,
 	}
 }
 

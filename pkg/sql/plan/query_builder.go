@@ -3578,18 +3578,6 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			newProjList = append(newProjList, expr)
 		}
 
-		if output := node.QueryPublicationOutput; output != nil {
-			names := make([]string, len(neededProj))
-			for i, position := range neededProj {
-				// A numeric consumer can append an ENUM/SET storage slot.
-				// It participates in remapping but has no exported heading.
-				if int(position) < len(output.ColumnNames) {
-					names[i] = output.ColumnNames[position]
-				}
-			}
-			output.ColumnNames = names
-		}
-
 		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
@@ -4451,7 +4439,8 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					// metadata_scan resolves a name in the caller's tenant.
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -4502,7 +4491,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT || node.ValuesWarningRow() != 0 || node.QueryPublicationOutput != nil {
+	if node.NodeType != plan.Node_PROJECT || node.ValuesWarningRow() != 0 {
 		return nodeID
 	}
 	if _, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
@@ -6477,8 +6466,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.integerPrecisionTransparentBoundary = true
 	}
 	defer func() {
-		if err == nil && isRoot {
+		if err != nil {
+			return
+		}
+		if len(builder.qry.QueryPublicationReferences) != 0 &&
+			(ctx.isDistinct || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0 || len(ctx.windows) > 0) {
+			ctx.clearQueryPublicationProvenance()
+		}
+		if isRoot {
 			builder.captureEnumSetResultTypes(ctx)
+			builder.captureQueryPublicationResultColumns(ctx)
 			if builder.integerPrecision != nil {
 				builder.captureIntegerPrecisionOutputs(ctx)
 			}
@@ -15953,7 +15950,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 		return targets, nil
 	}
 
-	if node.QueryPublicationRef != 0 || node.QueryPublicationOutput != nil {
+	if node.QueryPublicationRef != 0 || nodeCtx != nil && nodeCtx.queryPublicationOutput {
 		return nil, moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 	}
 
