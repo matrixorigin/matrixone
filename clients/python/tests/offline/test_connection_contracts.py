@@ -838,4 +838,3 @@ def test_session_does_not_begin_over_caller_owned_connection(tmp_path):
         session.close()
         remaining = [row[0] for row in conn.exec_driver_sql('SELECT id FROM t ORDER BY id')]
         assert remaining == [], remaining
-

@@ -32,7 +32,12 @@ from sqlalchemy.orm import Session as SQLAlchemySession
 
 from ._connection_options import STATEMENT_AUTOCOMMIT, commit_checkout, connection_uses_mysql_autocommit
 from ._telemetry import observe, pool_wait
-from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
+from ._utils import (
+    discard_unrestored_connection,
+    is_non_transactional_statement,
+    result_returns_rows,
+    sets_session_autocommit,
+)
 from .account import AccountManager
 from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
 from .branch import BranchManager
@@ -722,9 +727,11 @@ class Client(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine)
-        from ._connection_options import install_engine_session_transactions
-
-        install_engine_session_transactions(engine)
+        # An adopted engine keeps the caller's own Session semantics (for
+        # example isolation_level='AUTOCOMMIT'); only SDK-created engines get
+        # the class-wide Session BEGIN. client.session() still hooks its own
+        # Session through start_server_transactions().
+        client._adopted_engine = True
 
         # Initialize managers after engine is set
         client._initialize_managers()
@@ -1425,7 +1432,9 @@ class Client(BaseMatrixOneClient):
                     apply = getattr(conn, 'execution_options', None)
                     if callable(apply):
                         apply(**{STATEMENT_AUTOCOMMIT: True})
-                    if connection_uses_mysql_autocommit(conn):
+                    if connection_uses_mysql_autocommit(conn) and not (
+                        not typed_statement and sets_session_autocommit(sql_or_stmt)
+                    ):
                         prev_autocommit = conn.exec_driver_sql("SELECT @@autocommit").scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()
@@ -1667,9 +1676,10 @@ class Client(BaseMatrixOneClient):
         assert_not_in_hook(self)
         if not self._engine:
             raise ConnectionError("Not connected to database")
-        from ._connection_options import install_engine_session_transactions
+        if not getattr(self, '_adopted_engine', False):
+            from ._connection_options import install_engine_session_transactions
 
-        install_engine_session_transactions(self._engine)
+            install_engine_session_transactions(self._engine)
         return self._engine
 
     def query(self, *columns, snapshot: str = None):

@@ -159,8 +159,27 @@ def connection_has_server_transaction(connection):
     return isinstance(status, int) and bool(status & _SERVER_STATUS_IN_TRANS)
 
 
-def _begin_server_transaction(connection, sdk_pool):
+def _session_owns_checkout(transaction, connection):
+    """False when the Session joined a Connection the caller bound to it.
+
+    A caller-owned Connection may already carry a server transaction whose
+    driver status is stale (PyMySQL/aiomysql do not refresh server_status from
+    result-set EOF packets). BEGIN there would make MatrixOne commit the
+    caller's work, so only checkouts the Session itself took from the engine
+    get a server BEGIN. SessionTransaction keeps (conn, trans, should_commit,
+    autoclose) per bind in SQLAlchemy 1.4 and 2.0; autoclose is False exactly
+    when the bind was a Connection.
+    """
+    for entry in getattr(transaction, '_connections', {}).values():
+        if isinstance(entry, tuple) and len(entry) >= 4 and entry[0] is connection:
+            return bool(entry[3])
+    return True
+
+
+def _begin_server_transaction(connection, sdk_pool, transaction=None):
     if getattr(connection, 'engine', None) is None or connection.engine.pool is not sdk_pool:
+        return
+    if transaction is not None and not _session_owns_checkout(transaction, connection):
         return
     if connection_has_server_transaction(connection):
         return
@@ -173,7 +192,26 @@ def _session_class_after_begin(_session, transaction, connection):
     pool = getattr(getattr(connection, 'engine', None), 'pool', None)
     if pool not in _SDK_SESSION_POOLS:
         return
-    _begin_server_transaction(connection, pool)
+    _begin_server_transaction(connection, pool, transaction)
+
+
+def _track_pool_replacement(engine):
+    """Register the replacement pool after engine.dispose().
+
+    dispose() recreates the pool; Sessions on that engine (and its
+    execution_options() views, which share the pool) must keep their server
+    BEGIN instead of silently falling back to per-statement autocommit.
+    """
+    from sqlalchemy import event
+
+    if getattr(engine, '_matrixone_pool_tracking', False):
+        return
+
+    def on_disposed(disposed):
+        _SDK_SESSION_POOLS.add(disposed.pool)
+
+    event.listen(engine, 'engine_disposed', on_disposed)
+    engine._matrixone_pool_tracking = True
 
 
 def install_engine_session_transactions(engine):
@@ -189,6 +227,7 @@ def install_engine_session_transactions(engine):
 
     global _SESSION_BEGIN_INSTALLED
     _SDK_SESSION_POOLS.add(_sdk_pool(engine))
+    _track_pool_replacement(getattr(engine, 'sync_engine', engine))
     if not _SESSION_BEGIN_INSTALLED:
         event.listen(Session, 'after_begin', _session_class_after_begin)
         _SESSION_BEGIN_INSTALLED = True
@@ -214,12 +253,12 @@ def start_server_transactions(session, engine):
 
     target = getattr(session, 'sync_session', session)
     sdk_engine = getattr(engine, 'sync_engine', engine)
-    sdk_pool = sdk_engine.pool
 
     def after_begin(_session, transaction, connection):
         if getattr(transaction, 'nested', False):
             return
-        _begin_server_transaction(connection, sdk_pool)
+        # Read the pool now: engine.dispose() replaces it.
+        _begin_server_transaction(connection, sdk_engine.pool, transaction)
 
     event.listen(target, 'after_begin', after_begin)
 

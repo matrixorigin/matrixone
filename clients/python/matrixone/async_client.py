@@ -42,7 +42,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ._connection_options import STATEMENT_AUTOCOMMIT, commit_checkout, connection_uses_mysql_autocommit
 from ._telemetry import observe, pool_wait
-from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
+from ._utils import (
+    discard_unrestored_connection,
+    is_non_transactional_statement,
+    result_returns_rows,
+    sets_session_autocommit,
+)
 from .restore import AsyncRestoreManager
 from .account import AsyncAccountManager
 from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
@@ -650,9 +655,8 @@ class AsyncClient(BaseMatrixOneClient):
 
         adapt_engine_dialect(engine.sync_engine)
         client._engine = engine
-        from ._connection_options import install_engine_session_transactions
-
-        install_engine_session_transactions(engine)
+        # Adopted engines keep the caller's Session semantics; see Client.from_engine.
+        client._adopted_engine = True
 
         # Initialize vector managers after engine is set
         client._initialize_vector_managers()
@@ -833,9 +837,10 @@ class AsyncClient(BaseMatrixOneClient):
         assert_not_in_hook(self)
         if not self._engine:
             raise ConnectionError("Not connected to database")
-        from ._connection_options import install_engine_session_transactions
+        if not getattr(self, '_adopted_engine', False):
+            from ._connection_options import install_engine_session_transactions
 
-        install_engine_session_transactions(self._engine)
+            install_engine_session_transactions(self._engine)
         return self._engine
 
     async def create_all(self, base_class=None):
@@ -1301,7 +1306,9 @@ class AsyncClient(BaseMatrixOneClient):
                         applied = apply(**{STATEMENT_AUTOCOMMIT: True})
                         if inspect.isawaitable(applied):
                             await applied
-                    if connection_uses_mysql_autocommit(conn):
+                    if connection_uses_mysql_autocommit(conn) and not (
+                        not typed_statement and sets_session_autocommit(sql_or_stmt)
+                    ):
                         prev_autocommit = (await conn.exec_driver_sql("SELECT @@autocommit")).scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()

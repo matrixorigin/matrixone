@@ -1,5 +1,6 @@
 """Shared internal utilities for MatrixOne SDK modules."""
 
+import re
 from typing import Optional, Union, Type
 
 try:
@@ -193,6 +194,25 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     if words is None:
         return False
     return not is_transactional_dml(sql)
+
+
+_AUTOCOMMIT_SET = re.compile(
+    r"^\s*set\s+(?:(?:session|local)\s+|@@(?:session|local)\.|@@)?autocommit\s*(?:=|:=|\s)",
+    re.IGNORECASE,
+)
+
+
+def sets_session_autocommit(sql: Optional[str]) -> bool:
+    """True when the statement explicitly changes this session's autocommit.
+
+    Client.execute() temporarily enables autocommit for standalone statements
+    and restores the previous value afterwards; an explicit user change must
+    not be undone by that restoration.
+    """
+    if not isinstance(sql, str):
+        return False
+    pos = _skip_space_and_comments(sql, 0)
+    return bool(_AUTOCOMMIT_SET.match(sql[pos:]))
 
 
 def discard_unrestored_connection(conn):
