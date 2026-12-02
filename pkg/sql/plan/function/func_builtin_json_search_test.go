@@ -415,3 +415,28 @@ func TestJSONSearchBitPatternUsesDeclaredWidth(t *testing.T) {
 	require.Equal(t, `"$[1]"`, jsonVectorRowString(t, out, 0))
 	require.Equal(t, `"$[2]"`, jsonVectorRowString(t, out, 1))
 }
+
+func TestJSONSearchNullScalarDoesNotAllocate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	numeric := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	defer numeric.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(numeric, int64(0), true, proc.Mp()))
+	require.NoError(t, vector.AppendFixed(numeric, int64(1), false, proc.Mp()))
+
+	mode := jsonSearchModeReader(numeric, proc)
+	path := jsonSearchPathReader(numeric, proc, false)
+	_, null, err := mode(0)
+	require.NoError(t, err)
+	require.True(t, null)
+	parsed, err := path(0)
+	require.NoError(t, err)
+	require.Nil(t, parsed)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		_, _, _ = mode(0)
+		_, _ = path(0)
+	}))
+	_, _, err = mode(1)
+	require.ErrorContains(t, err, "Incorrect arguments to json_search")
+	_, err = path(1)
+	require.ErrorContains(t, err, "invalid json path '1'")
+}

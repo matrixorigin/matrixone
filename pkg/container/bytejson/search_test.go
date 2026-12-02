@@ -301,3 +301,44 @@ func TestSearchStringPathsReleasesReservedCapacity(t *testing.T) {
 	require.False(t, found)
 	require.Zero(t, reserved)
 }
+
+func TestSearchStringPathsRendersOnlyMatchedLocations(t *testing.T) {
+	const key = "a\x01\n\\\"☃"
+	const location = `$."a\u0001\n\\\"☃"[0]`
+	doc, err := CreateByteJSON(map[string]any{key: []any{"x"}})
+	require.NoError(t, err)
+	paths := []*Path{NewRecursiveSearchPath()}
+	var reservations []uint64
+	var outstanding uint64
+	reserve := func(size uint64) (func(), error) {
+		reservations = append(reservations, size)
+		outstanding += size
+		return func() { outstanding -= size }, nil
+	}
+	var result []byte
+	write := func(size int, encode func([]byte) error) error {
+		result = make([]byte, size)
+		return encode(result)
+	}
+
+	found, err := doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("missing"), true, len(location)-1, reserve, write)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Empty(t, reservations)
+	require.Nil(t, result)
+
+	found, err = doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), true, len(location)-1, reserve, write)
+	require.ErrorContains(t, err, "byte limit")
+	require.False(t, found)
+	require.Empty(t, reservations)
+
+	found, err = doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), true, 4096, reserve, write)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, reservations, 2)
+	require.Equal(t, uint64(len(location)), reservations[0])
+	require.Zero(t, outstanding)
+	var decoded ByteJson
+	require.NoError(t, decoded.Unmarshal(result))
+	require.Equal(t, location, string(decoded.GetString()))
+}

@@ -58,6 +58,8 @@ SELECT JSON_SEARCH('["a_b","axb","a%b"]', 'all', 'a!_b', '!') AS custom_escape;
 SELECT JSON_SEARCH('["x"]', _binary'one', 'x') AS binary_mode;
 SELECT JSON_SEARCH('["a_b","axb"]', 'all', 'a!_b', _binary'!') AS binary_escape;
 SELECT JSON_SEARCH('["é","x"]', 'one', '_', _binary'!') AS binary_escape_one_byte;
+SELECT JSON_SEARCH('["x"]', 'one', _binary'x', _utf8mb4'é') AS binary_pattern_text_escape;
+SELECT JSON_SEARCH('["%","x"]', 'all', X'C325', _utf8mb4'é') AS binary_pattern_escape_byte;
 SELECT JSON_SEARCH('["ABC"]', 'one', _binary'abc', _utf8mb4'!' COLLATE utf8mb4_general_ci) AS escape_collation_over_binary_pattern;
 SELECT JSON_SEARCH('["a_b","axb"]', 'all', 'a1_b', 1) AS numeric_escape;
 SELECT JSON_SEARCH('["a_b","axb"]', 'all', _binary'a1_b', 2 - 1) AS folded_numeric_escape;

@@ -57,20 +57,21 @@ func JSONSearchScalarStringArgument(typ types.Type) bool {
 	}
 }
 
-func jsonSearchCastText(input *vector.Vector, proc *process.Process, length int) (vector.FunctionResultWrapper, error) {
-	termType := types.T_varchar.ToType()
-	cast := NewCast
-	switch input.GetType().Oid {
+func jsonSearchTextCast(oid types.T) (types.Type, executeLogicOfOverload) {
+	switch oid {
 	case types.T_json:
-		termType = types.T_text.ToType()
-		cast = NewExplicitCast
+		return types.T_text.ToType(), NewExplicitCast
 	case types.T_bit:
-		termType = JSONSearchBitPatternType()
-		cast = NewExplicitCast
+		return JSONSearchBitPatternType(), NewExplicitCast
+	default:
+		return types.T_varchar.ToType(), NewCast
 	}
-	target := vector.NewVec(termType, proc.Mp())
+}
+
+func jsonSearchCastText(input *vector.Vector, proc *process.Process, length int, targetType types.Type, cast executeLogicOfOverload) (vector.FunctionResultWrapper, error) {
+	target := vector.NewVec(targetType, proc.Mp())
 	defer target.Free(proc.Mp())
-	converted := vector.NewFunctionResultWrapper(termType, proc.Mp())
+	converted := vector.NewFunctionResultWrapper(targetType, proc.Mp())
 	if err := converted.PreExtendAndReset(length); err != nil {
 		converted.Free()
 		return nil, err
@@ -91,22 +92,29 @@ func JSONSearchBitPatternType() types.Type {
 	return typ
 }
 
-func jsonSearchScalarTextAt(input *vector.Vector, row int, proc *process.Process) (string, bool, error) {
-	// Only cast the row that reached this argument. Earlier NULLs can skip it.
-	window, err := input.WindowByLogicalRows(row, row+1)
-	if err != nil {
-		return "", false, err
+func jsonSearchScalarTextReader(input *vector.Vector, proc *process.Process) func(int) (string, bool, error) {
+	targetType, cast := jsonSearchTextCast(input.GetType().Oid)
+	return func(row int) (string, bool, error) {
+		// A NULL mode or path short-circuits without a window or cast. A
+		// non-NULL scalar is formatted only when validation reaches this row.
+		if input.IsNull(uint64(row)) {
+			return "", true, nil
+		}
+		window, err := input.WindowByLogicalRows(row, row+1)
+		if err != nil {
+			return "", false, err
+		}
+		converted, err := jsonSearchCastText(window, proc, 1, targetType, cast)
+		if err != nil {
+			return "", false, err
+		}
+		defer converted.Free()
+		value := converted.GetResultVector()
+		if value.IsNull(0) {
+			return "", true, nil
+		}
+		return string(value.GetBytesAt(0)), false, nil
 	}
-	converted, err := jsonSearchCastText(window, proc, 1)
-	if err != nil {
-		return "", false, err
-	}
-	defer converted.Free()
-	value := converted.GetResultVector()
-	if value.IsNull(0) {
-		return "", true, nil
-	}
-	return string(value.GetBytesAt(0)), false, nil
 }
 
 func jsonSearchCheckFn(_ []overload, inputs []types.Type) checkResult {
@@ -214,9 +222,7 @@ func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, is
 func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int) (bool, bool, error) {
 	var textAt func(int) (string, bool, error)
 	if input.GetType().Oid == types.T_json || JSONSearchScalarStringArgument(*input.GetType()) {
-		textAt = func(row int) (string, bool, error) {
-			return jsonSearchScalarTextAt(input, row, proc)
-		}
+		textAt = jsonSearchScalarTextReader(input, proc)
 	} else {
 		values := vector.GenerateFunctionStrParameter(input)
 		textAt = func(row int) (string, bool, error) {
@@ -245,8 +251,9 @@ func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int)
 
 func jsonSearchPathReader(input *vector.Vector, proc *process.Process, isBin bool) func(int) (*bytejson.Path, error) {
 	if JSONSearchScalarStringArgument(*input.GetType()) {
+		textAt := jsonSearchScalarTextReader(input, proc)
 		return func(row int) (*bytejson.Path, error) {
-			text, null, err := jsonSearchScalarTextAt(input, row, proc)
+			text, null, err := textAt(row)
 			if err != nil || null {
 				return nil, err
 			}
@@ -384,7 +391,8 @@ func JSONSearch(
 	binaryPattern := bitPattern || isBinaryStringVector(termInput, result.ArgumentIsBin(2))
 	fold := likeFoldModeFor(termInput.GetType().Charset)
 	if bitPattern || termInput.GetType().Oid == types.T_json || JSONSearchScalarStringArgument(*termInput.GetType()) {
-		converted, err := jsonSearchCastText(termInput, proc, length)
+		targetType, cast := jsonSearchTextCast(termInput.GetType().Oid)
+		converted, err := jsonSearchCastText(termInput, proc, length, targetType, cast)
 		if err != nil {
 			return err
 		}
@@ -405,11 +413,25 @@ func JSONSearch(
 	binaryDocument := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
-	escapeBytes, err := jsonSearchEscape(parameters, binaryPattern, proc, length)
+	binaryEscape := len(parameters) >= 4 && isBinaryStringVector(parameters[3], result.ArgumentIsBin(3))
+	escapeBytes, err := jsonSearchEscape(parameters, binaryEscape, proc, length)
 	if err != nil {
 		return err
 	}
 	escapeEnabled := len(escapeBytes) != 0
+	var escape rune
+	if escapeEnabled {
+		switch {
+		case binaryPattern:
+			// MySQL's binary comparator takes the first native byte of an
+			// escape already validated in its own character set.
+			escapeBytes = escapeBytes[:1]
+		case binaryEscape:
+			escape = rune(escapeBytes[0])
+		default:
+			escape, _ = utf8.DecodeRune(escapeBytes)
+		}
+	}
 	var prepareMatcher func([]byte) (func([]byte) (bool, error), error)
 	switch {
 	case binaryPattern:
@@ -422,7 +444,6 @@ func JSONSearch(
 			return compiled.match, nil
 		}
 	case fold == likeFoldUnicodeCI:
-		escape, _ := utf8.DecodeRune(escapeBytes)
 		match := unicodeLikeMatchFn(proc.Ctx, true, escape, escapeEnabled)
 		prepareMatcher = func(term []byte) (func([]byte) (bool, error), error) {
 			if !utf8.Valid(term) {
@@ -431,7 +452,6 @@ func JSONSearch(
 			return func(value []byte) (bool, error) { return match(value, term) }, nil
 		}
 	default:
-		escape, _ := utf8.DecodeRune(escapeBytes)
 		regexpSet := newOpBuiltInRegexp().regMap
 		prepareMatcher = func(term []byte) (func([]byte) (bool, error), error) {
 			if !utf8.Valid(term) {

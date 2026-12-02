@@ -23,6 +23,7 @@ import (
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // NewRecursiveSearchPath returns the implicit JSON_SEARCH filter that walks
@@ -65,15 +66,44 @@ func (bj ByteJson) searchStringPaths(
 			undo()
 		}
 	}
-	visit := func(location, value []byte) (bool, error) {
-		if _, ok := seen[string(location)]; ok {
-			return false, nil
+	var scratch []byte
+	var releaseScratch func()
+	defer func() {
+		if releaseScratch != nil {
+			releaseScratch()
 		}
+	}()
+	visit := func(steps []searchLocationStep, value []byte) (bool, error) {
 		matched, err := match(value)
 		if err != nil || !matched {
 			return false, err
 		}
-		size := searchPathStringSize(len(location))
+		locationLength := searchLocationLength(steps)
+		size := searchPathStringSize(locationLength)
+		if 1+size > uint64(math.MaxUint32)+1 || maxBytes > 0 && 1+size > uint64(maxBytes) {
+			return false, moerr.NewInvalidInputNoCtx("JSON_SEARCH result exceeds the byte limit")
+		}
+		if locationLength > cap(scratch) {
+			var nextRelease func()
+			if reserve != nil {
+				nextRelease, err = reserve(uint64(locationLength))
+				if err != nil {
+					return false, err
+				}
+			}
+			scratch = make([]byte, 0, locationLength)
+			if releaseScratch != nil {
+				releaseScratch()
+			}
+			releaseScratch = nextRelease
+		}
+		location, err := appendSearchLocation(scratch[:0], steps)
+		if err != nil {
+			return false, err
+		}
+		if _, ok := seen[string(location)]; ok {
+			return false, nil
+		}
 		arraySize += valEntrySize + size
 		encodedSize = arraySize
 		if len(result) == 0 {
@@ -113,8 +143,7 @@ func (bj ByteJson) searchStringPaths(
 		}
 		walker := stringSearchWalker{
 			ctx: ctx, visit: visit,
-			location: append(make([]byte, 0, 64), '$'),
-			steps:    path.paths,
+			steps: path.paths,
 		}
 		if len(walker.steps) == 0 || walker.steps[len(walker.steps)-1].tp != subPathDoubleStar {
 			walker.steps = append(append(make([]subPath, 0, len(path.paths)+1), path.paths...), subPath{tp: subPathDoubleStar})
@@ -138,8 +167,8 @@ type stringSearchWalker struct {
 	ctx      context.Context
 	steps    []subPath
 	frames   []searchFrame
-	location []byte
-	visit    func([]byte, []byte) (bool, error)
+	location []searchLocationStep
+	visit    func([]searchLocationStep, []byte) (bool, error)
 }
 
 type searchFrame struct {
@@ -195,7 +224,7 @@ func (w *stringSearchWalker) walk(current ByteJson, depth int, reached []int) (b
 			return false, nil
 		}
 		for i := 0; i < current.GetElemCnt(); i++ {
-			done, err := w.walkMember(current.GetObjectVal(i), depth, positions, string(current.getObjectKey(i)))
+			done, err := w.walkMember(current.GetObjectVal(i), depth, positions, util.UnsafeBytesToString(current.getObjectKey(i)))
 			if done || err != nil {
 				return done, err
 			}
@@ -228,12 +257,9 @@ func (w *stringSearchWalker) walk(current ByteJson, depth int, reached []int) (b
 				}
 				continue
 			}
-			prefix := len(w.location)
-			w.location = append(w.location, '[')
-			w.location = strconv.AppendInt(w.location, int64(i), 10)
-			w.location = append(w.location, ']')
+			w.location = append(w.location, searchLocationStep{index: i})
 			done, err := w.walk(current.GetArrayElem(i), depth+1, next)
-			w.location = w.location[:prefix]
+			w.location = w.location[:depth]
 			if done || err != nil {
 				return done, err
 			}
@@ -300,20 +326,67 @@ func (w *stringSearchWalker) walkMember(child ByteJson, depth int, positions []i
 	if len(next) == 0 {
 		return false, w.ctx.Err()
 	}
-	prefix := len(w.location)
-	w.location = append(w.location, '.')
-	if isSearchPathIdentifier(key) {
-		w.location = append(w.location, key...)
-	} else {
-		var err error
-		w.location, err = appendString(w.location, key)
-		if err != nil {
-			return false, err
+	w.location = append(w.location, searchLocationStep{key: key, index: -1})
+	done, err := w.walk(child, depth+1, next)
+	w.location = w.location[:depth]
+	return done, err
+}
+
+// Object keys borrow the validated document. The traversal keeps only one
+// location step per depth and formats a path only after matching a string.
+type searchLocationStep struct {
+	key   string
+	index int // -1 identifies an object key (including the empty key).
+}
+
+func searchLocationLength(steps []searchLocationStep) int {
+	length := 1 // $
+	var index [20]byte
+	for _, step := range steps {
+		if step.index >= 0 {
+			length += 2 + len(strconv.AppendInt(index[:0], int64(step.index), 10))
+			continue
+		}
+		length += 1 + len(step.key) // dot and key bytes
+		if isSearchPathIdentifier(step.key) {
+			continue
+		}
+		length += 2 // quotes
+		for i := 0; i < len(step.key); i++ {
+			switch c := step.key[i]; c {
+			case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+				length++
+			default:
+				if c < ' ' {
+					length += 5 // \u00xx
+				}
+			}
 		}
 	}
-	done, err := w.walk(child, depth+1, next)
-	w.location = w.location[:prefix]
-	return done, err
+	return length
+}
+
+func appendSearchLocation(dst []byte, steps []searchLocationStep) ([]byte, error) {
+	dst = append(dst, '$')
+	for _, step := range steps {
+		if step.index >= 0 {
+			dst = append(dst, '[')
+			dst = strconv.AppendInt(dst, int64(step.index), 10)
+			dst = append(dst, ']')
+			continue
+		}
+		dst = append(dst, '.')
+		if isSearchPathIdentifier(step.key) {
+			dst = append(dst, step.key...)
+			continue
+		}
+		var err error
+		dst, err = appendString(dst, step.key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
 func searchPathStringSize(length int) uint64 {
