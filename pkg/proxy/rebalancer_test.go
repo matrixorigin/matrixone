@@ -481,7 +481,7 @@ func TestCollectTunnelsUsesSysSessionFallback(t *testing.T) {
 	source := &CNServer{uuid: "removed", addr: "old", hash: hash, reqLabel: labels}
 	re := &rebalancer{mc: mc, connManager: newConnManager()}
 	router := newRouter(mc, re, nil, true).(transferRouter)
-	var expected []*tunnel
+	expected := make([]*tunnel, 0, 2)
 	for _, username := range []string{"operator", "root", "DUMP"} {
 		client := clientInfo{labelInfo: labels, hash: hash, username: username}
 		tun := newTunnel(t.Context(), rt.Logger(), nil)
