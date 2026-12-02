@@ -17,16 +17,20 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -39,6 +43,11 @@ import (
 const (
 	txnBasedMetadataCacheKey = "partitionservice.metadata.%d"
 )
+
+type cachedPartitionMetadata struct {
+	snapshot timestamp.Timestamp
+	metadata partition.PartitionMetadata
+}
 
 type storage struct {
 	exec executor.SQLExecutor
@@ -55,6 +64,38 @@ func NewStorage(
 		eng:  eng,
 	}
 	return s
+}
+
+// LikeParentIDKey identifies the parent of a physical table created by ADD PARTITION.
+type LikeParentIDKey struct{}
+
+// IndexTableID resolves the same physical index component in a partition.
+// Partitions created by older versions may have the initial table's indexes.
+func IndexTableID(ctx context.Context, parent, child *plan.TableDef, ids []uint64, slot int) (uint64, error) {
+	parentIndexes, childIndexes := parent.GetIndexes(), child.GetIndexes()
+	if slot >= 0 && slot < len(parentIndexes) && slot < len(childIndexes) && slot < len(ids) {
+		p, c := parentIndexes[slot], childIndexes[slot]
+		if p != nil && c != nil && p.IndexName == c.IndexName && p.IndexAlgoTableType == c.IndexAlgoTableType &&
+			p.Unique == c.Unique && p.IndexAlgo == c.IndexAlgo && p.KeyFormat == c.KeyFormat &&
+			slices.Equal(p.Parts, c.Parts) && slices.Equal(p.IncludedColumns, c.IncludedColumns) &&
+			sameIndexKeyPrefixes(p.IndexAlgoParams, c.IndexAlgoParams) {
+			return ids[slot], nil
+		}
+	}
+	return 0, moerr.NewInternalErrorf(ctx, "index layout of partition %q differs from parent %q at position %d",
+		child.GetName(), parent.GetName(), slot)
+}
+
+// A same-name index on the same columns can have a different physical key
+// after DROP/ADD changes a prefix length. Build settings can differ without
+// changing the prefix, so compare their decoded lengths only when necessary.
+func sameIndexKeyPrefixes(parentParams, childParams string) bool {
+	if parentParams == childParams {
+		return true
+	}
+	p, perr := catalog.IndexPrefixLengthsFromParamsWithError(parentParams)
+	c, cerr := catalog.IndexPrefixLengthsFromParamsWithError(childParams)
+	return perr == nil && cerr == nil && maps.Equal(p, c)
 }
 
 func (s *storage) GetTableDef(
@@ -83,16 +124,23 @@ func (s *storage) GetMetadata(
 		return partition.PartitionMetadata{}, false, err
 	}
 
-	key := ""
+	var key string
+	var snapshot timestamp.Timestamp
 
 	opts := executor.Options{}.
 		WithTxn(txnOp).
 		WithDatabase(catalog.MO_CATALOG).
 		WithAccountID(accountID)
 	if txnOp != nil {
+		// An RC transaction can advance its snapshot while waiting for a DDL
+		// lock or starting a later statement. Its old partition list is stale.
+		snapshot = txnOp.SnapshotTS()
 		key = fmt.Sprintf(txnBasedMetadataCacheKey, tableID)
 		if v, ok := txnOp.Get(key); ok {
-			return v.(partition.PartitionMetadata), true, nil
+			cached := v.(cachedPartitionMetadata)
+			if cached.snapshot.Equal(snapshot) {
+				return cached.metadata, true, nil
+			}
 		}
 		opts = opts.WithDisableIncrStatement()
 	}
@@ -229,8 +277,8 @@ func (s *storage) GetMetadata(
 		},
 		opts,
 	)
-	if found && txnOp != nil {
-		txnOp.Set(key, metadata)
+	if err == nil && found && txnOp != nil {
+		txnOp.Set(key, cachedPartitionMetadata{snapshot: snapshot, metadata: metadata})
 	}
 	return metadata, found, err
 }
@@ -294,7 +342,7 @@ func (s *storage) Create(
 			for _, p := range metadata.Partitions {
 				err := s.createPartitionTable(
 					def,
-					stmt,
+					getPartitionTableCreateSQL(stmt, p),
 					metadata,
 					p,
 					txn,
@@ -514,15 +562,8 @@ func (s *storage) AddPartitions(
 
 	metadata.Partitions = append(metadata.Partitions, partitions...)
 	return s.exec.ExecTxn(
-		ctx,
+		context.WithValue(ctx, LikeParentIDKey{}, def.TblId),
 		func(txn executor.TxnExecutor) error {
-			stmt, _ := parsers.ParseOne(
-				ctx,
-				dialect.MYSQL,
-				def.Createsql,
-				1,
-			)
-
 			err = s.updatePartitionCount(
 				metadata,
 				txn,
@@ -534,7 +575,7 @@ func (s *storage) AddPartitions(
 			for _, p := range partitions {
 				err := s.createPartitionTable(
 					def,
-					stmt.(*tree.CreateTable),
+					"create table "+sqlquote.Ident(p.PartitionTableName)+" like "+sqlquote.Ident(def.Name),
 					metadata,
 					p,
 					txn,
@@ -818,7 +859,7 @@ func (s *storage) Delete(
 
 func (s *storage) createPartitionTable(
 	def *plan.TableDef,
-	stmt *tree.CreateTable,
+	createSQL string,
 	metadata partition.PartitionMetadata,
 	partition partition.Partition,
 	txn executor.TxnExecutor,
@@ -826,12 +867,8 @@ func (s *storage) createPartitionTable(
 	// create partition table using primary table's schema
 	createPartitionTable := func() error {
 		txn.Use(def.DbName)
-		sql := getPartitionTableCreateSQL(
-			stmt,
-			partition,
-		)
 		res, err := txn.Exec(
-			sql,
+			createSQL,
 			executor.StatementOption{}.
 				WithDisableLock().
 				WithIgnoreForeignKey().

@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/stretchr/testify/assert"
 )
@@ -29,7 +30,7 @@ func TestAcquireAndCloseWaiter(t *testing.T) {
 	}
 
 	w := acquireWaiter()
-	assert.Equal(t, 1, w.mu.ref)
+	assert.Equal(t, refs.LockedCount(1), w.mu.ref)
 	checker(w)
 
 	w.ref()
@@ -40,7 +41,7 @@ func TestAcquireAndCloseWaiter(t *testing.T) {
 
 	w2 := w
 	w.unref()
-	assert.Equal(t, 0, w2.mu.ref)
+	assert.Equal(t, refs.LockedCount(0), w2.mu.ref)
 	checker(w2)
 }
 
@@ -91,7 +92,7 @@ func TestNotify(t *testing.T) {
 	w := acquireWaiter()
 	defer func() {
 		w.close()
-		assert.Equal(t, 0, w.mu.ref)
+		assert.Equal(t, refs.LockedCount(0), w.mu.ref)
 		assert.False(t, w.mu.closed)
 		assert.False(t, w.mu.notified)
 	}()
@@ -127,13 +128,13 @@ func TestNotifyAfterWaiterClose(t *testing.T) {
 	nt.addWaiter(w, txn.TxnStatus_Committed)
 
 	w.close()
-	assert.Equal(t, 1, w.mu.ref)
+	assert.Equal(t, refs.LockedCount(1), w.mu.ref)
 	assert.True(t, w.mu.closed)
 	assert.False(t, w.mu.notified)
 
 	assert.Equal(t, 0, nt.notify(txn.TxnStatus_Committed))
 
-	assert.Equal(t, 0, w.mu.ref)
+	assert.Equal(t, refs.LockedCount(0), w.mu.ref)
 	assert.False(t, w.mu.closed)
 	assert.False(t, w.mu.notified)
 }

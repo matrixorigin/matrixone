@@ -19,10 +19,10 @@ import (
 	"testing"
 
 	"github.com/FastFilter/xorfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -171,7 +171,9 @@ func TestHybridBloomFilter(t *testing.T) {
 	blk3_1 := types.NewBlockidWithObjectID(&obj3, 1)
 	blk3_2 := types.NewBlockidWithObjectID(&obj3, 2)
 	blk3_3 := types.NewBlockidWithObjectID(&obj3, 3)
-	rowids := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	rowids := vector.NewVec(types.T_Rowid.ToType(), mp)
 	defer vector.ReleaseVector(rowids)
 	for i := 0; i < 10; i++ {
 		rowids.MustAppendValue(types.NewRowid(&blk1_0, uint32(i)), false)

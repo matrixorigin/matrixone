@@ -165,4 +165,13 @@ select id, val, lead(val, 2, -1) over (order by id) as lead_val from test_decima
 drop table if exists test_decimal_window;
 drop role if exists lag;
 drop role if exists lead;
+select id, lag(id,2,42) over w as a, lead(id,2,42) over w as b, first_value(id) over w as c, last_value(id) over w as d, nth_value(id,2) over w as e from test_value_window window w as (partition by mod(id,3) order by year_col,id rows between unbounded preceding and unbounded following) order by id;
+➤ id[4,32,0]  ¦  a[-5,64,0]  ¦  b[-5,64,0]  ¦  c[4,32,0]  ¦  d[4,32,0]  ¦  e[4,32,0]  𝄀
+1  ¦  42  ¦  4  ¦  1  ¦  4  ¦  7  𝄀
+2  ¦  42  ¦  42  ¦  5  ¦  2  ¦  2  𝄀
+3  ¦  42  ¦  42  ¦  6  ¦  3  ¦  3  𝄀
+4  ¦  1  ¦  42  ¦  1  ¦  4  ¦  7  𝄀
+5  ¦  42  ¦  42  ¦  5  ¦  2  ¦  2  𝄀
+6  ¦  42  ¦  42  ¦  6  ¦  3  ¦  3  𝄀
+7  ¦  42  ¦  42  ¦  1  ¦  4  ¦  7
 drop table if exists test_value_window;

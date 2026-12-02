@@ -29,7 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -141,7 +141,7 @@ func (t TNTombstoneItem) ForeachRowid(
 			t.GetSchema(),
 			uint16(blk),
 			[]int{0}, // only the rowid column
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		); err != nil {
 			return err
 		}

@@ -23,9 +23,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type TxnDatabase struct {
@@ -62,7 +62,7 @@ func (db *TxnDatabase) Relations() (rels []handle.Relation)                     
 func (db *TxnDatabase) MakeRelationIt() (it handle.RelationIt)                          { return }
 func (db *TxnDatabase) GetMeta() any                                                    { return nil }
 
-func (rel *TxnRelation) SimplePPString(_ common.PPLevel) string                         { return "" }
+func (rel *TxnRelation) SimplePPString(_ model.PPLevel) string                          { return "" }
 func (rel *TxnRelation) String() string                                                 { return "" }
 func (rel *TxnRelation) Close() error                                                   { return nil }
 func (rel *TxnRelation) ID() uint64                                                     { return 0 }
@@ -92,7 +92,7 @@ func (rel *TxnRelation) CreateObjectWithOpt(bool, *objectio.CreateObjOpt) (obj h
 func (rel *TxnRelation) CreateNonAppendableObject(bool, *objectio.CreateObjOpt) (obj handle.Object, err error) {
 	return
 }
-func (rel *TxnRelation) GetValue(*common.ID, uint32, uint16, bool) (v any, isNull bool, err error) {
+func (rel *TxnRelation) GetValue(*model.ID, uint32, uint16, bool) (v any, isNull bool, err error) {
 	return
 }
 func (rel *TxnRelation) GetValueByPhyAddrKey(any, int) (v any, isNull bool, err error) {
@@ -102,15 +102,15 @@ func (rel *TxnRelation) DeleteByPhyAddrKey(any) (err error) { return }
 func (rel *TxnRelation) DeleteByPhyAddrKeys(*vector.Vector, *vector.Vector, handle.DeleteType) (err error) {
 	return
 }
-func (rel *TxnRelation) RangeDelete(*common.ID, uint32, uint32, handle.DeleteType) (err error) {
+func (rel *TxnRelation) RangeDelete(*model.ID, uint32, uint32, handle.DeleteType) (err error) {
 	return
 }
 
-func (rel *TxnRelation) AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error) {
+func (rel *TxnRelation) AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error) {
 	return
 }
 
-func (rel *TxnRelation) GetByFilter(context.Context, *handle.Filter) (id *common.ID, offset uint32, err error) {
+func (rel *TxnRelation) GetByFilter(context.Context, *handle.Filter) (id *model.ID, offset uint32, err error) {
 	return
 }
 func (rel *TxnRelation) GetValueByFilter(context.Context, *handle.Filter, int) (v any, isNull bool, err error) {
@@ -122,7 +122,7 @@ func (rel *TxnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filte
 func (rel *TxnRelation) DeleteByFilter(ctx context.Context, filter *handle.Filter) (err error) {
 	return
 }
-func (rel *TxnRelation) LogTxnEntry(entry txnif.TxnEntry, readed []*common.ID) (err error) {
+func (rel *TxnRelation) LogTxnEntry(entry txnif.TxnEntry, readed []*model.ID) (err error) {
 	return
 }
 func (rel *TxnRelation) AlterTable(context.Context, *apipb.AlterTableReq) (err error) { return }
@@ -153,7 +153,7 @@ func (blk *TxnBlock) Reset() {
 	blk.Seg = nil
 }
 func (blk *TxnBlock) IsAppendableBlock() bool                               { return true }
-func (blk *TxnBlock) Fingerprint() *common.ID                               { return &common.ID{} }
+func (blk *TxnBlock) Fingerprint() *model.ID                                { return &model.ID{} }
 func (blk *TxnBlock) Rows() int                                             { return 0 }
 func (blk *TxnBlock) ID() uint64                                            { return 0 }
 func (blk *TxnBlock) String() string                                        { return "" }

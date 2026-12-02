@@ -431,20 +431,20 @@ func sortByVector(
 			// comparison domain as top/merge comparison and peer partitioning.
 			// The legacy byte comparator remains the fast path for all other
 			// string types, and physical/storage callers pass sqlOrder=false.
-			typ := *vec.GetType()
+			compare := types.StringOrderCompare(*vec.GetType())
 			if !desc {
 				genericSort(col, os, func(v struct {
 					data []types.Varlena
 					area []byte
 				}, i, j int64) bool {
-					return types.CompareStringOrderValues(typ, v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
+					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
 				})
 			} else {
 				genericSort(col, os, func(v struct {
 					data []types.Varlena
 					area []byte
 				}, i, j int64) bool {
-					return types.CompareStringOrderValues(typ, v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
+					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
 				})
 			}
 		} else if !desc {
@@ -575,6 +575,17 @@ func sortByVector(
 				return compare(i, j) > 0
 			})
 		}
+	default:
+		// Any other type. A string without a collation has one order, its
+		// bytes, for SQL and for storage.
+		compare, err := vector.NewSQLCompare(*vec.GetType(), desc, nullsLast)
+		if err != nil {
+			panic(err)
+		}
+		rows := vector.NewSQLColumn(vec)
+		genericSort(os, os, func(_ []int64, i, j int64) bool {
+			return compare(rows, i, rows, j) < 0
+		})
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -1673,7 +1674,7 @@ func TestKeepRemoteLockMissingOwnerFencesActiveTxn(t *testing.T) {
 			require.True(t, oldRefExists,
 				"transaction cleanup still owns the invalidated bind ref")
 			require.True(t, oldRef.invalidated)
-			expectedOldRefs := uint64(1)
+			expectedOldRefs := refs.LockedCount(1)
 			if test.addIntentTxn {
 				expectedOldRefs++
 			}

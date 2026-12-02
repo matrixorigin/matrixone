@@ -16,15 +16,16 @@ package merge
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"go.uber.org/zap"
 )
 
 type MergeTaskExecutor interface {
@@ -55,13 +56,9 @@ func (e *executor) executeFor(entry *catalog.TableEntry, task mergeTask) (succes
 		return
 	}
 
-	objs := make([]*catalog.ObjectEntry, 0, len(task.objs))
-
-	for _, obj := range task.objs {
-		objEntry, _ := entry.GetObjectByID(obj.ObjectName().ObjectId(), task.isTombstone)
-		if objEntry != nil {
-			objs = append(objs, objEntry)
-		}
+	objs, complete := resolveMergeTaskObjects(entry, task)
+	if !complete {
+		return false
 	}
 
 	for _, o := range objs {
@@ -70,7 +67,27 @@ func (e *executor) executeFor(entry *catalog.TableEntry, task mergeTask) (succes
 		}
 	}
 
-	return e.scheduleMergeObjects(slices.Clone(objs), entry, task.isTombstone, level, note, doneCB)
+	return e.scheduleMergeObjects(objs, entry, task.isTombstone, level, note, task.resolveNamedObjects, doneCB)
+}
+
+func resolveMergeTaskObjects(entry *catalog.TableEntry, task mergeTask) ([]*catalog.ObjectEntry, bool) {
+	objs := make([]*catalog.ObjectEntry, 0, len(task.objs))
+	for _, obj := range task.objs {
+		if obj == nil {
+			if task.resolveNamedObjects {
+				return nil, false
+			}
+			continue
+		}
+		objEntry, _ := entry.GetObjectByID(obj.ObjectName().ObjectId(), task.isTombstone)
+		if task.resolveNamedObjects && (objEntry == nil || objEntry.HasDropIntent()) {
+			return nil, false
+		}
+		if objEntry != nil {
+			objs = append(objs, objEntry)
+		}
+	}
+	return objs, true
 }
 
 func (e *executor) scheduleMergeObjects(
@@ -79,19 +96,24 @@ func (e *executor) scheduleMergeObjects(
 	isTombstone bool,
 	level int8,
 	note string,
+	requireComplete bool,
 	doneCB *taskObserver,
 ) (success bool) {
-	scopes := make([]common.ID, 0, len(mObjs))
+	scopes := make([]model.ID, 0, len(mObjs))
 	for _, obj := range mObjs {
 		scopes = append(scopes, *obj.AsCommonID())
 	}
 	factory := func(ctx *tasks.Context, txn txnif.AsyncTxn) (tasks.Task, error) {
 		txn.GetMemo().IsFlushOrMerge = true
-		task, err := jobs.NewMergeObjectsTask(ctx,
+		create := jobs.NewMergeObjectsTask
+		if requireComplete {
+			create = jobs.NewMergeObjectsTaskExact
+		}
+		task, err := create(ctx,
 			txn,
 			mObjs,
 			e.rt,
-			common.DefaultMaxOsizeObjBytes,
+			options.DefaultMaxOsizeObjBytes,
 			isTombstone,
 		)
 		if err != nil {
@@ -112,9 +134,9 @@ func (e *executor) scheduleMergeObjects(
 		if !errors.Is(err, tasks.ErrScheduleScopeConflict) {
 			logutil.Info(
 				"MergeExecutorError",
-				common.OperationField("schedule-merge-task"),
-				common.AnyField("error", err),
-				common.AnyField("task", task.Name()),
+				zap.String("operation", "schedule-merge-task"),
+				zap.Any("error", err),
+				zap.Any("task", task.Name()),
 			)
 		}
 		return

@@ -34,9 +34,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -1150,7 +1150,7 @@ func (c *storageCkpBaseArg) getEntriesFromMeta(
 		c.name,
 		0,
 		nil,
-		common.CheckpointAllocator,
+		engine.CheckpointAllocator,
 		c.fs,
 	)
 	return
@@ -1226,7 +1226,7 @@ func (c *storageCkpStatArg) getTableRanges(
 			return entry.GetTableRangesByID(
 				ctx,
 				uint64(c.tid),
-				common.CheckpointAllocator,
+				engine.CheckpointAllocator,
 				c.fs,
 			)
 		}
@@ -1253,7 +1253,7 @@ func (c *storageCkpStatArg) getAllTableRanges(
 		getRanges = func(
 			entry *checkpoint.CheckpointEntry,
 		) ([]ckputil.TableRange, error) {
-			return entry.GetTableRanges(ctx, common.CheckpointAllocator, c.fs)
+			return entry.GetTableRanges(ctx, engine.CheckpointAllocator, c.fs)
 		}
 	}
 	ranges = make([]CkpTableRange, 0, len(entries))
@@ -1473,7 +1473,7 @@ func (c *inmemoryCkpStatArg) Run() (err error) {
 			if checkpointJson, err = entry.GetCheckpointMetaInfo(
 				ctx,
 				c.tid,
-				common.CheckpointAllocator,
+				engine.CheckpointAllocator,
 				c.ctx.db.Runtime.Fs,
 			); err != nil {
 				return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get checkpoint data %v, %v", c.cid, err))
@@ -1627,7 +1627,7 @@ func (c *inmemoryCkpListArg) getTableList(ctx context.Context) (res string, err 
 		ids, _ = entry.GetTableIDs(
 			ctx,
 			entry.GetLocation(),
-			common.CheckpointAllocator,
+			engine.CheckpointAllocator,
 			c.ctx.db.Runtime.Fs,
 		)
 	}
@@ -1812,7 +1812,7 @@ func (c *gcDumpArg) getCheckpointObject(ctx context.Context, pinned map[string]b
 		tnObj := tnLoc.Name().String()
 		pinned[tnObj] = true
 
-		err := entry.GetObjects(ctx, pinned, common.CheckpointAllocator, c.ctx.db.Runtime.Fs)
+		err := entry.GetObjects(ctx, pinned, engine.CheckpointAllocator, c.ctx.db.Runtime.Fs)
 		if err != nil {
 			return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get checkpoint data %v, %v", entry.LSN(), err))
 		}

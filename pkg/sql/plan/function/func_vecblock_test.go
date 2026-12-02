@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -148,12 +147,12 @@ var vecBlockDistances = []struct {
 	op   executeLogicOfOverload
 	ref  func(a, b []float32) (float64, error)
 }{
-	{"inner_product", InnerProductVecBlock, moarray.InnerProduct[float32]},
-	{"l2_distance", L2DistanceVecBlock, moarray.L2Distance[float32]},
-	{"l2_distance_sq", L2DistanceSqVecBlock, moarray.L2DistanceSq[float32]},
-	{"l1_distance", L1DistanceVecBlock, moarray.L1Distance[float32]},
-	{"cosine_distance", CosineDistanceVecBlock, moarray.CosineDistance[float32]},
-	{"cosine_similarity", CosineSimilarityVecBlock, moarray.CosineSimilarity[float32]},
+	{"inner_product", InnerProductVecBlock, arrayInnerProduct[float32]},
+	{"l2_distance", L2DistanceVecBlock, arrayL2Distance[float32]},
+	{"l2_distance_sq", L2DistanceSqVecBlock, arrayL2DistanceSq[float32]},
+	{"l1_distance", L1DistanceVecBlock, arrayL1Distance[float32]},
+	{"cosine_distance", CosineDistanceVecBlock, arrayCosineDistance[float32]},
+	{"cosine_similarity", CosineSimilarityVecBlock, arrayCosineSimilarity[float32]},
 }
 
 // runVecBlockFn runs op over args; its result is freed when the test ends.
@@ -276,7 +275,7 @@ func TestVectorDimsAndNormalizeL2VecBlock(t *testing.T) {
 		in, err := types.BlockScaledToFloat32(a.GetBytesAt(0))
 		require.NoError(t, err)
 		norm := make([]float32, len(in))
-		require.NoError(t, moarray.NormalizeL2(in, norm))
+		require.NoError(t, arrayNormalizeL2(in, norm))
 		f, _ := oid.BlockScaledFormat()
 		want, err := types.AppendBlockScaled(nil, f, norm)
 		require.NoError(t, err)

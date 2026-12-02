@@ -28,8 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
@@ -116,7 +116,7 @@ func (b *TxnLogtailRespBuilder) visitObject(iobj any) {
 	}
 	if !obj.DeletedAt.Equal(&txnif.UncommitTS) {
 		if b.batches[batchIdx] == nil {
-			b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
+			b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, engine.LogtailAllocator)
 			b.attrs[batchIdx] = respAttrs(ObjectInfoSchema)
 		}
 		if err := visitObject(b.batches[batchIdx], obj, node, true, true, b.txn.GetPrepareTS()); err != nil {
@@ -126,7 +126,7 @@ func (b *TxnLogtailRespBuilder) visitObject(iobj any) {
 	}
 
 	if b.batches[batchIdx] == nil {
-		b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
+		b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, engine.LogtailAllocator)
 		b.attrs[batchIdx] = respAttrs(ObjectInfoSchema)
 	}
 	if err := visitObject(b.batches[batchIdx], obj, node, false, true, b.txn.GetPrepareTS()); err != nil {
@@ -238,7 +238,7 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 	// 	)
 	// }
 	apiBat, err := marshalContainersBatch(bat)
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debugf(
 			"[logtail] from table %d-%s, delete %v, batch length %d @%s",
 			tid, tableName, entryType, bat.Length(), b.txn.GetPrepareTS().ToString(),

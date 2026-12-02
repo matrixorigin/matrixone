@@ -170,6 +170,31 @@ func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	return false
 }
 
+// TableDefWithIndexVisibility returns a definition with index visibility from
+// the same transaction snapshot. Only the index definitions and options need
+// to be copied for reconciliation; all other metadata remains read-only.
+func TableDefWithIndexVisibility(ctx CompilerContext, tableID uint64, def *TableDef) (*TableDef, error) {
+	if def == nil || len(def.Indexes) == 0 {
+		return def, nil
+	}
+	copy := *def
+	copy.Indexes = make([]*IndexDef, len(def.Indexes))
+	for i, index := range def.Indexes {
+		if index != nil {
+			copiedIndex := *index
+			if index.Option != nil {
+				option := *index.Option
+				copiedIndex.Option = &option
+			}
+			copy.Indexes[i] = &copiedIndex
+		}
+	}
+	if err := reconcileIndexVisibility(ctx, tableID, &copy, nil); err != nil {
+		return nil, err
+	}
+	return &copy, nil
+}
+
 func reconcileIndexVisibility(
 	ctx CompilerContext,
 	tableID uint64,
@@ -260,21 +285,12 @@ func autoIncrementValueToOffset(value uint64) uint64 {
 	return 0
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	// 1. get origin table name and Schema name
 	schemaName, tableName := string(stmt.Table.Schema()), string(stmt.Table.Name())
 	if schemaName == "" {
 		schemaName = cctx.DefaultDatabase()
-	}
-
-	var snapshot *Snapshot
-	_, tableDef, err := cctx.Resolve(schemaName, tableName, snapshot, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
 
 	if tableDef.IsTemporary {
@@ -654,7 +670,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 		return nil, err
 	}
 	for _, check := range pendingChecks {
-		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1); err != nil {
+		if err = appendCheckDef(cctx, copyTableDef, check.ConstraintSymbol, check.Expr, -1, check.GeneratedNameOrdinal); err != nil {
 			return nil, err
 		}
 	}
@@ -665,7 +681,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 
 	var createTmpDdl string
 	createDisplaySql, _, err := constructCreateTableSQL(
-		cctx, copyTableDef, snapshot, true, nil, true, nil,
+		cctx, copyTableDef, nil, true, nil, true, nil,
 		false, "", // Internal SQL is parsed in ordinary mode.
 		&createTmpDdl, nil, nil,
 	)
@@ -1221,26 +1237,17 @@ func AlterCopyAffectedForeignKeyColumns(
 				"cannot resolve ALTER COPY target column %q for source column %q",
 				mappedCol.Name, originalCol.Name)
 		}
-		// A direct source column can itself be an FK endpoint. The generated
-		// dependency closure below is intentionally broader because it drives
-		// index invalidation; this map must use the narrower FK value-change
-		// predicate so safe widening and metadata-only edits remain legal.
-		if alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ) {
-			affected[originalCol.ColId] = originalCol.Name
-		}
+		keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ)
 		generatedDefinitionChanged := alterCopyGeneratedDefinitionMayChangeValues(
 			originalCol.GeneratedCol, copyCol.GeneratedCol,
 		)
-		if generatedDefinitionChanged {
-			// The modified generated column itself may be an FK endpoint, and
-			// its dependents may also be recomputed by the copy INSERT.
-			seeds[originalCol.Name] = struct{}{}
-			if (originalCol.GeneratedCol != nil && originalCol.GeneratedCol.IsStored) ||
-				(copyCol.GeneratedCol != nil && copyCol.GeneratedCol.IsStored) {
-				affected[originalCol.ColId] = originalCol.Name
-			}
+		if keyValuesMayChange || (generatedDefinitionChanged &&
+			(originalCol.GeneratedCol.GetIsStored() || copyCol.GeneratedCol.GetIsStored())) {
+			affected[originalCol.ColId] = originalCol.Name
 		}
-		if alterCopyColumnTypeMayChangeValues(originalCol.Typ, copyCol.Typ) {
+		// Capacity widening can preserve a direct key while changing the
+		// inferred type and result of a dependent generated expression.
+		if keyValuesMayChange || originalCol.Typ.Width != copyCol.Typ.Width || generatedDefinitionChanged {
 			seeds[originalCol.Name] = struct{}{}
 		}
 	}
@@ -1275,20 +1282,16 @@ func AlterCopyAffectedForeignKeyColumns(
 	return affected, nil
 }
 
-// alterCopyForeignKeyColumnMayChangeValues classifies a direct source
-// conversion for FK validation. It deliberately differs from the broader
-// generated-dependency predicate: a proven capacity widening does not change
-// an existing endpoint value and must not turn a historically legal ALTER into
-// a blanket rejection. Scale, collation/padding, enum metadata, and all
-// narrowing or cross-type conversions remain conservative. A positive source
-// width is required before a capacity widening can be proven; zero/negative
-// legacy widths are intentionally treated as unknown.
+// alterCopyForeignKeyColumnMayChangeValues tests whether COPY can change a key's
+// value or comparison semantics. DECIMAL signedness affects assignment, while
+// ZEROFILL on an already unsigned column changes only its display.
 func alterCopyForeignKeyColumnMayChangeValues(source, target Type) bool {
 	if source.Id != target.Id ||
 		source.Scale != target.Scale ||
 		source.Enumvalues != target.Enumvalues ||
 		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace {
+		source.PadSpace != target.PadSpace ||
+		isAttributedDecimalPlanType(source) != isAttributedDecimalPlanType(target) {
 		return true
 	}
 	if source.Width == target.Width {
@@ -1329,15 +1332,6 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	// unchanged, so fail closed and validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
 		source.OriginString != target.OriginString
-}
-
-func alterCopyColumnTypeMayChangeValues(source, target Type) bool {
-	return source.Id != target.Id ||
-		source.Width != target.Width ||
-		source.Scale != target.Scale ||
-		source.Enumvalues != target.Enumvalues ||
-		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace
 }
 
 func appendAlterGeneratedDependents(
@@ -1582,6 +1576,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
 	}
+	// Recover generated names before DROP can change their position and COPY
+	// can replace the original anonymous declaration with an explicit name.
+	tableDef = RecoverGeneratedCheckOrdinals(ctx.GetContext(), tableDef)
 	pureAddColumns := pureAlterAddColumns(stmt.Options)
 	bindings := analyzeAlterColumnBindings(tableDef, stmt.Options)
 	options, err := resolveAlterConstraintOptions(ctx, tableDef, stmt.Options, bindings)
@@ -1610,7 +1607,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 
 	// MODIFY/CHANGE inherit the statement's final default, just as COPY and
@@ -1630,9 +1627,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
-		return buildAlterTableCopy(stmt, ctx, bindings, pureAddColumns)
+		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
 	} else {
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 }
 

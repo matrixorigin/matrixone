@@ -38,7 +38,7 @@ func TestTableDumpParserModesForOriginPreserveEveryParse(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			selected := tableDumpParserModesForOrigin(tt.origin)
+			selected := TableDumpParserModesForOrigin(tt.origin)
 			require.Len(t, selected, tt.wantModes)
 
 			parse := func(modes []string) ([]tree.Expr, []tree.Statement) {
