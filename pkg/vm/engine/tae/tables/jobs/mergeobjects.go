@@ -90,10 +90,43 @@ func NewMergeObjectsTask(
 	rt *dbutils.Runtime,
 	targetObjSize uint32,
 	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, false)
+}
+
+// NewMergeObjectsTaskExact rejects the entire named-object request if any
+// input disappeared before the transaction task was created.
+func NewMergeObjectsTaskExact(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool) (task *mergeObjectsTask, err error) {
+	return newMergeObjectsTask(ctx, txn, mergedObjs, rt, targetObjSize, isTombstone, true)
+}
+
+func newMergeObjectsTask(
+	ctx *tasks.Context,
+	txn txnif.AsyncTxn,
+	mergedObjs []*catalog.ObjectEntry,
+	rt *dbutils.Runtime,
+	targetObjSize uint32,
+	isTombstone bool,
+	requireComplete bool) (task *mergeObjectsTask, err error) {
 	objs := mergedObjs
 	mergedObjs = make([]*catalog.ObjectEntry, 0, len(objs))
 	for _, obj := range objs {
-		if obj.HasDropIntent() {
+		if requireComplete {
+			if obj == nil {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			// A drop installs a new version; the captured entry may remain active.
+			current, lookupErr := obj.GetTable().GetObjectByID(obj.ID(), isTombstone)
+			if lookupErr != nil || current == nil || current.HasDropIntent() {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			obj = current
+		} else if obj.HasDropIntent() {
 			continue
 		}
 		mergedObjs = append(mergedObjs, obj)

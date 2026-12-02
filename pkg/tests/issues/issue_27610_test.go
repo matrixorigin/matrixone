@@ -26,11 +26,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssue27610PreExecutionRollback(t *testing.T) {
-	embed.RunSingleCNBaseClusterTests(t, func(cluster embed.Cluster) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
@@ -44,7 +45,15 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 		schema := fmt.Sprintf("issue27610_%d", time.Now().UnixNano())
 		_, err = conn.ExecContext(ctx, "create database "+schema)
 		require.NoError(t, err)
-		defer conn.ExecContext(ctx, "drop database "+schema)
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cleanupCancel()
+			// An early assertion may leave an explicit transaction open.
+			_, err := conn.ExecContext(cleanupCtx, "rollback")
+			assert.NoError(t, err)
+			_, err = conn.ExecContext(cleanupCtx, "drop database "+schema)
+			assert.NoError(t, err)
+		}()
 		for _, mode := range []int{0, 1} {
 			for _, kind := range []string{"syntax", "prepare", "close"} {
 				t.Run(fmt.Sprintf("%s_mode%d", kind, mode), func(t *testing.T) {

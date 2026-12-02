@@ -35,13 +35,15 @@ import (
 )
 
 func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIvfflatPreFullPageAcrossCNs(t, cluster)
+	})
+}
+
+func testIvfflatPreFullPageAcrossCNs(t *testing.T, cluster embed.Cluster) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(ctx))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	peer, err := cluster.GetCNService(1)

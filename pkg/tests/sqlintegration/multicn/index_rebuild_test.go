@@ -36,15 +36,32 @@ import (
 // A mirror transaction on a remote scan worker cannot commit the builder's
 // internal index INSERTs. Two CNs distinguish a remote source from its writer.
 func TestIssue29566IndexRebuildCoordinator(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIssue29566IndexRebuildCoordinator(t, cluster)
+	})
+}
+
+func testIssue29566IndexRebuildCoordinator(t *testing.T, cluster embed.Cluster) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
+	const schema = "index_rebuild_coordinator"
+	// Registered before the session and executor cleanups, so those finish
+	// before dropping the schema. Failed tests discard the whole fixture.
+	t.Cleanup(func() {
+		if t.Failed() {
+			return
+		}
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		_, err = db.ExecContext(cleanupCtx, "drop database if exists "+schema)
+		require.NoError(t, err)
+	})
 	inventory := clusterservice.GetMOCluster(cn.ServiceID())
 	refresher, ok := inventory.(clusterservice.AuthoritativeRefresher)
 	require.True(t, ok)
@@ -73,7 +90,7 @@ func TestIssue29566IndexRebuildCoordinator(t *testing.T) {
 	// cleanup is registered here — before the connections even exist, and
 	// before any Pause or assertion that can FailNow — so in LIFO order it
 	// runs strictly after the leftover-transaction rollback, the conn closes,
-	// and the db closes, but before the cluster closes: Resume is only
+	// and the db closes, but before dropping the schema: Resume is only
 	// attempted after every server session that could still hold index/job
 	// locks has been destroyed, regardless of how the rollback itself ended.
 	var executor *iscp.ISCPTaskExecutor
@@ -113,9 +130,7 @@ func TestIssue29566IndexRebuildCoordinator(t *testing.T) {
 		conns = append(conns, conn)
 	}
 	conn := conns[0]
-	const schema = "index_rebuild_coordinator"
-	// Cluster.Close owns the isolated database and its index jobs. Roll back
-	// any unfinished subtest transaction before the connections are closed;
+	// Roll back any unfinished subtest transaction before closing connections;
 	// registered after the conn/db closes below so it runs first in LIFO
 	// order. Reporting is non-fatal (t.Errorf, never FailNow) so a failure
 	// here cannot skip the later conn/db closes. The executor-resume cleanup
@@ -208,7 +223,7 @@ func TestIssue29566IndexRebuildCoordinator(t *testing.T) {
 	// coordinator (lock cycle on the shared job row in the multi-CN CI).
 	// In the embedded multi-CN fixture only one CN hosts the executor, so
 	// discover the hosting CN, pause its executor before the manual rebuilds
-	// begin, and resume it before the cluster closes. Production retry
+	// begin, and resume it before releasing the fixture. Production retry
 	// ownership is unchanged; this only stops background ownership for the
 	// controlled manual path, as in the temporary-table fixture (#31288).
 	require.Eventually(t, func() bool {
