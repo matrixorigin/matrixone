@@ -7806,6 +7806,14 @@ var supportedArrayOperations = []FuncNew{
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
+	{
+		functionId: MO_IVF_EXACT_RANKABLE,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads:  ivfExactRankableOverloads(),
+	},
+
 	// function `l2_distance`
 	{
 		functionId: L2_DISTANCE,

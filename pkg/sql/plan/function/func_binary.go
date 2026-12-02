@@ -14842,12 +14842,22 @@ func CosineDistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vec
 func arrayDistanceNarrow[T types.ArrayElement](
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
 	m metric.MetricType, sqrtResult bool) error {
-	kernel, err := metric.ResolveDistanceFn[T, float64](m)
+	score, err := narrowSQLDistance[T](m, sqrtResult)
 	if err != nil {
 		return err
 	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (float64, error) {
-		d, e := kernel(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
+		return score(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
+	})
+}
+
+func narrowSQLDistance[T types.ArrayElement](m metric.MetricType, sqrtResult bool) (func([]T, []T) (float64, error), error) {
+	kernel, err := metric.ResolveDistanceFn[T, float64](m)
+	if err != nil {
+		return nil, err
+	}
+	return func(v1, v2 []T) (float64, error) {
+		d, e := kernel(v1, v2)
 		if e != nil {
 			return 0, e
 		}
@@ -14859,7 +14869,7 @@ func arrayDistanceNarrow[T types.ArrayElement](
 		// metric/metric_nonfinite_contract_test.go). This per-row consumer boundary is
 		// where that is rejected, matching the f32/f64 scalar path (#29496).
 		return metric.CheckFiniteDist(d, metric.MetricWhat(m))
-	})
+	}, nil
 }
 
 // arrayDistanceViaF32 is retained only for cosine_similarity, whose float32

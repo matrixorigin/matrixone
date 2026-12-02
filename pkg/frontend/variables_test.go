@@ -738,3 +738,21 @@ func TestInformationSchemaStatsExpirySessionScope(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int64(86400), got)
 }
+
+func TestLocalCSVWorkersVariable(t *testing.T) {
+	sv, ok := gSysVarsDefs["local_csv_workers"]
+	assert.True(t, ok)
+	assert.Equal(t, ScopeSession, sv.Scope)
+	assert.Equal(t, int64(0), sv.Default)
+	assert.True(t, sv.Dynamic)
+	assert.False(t, sv.SetVarHintApplies)
+	for _, value := range []int64{0, 1, 2, 16} {
+		got, err := sv.Type.Convert(value)
+		assert.NoError(t, err)
+		assert.Equal(t, value, got)
+	}
+	for _, value := range []any{int64(-1), int64(17), "invalid"} {
+		_, err := sv.Type.Convert(value)
+		assert.Error(t, err)
+	}
+}

@@ -15,7 +15,6 @@
 package function
 
 import (
-	"strings"
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1169,70 +1168,20 @@ func specialTemplateForModFunction[
 	return nil
 }
 
-// checkDivisionByZeroBehavior checks if division by zero should raise an error.
-// Returns true if should raise error, false if should return NULL.
-// According to MySQL 8.0:
-// - In SELECT: always return NULL (never raise error)
-// - In INSERT/UPDATE: raise error if strict mode + ERROR_FOR_DIVISION_BY_ZERO are enabled
-// - In INSERT IGNORE: always return NULL (never raise error, even in strict mode)
-func checkDivisionByZeroBehavior(proc *process.Process) (shouldError bool) {
+// Cache the strict error decision for the current statement's arithmetic kernels.
+func checkDivisionByZeroBehavior(proc *process.Process) bool {
 	if proc == nil {
 		return false
 	}
-
-	// Check cached value first (atomic read for thread safety)
-	cached := atomic.LoadInt32(&proc.Base.DivByZeroErrorMode)
-	if cached == 0 {
-		return false
+	if cached := atomic.LoadInt32(&proc.Base.DivByZeroErrorMode); cached >= 0 {
+		return cached == 1
 	}
-	if cached == 1 {
-		return true
+	var mode int32
+	if proc.StrictDivisionByZero() {
+		mode = 1
 	}
-
-	// Not cached (-1), need to compute
-	stmtProfile := proc.GetStmtProfile()
-	if stmtProfile == nil {
-		atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-		return false
-	}
-	stmtType, queryType, ignore := stmtProfile.GetDivByZeroRuntimeProfile()
-	stmtTypeUpper := strings.ToUpper(strings.TrimSpace(stmtType))
-	queryTypeUpper := strings.ToUpper(strings.TrimSpace(queryType))
-
-	// In SELECT: always return NULL (MySQL 8.0 behavior)
-	isInsertOrUpdate := stmtTypeUpper == "INSERT" || stmtTypeUpper == "UPDATE" || queryTypeUpper == "DML"
-	if !isInsertOrUpdate {
-		atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-		return false
-	}
-
-	// In INSERT/UPDATE: check sql_mode
-	resolveFunc := proc.GetResolveVariableFunc()
-	if resolveFunc == nil {
-		atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-		return false
-	}
-
-	mode, err := resolveFunc("sql_mode", true, false)
-	if err != nil || mode == nil {
-		atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-		return false
-	}
-
-	// Error only if both strict mode AND ERROR_FOR_DIVISION_BY_ZERO are enabled.
-	// INSERT IGNORE is handled through the statement ignore flag.
-	if process.IsStrictDivisionByZeroMode(mode) {
-		if ignore {
-			atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-			return false
-		} else {
-			atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 1)
-			return true
-		}
-	}
-
-	atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 0)
-	return false
+	atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, mode)
+	return mode == 1
 }
 
 // hasEvaluableRows reports whether at least one row in the current batch may
