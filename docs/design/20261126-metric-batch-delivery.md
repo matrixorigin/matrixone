@@ -29,11 +29,20 @@ upload also fails, the active writer keeps its existing buffer and the stream
 slot while retrying the same key and sequence. Pending uploads still rotate.
 The active request ends when its upload is acknowledged, retry capacity opens,
 or its context is canceled. This leaves at most one active upload in addition
-to the retry queue per stream. The metric collector gives graceful shutdown
-ten seconds to drain before canceling its workers. Each writer factory uses a
-separate publisher identity per account and table. A restart uses a new
-identity, and a missing upload can leave one gap per pending or active file
-in the retired publisher's delivered ranges.
+to the retry queue per stream. The collector gives each table an independent
+queue for 256 metric families and two constructed batches. Each batch holds
+up to 64 families, with the existing row-based flush thresholds still applied.
+A full family queue rejects new families for that table and counts the drops.
+The other table continues accepting families.
+
+On graceful shutdown, each table has ten seconds to drain collector work
+before the pipe cancels its workers. The collector then gives its publisher
+up to ten seconds to retry pending uploads at their existing keys, even if
+no more CSV writes arrive. It logs a drain timeout if uploads are still
+pending. Each writer factory uses a separate publisher identity per account
+and table. A restart uses a new identity, and a missing upload can leave
+one gap per pending or active file in the retired publisher's delivered
+ranges.
 
 Both write paths insert the UUID into the primary key of
 system_metrics.metric_batch_receipt and load the rows in the same transaction.

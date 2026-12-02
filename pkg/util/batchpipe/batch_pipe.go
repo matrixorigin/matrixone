@@ -17,6 +17,7 @@ package batchpipe
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -29,6 +30,8 @@ import (
 )
 
 const chanCapConst = 10000
+
+var ErrItemQueueFull = errors.New("collector item queue is full")
 
 // HasName decides which table the owner will go to
 type HasName interface {
@@ -149,6 +152,8 @@ type baseBatchPipeOpts struct {
 	// ItemNameFormatter
 	ItemNameFormatter   func(HasName) string
 	GracefulStopTimeout time.Duration
+	ItemQueueCapacity   int
+	BatchQueueCapacity  int
 }
 
 type BaseBatchPipeOpt interface {
@@ -181,6 +186,16 @@ func (x PipeWithGracefulStopTimeout) ApplyTo(o *baseBatchPipeOpts) {
 	o.GracefulStopTimeout = time.Duration(x)
 }
 
+// PipeWithBoundedQueues caps both stages and reports rejected items to the sender.
+type PipeWithBoundedQueues struct {
+	Items, Batches int
+}
+
+func (x PipeWithBoundedQueues) ApplyTo(o *baseBatchPipeOpts) {
+	o.ItemQueueCapacity = x.Items
+	o.BatchQueueCapacity = x.Batches
+}
+
 func defaultBaseBatchPipeOpts() baseBatchPipeOpts {
 	return baseBatchPipeOpts{
 		BatchWorkerNum:  runtime.NumCPU(),
@@ -208,15 +223,20 @@ func NewBaseBatchPipe[T HasName, B any](impl PipeImpl[T, B], opts ...BaseBatchPi
 	for _, o := range opts {
 		o.ApplyTo(&initOpts)
 	}
+	itemCapacity, batchCapacity := chanCapConst, chanCapConst
+	if initOpts.ItemQueueCapacity > 0 {
+		itemCapacity, batchCapacity = initOpts.ItemQueueCapacity, initOpts.BatchQueueCapacity
+	}
 	return &BaseBatchPipe[T, B]{
 		impl:    impl,
 		opts:    initOpts,
-		itemCh:  make(chan T, chanCapConst),
-		batchCh: make(chan B, chanCapConst),
+		itemCh:  make(chan T, itemCapacity),
+		batchCh: make(chan B, batchCapacity),
 	}
 }
 
-// SendItem returns error when pipe is closed
+// SendItem reports a closed pipe or overflow on a bounded pipe. On overflow,
+// items before the first rejected item have already been queued.
 func (bc *BaseBatchPipe[T, B]) SendItem(ctx context.Context, items ...T) error {
 	// Recheck while holding the lock shared with channel closure.
 	bc.sendingLock.RLock()
@@ -228,6 +248,9 @@ func (bc *BaseBatchPipe[T, B]) SendItem(ctx context.Context, items ...T) error {
 		select {
 		case bc.itemCh <- item:
 		default:
+			if bc.opts.ItemQueueCapacity > 0 {
+				return ErrItemQueueFull
+			}
 		}
 	}
 	return nil
