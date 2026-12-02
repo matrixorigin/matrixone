@@ -312,6 +312,302 @@ ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed
 from onupdate_bytes_ignore where id = 1;
 ➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  ts_kept_fixed[-6,8,0]  𝄀
 1  ¦  61  ¦  1
+drop table if exists onupdate_bytes_selfjoin;
+create table onupdate_bytes_selfjoin(
+id int primary key,
+v varchar(32) collate utf8mb4_unicode_ci,
+n int not null default 0,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6)
+);
+insert into onupdate_bytes_selfjoin(id, v, n, ts)
+values (1, 'a', 0, '2000-01-01 00:00:00.000000');
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.v = 'A', b.n = b.n;
+select row_count() as rc_selfjoin_later_alias_noop;
+➤ rc_selfjoin_later_alias_noop[-5,64,0]  𝄀
+2
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  0  ¦  0  ¦  1
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.n = a.n, b.v = 'A';
+select row_count() as rc_selfjoin_later_alias_change;
+➤ rc_selfjoin_later_alias_change[-5,64,0]  𝄀
+2
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  0  ¦  0  ¦  1
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.n = a.n, b.n = b.n;
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  61  ¦  0  ¦  1  ¦  0
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.v = 'A', b.v = 'a';
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  61  ¦  0  ¦  1  ¦  0
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.n = a.n + 1, b.n = b.n - 1;
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  61  ¦  -1  ¦  0  ¦  1
+insert into onupdate_bytes_selfjoin(id, v, n, ts) values (2, 'b', 0, '2000-01-01 00:00:00.000000');
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id - 1
+set a.v = 'A', b.n = b.n;
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin order by id;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  0  ¦  0  ¦  1  𝄀
+2  ¦  62  ¦  0  ¦  1  ¦  0
+update onupdate_bytes_selfjoin set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update onupdate_bytes_selfjoin set v = 'b', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 2;
+update onupdate_bytes_selfjoin a
+join onupdate_bytes_selfjoin b on a.id = b.id
+set a.v = 'A', b.ts = '2001-01-01 00:00:00.000000';
+select id, hex(v) as v_bytes,
+ts = '2001-01-01 00:00:00.000000' as ts_explicit_won,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_selfjoin order by id;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  ts_explicit_won[-6,8,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  1  ¦  0  ¦  1  𝄀
+2  ¦  41  ¦  1  ¦  0  ¦  1
+drop table if exists onupdate_bytes_igself;
+create table onupdate_bytes_igself(
+id int primary key,
+v varchar(32) collate utf8mb4_unicode_ci,
+n int not null default 0,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6)
+);
+insert into onupdate_bytes_igself(id, v, n, ts) values (1, 'a', 0, '2000-01-01 00:00:00.000000');
+update ignore onupdate_bytes_igself a
+join onupdate_bytes_igself b on a.id = b.id
+set a.v = 'A', b.n = b.n;
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_igself where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  0  ¦  0  ¦  1
+update onupdate_bytes_igself set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0 where id = 1;
+update ignore onupdate_bytes_igself a
+join onupdate_bytes_igself b on a.id = b.id
+set a.n = a.n, b.n = b.n;
+select id, hex(v) as v_bytes, n,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_igself where id = 1;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  61  ¦  0  ¦  1  ¦  0
+drop table if exists onupdate_bytes_iguk;
+create table onupdate_bytes_iguk(
+id int primary key,
+v varchar(32) collate utf8mb4_unicode_ci,
+n int not null default 0,
+w int not null,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6),
+unique key uk_w(w)
+);
+insert into onupdate_bytes_iguk(id, v, n, w, ts)
+values (1, 'a', 0, 1, '2000-01-01 00:00:00.000000'),
+(2, 'b', 0, 2, '2000-01-01 00:00:00.000000');
+update ignore onupdate_bytes_iguk a
+join onupdate_bytes_iguk b on a.id = b.id - 1
+set a.v = 'A', b.w = 1;
+select id, hex(v) as v_bytes, n, w,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_iguk order by id;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  w[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  41  ¦  0  ¦  1  ¦  0  ¦  1  𝄀
+2  ¦  62  ¦  0  ¦  2  ¦  1  ¦  0
+update onupdate_bytes_iguk set v = 'a', ts = '2000-01-01 00:00:00.000000', n = 0, w = 1 where id = 1;
+update onupdate_bytes_iguk set v = 'b', ts = '2000-01-01 00:00:00.000000', n = 0, w = 2 where id = 2;
+update ignore onupdate_bytes_iguk a
+join onupdate_bytes_iguk b on a.id = b.id - 1
+set a.v = 'a', b.w = 1;
+select id, hex(v) as v_bytes, n, w,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_iguk order by id;
+➤ id[4,32,0]  ¦  v_bytes[12,256,0]  ¦  n[4,32,0]  ¦  w[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  61  ¦  0  ¦  1  ¦  1  ¦  0  𝄀
+2  ¦  62  ¦  0  ¦  2  ¦  1  ¦  0
+drop table if exists onupdate_bytes_igsame;
+create table onupdate_bytes_igsame(
+id int primary key,
+n int not null default 0,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6),
+constraint ck_igsame check (n < 10)
+);
+insert into onupdate_bytes_igsame(id, n, ts) values (1, 0, '2000-01-01 00:00:00.000000');
+update ignore onupdate_bytes_igsame a
+join onupdate_bytes_igsame b on a.id = b.id
+set a.ts = '2010-01-01 00:00:00.000000', b.n = 100;
+select id, n,
+ts = '2010-01-01 00:00:00.000000' as ts_explicit_won,
+(n < 10) as check_predicate
+from onupdate_bytes_igsame where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  ts_explicit_won[-6,8,0]  ¦  check_predicate[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  1
+drop table if exists onupdate_bytes_two_ts;
+create table onupdate_bytes_two_ts(
+id int primary key,
+n int not null default 0,
+ts1 timestamp(6) default current_timestamp(6) on update current_timestamp(6),
+ts2 timestamp(6) default current_timestamp(6) on update current_timestamp(6)
+);
+insert into onupdate_bytes_two_ts(id, n, ts1, ts2)
+values (1, 0, '2000-01-01 00:00:00.000000', '2001-02-02 00:00:00.000000');
+update onupdate_bytes_two_ts a
+join onupdate_bytes_two_ts b on a.id = b.id
+set a.n = a.n, b.ts1 = '2010-01-01 00:00:00.000000';
+select id, n,
+ts1 = '2010-01-01 00:00:00.000000' as ts1_explicit_won,
+ts2 = '2001-02-02 00:00:00.000000' as ts2_kept_fixed,
+ts2 > '2001-02-02 00:00:00.000000' as ts2_refreshed
+from onupdate_bytes_two_ts where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  ts1_explicit_won[-6,8,0]  ¦  ts2_kept_fixed[-6,8,0]  ¦  ts2_refreshed[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  ¦  1
+update onupdate_bytes_two_ts set n = 0, ts1 = '2000-01-01 00:00:00.000000', ts2 = '2001-02-02 00:00:00.000000' where id = 1;
+update onupdate_bytes_two_ts a
+join onupdate_bytes_two_ts b on a.id = b.id
+set a.n = a.n, b.ts1 = b.ts1;
+select id, n,
+ts1 = '2000-01-01 00:00:00.000000' as ts1_kept_fixed,
+ts2 = '2001-02-02 00:00:00.000000' as ts2_kept_fixed,
+ts2 > '2001-02-02 00:00:00.000000' as ts2_refreshed
+from onupdate_bytes_two_ts where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  ts1_kept_fixed[-6,8,0]  ¦  ts2_kept_fixed[-6,8,0]  ¦  ts2_refreshed[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  1  ¦  0
+update onupdate_bytes_two_ts set n = 0, ts1 = '2000-01-01 00:00:00.000000', ts2 = '2001-02-02 00:00:00.000000' where id = 1;
+update onupdate_bytes_two_ts a
+join onupdate_bytes_two_ts b on a.id = b.id
+set a.ts1 = '2010-01-01 00:00:00.000000', b.n = b.n;
+select id, n,
+ts1 = '2010-01-01 00:00:00.000000' as ts1_explicit_won,
+ts2 = '2001-02-02 00:00:00.000000' as ts2_kept_fixed,
+ts2 > '2001-02-02 00:00:00.000000' as ts2_refreshed
+from onupdate_bytes_two_ts where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  ts1_explicit_won[-6,8,0]  ¦  ts2_kept_fixed[-6,8,0]  ¦  ts2_refreshed[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  ¦  1
+insert into onupdate_bytes_two_ts(id, n, ts1, ts2)
+values (2, 5, '2002-01-01 00:00:00.000000', '2003-02-02 00:00:00.000000');
+update onupdate_bytes_two_ts set n = 0, ts1 = '2000-01-01 00:00:00.000000', ts2 = '2001-02-02 00:00:00.000000' where id = 1;
+update onupdate_bytes_two_ts a
+join onupdate_bytes_two_ts b on a.id = b.id - 1
+set a.n = 9, b.ts1 = '2010-01-01 00:00:00.000000';
+select id, n,
+ts2 > case id when 1 then '2001-02-02 00:00:00.000000' else '2003-02-02 00:00:00.000000' end as ts2_refreshed,
+ts2 = case id when 1 then '2001-02-02 00:00:00.000000' else '2003-02-02 00:00:00.000000' end as ts2_kept_old,
+ts1 = '2010-01-01 00:00:00.000000' as ts1_explicit_row2,
+ts1 > case id when 1 then '2000-01-01 00:00:00.000000' else '2002-01-01 00:00:00.000000' end as ts1_moved_row1_refresh
+from onupdate_bytes_two_ts order by id;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  ts2_refreshed[-6,8,0]  ¦  ts2_kept_old[-6,8,0]  ¦  ts1_explicit_row2[-6,8,0]  ¦  ts1_moved_row1_refresh[-6,8,0]  𝄀
+1  ¦  9  ¦  1  ¦  0  ¦  0  ¦  1  𝄀
+2  ¦  5  ¦  1  ¦  0  ¦  1  ¦  1
+drop table if exists onupdate_bytes_prefixck;
+create table onupdate_bytes_prefixck(
+id int primary key,
+n int,
+m int,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6),
+constraint ck_prefixck check (n = 1 or m = 0 or ts = '2000-01-01 00:00:00.000000')
+);
+insert into onupdate_bytes_prefixck(id, n, m, ts) values (1, 0, 0, '2000-01-01 00:00:00.000000');
+update ignore onupdate_bytes_prefixck a
+join onupdate_bytes_prefixck b on a.id = b.id
+set a.n = 1, a.m = 1, b.n = b.n;
+select id, n, m,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed,
+(n = 1 or m = 0 or ts = '2000-01-01 00:00:00.000000') as check_predicate
+from onupdate_bytes_prefixck where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  m[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  ¦  check_predicate[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  ¦  1  ¦  1
+update onupdate_bytes_prefixck set n = 0, m = 0, ts = '2000-01-01 00:00:00.000000' where id = 1;
+update ignore onupdate_bytes_prefixck a
+join onupdate_bytes_prefixck b on a.id = b.id
+set a.n = a.n, a.m = a.m, b.n = b.n;
+select id, n, m,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+(n = 1 or m = 0 or ts = '2000-01-01 00:00:00.000000') as check_predicate
+from onupdate_bytes_prefixck where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  m[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  check_predicate[-6,8,0]  𝄀
+1  ¦  0  ¦  0  ¦  1  ¦  1
+drop table if exists onupdate_bytes_prefixfree;
+create table onupdate_bytes_prefixfree(
+id int primary key,
+n int,
+m int,
+ts timestamp(6) default current_timestamp(6) on update current_timestamp(6)
+);
+insert into onupdate_bytes_prefixfree(id, n, m, ts) values (1, 0, 0, '2000-01-01 00:00:00.000000');
+update ignore onupdate_bytes_prefixfree a
+join onupdate_bytes_prefixfree b on a.id = b.id
+set a.n = 1, a.m = 1, b.n = b.n;
+select id, n, m,
+ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed,
+ts > '2000-01-01 00:00:00.000000' as ts_refreshed
+from onupdate_bytes_prefixfree where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  m[4,32,0]  ¦  ts_kept_fixed[-6,8,0]  ¦  ts_refreshed[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  ¦  1
+drop table if exists onupdate_bytes_prefixdec;
+create table onupdate_bytes_prefixdec(
+id int primary key,
+n int,
+d decimal(20,0) unsigned default 0 on update current_timestamp,
+constraint ck_prefixdec check (n = 0 or d > 0)
+);
+insert into onupdate_bytes_prefixdec(id, n, d) values (1, 0, 0);
+update ignore onupdate_bytes_prefixdec a
+join onupdate_bytes_prefixdec b on a.id = b.id
+set a.d = 0, b.n = 1;
+select id, n,
+d = 0 as d_explicit_zero_kept,
+d > 0 as d_positive,
+(n = 0 or d > 0) as check_predicate
+from onupdate_bytes_prefixdec where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  d_explicit_zero_kept[-6,8,0]  ¦  d_positive[-6,8,0]  ¦  check_predicate[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  ¦  1
+update ignore onupdate_bytes_prefixdec a
+join onupdate_bytes_prefixdec b on a.id = b.id
+set a.d = 5, b.n = 1;
+select id, n,
+d = 5 as d_explicit_won,
+(n = 0 or d > 0) as check_predicate
+from onupdate_bytes_prefixdec where id = 1;
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  d_explicit_won[-6,8,0]  ¦  check_predicate[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1
 drop table if exists onupdate_bytes_varchar;
 drop table if exists onupdate_bytes_char;
 drop table if exists onupdate_bytes_text;
@@ -321,3 +617,11 @@ drop table if exists onupdate_bytes_noauto;
 drop table if exists onupdate_bytes_atomic;
 drop table if exists onupdate_bytes_child;
 drop table if exists onupdate_bytes_ignore;
+drop table if exists onupdate_bytes_selfjoin;
+drop table if exists onupdate_bytes_igself;
+drop table if exists onupdate_bytes_iguk;
+drop table if exists onupdate_bytes_igsame;
+drop table if exists onupdate_bytes_prefixck;
+drop table if exists onupdate_bytes_prefixfree;
+drop table if exists onupdate_bytes_prefixdec;
+drop table if exists onupdate_bytes_two_ts;
