@@ -38,8 +38,8 @@ func WithLegacyTableExpressionReplay(ctx context.Context) context.Context {
 	return WithTableDumpSchemaReplay(ctx, nil)
 }
 
-// TableDumpCheckOrdinals records suffixes that no longer match their CHECK's
-// one-based position after ALTER. Ordinary archives need no overrides.
+// TableDumpCheckOrdinals records generated suffixes that differ from the position
+// after ALTER or accompany a released __mo_chk_N name in the archive DDL.
 type TableDumpCheckOrdinals []uint32
 
 func (ordinals TableDumpCheckOrdinals) ForCheck(index int) uint32 {
@@ -47,6 +47,12 @@ func (ordinals TableDumpCheckOrdinals) ForCheck(index int) uint32 {
 		return ordinals[index]
 	}
 	return uint32(index + 1)
+}
+
+// IsLegacyGenerated distinguishes a released generated name from an explicit
+// constraint with the same spelling. Only DUMP supplies the recorded ordinal.
+func (ordinals TableDumpCheckOrdinals) IsLegacyGenerated(index int, name string) bool {
+	return index < len(ordinals) && ordinals[index] != 0 && name == LegacyGeneratedCheckName(ordinals[index])
 }
 
 func WithTableDumpSchemaReplay(ctx context.Context, ordinals TableDumpCheckOrdinals) context.Context {

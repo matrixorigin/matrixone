@@ -16,12 +16,48 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
+
+// RecoverGeneratedCheckOrdinals preserves the origin of live CHECK names before
+// ALTER or DUMP rewrites the CREATE statement. It shares the catalog definition
+// unless an original anonymous declaration proves a missing ordinal.
+func RecoverGeneratedCheckOrdinals(ctx context.Context, def *plan.TableDef) *plan.TableDef {
+	result := def
+	var declared []string
+	for i, check := range def.Checks {
+		if check == nil || check.GeneratedNameOrdinal != 0 {
+			continue
+		}
+		ordinal := uint32(i + 1)
+		if check.Name != AutoCheckConstraintName(def.Name, i+1) && check.Name != LegacyGeneratedCheckName(ordinal) {
+			continue
+		}
+		if declared == nil {
+			declared = TableCheckDeclarationNames(ctx, def.Createsql, def.DbName, def.Name)
+			if len(declared) != len(def.Checks) {
+				break
+			}
+		}
+		if declared[i] != "" {
+			continue
+		}
+		if result == def {
+			copy := *def
+			copy.Checks = slices.Clone(def.Checks)
+			result = &copy
+		}
+		copy := *check
+		copy.GeneratedNameOrdinal = ordinal
+		result.Checks[i] = &copy
+	}
+	return result
+}
 
 // ValidateCheckConstraintNames checks the final authored identities, including
 // names generated after the original SQL identifiers have been validated.

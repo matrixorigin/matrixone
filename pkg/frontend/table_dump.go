@@ -30,7 +30,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -504,36 +503,26 @@ func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) s
 	if len(def.Checks) == 0 {
 		return nil
 	}
-	def.Checks = slices.Clone(def.Checks)
-	var declared []string
-	parsed := false
+	def.Checks = slices.Clone(sqlplan.RecoverGeneratedCheckOrdinals(ctx, def).Checks)
 	for i, check := range def.Checks {
-		if check == nil {
+		ordinal := check.GetGeneratedNameOrdinal()
+		if ordinal == 0 {
 			continue
 		}
-		ordinal := check.GeneratedNameOrdinal
-		if ordinal == 0 {
-			// Older catalogs did not distinguish explicit and generated names.
-			// Only the original anonymous declaration can establish that fact.
-			if check.Name != sqlplan.AutoCheckConstraintName(def.Name, i+1) && check.Name != fmt.Sprintf("__mo_chk_%d", i+1) {
-				continue
-			}
-			if !parsed {
-				declared = tableDumpDeclaredCheckNames(ctx, def.Createsql, def.DbName, def.Name)
-				parsed = true
-			}
-			if len(declared) != len(def.Checks) || declared[i] != "" {
-				continue
-			}
-		} else if ordinal != uint32(i+1) {
+		releasedName := strings.HasPrefix(check.Name, "__mo_chk_") && check.Name == sqlplan.LegacyGeneratedCheckName(ordinal)
+		if releasedName || ordinal != uint32(i+1) {
 			if ordinals == nil {
 				ordinals = make(sqlplan.TableDumpCheckOrdinals, len(def.Checks))
 			}
 			ordinals[i] = ordinal
 		}
-		copy := *check
-		copy.Name = ""
-		def.Checks[i] = &copy
+		// Keep the released spelling in the archive so the reader can verify
+		// the source fingerprint, including mixed old and new generated names.
+		if !releasedName {
+			copy := *check
+			copy.Name = ""
+			def.Checks[i] = &copy
+		}
 	}
 	return ordinals
 }
@@ -1764,10 +1753,10 @@ func tableDumpReleasedSchemaHash(
 		return "", nil
 	}
 	defer targetDDL.Free()
-	sourceMatches := tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable)
-	targetMatches := tableDumpCreateTableMatches(&targetDDL.Table, target.DbName, target.Name)
-	sourceNames, sourceImplicit := collectTableDumpCheckDeclarations(sourceDDL)
-	targetNames, targetImplicit := collectTableDumpCheckDeclarations(targetDDL)
+	sourceMatches := sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable)
+	targetMatches := sqlplan.MatchesCatalogTableName(&targetDDL.Table, target.DbName, target.Name)
+	sourceNames, sourceImplicit := sqlplan.TableDumpCheckDeclarations(sourceDDL)
+	targetNames, targetImplicit := sqlplan.TableDumpCheckDeclarations(targetDDL)
 	if len(sourceNames) != len(target.Checks) || len(targetNames) != len(target.Checks) {
 		return "", nil
 	}
@@ -1780,7 +1769,7 @@ func tableDumpReleasedSchemaHash(
 		if check == nil {
 			return "", nil
 		}
-		releasedName := fmt.Sprintf("__mo_chk_%d", i+1)
+		releasedName := sqlplan.LegacyGeneratedCheckName(uint32(i + 1))
 		currentName := sqlplan.AutoCheckConstraintName(target.Name, i+1)
 		if !strings.EqualFold(sourceNames[i], targetNames[i]) {
 			switch {
@@ -1876,7 +1865,7 @@ func tableDumpMainRelationHasHash(manifest *tableDumpManifest, hash string) bool
 func tableDumpRenamedCheckHash(
 	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, declaredNames []string,
 ) (string, map[string]string, error) {
-	if target.Name == manifest.SourceTable || len(target.Checks) != len(declaredNames) {
+	if len(target.Checks) != len(declaredNames) {
 		return "", nil, nil
 	}
 	verification := *target
@@ -1884,7 +1873,14 @@ func tableDumpRenamedCheckHash(
 	for i, name := range declaredNames {
 		check := target.Checks[i]
 		ordinal := int(manifest.CheckOrdinals.ForCheck(i))
-		if name != "" || check == nil || check.Name != sqlplan.AutoCheckConstraintName(target.Name, ordinal) {
+		sourceName := sqlplan.AutoCheckConstraintName(manifest.SourceTable, ordinal)
+		if name != "" {
+			if !manifest.CheckOrdinals.IsLegacyGenerated(i, name) {
+				continue
+			}
+			sourceName = name
+		}
+		if check == nil || check.Name == sourceName || check.Name != sqlplan.AutoCheckConstraintName(target.Name, ordinal) {
 			continue
 		}
 		if aliases == nil {
@@ -1892,7 +1888,7 @@ func tableDumpRenamedCheckHash(
 			verification.Checks = slices.Clone(target.Checks)
 		}
 		copy := *check
-		copy.Name = sqlplan.AutoCheckConstraintName(manifest.SourceTable, ordinal)
+		copy.Name = sourceName
 		verification.Checks[i] = &copy
 		aliases[strings.ToLower(check.Name)] = strings.ToLower(copy.Name)
 	}
@@ -1904,22 +1900,6 @@ func tableDumpRenamedCheckHash(
 		return "", nil, err
 	}
 	return hash, aliases, nil
-}
-
-func tableDumpDeclaredCheckNames(ctx context.Context, sql, database, table string) []string {
-	for _, mode := range sqlplan.TableDumpParserModesForOrigin(sql) {
-		node, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
-		if err != nil {
-			continue
-		}
-		defer node.Free()
-		if create, ok := node.(*tree.CreateTable); ok && isTableDumpTargetDefinition(create) &&
-			tableDumpCreateTableMatches(&create.Table, database, table) {
-			names, _ := collectTableDumpCheckDeclarations(create)
-			return names
-		}
-	}
-	return nil
 }
 
 // tableDumpReleasedV1Fingerprint deterministically reproduces the released v1
@@ -2312,7 +2292,7 @@ func tableDumpReleasedIndexSchemaMatches(
 		return ordinaryMatch, nil
 	}
 	suffix, secondary := strings.CutPrefix(dump.SourceTable, catalog.SecondaryIndexTableNamePrefix)
-	releasedName := secondary && tableDumpCanonicalUUIDv7(suffix)
+	releasedName := secondary && sqlplan.IsCanonicalUUIDv7(suffix)
 	switch version {
 	case tableDumpFormatVersion:
 		// The released v1 writer used the raw catalog declaration, before
@@ -2366,29 +2346,6 @@ func parseTableDumpCreateDeclaration(ctx context.Context, sql, mode string) *tre
 		return nil
 	}
 	return create
-}
-
-func collectTableDumpCheckDeclarations(create *tree.CreateTable) (names []string, implicitCharset bool) {
-	for _, def := range create.Defs {
-		switch def := def.(type) {
-		case *tree.CheckIndex:
-			names = append(names, def.ConstraintSymbol)
-		case *tree.ColumnTableDef:
-			for _, attr := range def.Attributes {
-				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
-					names = append(names, check.Name)
-				}
-			}
-		}
-	}
-	implicitCharset = true
-	for _, option := range create.Options {
-		switch option.(type) {
-		case *tree.TableOptionCharset, *tree.TableOptionCollate:
-			implicitCharset = false
-		}
-	}
-	return names, implicitCharset
 }
 
 func tableDumpOrdinaryRenameDeclaration(table *tree.TableName, database string) bool {
@@ -2585,29 +2542,6 @@ func tableDumpPrimaryKeyColumns(defs tree.TableDefs) ([]string, *tree.PrimaryKey
 	return names, tablePK
 }
 
-// The released COPY implementation left its internal CREATE in the catalog
-// after renaming the relation. It used this qualified, canonical UUIDv7 name.
-func tableDumpCreateTableMatches(table *tree.TableName, database, name string) bool {
-	actual := string(table.ObjectName)
-	if strings.EqualFold(actual, name) {
-		return true
-	}
-	if database == "" || !table.ExplicitSchema || table.AtTsExpr != nil || table.IcebergRef != nil ||
-		!strings.EqualFold(string(table.SchemaName), database) {
-		return false
-	}
-	prefix := name + "_copy_"
-	if len(actual) != len(prefix)+36 || !strings.EqualFold(actual[:len(prefix)], prefix) {
-		return false
-	}
-	return tableDumpCanonicalUUIDv7(actual[len(prefix):])
-}
-
-func tableDumpCanonicalUUIDv7(suffix string) bool {
-	id, err := uuid.Parse(suffix)
-	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122 && id.String() == suffix
-}
-
 func tableDumpV1CollationIndependentType(typ types.T) bool {
 	// These domains compare native values or bytes independent of the
 	// default text collation.
@@ -2679,14 +2613,6 @@ func tableDumpV1CollationIndependentExpression(expr *plan.Expr) bool {
 	return tableDumpV1CollationIndependentExpression(expr.GetLit().GetSrc())
 }
 
-func isTableDumpTargetDefinition(create *tree.CreateTable) bool {
-	return !(create.Temporary || create.IsClusterTable || create.IsAsSelect ||
-		create.AsSource != nil || create.IsAsLike || create.PartitionOption != nil ||
-		create.Param != nil || create.IcebergParam != nil || create.MongoDBParam != nil ||
-		create.DataStreamParam != nil || create.ForeignParam != nil || create.KafkaParam != nil ||
-		create.SubscriptionOption != nil)
-}
-
 // The parser has already verified a self-contained CREATE TABLE. Rewrite
 // only its header so the original definitions, literals and options are read
 // under the same SQL mode during planning and execution.
@@ -2747,8 +2673,8 @@ func matchTableDumpMainSchema(
 	if hash == manifest.SchemaHash && tableDumpMainRelationHasHash(manifest, hash) {
 		return tableDumpSchemaMatch{hash: hash}, nil
 	}
-	if len(target.Checks) != 0 && target.Name != manifest.SourceTable {
-		names := tableDumpDeclaredCheckNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
+	if len(target.Checks) != 0 && (target.Name != manifest.SourceTable || len(manifest.CheckOrdinals) != 0) {
+		names := sqlplan.TableCheckDeclarationNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
 		renamed, aliases, err := tableDumpRenamedCheckHash(ctx, target, manifest, names)
 		if err != nil || renamed != "" {
 			return tableDumpSchemaMatch{hash: renamed, checkAliases: aliases}, err
@@ -2785,7 +2711,7 @@ func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDum
 			continue
 		}
 		create, ok := node.(*tree.CreateTable)
-		valid := ok && isTableDumpTargetDefinition(create)
+		valid := ok && sqlplan.IsTableDumpTargetDefinition(create)
 		node.Free()
 		if !valid {
 			return "", moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
@@ -2917,7 +2843,7 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 				tableDumpMainRelationHasHash(manifest, match.hash) {
 				sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, ddlMode)
 				if sourceDDL != nil {
-					releasedBindings = tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
+					releasedBindings = sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
 						tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
 					sourceDDL.Free()
 				}

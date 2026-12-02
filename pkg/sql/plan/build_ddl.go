@@ -4513,13 +4513,14 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 		checkName := check.name
 		var generatedOrdinal uint32
-		if checkName == "" {
+		ordinals, _ := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+		position := len(createTable.TableDef.Checks)
+		if checkName == "" || ordinals.IsLegacyGenerated(position, checkName) {
 			// Unnamed CHECKs are named <table>_chk_<n>, unique to the owning
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
-			ordinals, _ := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
-			generatedOrdinal = ordinals.ForCheck(len(createTable.TableDef.Checks))
+			generatedOrdinal = ordinals.ForCheck(position)
 			checkName = AutoCheckConstraintName(createTable.TableDef.Name, int(generatedOrdinal))
 		}
 		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {
@@ -4914,6 +4915,11 @@ func ctasNeedsExplicitSourceProjection(cols, sourceCols []*ColDef) bool {
 	return false
 }
 
+// LegacyGeneratedCheckName is the spelling stored by released catalogs.
+func LegacyGeneratedCheckName(ordinal uint32) string {
+	return fmt.Sprintf("__mo_chk_%d", ordinal)
+}
+
 // AutoCheckConstraintName names an unnamed CHECK by its one-based position.
 func AutoCheckConstraintName(tableName string, ordinal int) string {
 	return fmt.Sprintf("%s_chk_%d", tableName, ordinal)
@@ -4974,7 +4980,7 @@ func appendCheckDef(
 	}
 	checkName := name
 	if checkName == "" {
-		checkName = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
@@ -5086,7 +5092,7 @@ func appendCheckDef(
 		}
 	}
 	if name == "" {
-		name = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
 		return err

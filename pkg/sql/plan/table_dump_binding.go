@@ -23,12 +23,14 @@ import (
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -1666,4 +1668,81 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		}
 	}
 	return sensitive, nil
+}
+
+// TableCheckDeclarationNames reads CHECK names in declaration order from a CREATE
+// belonging to the given table. An empty name denotes an anonymous CHECK.
+func TableCheckDeclarationNames(ctx context.Context, sql, database, table string) []string {
+	for _, mode := range TableDumpParserModesForOrigin(sql) {
+		node, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
+		if err != nil {
+			continue
+		}
+		if create, ok := node.(*tree.CreateTable); ok && IsTableDumpTargetDefinition(create) &&
+			MatchesCatalogTableName(&create.Table, database, table) {
+			names, _ := TableDumpCheckDeclarations(create)
+			node.Free()
+			return names
+		}
+		node.Free()
+	}
+	return nil
+}
+
+// TableDumpCheckDeclarations extracts the names and charset evidence used by archive fingerprints.
+func TableDumpCheckDeclarations(create *tree.CreateTable) (names []string, implicitCharset bool) {
+	for _, def := range create.Defs {
+		switch def := def.(type) {
+		case *tree.CheckIndex:
+			names = append(names, def.ConstraintSymbol)
+		case *tree.ColumnTableDef:
+			for _, attr := range def.Attributes {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					names = append(names, check.Name)
+				}
+			}
+		}
+	}
+	implicitCharset = true
+	for _, option := range create.Options {
+		switch option.(type) {
+		case *tree.TableOptionCharset, *tree.TableOptionCollate:
+			implicitCharset = false
+		}
+	}
+	return names, implicitCharset
+}
+
+// MatchesCatalogTableName recognizes the logical owner of retained CREATE SQL.
+// The released COPY implementation left its internal CREATE in the catalog
+// after renaming the relation. It used this qualified, canonical UUIDv7 name.
+func MatchesCatalogTableName(table *tree.TableName, database, name string) bool {
+	actual := string(table.ObjectName)
+	if strings.EqualFold(actual, name) {
+		return true
+	}
+	if database == "" || !table.ExplicitSchema || table.AtTsExpr != nil || table.IcebergRef != nil ||
+		!strings.EqualFold(string(table.SchemaName), database) {
+		return false
+	}
+	prefix := name + "_copy_"
+	if len(actual) != len(prefix)+36 || !strings.EqualFold(actual[:len(prefix)], prefix) {
+		return false
+	}
+	return IsCanonicalUUIDv7(actual[len(prefix):])
+}
+
+// IsCanonicalUUIDv7 recognizes the canonical identifiers used in released catalog names.
+func IsCanonicalUUIDv7(suffix string) bool {
+	id, err := uuid.Parse(suffix)
+	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122 && id.String() == suffix
+}
+
+// IsTableDumpTargetDefinition identifies standalone ordinary CREATE TABLE definitions.
+func IsTableDumpTargetDefinition(create *tree.CreateTable) bool {
+	return !(create.Temporary || create.IsClusterTable || create.IsAsSelect ||
+		create.AsSource != nil || create.IsAsLike || create.PartitionOption != nil ||
+		create.Param != nil || create.IcebergParam != nil || create.MongoDBParam != nil ||
+		create.DataStreamParam != nil || create.ForeignParam != nil || create.KafkaParam != nil ||
+		create.SubscriptionOption != nil)
 }

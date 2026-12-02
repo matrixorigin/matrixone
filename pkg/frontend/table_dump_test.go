@@ -2804,10 +2804,10 @@ func testTableDumpCheckDeclarations(ctx context.Context, sql, database, name str
 		return nil, false, false
 	}
 	defer create.Free()
-	if !tableDumpCreateTableMatches(&create.Table, database, name) {
+	if !sqlplan.MatchesCatalogTableName(&create.Table, database, name) {
 		return nil, false, false
 	}
-	names, implicit := collectTableDumpCheckDeclarations(create)
+	names, implicit := sqlplan.TableDumpCheckDeclarations(create)
 	return names, implicit, true
 }
 
@@ -2947,10 +2947,11 @@ func TestTableDumpManifestCreateSQLRebuildsAlteredLegacyText(t *testing.T) {
 func TestTableDumpManifestCreateSQLKeepsCheckNamingIntent(t *testing.T) {
 	for _, tc := range []struct {
 		name, declaration, storedName, replayName string
+		ordinals                                  sqlplan.TableDumpCheckOrdinals
 	}{
-		{"current anonymous", "check (id > 0)", "source_chk_1", ""},
-		{"released anonymous", "check (id > 0)", "__mo_chk_1", ""},
-		{"explicit release-like name", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1"},
+		{"current anonymous", "check (id > 0)", "source_chk_1", "", nil},
+		{"released anonymous", "check (id > 0)", "__mo_chk_1", "__mo_chk_1", sqlplan.TableDumpCheckOrdinals{1}},
+		{"explicit release-like name", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			def := &plan.TableDef{
@@ -2963,13 +2964,14 @@ func TestTableDumpManifestCreateSQLKeepsCheckNamingIntent(t *testing.T) {
 				}},
 				Checks: []*plan.CheckDef{{Name: tc.storedName, OriginSql: "`id` > 0"}},
 			}
-			sql, _, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
+			sql, ordinals, err := tableDumpManifestCreateSQL(t.Context(), def, nil)
 			require.NoError(t, err)
 			create := parseTableDumpCreateDeclaration(t.Context(), sql, "")
 			require.NotNil(t, create)
 			defer create.Free()
-			names, _ := collectTableDumpCheckDeclarations(create)
+			names, _ := sqlplan.TableDumpCheckDeclarations(create)
 			require.Equal(t, []string{tc.replayName}, names)
+			require.Equal(t, tc.ordinals, ordinals)
 			require.Equal(t, tc.storedName, def.Checks[0].Name)
 		})
 	}

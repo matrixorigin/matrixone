@@ -260,21 +260,12 @@ func autoIncrementValueToOffset(value uint64) uint64 {
 	return 0
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, bindings alterColumnBindings, pureAddColumns bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	// 1. get origin table name and Schema name
 	schemaName, tableName := string(stmt.Table.Schema()), string(stmt.Table.Name())
 	if schemaName == "" {
 		schemaName = cctx.DefaultDatabase()
-	}
-
-	var snapshot *Snapshot
-	_, tableDef, err := cctx.Resolve(schemaName, tableName, snapshot, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
 
 	if tableDef.IsTemporary {
@@ -665,7 +656,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 
 	var createTmpDdl string
 	createDisplaySql, _, err := constructCreateTableSQL(
-		cctx, copyTableDef, snapshot, true, nil, true, nil,
+		cctx, copyTableDef, nil, true, nil, true, nil,
 		false, "", // Internal SQL is parsed in ordinary mode.
 		&createTmpDdl, nil, nil,
 	)
@@ -1560,6 +1551,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
 	}
+	// Recover generated names before DROP can change their position and COPY
+	// can replace the original anonymous declaration with an explicit name.
+	tableDef = RecoverGeneratedCheckOrdinals(ctx.GetContext(), tableDef)
 	pureAddColumns := pureAlterAddColumns(stmt.Options)
 	bindings := analyzeAlterColumnBindings(tableDef, stmt.Options)
 	options, err := resolveAlterConstraintOptions(ctx, tableDef, stmt.Options, bindings)
@@ -1608,7 +1602,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
-		return buildAlterTableCopy(stmt, ctx, bindings, pureAddColumns)
+		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
 	} else {
 		return buildAlterTableInplace(stmt, ctx)
 	}

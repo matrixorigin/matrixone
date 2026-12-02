@@ -175,6 +175,35 @@ func TestAlterCheckGeneratedNames(t *testing.T) {
 	}
 }
 
+func TestAlterCheckKeepsReleasedNameProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name, symbol     string
+		surviving, added uint32
+	}{
+		{"anonymous", "", 2, 3},
+		{"explicit lookalike", "constraint __mo_chk_2 ", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v >= 0), "+tc.symbol+"check(v < 100))")
+			source := mock.ctxt.tables["check_t"]
+			// v4.2.9 stored the same spelling for both declarations.
+			for i, check := range source.Checks {
+				check.Name = LegacyGeneratedCheckName(uint32(i + 1))
+				check.GeneratedNameOrdinal = 0
+			}
+			p, err := runOneStmt(mock, t, "alter table check_t drop check __mo_chk_1, add check(v < 200)")
+			require.NoError(t, err)
+			checks := p.GetDdl().GetAlterTable().CopyTableDef.Checks
+			require.Len(t, checks, 2)
+			require.Equal(t, "__mo_chk_2", checks[0].Name)
+			require.Equal(t, tc.surviving, checks[0].GeneratedNameOrdinal)
+			require.Equal(t, AutoCheckConstraintName("check_t", int(tc.added)), checks[1].Name)
+			require.Equal(t, tc.added, checks[1].GeneratedNameOrdinal)
+			require.Zero(t, source.Checks[1].GeneratedNameOrdinal)
+		})
+	}
+}
+
 func TestAlterCheckRejectsInvalidActions(t *testing.T) {
 	for _, test := range []struct{ clause, want string }{
 		{"add constraint ck check(v>0)", "duplicate check constraint"},
