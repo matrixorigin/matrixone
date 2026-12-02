@@ -127,7 +127,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -136,8 +136,21 @@ func constructCreateTableSQL(
 // fingerprints. Its output is hash input, not replayable SQL. Ordinary SQL
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, false)
+}
+
+// ConstructCreateTableSQLForReleasedNumericDumpHash uses the common numeric
+// fingerprint of v4.2.8 and v4.2.9. Its caller verifies v1 provenance.
+func ConstructCreateTableSQLForReleasedNumericDumpHash(tableDef *plan.TableDef) (string, error) {
+	if effectiveTableCharsetForShowCreate(tableDef) != uint32(types.CharsetUTF8) {
+		return "", moerr.NewInvalidInputNoCtx("released numeric table dump requires the default table collation")
+	}
+	return constructCreateTableSQLForDumpHash(tableDef, true)
+}
+
+func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, omitTableCharset bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, omitTableCharset, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -152,6 +165,7 @@ func constructCreateTableSQLWithCommentFormat(
 	sourceSubscription *SubscriptionMeta,
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
+	omitTableCharset bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -748,7 +762,7 @@ func constructCreateTableSQLWithCommentFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
-	if tableDef.TableType != catalog.SystemExternalRel {
+	if !omitTableCharset && tableDef.TableType != catalog.SystemExternalRel {
 		// Replayed definitions (LIKE, rebuilds and historical restore) must not
 		// inherit a different target database default. Ordinary SHOW can omit
 		// general_ci only when the current database would actually supply it.
