@@ -46,41 +46,84 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 			{Name: "k", Typ: planpb.Type{Id: int32(types.T_int64)}},
 		},
 	}
-	stats := &statsinfo.StatsInfo{BlockNumber: 1200, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"k": {Overlap: 1}}}
+	stats := &statsinfo.StatsInfo{ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+		"id": {Overlap: 0}, "k": {Overlap: 1},
+	}}
 
 	// A rare row interval can still cover many zonemap blocks when the
 	// loaded data is not physically sorted. Each bound may cover many blocks
 	// even when the conjunction matches very few rows.
-	var ranges []*planpb.Expr
-	for i := int64(0); i < 10; i++ {
-		lo := bind(">", col(1), bound(i*10))
-		hi := bind("<", col(1), bound(i*10+5))
+	interval := func(pos int32, from int64) *planpb.Expr {
+		lo := bind(">", col(pos), bound(from))
+		hi := bind("<", col(pos), bound(from+5))
 		lo.Selectivity, hi.Selectivity = 0.5, 0.5
 		rangeExpr := bind("and", lo, hi)
 		rangeExpr.Selectivity = 1e-8
-		ranges = append(ranges, rangeExpr)
+		return rangeExpr
 	}
-	compound := bind("or", ranges...)
+	compound := bind("or", interval(1, 10), interval(1, 20))
 	compound.Selectivity = 1e-7
-	require.Equal(t, 1.0, estimateScanFilterBlockSelectivity(ctx, compound, table, stats, nil))
+	scan, pruning := estimateScanFilterBlockSelectivity(compound, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	require.InDelta(t, 5e-5, pruning, 1e-12)
 
 	// Ordered point probes still estimate a small union of blocks.
 	a, b := bind("=", col(0), bound(10)), bind("=", col(0), bound(20))
 	a.Selectivity, b.Selectivity = 0.001, 0.001
 	points := bind("or", a, b)
 	points.Selectivity = 0.002
-	require.Less(t, estimateScanFilterBlockSelectivity(ctx, points, table, stats, nil), 1.0)
-	// Mixed-column OR predicates retain the existing scan cost model used by
-	// regular index merge selection.
-	mixed := bind("or", a, bind("=", col(1), bound(20)))
-	mixed.Selectivity = 0.002
-	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats),
-		estimateScanFilterBlockSelectivity(ctx, mixed, table, stats, nil))
+	scan, _ = estimateScanFilterBlockSelectivity(points, table, stats, nil)
+	require.Equal(t, 0.002, scan)
 
-	// One simple range retains its existing block estimate.
-	one := bind("between", col(1), bound(10), bound(20))
-	one.Selectivity = 0.5
-	require.Equal(t, 1.0, estimateScanFilterBlockSelectivity(ctx, one, table, stats, nil))
+	ordered := bind("or", interval(0, 10), interval(0, 20))
+	ordered.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(ordered, table, stats, nil)
+	require.Equal(t, ordered.Selectivity, scan, "ordered narrow intervals keep the layout estimate")
+
+	// A mixed subtree can be hidden behind a same-column first arm.
+	mixed := bind("or", interval(1, 10), bind("and", a, interval(1, 20)))
+	mixed.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(mixed, table, stats, nil)
+	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats), scan)
+}
+
+func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	table := mock.tables["nation"]
+	table.TblId = 42001
+	mock.objects["nation"].Obj = int64(table.TblId)
+	stats := NewStatsInfo()
+	stats.TableCnt, stats.BlockNumber = 10_000_000, 1_228
+	stats.DataTypeMap["n_regionkey"] = uint64(types.T_int32)
+	stats.MinValMap["n_regionkey"], stats.MaxValMap["n_regionkey"] = 0, 1_000_000_000
+	stats.ShuffleRangeMap["n_regionkey"] = &statsinfo.ShuffleRange{Overlap: 0.99}
+	cache := NewStatsCache()
+	cache.Set(table.TblId, stats)
+	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
+		MockCompilerContext: mock, statsCache: cache,
+	}}
+
+	stmt, err := mysql.ParseOne(ctx.GetContext(), `select n_regionkey from nation
+		where (n_regionkey > 499999990 and n_regionkey < 500000000)
+		   or (n_regionkey > 749999990 and n_regionkey < 750000000)`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	var scan *planpb.Node
+	for _, node := range p.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN {
+			scan = node
+			break
+		}
+	}
+	require.NotNil(t, scan)
+	require.GreaterOrEqual(t, scan.Stats.BlockNum, int32(stats.BlockNumber))
+	require.Equal(t, stats.TableCnt, scan.Stats.Cost)
+	require.Less(t, scan.Stats.Outcnt, 1.0)
+	require.Len(t, scan.FilterList, 1)
+	require.Len(t, scan.BlockFilterList, 1, "object overlap must not discard block zonemap pruning")
+	require.True(t, blockFilterSemanticallyEquivalent(scan.FilterList[0], scan.BlockFilterList[0]))
 }
 
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
@@ -218,7 +261,7 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 				if test.missingStats || test.statsErr {
 					require.Equal(t, DefaultStats(), actual, "准入不能伪造统计")
 				} else {
-					blockSel := estimateScanFilterBlockSelectivity(ctx, filter, node.TableDef, stats, builder)
+					blockSel := estimateFilterBlockSelectivity(ctx, filter, node.TableDef, stats)
 					require.Equal(t, 60000*blockSel, actual.Cost, "不能靠降低估算成本绕过准入")
 				}
 				if test.want {

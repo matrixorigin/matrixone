@@ -1355,32 +1355,52 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
-// Estimate the blocks touched by a scan predicate from its Boolean branches.
-// The row selectivity of an entire OR of narrow ranges can be tiny even when
-// each range's bounds intersect most blocks.
-func estimateScanFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, builder *QueryBuilder) float64 {
-	if !ExprIsZonemappable(ctx, expr) {
-		return 1
+// estimateScanFilterBlockSelectivity returns the scan estimate and the
+// original estimate used to decide whether to retain the pruning predicate.
+// The caller has checked zonemap support for the entire tree.
+func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, builder *QueryBuilder) (scan, pruning float64) {
+	col := extractColRefInFilter(expr)
+	pruning = estimateColumnBlockSelectivity(expr, tableDef, s, col)
+	fn := expr.GetF().GetFunc().GetObjName()
+	if pruning >= 1 || fn != "and" && fn != "or" {
+		return pruning, pruning
 	}
-	if fn := expr.GetF(); fn != nil && (fn.Func.ObjName == "and" || fn.Func.ObjName == "or") && len(fn.Args) > 0 && extractColRefInFilter(expr) != nil {
-		blockSel := 0.0
-		if fn.Func.ObjName == "and" {
-			blockSel = 1
-		}
+	colName := tableDef.Cols[col.ColPos].Name
+	// Row selectivity is already a useful proxy for blocks on ordered data.
+	if GetSortOrder(tableDef, col.ColPos) >= 0 || getOverlap(s, colName) < overlapThreshold/3 ||
+		!exprOnlyReferencesColumns(expr, col.RelPos, map[int32]struct{}{col.ColPos: {}}) {
+		return pruning, pruning
+	}
+	return max(pruning, estimateScanBranchBlockSelectivity(expr, colName, s, builder)), pruning
+}
+
+// Branches share one column and one zonemap capability check. Compose their
+// estimates without reclassifying the subtrees or recomputing Boolean row estimates.
+func estimateScanBranchBlockSelectivity(expr *plan.Expr, colName string, s *pb.StatsInfo, builder *QueryBuilder) float64 {
+	fn := expr.GetF()
+	switch fn.GetFunc().GetObjName() {
+	case "and":
+		selectivity := 1.0
 		for _, arg := range fn.Args {
-			if arg.Selectivity == 0 {
-				estimateExprSelectivity(arg, builder, s)
-			}
-			argSel := estimateScanFilterBlockSelectivity(ctx, arg, tableDef, s, builder)
-			if fn.Func.ObjName == "and" {
-				blockSel = math.Min(blockSel, argSel)
-			} else {
-				blockSel = math.Min(1, blockSel+argSel)
+			selectivity = min(selectivity, estimateScanBranchBlockSelectivity(arg, colName, s, builder))
+		}
+		return selectivity
+	case "or":
+		selectivity := 0.0
+		for _, arg := range fn.Args {
+			selectivity += estimateScanBranchBlockSelectivity(arg, colName, s, builder)
+			if selectivity >= 1 {
+				return 1
 			}
 		}
-		return blockSel
+		return selectivity
+	default:
+		if extractColRefInFilter(expr) == nil {
+			return 1
+		}
+		estimateExprSelectivity(expr, builder, s)
+		return calcBlockSelectivityUsingShuffleRange(s, colName, expr)
 	}
-	return estimateFilterBlockSelectivity(ctx, expr, tableDef, s)
 }
 
 // harsh estimate of block selectivity, will improve it in the future
@@ -1388,7 +1408,10 @@ func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableD
 	if !ExprIsZonemappable(ctx, expr) {
 		return 1
 	}
-	col := extractColRefInFilter(expr)
+	return estimateColumnBlockSelectivity(expr, tableDef, s, extractColRefInFilter(expr))
+}
+
+func estimateColumnBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, col *plan.ColRef) float64 {
 	if col != nil && col.ColPos >= 0 && int(col.ColPos) < len(tableDef.Cols) {
 		sortOrder := GetSortOrder(tableDef, col.ColPos)
 		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr)
@@ -2305,21 +2328,24 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	}
 
 	var blockExprList []*plan.Expr
+	ctx := builder.GetContext()
 	for i := range node.FilterList {
 		filter := node.FilterList[i]
-		currentBlockSel := 1.0
+		admitWithoutStats := hint != 2 && (hint == 1 || isSimpleZoneMapFilter(filter) ||
+			strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) || logicalPrefixOnTable(filter.GetF(), node.TableDef))
+		zonemappable := (s != nil || admitWithoutStats) && ExprIsZonemappable(ctx, filter)
+		currentBlockSel, pruningSel := 1.0, 1.0
 		if s != nil {
 			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
-			currentBlockSel = estimateScanFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s, builder)
+			if zonemappable {
+				currentBlockSel, pruningSel = estimateScanFilterBlockSelectivity(filter, node.TableDef, s, builder)
+			}
 			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
 		}
-		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。
-		// 简单比较仍下推；其余表达式保留既有成本策略及语义安全检查。
-		if hint != 2 && (hint == 1 || isSimpleZoneMapFilter(filter) || currentBlockSel < 1 ||
-			strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) || logicalPrefixOnTable(filter.GetF(), node.TableDef)) &&
-			ExprIsZonemappable(builder.GetContext(), filter) {
+		// A full scan estimate can coexist with useful block-level pruning.
+		if hint != 2 && zonemappable && (admitWithoutStats || pruningSel < 1) {
 			copyOfExpr := DeepCopyExpr(filter)
-			copyOfExpr.Selectivity = currentBlockSel
+			copyOfExpr.Selectivity = pruningSel
 			blockExprList = append(blockExprList, copyOfExpr)
 		}
 		blockSel = andSelectivity(blockSel, currentBlockSel)
