@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -41,6 +42,33 @@ func validateGeometrySRID(srid int64) error {
 
 func isEnumPlanType(typ *plan.Type) bool {
 	return typ != nil && typ.Id == int32(types.T_enum) && len(typ.GetEnumvalues()) > 0
+}
+
+func enumHasEmptyMember(typ *plan.Type) bool {
+	if !isEnumPlanType(typ) {
+		return false
+	}
+	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.EnumEncoding)
+	return err == nil && slices.Contains(members, "")
+}
+
+// enumDisplayColumn recognizes a read of one stored ordinal with a fixed
+// domain. A computed operand or a sourced literal can have other dependencies.
+func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
+	if !isEnumDisplayValueExpr(expr) {
+		return nil
+	}
+	f := expr.GetF()
+	id, overload := function.DecodeOverloadID(f.Func.Obj)
+	if id != function.CAST_INDEX_TO_VALUE || overload != int32(len(f.Args)-2) ||
+		f.Args[0].GetLit().Src != nil || (len(f.Args) == 3 && f.Args[2].GetLit().Src != nil) {
+		return nil
+	}
+	ordinal := f.Args[1]
+	if ordinal.GetCol() == nil && ordinal.GetCorr() == nil {
+		return nil
+	}
+	return ordinal
 }
 
 // isSetPlanType identifies a SET column. SET is stored as T_uint64 with a non-empty
@@ -399,6 +427,31 @@ func mysqlSpecialTypeFuncNames(typ *plan.Type) (string, string, string, error) {
 	default:
 		return "", "", "", moerr.NewInternalErrorNoCtx("not enum/set type")
 	}
+}
+
+// A transparent SELECT may expose only the label of an ENUM. Carry its
+// original ordinal through the projection when the empty label is ambiguous.
+// A DISTINCT input or set operation owns its row identity and cannot be widened.
+func (builder *QueryBuilder) projectedEmptyEnumOrdinal(binding *Binding, pos int32) (*Expr, error) {
+	if binding == nil || pos < 0 || int(pos) >= len(binding.mysqlSpecialOrderTypes) ||
+		!enumHasEmptyMember(binding.mysqlSpecialOrderTypes[pos]) {
+		return nil, nil
+	}
+	col := GetColExpr(*binding.types[pos], binding.tag, pos)
+	distinctInputs := builder.distinctInputNodes(binding.nodeId)
+	transparent := func(node *plan.Node, _ int32) bool {
+		_, distinct := distinctInputs[node.NodeId]
+		return node.NodeType == plan.Node_PROJECT && !distinct
+	}
+	isOrdinalColumn := func(e *Expr) bool { return enumDisplayColumn(e).GetCol() != nil }
+	if !builder.isProjectedDisplayValueExpr(col, isOrdinalColumn, true, transparent, nil) {
+		return nil, nil
+	}
+	ordinal, found, err := builder.materializeProjectedMySQLSpecialStorage(col, nil, nil)
+	if !found || err != nil {
+		return nil, err
+	}
+	return ordinal, nil
 }
 
 // mysqlSpecialOrderTypeForExpr returns the storage type whose definition order

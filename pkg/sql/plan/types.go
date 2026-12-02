@@ -531,6 +531,9 @@ type BindContext struct {
 	windows    []*plan.Expr
 	times      []*plan.Expr
 
+	// Positions of bare ENUM group keys whose labels are rendered on read.
+	enumOrdinalGroups map[int32]bool
+
 	groupByAst      map[string]int32
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32

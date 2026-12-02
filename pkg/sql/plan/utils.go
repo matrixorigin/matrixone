@@ -2649,7 +2649,9 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 		if !exists {
 			return false
 		}
-		if f.IsRealTimeRelated() {
+		// Rendering a stored ENUM column depends only on that column and its
+		// literal domain, including when the column comes from an outer group.
+		if f.IsRealTimeRelated() && enumDisplayColumn(expr) == nil {
 			return true
 		}
 
