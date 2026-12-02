@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 
@@ -195,7 +196,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 			name = originName
 		}
 		cols[idx] = &plan.ColDef{
-			Name:       strings.ToLower(name),
+			Name:       sqlcompat.ToLower(name),
 			OriginName: originName,
 			Alg:        plan.CompressType_Lz4,
 			Typ:        expr.Typ,
@@ -307,7 +308,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 		}
 
 		cols[i] = &plan.ColDef{
-			Name: strings.ToLower(bindCtx.headings[i]),
+			Name: sqlcompat.ToLower(bindCtx.headings[i]),
 			Alg:  plan.CompressType_Lz4,
 			Typ:  *typ,
 			Default: &plan.Default{
@@ -1390,9 +1391,9 @@ func buildCreateTable(
 }
 
 func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef) (Type, error) {
-	source, ok := stmt.InheritedEnums[strings.ToLower(col.Name.ColName())]
+	source, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
 	if !ok {
-		return getTypeFromAst(ctx, col.Type)
+		return getDDLColumnType(ctx, col, enumCreateTableDefault(stmt.Options))
 	}
 	decl, ok := col.Type.(*tree.T)
 	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
@@ -1405,7 +1406,10 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 	if !slices.Equal(members, decl.InternalType.EnumValues) {
 		return Type{}, moerr.NewInternalErrorf(ctx, "member mismatch for inherited ENUM column %q", col.Name.ColName())
 	}
-	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding}, nil
+	if err := types.ValidateEnumCollation(source.EnumCollation); err != nil {
+		return Type{}, err
+	}
+	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding, EnumCollation: source.EnumCollation}, nil
 }
 
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef) error {
@@ -4277,7 +4281,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
 				for _, idx := range tableDef.Indexes {
-					nameLower := strings.ToLower(idx.IndexName)
+					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
 				}
 				if err := checkDuplicateConstraint(
@@ -4331,11 +4335,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
 				for _, idx := range tableDef.Indexes {
-					nameLower := strings.ToLower(idx.IndexName)
+					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
 				}
 				for _, idx := range addedIdxDefs {
-					constrNames[strings.ToLower(idx.IndexName)] = true
+					constrNames[sqlcompat.ToLower(idx.IndexName)] = true
 				}
 
 				if err := checkDuplicateConstraint(
@@ -4397,7 +4401,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				constrNames := map[string]bool{}
 				// Check not empty constraint name whether is duplicated.
 				for _, idx := range tableDef.Indexes {
-					nameLower := strings.ToLower(idx.IndexName)
+					nameLower := sqlcompat.ToLower(idx.IndexName)
 					constrNames[nameLower] = true
 				}
 
@@ -5811,7 +5815,7 @@ func validateAndSetHivePartitionOptions(ctx context.Context, proc *process.Proce
 			// applies to the narrow types exactly as it does to vecf32/vecf64.
 			return moerr.NewBadConfigf(ctx, "partition column '%s' cannot be a VECTOR type", pc)
 		}
-		canonical := strings.ToLower(col.Name)
+		canonical := sqlcompat.ToLower(col.Name)
 		if seen[canonical] {
 			return moerr.NewBadConfigf(ctx, "duplicate partition column '%s'", pc)
 		}
@@ -5823,12 +5827,13 @@ func validateAndSetHivePartitionOptions(ctx context.Context, proc *process.Proce
 			nullable = col.Default.NullAbility
 		}
 		colTypes = append(colTypes, tree.HivePartColType{
-			Id:           col.Typ.Id,
-			Width:        col.Typ.Width,
-			Scale:        col.Typ.Scale,
-			Enumvalues:   col.Typ.Enumvalues,
-			EnumEncoding: col.Typ.EnumEncoding,
-			NullAbility:  nullable,
+			Id:            col.Typ.Id,
+			Width:         col.Typ.Width,
+			Scale:         col.Typ.Scale,
+			Enumvalues:    col.Typ.Enumvalues,
+			EnumEncoding:  col.Typ.EnumEncoding,
+			EnumCollation: col.Typ.EnumCollation,
+			NullAbility:   nullable,
 		})
 	}
 
@@ -6105,9 +6110,9 @@ func stripHiveOptionKeys(opt []string) []string {
 }
 
 func findColInTableDefCaseInsensitive(cols []*plan.ColDef, name string) *plan.ColDef {
-	lower := strings.ToLower(name)
+	lower := sqlcompat.ToLower(name)
 	for _, col := range cols {
-		if strings.ToLower(col.Name) == lower {
+		if sqlcompat.ToLower(col.Name) == lower {
 			return col
 		}
 	}

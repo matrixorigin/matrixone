@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/objectkey"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -4114,7 +4115,7 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 	subCtx := NewBindContext(builder, cteRef.declarationCtx)
 	subCtx.cteName = table
 	subCtx.snapshot = cteRef.snapshot
-	if targets := ctx.numericTableProjectionTypes[strings.ToLower(table)]; len(targets) > 0 {
+	if targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]; len(targets) > 0 {
 		subCtx.numericProjectionTypes = targets
 	}
 	subCtx.recordCteInBinding(table,
@@ -4293,7 +4294,7 @@ func (builder *QueryBuilder) bindRecursiveCte(
 		return 0, moerr.NewNotSupported(builder.GetContext(), "SELECT ... FOR UPDATE on a recursive CTE")
 	}
 	//1. bind initial statement
-	targets := ctx.numericTableProjectionTypes[strings.ToLower(table)]
+	targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]
 	initCtx := NewBindContext(builder, cteRef.declarationCtx)
 	initCtx.cteName = table
 	if len(targets) > 0 {
@@ -5105,14 +5106,14 @@ func storeNumericProjectionSourceTargets(
 			ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
 			sources[i].alias, sources[i].targets, mergeCompatibleNumericTargets,
 		) {
-			changed = append(changed, strings.ToLower(sources[i].alias))
+			changed = append(changed, sqlcompat.ToLower(sources[i].alias))
 		}
 		if sources[i].sourceName != "" && sources[i].sourceSchema == "" {
 			if storeNumericTableProjectionTargetsWithMerge(
 				ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
 				sources[i].sourceName, sources[i].targets, mergeCompatibleNumericTargets,
 			) {
-				changed = append(changed, strings.ToLower(sources[i].sourceName))
+				changed = append(changed, sqlcompat.ToLower(sources[i].sourceName))
 			}
 		}
 	}
@@ -5457,7 +5458,7 @@ func numericProjectionUsingColumns(
 	if cond, ok := join.Cond.(*tree.UsingJoinCond); ok {
 		columns := make([]string, len(cond.Cols))
 		for i, col := range cond.Cols {
-			columns[i] = strings.ToLower(string(col))
+			columns[i] = sqlcompat.ToLower(string(col))
 		}
 		return columns, true
 	}
@@ -5525,7 +5526,7 @@ func storeNumericTableProjectionTargetsWithMerge(
 	targets []Type,
 	mergeCompatibleNumericTargets bool,
 ) bool {
-	key := strings.ToLower(table)
+	key := sqlcompat.ToLower(table)
 	existing, ok := targetsByTable[key]
 	if !ok {
 		targetsByTable[key] = append([]Type(nil), targets...)
@@ -5628,7 +5629,7 @@ func numericPhysicalTableOutputNames(builder *QueryBuilder, source numericProjec
 	}
 	names := make([]string, len(cols))
 	for i, col := range cols {
-		names[i] = strings.ToLower(col.Name)
+		names[i] = sqlcompat.ToLower(col.Name)
 	}
 	return names
 }
@@ -5696,7 +5697,7 @@ func resolveNumericProjectionSourceOutputs(
 		}
 		sources[i].outputNames = make([]string, len(sources[i].aliasCols))
 		for pos := range sources[i].aliasCols {
-			sources[i].outputNames[pos] = strings.ToLower(string(sources[i].aliasCols[pos]))
+			sources[i].outputNames[pos] = sqlcompat.ToLower(string(sources[i].aliasCols[pos]))
 		}
 	}
 }
@@ -5758,7 +5759,7 @@ func numericProjectionStatementOutputNames(
 		names := make([]string, 0, len(clause.Exprs))
 		for _, expr := range clause.Exprs {
 			if expr.As != nil && !expr.As.Empty() {
-				names = append(names, strings.ToLower(expr.As.Origin()))
+				names = append(names, sqlcompat.ToLower(expr.As.Origin()))
 				continue
 			}
 			switch item := expr.Expr.(type) {
@@ -5782,7 +5783,7 @@ func numericProjectionStatementOutputNames(
 					}
 					names = append(names, sources[sourceIdx].outputNames...)
 				} else {
-					names = append(names, strings.ToLower(item.ColName()))
+					names = append(names, sqlcompat.ToLower(item.ColName()))
 				}
 			default:
 				names = append(names, "")
@@ -5803,14 +5804,14 @@ func numericProjectionCteSource(
 	var cte *tree.CTE
 	if stmt.With != nil {
 		for _, candidate := range stmt.With.CTEs {
-			if strings.EqualFold(string(candidate.Name.Alias), table) {
+			if sqlcompat.EqualFold(string(candidate.Name.Alias), table) {
 				cte = candidate
 				break
 			}
 		}
 	}
 	if cte == nil && ctx != nil {
-		cte = ctx.numericCteByName[strings.ToLower(table)]
+		cte = ctx.numericCteByName[sqlcompat.ToLower(table)]
 	}
 	if cte == nil && ctx != nil {
 		if ref := ctx.findCTE(table); ref != nil {
@@ -5842,7 +5843,7 @@ func registerNumericCteDefinitions(stmt *tree.Select, ctx *BindContext) {
 		definitions[name] = cte
 	}
 	for _, cte := range stmt.With.CTEs {
-		definitions[strings.ToLower(string(cte.Name.Alias))] = cte
+		definitions[sqlcompat.ToLower(string(cte.Name.Alias))] = cte
 	}
 	ctx.numericCteByName = definitions
 }
@@ -5899,7 +5900,7 @@ func uniqueNumericStarSource(sources []numericProjectionSourceInfo, qualifier st
 		if !sources[i].outputKnown {
 			continue
 		}
-		if qualifier != "" && !strings.EqualFold(qualifier, sources[i].alias) {
+		if qualifier != "" && !sqlcompat.EqualFold(qualifier, sources[i].alias) {
 			continue
 		}
 		if matched >= 0 {
@@ -5929,11 +5930,11 @@ func seedNumericColumnTarget(sources []numericProjectionSourceInfo, name *tree.U
 	}
 	matchedSource, matchedPos := -1, -1
 	for i := range sources {
-		if qualifier := name.TblName(); qualifier != "" && !strings.EqualFold(qualifier, sources[i].alias) {
+		if qualifier := name.TblName(); qualifier != "" && !sqlcompat.EqualFold(qualifier, sources[i].alias) {
 			continue
 		}
 		for pos, outputName := range sources[i].outputNames {
-			if !strings.EqualFold(outputName, name.ColName()) {
+			if !sqlcompat.EqualFold(outputName, name.ColName()) {
 				continue
 			}
 			if matchedSource >= 0 {
@@ -6105,14 +6106,14 @@ func newRollupWindowRewriteState(selectExprs tree.SelectExprs) *rollupWindowRewr
 	for _, selectExpr := range selectExprs {
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			alias := selectExpr.As.Origin()
-			key := strings.ToLower(alias)
+			key := sqlcompat.ToLower(alias)
 			state.usedAliases[key] = struct{}{}
 			if _, exists := state.outputAliases[key]; !exists {
 				state.outputAliases[key] = alias
 			}
 		}
 		if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
-			state.usedAliases[strings.ToLower(colName)] = struct{}{}
+			state.usedAliases[sqlcompat.ToLower(colName)] = struct{}{}
 		}
 	}
 	return state
@@ -6134,7 +6135,7 @@ func (state *rollupWindowRewriteState) newInternalAlias() string {
 	for {
 		alias := fmt.Sprintf("%s%d", rollupWindowInternalAliasPrefix, state.nextAlias)
 		state.nextAlias++
-		key := strings.ToLower(alias)
+		key := sqlcompat.ToLower(alias)
 		if _, exists := state.usedAliases[key]; exists {
 			continue
 		}
@@ -6171,7 +6172,7 @@ func (state *rollupWindowRewriteState) addExprAlias(expr tree.Expr, alias string
 func (state *rollupWindowRewriteState) lookupExprAlias(expr tree.Expr) (string, bool) {
 	if state.activeNameAliases != nil {
 		if unresolvedName, ok := expr.(*tree.UnresolvedName); ok && !unresolvedName.Star && unresolvedName.NumParts == 1 {
-			if alias, exists := state.activeNameAliases[strings.ToLower(unresolvedName.ColNameOrigin())]; exists {
+			if alias, exists := state.activeNameAliases[sqlcompat.ToLower(unresolvedName.ColNameOrigin())]; exists {
 				return alias, true
 			}
 		}
@@ -9835,7 +9836,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if derivedSelect != nil && tbl.As.Alias == "" {
 			return 0, moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
-		targets := ctx.numericTableProjectionTypes[strings.ToLower(string(tbl.As.Alias))]
+		targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(string(tbl.As.Alias))]
 		if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
 			subCtx.numericProjectionTypes = targets
@@ -10092,7 +10093,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				cols[i] = col.Name
 			}
 			originCols[i] = cols[i]
-			cols[i] = strings.ToLower(cols[i])
+			cols[i] = sqlcompat.ToLower(cols[i])
 			// The synthetic __mo_query column of a foreign scan is hidden from
 			// star expansion (identified by its reserved ColId, so a real
 			// __mo_query column in a pre-existing schema stays visible).
@@ -10145,7 +10146,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				cols[i] = col
 			}
 			originCols[i] = cols[i]
-			cols[i] = strings.ToLower(cols[i])
+			cols[i] = sqlcompat.ToLower(cols[i])
 			types[i] = &projects[i].Typ
 			colIsHidden[i] = false
 			defaultVals[i] = ""

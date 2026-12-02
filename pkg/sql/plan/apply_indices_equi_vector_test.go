@@ -293,6 +293,14 @@ func TestEquiVectorTopKRejectionPreservesOriginal(t *testing.T) {
 			v.builder.qry.Nodes[v.mainScanNodeID].TableDef.Cols[1].Typ.NotNullable = false
 			v.builder.qry.Nodes[v.projNode.Children[0]].OrderBy[0].Expr.GetF().Args[0].Typ.NotNullable = false
 		}},
+		{"stale_nonnull_annotation", func(v vectorJoinPlanCase) {
+			// The operand remains marked NOT NULL from an earlier match.
+			v.builder.qry.Nodes[v.mainScanNodeID].TableDef.Cols[1].Typ.NotNullable = false
+		}},
+		{"runtime_sourced_literal", func(v vectorJoinPlanCase) {
+			probe := v.builder.qry.Nodes[v.projNode.Children[0]].OrderBy[0].Expr.GetF().Args[1]
+			probe.GetLit().Src = &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "needle"}}}
+		}},
 		{"param", func(v vectorJoinPlanCase) {
 			v.builder.qry.Nodes[v.projNode.Children[0]].OrderBy[0].Expr.GetF().Args[1].Expr = &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}
 		}},

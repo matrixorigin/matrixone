@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -328,7 +329,7 @@ func canWriteProtectedDatabase(ses *Session) bool {
 func normalizeProtectedDatabaseName(ses *Session, dbName string) string {
 	dbName = strings.TrimSpace(dbName)
 	if protectedDatabaseNamesAreLowerCased(ses) {
-		dbName = strings.ToLower(dbName)
+		dbName = sqlcompat.ToLower(dbName)
 	}
 	return dbName
 }
@@ -339,7 +340,7 @@ func resolveProtectedDatabaseRuntimeTarget(ses *Session, dbName string) string {
 		dbName = ses.GetDatabaseName()
 	}
 	if protectedDatabaseNamesAreLowerCased(ses) {
-		dbName = strings.ToLower(dbName)
+		dbName = sqlcompat.ToLower(dbName)
 	}
 	return dbName
 }

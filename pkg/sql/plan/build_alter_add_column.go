@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -57,7 +58,7 @@ func AddColumn(
 			"column name %s is reserved for external table scans", newColName)
 	}
 
-	colType, err := getTypeFromAst(ctx.GetContext(), specNewColumn.Type)
+	colType, err := getDDLColumnType(ctx.GetContext(), specNewColumn, enumDDLDefault{})
 	if err != nil {
 		return err
 	}
@@ -66,7 +67,9 @@ func AddColumn(
 	}
 	// Preserve the supported declaration while retaining ADD's acceptance of
 	// other charset declarations, as with CREATE TABLE.
-	applyColumnCharset(&colType, specNewColumn.Attributes)
+	if !isEnumPlanType(&colType) {
+		applyColumnCharset(&colType, specNewColumn.Attributes)
+	}
 	if err = checkTypeCapSize(ctx.GetContext(), &colType, newColName); err != nil {
 		return err
 	}
@@ -171,7 +174,7 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			constrNames := map[string]bool{}
 			// Check not empty constraint name whether is duplicated.
 			for _, idx := range alterPlan.CopyTableDef.Indexes {
-				nameLower := strings.ToLower(idx.IndexName)
+				nameLower := sqlcompat.ToLower(idx.IndexName)
 				constrNames[nameLower] = true
 			}
 			// set empty constraint names(index and unique index)
@@ -675,7 +678,7 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if int(e.Col.ColPos) < len(cols) {
-			return strings.EqualFold(cols[e.Col.ColPos].Name, colName)
+			return sqlcompat.EqualFold(cols[e.Col.ColPos].Name, colName)
 		}
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {
@@ -712,7 +715,7 @@ func checkCycleHelper(ctx context.Context, tableDef *TableDef, targetColName str
 		pos := int(e.Col.ColPos)
 		if pos < len(tableDef.Cols) {
 			refColName := tableDef.Cols[pos].Name
-			if strings.EqualFold(refColName, targetColName) {
+			if sqlcompat.EqualFold(refColName, targetColName) {
 				return moerr.NewInvalidInputf(ctx, "generated column '%s' has a circular dependency", targetColName)
 			}
 			if !visited[refColName] {

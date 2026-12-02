@@ -257,7 +257,8 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 
 	builder := NewQueryBuilder(plan.Query_SELECT, newVectorJoinMockCtx(), false, true)
 	ctx := NewBindContext(builder, nil)
-	mainTableDef := newVectorJoinTableDef(true, false)
+	// Keep the SEMI membership fixtures focused on a complete, non-NULL IVF domain.
+	mainTableDef := newVectorJoinTableDef(true, opts.joinType == plan.Node_SEMI)
 	if opts.joinType == plan.Node_SEMI {
 		for _, indexDef := range newVectorJoinIvfIndex().IndexDefs {
 			mainTableDef.Indexes = append(mainTableDef.Indexes, indexDef)
@@ -654,9 +655,21 @@ func TestBuildVectorSortContextThroughJoin_RejectsNullableProviderVector(t *test
 		joinType:       plan.Node_INNER,
 		providerSingle: true,
 	})
+	sort := tc.builder.qry.Nodes[tc.projNode.Children[0]]
+	probe := sort.OrderBy[0].Expr.GetF().Args[1]
+	probe.Typ.NotNullable = true
+	require.Nil(t, tc.builder.buildVectorSortContextThroughJoin(tc.projNode))
 
-	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
-	require.Nil(t, vecCtx)
+	// The same stale annotation on a passthrough projection is no stronger.
+	tag := tc.builder.genNewBindTag()
+	project := &plan.Node{NodeType: plan.Node_PROJECT, BindingTags: []int32{tag},
+		Children: []int32{tc.providerNodeID}, ProjectList: []*plan.Expr{probe}}
+	require.False(t, tc.builder.providerColIsNonNull(project, tag, 0))
+
+	provider := tc.builder.qry.Nodes[tc.providerNodeID]
+	provider.FilterList = append(provider.FilterList, newVectorJoinIsNotNullFilter(provider.BindingTags[0], 1))
+	require.True(t, tc.builder.providerColIsNonNull(project, tag, 0))
+	require.NotNil(t, tc.builder.buildVectorSortContextThroughJoin(tc.projNode))
 }
 
 func TestBuildVectorSortContextThroughJoin_RejectsLimitOnlyProvider(t *testing.T) {
@@ -699,12 +712,20 @@ func TestApplyIndicesForSortUsingIvfflat_JoinThroughKeepsProviderChild(t *testin
 	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
 	require.NotNil(t, vecCtx)
 
-	newNodeID, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, newVectorJoinIvfIndex(), nil, nil)
+	index := newVectorJoinIvfIndex()
+	_, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, index, nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, findIvfTableFunctionNode(tc.builder, tc.projNodeID), "the provider's non-NULL vector only proves one side")
+
+	scan := vecCtx.scanNode
+	scan.FilterList = []*plan.Expr{newVectorJoinIsNotNullFilter(scan.BindingTags[0], 1)}
+	newNodeID, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, index, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, tc.projNodeID, newNodeID)
 
-	funcScan := findFirstNodeByType(tc.builder, plan.Node_FUNCTION_SCAN)
+	funcScan := findIvfTableFunctionNode(tc.builder, tc.projNodeID)
 	require.NotNil(t, funcScan)
+	require.Equal(t, "ivf_search", funcScan.TableDef.TblFunc.Name)
 	require.Equal(t, []int32{tc.providerNodeID}, funcScan.Children)
 	require.Equal(t, int32(1), funcScan.TblFuncExprList[1].GetCol().ColPos)
 }

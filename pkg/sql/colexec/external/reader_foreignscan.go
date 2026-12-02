@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreigntvf"
@@ -213,7 +214,7 @@ func checkPushedColumns(ctx context.Context, got []string, param *ExternalParam)
 				"predicate pushdown ('pushdown' = 'true') cannot place declared column %q at result position %d of %d",
 				attr.ColName, idx+1, len(got))
 		}
-		if !strings.EqualFold(got[idx], attr.ColName) {
+		if !sqlcompat.EqualFold(got[idx], attr.ColName) {
 			return moerr.NewInvalidInputf(ctx,
 				"predicate pushdown ('pushdown' = 'true') requires the query to return the table's declared columns, but column %d is named %q at the source and %q in the table; alias it, or drop the option to keep the positional mapping",
 				idx+1, got[idx], attr.ColName)

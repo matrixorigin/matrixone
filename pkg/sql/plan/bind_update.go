@@ -24,10 +24,26 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
+
+// OLD row images already have the stored column type. Only presentation
+// wrappers and type-specific constraints need normalization for index maintenance.
+func normalizeUpdateStoredValue(ctx context.Context, expr *Expr, target Type) (*Expr, error) {
+	switch {
+	case isEnumPlanType(&target):
+		return forceAssignmentCastExpr(ctx, expr, target)
+	case isSetPlanType(&target):
+		return funcCastForSetType(ctx, expr, target)
+	case isGeometryPlanType(&target):
+		return funcCastForGeometryType(ctx, expr, target)
+	default:
+		return expr, nil
+	}
+}
 
 func (builder *QueryBuilder) makeUpdatedClusterByExpr(
 	alias string,
@@ -311,40 +327,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				if err != nil {
 					return 0, err
 				}
-				if col != nil && isEnumPlanType(&col.Typ) {
-					selectNode.ProjectList[colPos], err = funcCastForEnumType(builder.GetContext(), updateExpr, col.Typ)
-					if err != nil {
-						return 0, err
-					}
-				} else if col != nil && isSetPlanType(&col.Typ) {
-					selectNode.ProjectList[colPos], err = funcCastForSetType(builder.GetContext(), updateExpr, col.Typ)
-					if err != nil {
-						return 0, err
-					}
-				} else if col != nil && isGeometryPlanType(&col.Typ) {
-					selectNode.ProjectList[colPos], err = funcCastForGeometryType(builder.GetContext(), updateExpr, col.Typ)
-					if err != nil {
-						return 0, err
-					}
-				} else {
-					selectNode.ProjectList[colPos], err = builder.forceProjectedAssignmentCastExpr(
-						updateExpr, updateExpr, col.Typ, stmt.Ignore)
-					if err != nil {
-						return 0, err
-					}
+				selectNode.ProjectList[colPos], err = builder.forceProjectedAssignmentCastExpr(
+					updateExpr, updateExpr, col.Typ, stmt.Ignore)
+				if err != nil {
+					return 0, err
 				}
 
 				// The generated OLD projection retains the physical ENUM/SET value.
 				// Keep it aligned with the column type used for index maintenance.
 				if oldPos, ok := oldColName2Idx[alias+"."+col.Name]; ok && oldPos != colPos {
 					oldExpr := selectNode.ProjectList[oldPos]
-					if isEnumPlanType(&col.Typ) {
-						selectNode.ProjectList[oldPos], err = funcCastForEnumType(builder.GetContext(), oldExpr, col.Typ)
-					} else if isSetPlanType(&col.Typ) {
-						selectNode.ProjectList[oldPos], err = funcCastForSetType(builder.GetContext(), oldExpr, col.Typ)
-					} else if isGeometryPlanType(&col.Typ) {
-						selectNode.ProjectList[oldPos], err = funcCastForGeometryType(builder.GetContext(), oldExpr, col.Typ)
-					}
+					selectNode.ProjectList[oldPos], err = normalizeUpdateStoredValue(builder.GetContext(), oldExpr, col.Typ)
 					if err != nil {
 						return 0, err
 					}
@@ -364,21 +357,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					selectNode.ProjectList[oldPos] = newDefExpr
 				}
 
-				if isEnumPlanType(&col.Typ) {
-					selectNode.ProjectList[originPos], err = funcCastForEnumType(builder.GetContext(), selectNode.ProjectList[originPos], col.Typ)
-					if err != nil {
-						return 0, err
-					}
-				} else if isSetPlanType(&col.Typ) {
-					selectNode.ProjectList[originPos], err = funcCastForSetType(builder.GetContext(), selectNode.ProjectList[originPos], col.Typ)
-					if err != nil {
-						return 0, err
-					}
-				} else if isGeometryPlanType(&col.Typ) {
-					selectNode.ProjectList[originPos], err = funcCastForGeometryType(builder.GetContext(), selectNode.ProjectList[originPos], col.Typ)
-					if err != nil {
-						return 0, err
-					}
+				selectNode.ProjectList[originPos], err = normalizeUpdateStoredValue(
+					builder.GetContext(), selectNode.ProjectList[originPos], col.Typ)
+				if err != nil {
+					return 0, err
 				}
 			}
 		}
@@ -551,7 +533,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			if newPos, ok := newColName2Idx[qualifiedName]; ok {
 				pos = newPos
 			}
-			colPos[strings.ToLower(col.Name)] = pos
+			colPos[sqlcompat.ToLower(col.Name)] = pos
 		}
 		lastNodeID = builder.materializeReturningSource(
 			bindCtx, lastNodeID, selectNodeTag, tableDef, dmlCtx.objRefs[0], tableDef.Name, alias, colPos,

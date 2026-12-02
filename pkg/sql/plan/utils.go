@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -1981,7 +1982,7 @@ func parseHiveOptionKV(param *tree.ExternParam, key, val string) (bool, error) {
 		for _, p := range strings.Split(val, ",") {
 			p = strings.TrimSpace(p)
 			if p != "" {
-				param.HivePartitionCols = append(param.HivePartitionCols, strings.ToLower(p))
+				param.HivePartitionCols = append(param.HivePartitionCols, sqlcompat.ToLower(p))
 			}
 		}
 		return true, nil

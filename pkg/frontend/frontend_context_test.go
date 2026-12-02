@@ -22,6 +22,9 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,5 +63,34 @@ func TestDoComQueryContextAfterParseFailure(t *testing.T) {
 				require.Error(t, ses.proc.Ctx.Err(), "current request cancellation must remain connected")
 			})
 		}
+	}
+}
+
+func TestBuildPlanRestoresRequestScope(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	counters := new(perfcounter.CounterSet)
+	original := perfcounter.AttachBuildPlanMarkKey(defines.AttachAccountId(t.Context(), 0), counters)
+	compiler := ses.GetTxnCompileCtx()
+	compiler.SetExecCtx(&ExecCtx{reqCtx: original, ses: ses, proc: ses.proc})
+	for _, tc := range []struct {
+		sql  string
+		fail bool
+	}{
+		{sql: "select 1"}, {sql: "select missing_column", fail: true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = buildPlan(original, ses, compiler, stmt)
+			if tc.fail {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Same(t, original, compiler.GetContext())
+			require.Same(t, counters, compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}))
+		})
 	}
 }

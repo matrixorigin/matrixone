@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -798,7 +799,7 @@ func newSchemaFieldLookup(fields []api.SchemaField) (schemaFieldLookup, error) {
 			return schemaFieldLookup{}, api.NewError(api.ErrMetadataInvalid, "Iceberg schema contains duplicate column names", map[string]string{"column": field.Name})
 		}
 		lookup.exact[field.Name] = field
-		folded := strings.ToLower(field.Name)
+		folded := sqlcompat.ToLower(field.Name)
 		if prior, exists := lookup.folded[folded]; exists && prior.Name != field.Name {
 			delete(lookup.folded, folded)
 			lookup.ambiguous[folded] = struct{}{}
@@ -815,7 +816,7 @@ func (l schemaFieldLookup) field(name string) (api.SchemaField, error) {
 	if field, ok := l.exact[name]; ok {
 		return field, nil
 	}
-	folded := strings.ToLower(name)
+	folded := sqlcompat.ToLower(name)
 	if _, ambiguous := l.ambiguous[folded]; ambiguous {
 		return api.SchemaField{}, api.NewError(api.ErrMetadataInvalid, "Iceberg writer column name is ambiguous", map[string]string{"column": name})
 	}

@@ -23,7 +23,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -889,8 +888,8 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 // dumpBatch if txn.workspaceSize is larger than threshold, cn will write workspace to s3
 // start from write offset.   Pass in offset -1 to dump all.   Note that dump all will
 // modify txn.writes, so it can only be called right before txn.commit.
-// scanInMemInsertSize sums the in-memory INSERT batch sizes in writes[from:].
-func (txn *Transaction) scanInMemInsertSize(from int) uint64 {
+// scanInMemWriteSize sums non-catalog row batches of typ in writes[from:].
+func (txn *Transaction) scanInMemWriteSize(from int, typ int) uint64 {
 	var size uint64
 	for i := from; i < len(txn.writes); i++ {
 		if txn.writes[i].isCatalog() {
@@ -899,7 +898,7 @@ func (txn *Transaction) scanInMemInsertSize(from int) uint64 {
 		if txn.writes[i].bat == nil || txn.writes[i].bat.RowCount() == 0 {
 			continue
 		}
-		if txn.writes[i].typ == INSERT && txn.writes[i].fileName == "" {
+		if txn.writes[i].typ == typ && txn.writes[i].fileName == "" {
 			size += uint64(txn.writes[i].bat.Size())
 		}
 	}
@@ -917,7 +916,8 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	if offset < 0 {
 		if !forceFlush && txn.approximateInMemInsertSize < txn.commitWorkspaceThreshold &&
 			txn.approximateInMemInsertCnt < txn.engine.config.insertEntryMaxCount &&
-			txn.approximateInMemDeleteCnt < txn.engine.config.insertEntryMaxCount {
+			txn.approximateInMemDeleteCnt < txn.engine.config.insertEntryMaxCount &&
+			(txn.approximateInMemDeleteCnt == 0 || txn.scanInMemWriteSize(0, DELETE) < txn.commitWorkspaceThreshold) {
 			return nil
 		}
 	} else {
@@ -933,7 +933,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 
 	if !dumpAll && !forceFlush {
 		forceDump := false
-		size = txn.scanInMemInsertSize(offset)
+		size = txn.scanInMemWriteSize(offset, INSERT)
 		if size < txn.writeWorkspaceThreshold {
 			// Safety valve: even though the current statement's writes are small,
 			// the global workspace may have accumulated too much data (e.g., when
@@ -955,7 +955,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 					zap.String("txn", txn.op.Txn().DebugString()),
 				)
 				offset = stmtStart
-				size = txn.scanInMemInsertSize(stmtStart)
+				size = txn.scanInMemWriteSize(stmtStart, INSERT)
 				forceDump = true
 			} else {
 				return nil
@@ -994,7 +994,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 		return err
 	}
 
-	if err := txn.dumpInsertBatchLocked(ctx, fs, offset, &pkCount); err != nil {
+	if err := txn.dumpInsertBatchLocked(ctx, fs, offset, &pkCount, dumpAll); err != nil {
 		return err
 	}
 	// release the extra quota
@@ -1011,7 +1011,8 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	}
 
 	if dumpAll {
-		if txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount {
+		if forceFlush || txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount ||
+			(txn.approximateInMemDeleteCnt > 0 && txn.scanInMemWriteSize(0, DELETE) >= txn.commitWorkspaceThreshold) {
 			if err := txn.dumpDeleteBatchLocked(ctx, fs, offset); err != nil {
 				return err
 			}
@@ -1042,7 +1043,8 @@ func (txn *Transaction) dumpInsertBatchLocked(
 	fs fileservice.FileService,
 	offset int,
 	pkCount *int,
-) error {
+	parallel bool,
+) (err error) {
 
 	// Check if force flush is enabled
 	forceFlush := objectio.CNWorkspaceForceFlushInjected()
@@ -1176,72 +1178,7 @@ func (txn *Transaction) dumpInsertBatchLocked(
 
 	txn.writes = writes[:lastWriteIndex]
 
-	var (
-		stats    []objectio.ObjectStats
-		s3Writer *colexec.CNS3Writer
-		fileName string
-		bat      *batch.Batch
-	)
-
-	defer func() {
-		if s3Writer != nil {
-			s3Writer.Close()
-		}
-	}()
-
-	for tbKey := range mp {
-		// scenario 2 for cn write s3, more info in the comment of S3Writer
-		tbl := tables[tbKey.tableKey]
-
-		tableDef := tbl.GetTableDef(txn.proc.Ctx)
-		s3Writer = colexec.NewCNS3DataWriter(
-			txn.proc.GetMPool(), fs, tableDef, -1, false,
-		)
-
-		for _, bat = range mp[tbKey] {
-			if err = s3Writer.Write(txn.proc.Ctx, bat); err != nil {
-				return err
-			}
-		}
-
-		if stats, err = s3Writer.Sync(txn.proc.Ctx); err != nil {
-			return err
-		}
-
-		fileName = stats[0].ObjectLocation().String()
-		if bat, err = s3Writer.FillBlockInfoBat(); err != nil {
-			return err
-		}
-
-		var table *txnTable
-		if v, ok := tbl.(*txnTableDelegate); ok {
-			table = v.origin
-		} else {
-			table = tbl.(*txnTable)
-		}
-
-		if err = table.getTxn().writeFileLockedWithAutoIncrEpochKnown(
-			INSERT,
-			table.accountId,
-			table.db.databaseId,
-			table.tableId,
-			table.db.databaseName,
-			table.tableName,
-			fileName,
-			bat,
-			table.getTxn().tnStores[0],
-			tbKey.autoIncrEpoch,
-			tbKey.autoIncrEpochKnown,
-		); err != nil {
-			return err
-		}
-
-		s3Writer.Close()
-
-		s3Writer = nil
-	}
-
-	return nil
+	return txn.spillWorkspaceBatchesLocked(ctx, fs, INSERT, mp, tables, parallel)
 }
 
 func (txn *Transaction) dumpDeleteBatchLocked(
@@ -1252,7 +1189,8 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 
 	// See the comment in dumpInsertBatchLocked: tables must be resolved
 	// while txn.writes is still consistent, with the lock released.
-	tables, ok, err := txn.resolveDumpTablesLocked(ctx, offset, nil, DELETE)
+	skipTable := txn.retainSmallDeleteTablesLocked(offset)
+	tables, ok, err := txn.resolveDumpTablesLocked(ctx, offset, skipTable, DELETE)
 	if err != nil {
 		return err
 	}
@@ -1260,11 +1198,15 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 		return nil
 	}
 
-	deleteCnt := 0
 	lastWriteIndex := offset
 	writes := txn.writes
 	mp := make(map[workspaceTableKey][]*batch.Batch)
 	for i := offset; i < len(txn.writes); i++ {
+		if skipTable[txn.writes[i].tableId] {
+			writes[lastWriteIndex] = writes[i]
+			lastWriteIndex++
+			continue
+		}
 		if txn.writes[i].isCatalog() {
 			writes[lastWriteIndex] = writes[i]
 			lastWriteIndex++
@@ -1300,7 +1242,6 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 			// the lock held.
 			if _, ok := tables[tbKey.tableKey]; ok {
 				bat := txn.writes[i].bat
-				deleteCnt += bat.RowCount()
 				txn.unaccountWorkspaceEntryLocked(&txn.writes[i])
 
 				newBat := batch.NewWithSize(len(bat.Vecs))
@@ -1323,75 +1264,7 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 
 	txn.writes = writes[:lastWriteIndex]
 
-	var (
-		pkCol    *plan.ColDef
-		s3Writer *colexec.CNS3Writer
-
-		stats    []objectio.ObjectStats
-		fileName string
-		bat      *batch.Batch
-	)
-
-	defer func() {
-		if s3Writer != nil {
-			s3Writer.Close()
-		}
-	}()
-
-	for tbKey := range mp {
-		// scenario 2 for cn write s3, more info in the comment of S3Writer
-		tbl := tables[tbKey.tableKey]
-
-		pkCol = plan2.PkColByTableDef(tbl.GetTableDef(txn.proc.Ctx))
-		s3Writer = colexec.NewCNS3TombstoneWriter(
-			txn.proc.GetMPool(), fs, plan2.ExprType2Type(&pkCol.Typ), -1,
-		)
-
-		for i := 0; i < len(mp[tbKey]); i++ {
-			if err = s3Writer.Write(txn.proc.Ctx, mp[tbKey][i]); err != nil {
-				return err
-			}
-		}
-
-		if stats, err = s3Writer.Sync(txn.proc.Ctx); err != nil {
-			return err
-		}
-
-		fileName = stats[0].ObjectLocation().String()
-
-		if bat, err = s3Writer.FillBlockInfoBat(); err != nil {
-			return err
-		}
-
-		var table *txnTable
-		if v, ok := tbl.(*txnTableDelegate); ok {
-			table = v.origin
-		} else {
-			table = tbl.(*txnTable)
-		}
-
-		if err = table.getTxn().writeFileLockedWithAutoIncrEpochKnown(
-			DELETE,
-			table.accountId,
-			table.db.databaseId,
-			table.tableId,
-			table.db.databaseName,
-			table.tableName,
-			fileName,
-			bat,
-			table.getTxn().tnStores[0],
-			tbKey.autoIncrEpoch,
-			tbKey.autoIncrEpochKnown,
-		); err != nil {
-			return err
-		}
-
-		if err = s3Writer.Close(); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return txn.spillWorkspaceBatchesLocked(ctx, fs, DELETE, mp, tables, true)
 }
 
 // resolveDumpTablesLocked resolves the engine.Relation of every table whose
@@ -1583,7 +1456,7 @@ func (txn *Transaction) resolvePKCheckPosForWrite(
 		}
 	}
 	for i, attr := range bat.Attrs {
-		if strings.EqualFold(attr, pkName) {
+		if sqlcompat.EqualFold(attr, pkName) {
 			return i, true, nil
 		}
 	}
@@ -1693,13 +1566,16 @@ func (txn *Transaction) writeFileLockedWithAutoIncrEpochKnown(
 	txn.readOnly.Store(false)
 
 	entry := Entry{
-		typ:                typ,
-		accountId:          accountId,
-		tableId:            tableId,
-		databaseId:         databaseId,
-		tableName:          tableName,
-		databaseName:       databaseName,
-		fileName:           fileName,
+		typ:          typ,
+		accountId:    accountId,
+		tableId:      tableId,
+		databaseId:   databaseId,
+		tableName:    tableName,
+		databaseName: databaseName,
+		fileName:     fileName,
+		cloneSourceObjects: txn.isCloneTxn.Load() && typ == INSERT &&
+			(txn.engine.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, fileName) ||
+				txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txn.op.Txn().ID, fileName)),
 		bat:                copied,
 		tnStore:            tnStore,
 		pkCheckPos:         -1,
@@ -2192,6 +2068,18 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 	}
 
 	foo := func(idxes []int64) (err error) {
+		next := make([]int, len(idxes))
+		type physicalTable struct{ database, table uint64 }
+		last := make(map[physicalTable]int)
+		for i := len(idxes) - 1; i >= 0; i-- {
+			entry := txn.writes[idxes[i]]
+			key := physicalTable{entry.databaseId, entry.tableId}
+			next[i] = -1
+			if following, exists := last[key]; exists {
+				next[i] = following
+			}
+			last[key] = i
+		}
 		for i := 0; i < len(idxes); i++ {
 			a := &txn.writes[idxes[i]]
 			if a.bat == nil || a.bat.RowCount() == objectio.BlockMaxRows {
@@ -2199,7 +2087,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			}
 
 			merged := false
-			for j := i + 1; j < len(idxes); j++ {
+			for j := next[i]; j >= 0; j = next[j] {
 				b := &txn.writes[idxes[j]]
 				if b.bat != nil && a.tableId == b.tableId && a.databaseId == b.databaseId &&
 					a.bat.RowCount()+b.bat.RowCount() <= objectio.BlockMaxRows {

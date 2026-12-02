@@ -17,9 +17,9 @@ package mongodb
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -31,7 +31,7 @@ import (
 func ProjectColumnsByName(ctx context.Context, columns []ColumnMapping, names []string) ([]ColumnMapping, error) {
 	byName := make(map[string]ColumnMapping, len(columns))
 	for _, column := range columns {
-		key := strings.ToLower(column.Name)
+		key := sqlcompat.ToLower(column.Name)
 		if _, exists := byName[key]; exists {
 			return nil, moerr.NewInternalErrorf(ctx, "duplicate MongoDB mapping column %s", column.Name)
 		}
@@ -39,7 +39,7 @@ func ProjectColumnsByName(ctx context.Context, columns []ColumnMapping, names []
 	}
 	projected := make([]ColumnMapping, 0, len(names))
 	for _, name := range names {
-		column, ok := byName[strings.ToLower(name)]
+		column, ok := byName[sqlcompat.ToLower(name)]
 		if !ok {
 			return nil, moerr.NewInternalErrorf(ctx, "MongoDB scan column %s has no mapping", name)
 		}

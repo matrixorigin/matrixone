@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -265,7 +266,7 @@ func newParquetColumnLookup(root *parquet.Column) parquetColumnLookup {
 	}
 	for _, col := range root.Columns() {
 		lookup.exact[col.Name()] = col
-		nameLower := strings.ToLower(col.Name())
+		nameLower := sqlcompat.ToLower(col.Name())
 		lookup.folded[nameLower] = append(lookup.folded[nameLower], col)
 		if id := col.ID(); id > 0 {
 			lookup.hasFieldIDs = true
@@ -279,7 +280,7 @@ func newParquetColumnLookup(root *parquet.Column) parquetColumnLookup {
 // It returns an ambiguity error if multiple columns match case-insensitively,
 // even when one of them is an exact match.
 func (lookup parquetColumnLookup) find(ctx context.Context, name string) (*parquet.Column, error) {
-	caseInsensitiveMatches := lookup.folded[strings.ToLower(name)]
+	caseInsensitiveMatches := lookup.folded[sqlcompat.ToLower(name)]
 	// Check for ambiguity: multiple columns match case-insensitively
 	if len(caseInsensitiveMatches) > 1 {
 		return nil, moerr.NewInvalidInputf(ctx,
@@ -1988,11 +1989,12 @@ func (*ParquetHandler) getMapper(sc *parquet.Column, dt plan.Type) *columnMapper
 			break
 		}
 		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processStringToFixed(proc.Ctx, mp, page, proc, vec,
+			return processStringToFixedWithTrim(proc.Ctx, mp, page, proc, vec,
 				func(data []byte) (types.Enum, error) {
-					return members.Parse(util.UnsafeBytesToString(data))
+					return members.ParseCollated(util.UnsafeBytesToString(data), dt.EnumCollation)
 				},
 				types.Enum(0),
+				dt.EnumCollation == types.EnumCollationLegacy,
 			)
 		}
 	case types.T_array_float32:
@@ -2218,6 +2220,19 @@ func processStringToFixed[T any](
 	parseFunc func(data []byte) (T, error),
 	zeroVal T,
 ) error {
+	return processStringToFixedWithTrim(ctx, mp, page, proc, vec, parseFunc, zeroVal, true)
+}
+
+func processStringToFixedWithTrim[T any](
+	ctx context.Context,
+	mp *columnMapper,
+	page parquet.Page,
+	proc *process.Process,
+	vec *vector.Vector,
+	parseFunc func(data []byte) (T, error),
+	zeroVal T,
+	trimSpace bool,
+) error {
 	numRows := int(page.NumRows())
 	if numRows == 0 {
 		return nil
@@ -2284,8 +2299,9 @@ func processStringToFixed[T any](
 			data = loader.loadAt(idx)
 		}
 
-		// Use bytes.TrimSpace to avoid string allocation
-		data = bytes.TrimSpace(data)
+		if trimSpace {
+			data = bytes.TrimSpace(data)
+		}
 
 		// Parse and write
 		val, parseErr := parseFunc(data)

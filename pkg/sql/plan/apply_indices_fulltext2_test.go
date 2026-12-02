@@ -163,6 +163,7 @@ func newFulltext2CoveredFixture(t *testing.T, withIncludeFilter, withSort bool) 
 
 	tag := builder.genNewBindTag()
 	match := ft2TestMatch("hello", 0, tag, "body")
+	match.Args[2].GetCol().ColPos = 1
 	filters := []*plan.Expr{fulltext2MatchFilter(match)}
 	if withIncludeFilter {
 		filters = append(filters, &plan.Expr{
@@ -418,6 +419,30 @@ func TestFulltext2CoveredProjectionDeclinesUncoveredColumn(t *testing.T) {
 	require.Equal(t, plan.Node_FUNCTION_SCAN, builder.qry.Nodes[join.Children[1]].NodeType)
 }
 
+func TestFulltext2MatchUsesBoundColumns(t *testing.T) {
+	builder, _, _, scan, upperIndex := newFulltext2CoveredFixture(t, false, false)
+	tag := scan.BindingTags[0]
+	scan.TableDef.Cols[1].Name = "Ɤ"
+	scan.TableDef.Cols[2].Name = "ɤ"
+	upperIndex.Parts = []string{"Ɤ"}
+	lowerIndex := DeepCopyIndexDef(upperIndex)
+	lowerIndex.IndexName = "ft2_lower"
+	lowerIndex.Parts = []string{"ɤ"}
+	scan.TableDef.Indexes = append(scan.TableDef.Indexes, lowerIndex)
+
+	upper := ft2TestMatch("needle", 0, tag, "docs.Ɤ")
+	upper.Args[2].GetCol().ColPos = 1
+	lower := ft2TestMatch("needle", 0, tag, "ɤ")
+	lower.Args[2].GetCol().ColPos = 2
+	require.Same(t, upperIndex, builder.findMatchFullTextIndex(upper, scan))
+	require.Same(t, lowerIndex, builder.findMatchFullTextIndex(lower, scan))
+	require.False(t, builder.equalsFullTextMatchFunc(upper, lower))
+
+	unqualified := ft2TestMatch("needle", 0, tag, "Ɤ")
+	unqualified.Args[2].GetCol().ColPos = 1
+	require.True(t, builder.equalsFullTextMatchFunc(upper, unqualified))
+}
+
 func fulltext2ComparisonExpr(op string, left, right *plan.Expr) *plan.Expr {
 	return &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_bool)},
@@ -624,25 +649,12 @@ func TestFulltext2ServingAndCoverageHelpers(t *testing.T) {
 		}}}},
 	}}}}
 	var positions []int32
-	require.True(t, coveredBaseColRefs(expr, scanTag, func(pos int32, _ string) bool {
-		positions = append(positions, pos)
+	require.True(t, visitFulltextBaseColRefs(expr, scanTag, func(col *plan.ColRef) bool {
+		positions = append(positions, col.ColPos)
 		return true
 	}))
 	require.Equal(t, []int32{0, 2}, positions)
-	require.False(t, coveredBaseColRefs(expr, scanTag, func(int32, string) bool { return false }))
-
-	remapExpr := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
-		fulltext2ColumnExpr(scanTag, 0, "", plan.Type{Id: int32(types.T_int64)}),
-		fulltext2ColumnExpr(scanTag, 2, "", plan.Type{Id: int32(types.T_varchar)}),
-	}}}}
-	remapCoveredBaseColRefs(remapExpr, scanTag, 20, 0, map[string]int{"title": 0}, &plan.Node{TableDef: &plan.TableDef{
-		Cols: []*plan.ColDef{{Name: "id"}, {Name: "body"}, {Name: "title"}},
-	}})
-	require.Equal(t, int32(20), remapExpr.GetList().List[0].GetCol().RelPos)
-	require.Equal(t, int32(0), remapExpr.GetList().List[0].GetCol().ColPos)
-	require.Equal(t, int32(20), remapExpr.GetList().List[1].GetCol().RelPos)
-	require.Equal(t, int32(2), remapExpr.GetList().List[1].GetCol().ColPos)
-	require.Nil(t, remapCoveredBaseColRefs(nil, scanTag, 20, 0, nil, nil))
+	require.False(t, visitFulltextBaseColRefs(expr, scanTag, func(*plan.ColRef) bool { return false }))
 }
 
 func TestFulltext2IndexNodeAndPkHelpers(t *testing.T) {

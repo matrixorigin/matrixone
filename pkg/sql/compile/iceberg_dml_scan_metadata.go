@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/icebergwrite"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -340,15 +341,15 @@ func icebergDMLObjectRefMatches(scanRef, targetRef *plan.ObjectRef) bool {
 			(scanRef.Schema == 0 || targetRef.Schema == 0 || scanRef.Schema == targetRef.Schema) &&
 			(scanRef.Db == 0 || targetRef.Db == 0 || scanRef.Db == targetRef.Db)
 	}
-	if !strings.EqualFold(strings.TrimSpace(scanRef.ObjName), strings.TrimSpace(targetRef.ObjName)) {
+	if !sqlcompat.EqualFold(strings.TrimSpace(scanRef.ObjName), strings.TrimSpace(targetRef.ObjName)) {
 		return false
 	}
 	if scanRef.SchemaName != "" && targetRef.SchemaName != "" &&
-		!strings.EqualFold(strings.TrimSpace(scanRef.SchemaName), strings.TrimSpace(targetRef.SchemaName)) {
+		!sqlcompat.EqualFold(strings.TrimSpace(scanRef.SchemaName), strings.TrimSpace(targetRef.SchemaName)) {
 		return false
 	}
 	if scanRef.DbName != "" && targetRef.DbName != "" &&
-		!strings.EqualFold(strings.TrimSpace(scanRef.DbName), strings.TrimSpace(targetRef.DbName)) {
+		!sqlcompat.EqualFold(strings.TrimSpace(scanRef.DbName), strings.TrimSpace(targetRef.DbName)) {
 		return false
 	}
 	return strings.TrimSpace(scanRef.ObjName) != ""

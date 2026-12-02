@@ -55,6 +55,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -984,7 +985,7 @@ func Empty(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pr
 
 func JsonQuote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	single := func(str string) ([]byte, error) {
-		bj, err := types.ParseStringToByteJson(strconv.Quote(str))
+		bj, err := types.ParseStringToByteJson(sqlcompat.QuoteGoString(str))
 		if err != nil {
 			return nil, err
 		}
@@ -7451,7 +7452,7 @@ func validateUserLevelLockName(name string) (string, error) {
 			maxUserLevelLockNameLength,
 		)
 	}
-	return strings.ToLower(name), nil
+	return sqlcompat.ToLower(name), nil
 }
 
 func userLevelLockTxnID(owner string, connID uint64, name string) []byte {

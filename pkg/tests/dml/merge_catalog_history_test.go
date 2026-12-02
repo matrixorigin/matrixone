@@ -16,7 +16,6 @@ package dml
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -27,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
@@ -35,19 +33,10 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 3*time.Minute)
 		defer cancel()
-		db := openRetestSQLDB(t, c)
-		defer db.Close()
+		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
+		db, _ := openBranchTestDatabase(t, c)
 		db.SetMaxOpenConns(1)
 		execSQLDB(t, ctx, db, "set role moadmin")
-
-		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
-		dbName := testutils.GetDatabaseName(t)
-		execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-		execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
-		defer func() {
-			execSQLDB(t, ctx, db, "use mo_catalog")
-			execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-		}()
 
 		execSQLDB(t, ctx, db, "create table customers (id int primary key, name varchar(32))")
 		execSQLDB(t, ctx, db, "insert into customers values (1,'汉德'),(2,'two'),(3,'three'),(4,'four'),(5,'five'),(6,'six')")

@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
@@ -2884,7 +2885,7 @@ func dataBranchSourceColToTargetIdx(
 			)
 		}
 		for i := range sourceNames {
-			if !strings.EqualFold(sourceNames[i], targetNames[i]) {
+			if !sqlcompat.EqualFold(sourceNames[i], targetNames[i]) {
 				return nil, moerr.NewNotSupportedNoCtx(
 					"historical data branch fake primary key schema differs from the endpoint schema",
 				)
@@ -2942,16 +2943,16 @@ func isDataBranchDerivedCompositePKColumn(
 ) bool {
 	if sourceDef == nil || targetDef == nil || sourceCol == nil || targetCol == nil ||
 		sourceDef.Pkey == nil || targetDef.Pkey == nil ||
-		!strings.EqualFold(sourceDef.Pkey.PkeyColName, catalog.CPrimaryKeyColName) ||
-		!strings.EqualFold(targetDef.Pkey.PkeyColName, catalog.CPrimaryKeyColName) ||
-		!strings.EqualFold(sourceCol.Name, catalog.CPrimaryKeyColName) ||
-		!strings.EqualFold(targetCol.Name, catalog.CPrimaryKeyColName) ||
+		!sqlcompat.EqualFold(sourceDef.Pkey.PkeyColName, catalog.CPrimaryKeyColName) ||
+		!sqlcompat.EqualFold(targetDef.Pkey.PkeyColName, catalog.CPrimaryKeyColName) ||
+		!sqlcompat.EqualFold(sourceCol.Name, catalog.CPrimaryKeyColName) ||
+		!sqlcompat.EqualFold(targetCol.Name, catalog.CPrimaryKeyColName) ||
 		len(sourceDef.Pkey.Names) != len(targetDef.Pkey.Names) {
 		return false
 	}
 	for i, sourceName := range sourceDef.Pkey.Names {
 		targetName := targetDef.Pkey.Names[i]
-		if !strings.EqualFold(sourceName, targetName) {
+		if !sqlcompat.EqualFold(sourceName, targetName) {
 			return false
 		}
 		sourcePart := dataBranchColumnDefByName(sourceDef, sourceName)
@@ -3003,7 +3004,7 @@ func dataBranchBatchHasTargetLayout(bat *batch.Batch, tblStuff *tableStuff) bool
 	}
 	want := dataBranchTargetLayoutAttrs(tblStuff, hasCommitTS)
 	for i := range want {
-		if !strings.EqualFold(bat.Attrs[i], want[i]) {
+		if !sqlcompat.EqualFold(bat.Attrs[i], want[i]) {
 			return false
 		}
 	}

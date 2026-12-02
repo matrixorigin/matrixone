@@ -23,6 +23,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
@@ -46,7 +47,7 @@ const (
 //     "panic: Unable to find target column from predefined table columns"
 //  2. IndexAlgoParamOpType is serialized and stored in the mo_indexes as JSON string.
 func ToLower(str string) string {
-	return strings.ToLower(strings.TrimSpace(str))
+	return sqlcompat.ToLower(strings.TrimSpace(str))
 }
 
 // IsNullIndexAlgo is used to skip printing the default "" index algo in the restoreDDL and buildShowCreateTable

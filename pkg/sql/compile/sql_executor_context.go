@@ -18,12 +18,12 @@ import (
 	"context"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -286,7 +286,7 @@ func (c *compilerContext) DefaultDatabase() string {
 	if c.lower == 0 {
 		return c.defaultDB
 	}
-	return strings.ToLower(c.defaultDB)
+	return sqlcompat.ToLower(c.defaultDB)
 }
 
 func (c *compilerContext) GetRootSql() string {
@@ -346,9 +346,9 @@ func (c *compilerContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName st
 
 func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
 	// In order to be compatible with various GUI clients and BI tools, lower case db and table name if it's a mysql system table
-	if slices.Contains(mysql.CaseInsensitiveDbs, strings.ToLower(dbName)) {
-		dbName = strings.ToLower(dbName)
-		tableName = strings.ToLower(tableName)
+	if slices.Contains(mysql.CaseInsensitiveDbs, sqlcompat.ToLower(dbName)) {
+		dbName = sqlcompat.ToLower(dbName)
+		tableName = sqlcompat.ToLower(tableName)
 	}
 
 	dbName, err := c.ensureDatabaseIsNotEmpty(dbName)

@@ -12,12 +12,12 @@ import (
 
 import (
 	"fmt"
-	"strings"
-
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/util"
+	"strings"
 )
 
 func sqlTaskNodeString(node tree.NodeFormatter) string {
@@ -14580,7 +14580,7 @@ yydefault:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line mysql_sql.y:1597
 		{
-			yyVAL.str = strings.ToLower(yyDollar[4].str)
+			yyVAL.str = sqlcompat.ToLower(yyDollar[4].str)
 		}
 	case 118:
 		yyDollar = yyS[yypt-0 : yypt+1]

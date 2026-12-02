@@ -242,3 +242,6 @@ func RunBaseClusterTests(
 	}
 	basicClusterState.Run(t, func() (Cluster, error) { return startBasicCluster(ctx) }, fn)
 }
+
+// CloseBaseClusterTests releases the shared fixture after all tests and benchmarks.
+func CloseBaseClusterTests() error { return basicClusterState.Close() }

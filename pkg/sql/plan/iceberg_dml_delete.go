@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -233,7 +234,7 @@ func icebergUpdateExprMap(ctx context.Context, target icebergDeleteTarget, stmt 
 		if col == nil || col.Hidden || col.Name == catalog.Row_ID || col.Name == catalog.ExternalFilePath {
 			continue
 		}
-		validCols[strings.ToLower(col.Name)] = col.Name
+		validCols[sqlcompat.ToLower(col.Name)] = col.Name
 	}
 	updates := make(map[string]tree.Expr, len(stmt.Exprs))
 	for _, assignment := range stmt.Exprs {
@@ -244,10 +245,10 @@ func icebergUpdateExprMap(ctx context.Context, target icebergDeleteTarget, stmt 
 		if name == nil {
 			return nil, moerr.NewInvalidInput(ctx, "Iceberg UPDATE assignment is missing a column name")
 		}
-		if tbl := strings.TrimSpace(name.TblName()); tbl != "" && !strings.EqualFold(tbl, qualifier) && !strings.EqualFold(tbl, target.tableName) {
+		if tbl := strings.TrimSpace(name.TblName()); tbl != "" && !sqlcompat.EqualFold(tbl, qualifier) && !sqlcompat.EqualFold(tbl, target.tableName) {
 			return nil, moerr.NewNotSupported(ctx, "Iceberg UPDATE assignment references a different target table")
 		}
-		colKey := strings.ToLower(strings.TrimSpace(name.ColName()))
+		colKey := sqlcompat.ToLower(strings.TrimSpace(name.ColName()))
 		if colKey == "" {
 			return nil, moerr.NewInvalidInput(ctx, "Iceberg UPDATE assignment is missing a column name")
 		}
@@ -535,8 +536,8 @@ func icebergDMLSameObjectRef(a, b *plan.ObjectRef) bool {
 	if a.GetObj() != 0 && b.GetObj() != 0 {
 		return a.GetObj() == b.GetObj()
 	}
-	return strings.EqualFold(a.GetSchemaName(), b.GetSchemaName()) &&
-		strings.EqualFold(a.GetObjName(), b.GetObjName())
+	return sqlcompat.EqualFold(a.GetSchemaName(), b.GetSchemaName()) &&
+		sqlcompat.EqualFold(a.GetObjName(), b.GetObjName())
 }
 
 func appendIcebergDMLColumnsOnPath(ctx context.Context, query *plan.Query, nodeID, scanID int32, cols []*plan.ColDef, allowJoinRight bool) ([]int32, bool, error) {
@@ -601,8 +602,8 @@ func icebergDMLProjectOutputPosition(exprs []*plan.Expr, name string) (int32, bo
 	}
 	for idx, expr := range exprs {
 		exprName := icebergDMLExprColumnName(expr)
-		if strings.EqualFold(exprName, name) ||
-			strings.EqualFold(icebergDMLUnqualifiedColumnName(exprName), name) {
+		if sqlcompat.EqualFold(exprName, name) ||
+			sqlcompat.EqualFold(icebergDMLUnqualifiedColumnName(exprName), name) {
 			return int32(idx), true
 		}
 	}
@@ -626,7 +627,7 @@ func icebergDMLScanColumnPosition(tableDef *plan.TableDef, name string, fallback
 		return fallback
 	}
 	for idx, col := range tableDef.GetCols() {
-		if col != nil && strings.EqualFold(strings.TrimSpace(col.Name), name) {
+		if col != nil && sqlcompat.EqualFold(strings.TrimSpace(col.Name), name) {
 			return int32(idx)
 		}
 	}
@@ -701,7 +702,7 @@ func buildIcebergUpdateReplacementProjects(ctx context.Context, query *plan.Quer
 		if col == nil {
 			continue
 		}
-		if astExpr, ok := updates[strings.ToLower(col.Name)]; ok {
+		if astExpr, ok := updates[sqlcompat.ToLower(col.Name)]; ok {
 			var expr *plan.Expr
 			if _, isDefault := astExpr.(*tree.DefaultVal); isDefault {
 				expr, err = getDefaultExpr(ctx, col)
@@ -759,14 +760,14 @@ func icebergPlanOutputColumnPosition(query *plan.Query, nodeID int32, name strin
 	}
 	if len(node.GetProjectList()) > 0 {
 		for idx, expr := range node.GetProjectList() {
-			if strings.EqualFold(icebergDMLExprColumnName(expr), name) {
+			if sqlcompat.EqualFold(icebergDMLExprColumnName(expr), name) {
 				return int32(idx)
 			}
 		}
 	}
 	if node.GetTableDef() != nil {
 		for idx, col := range node.GetTableDef().GetCols() {
-			if col != nil && strings.EqualFold(col.Name, name) {
+			if col != nil && sqlcompat.EqualFold(col.Name, name) {
 				return int32(idx)
 			}
 		}

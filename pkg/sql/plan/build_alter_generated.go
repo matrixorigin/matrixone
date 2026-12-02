@@ -15,8 +15,7 @@
 package plan
 
 import (
-	"strings"
-
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -89,7 +88,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 			return false
 		}
 		source, ok := alterCtx.alterColMap[dst.Name]
-		if !ok || source.sexprType != exprColumnName || !strings.EqualFold(source.sexprStr, src.Name) {
+		if !ok || source.sexprType != exprColumnName || !sqlcompat.EqualFold(source.sexprStr, src.Name) {
 			return false
 		}
 		if !alterCopyTypeValueUnchanged(src, dst, true) {

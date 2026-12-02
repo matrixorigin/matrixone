@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -355,6 +355,7 @@ func clone(
 	var (
 		err error
 	)
+	metaReader := reader.(*disttae.TableMetaReader)
 
 	checkObjStatsFmt := func(bat *batch.Batch, isTombstone bool) error {
 		idx := 0
@@ -398,7 +399,7 @@ func clone(
 
 	// copy data
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, dataObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, dataObjBat); err != nil {
 			return err
 		}
 
@@ -415,7 +416,7 @@ func clone(
 
 	// copy tombstone
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, tombstoneObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, tombstoneObjBat); err != nil {
 			return err
 		}
 
@@ -430,7 +431,7 @@ func clone(
 		}
 	}
 
-	return nil
+	return metaReader.FlushCloneTail(dstCtx, dstRel)
 }
 
 func (tc *TableClone) Call(proc *process.Process) (vm.CallResult, error) {
@@ -500,7 +501,7 @@ func (tc *TableClone) updateDstAutoIncrColumns(
 	}
 
 	for key, rel := range tc.dstIdxRel {
-		state, ok := tc.Ctx.IndexAutoIncrStates[strings.ToLower(key)]
+		state, ok := tc.Ctx.IndexAutoIncrStates[sqlcompat.ToLower(key)]
 		if !ok {
 			continue
 		}
@@ -539,7 +540,7 @@ func updateRelationAutoIncrement(
 
 	if !separateUserColumns {
 		for _, col := range incrservice.GetAutoColumnFromDef(def) {
-			name := strings.ToLower(col.ColName)
+			name := sqlcompat.ToLower(col.ColName)
 			if err := setOffset(col, max(state.MaxValues[name], state.Offsets[name])); err != nil {
 				return err
 			}

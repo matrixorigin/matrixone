@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -141,6 +142,9 @@ func (b *LimitBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 }
 
 func (b *LimitBinder) foldConstant(expr *plan.Expr) (*plan.Expr, error) {
+	if defines.IsAuthorizationViewBinding(b.GetContext()) {
+		return expr, nil
+	}
 	proc := b.builder.compCtx.GetProcess()
 	if proc == nil || expr == nil || expr.GetF() == nil || containsDynamicParam(expr) {
 		return expr, nil

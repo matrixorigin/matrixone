@@ -16,10 +16,10 @@ package plan
 
 import (
 	"context"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -44,7 +44,7 @@ func roleRuleTarget(option *tree.RewriteOption, db, table string) (key string, e
 		return "", false, false
 	}
 	key = parsers.RoleRuleKey(db, table, option.RoleRuleLowerCaseTableNames)
-	folded := strings.ToLower(key)
+	folded := sqlcompat.ToLower(key)
 	if option.RoleRuleLowerCaseTableNames != 1 &&
 		!parsers.RoleRuleAlwaysFolds(db) && len(option.RoleRules[folded]) > 0 {
 		// Released writers folded the entire key, even for distinct

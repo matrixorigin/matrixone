@@ -16,13 +16,13 @@ package catalog
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -86,7 +86,7 @@ func GenColumnsFromDefs(accountId uint32, tableName, databaseName string,
 		mp := make(map[string]int)
 		for i, def := range defs {
 			if attr, ok := def.(*engine.AttributeDef); ok {
-				mp[strings.ToLower(attr.Attr.Name)] = i
+				mp[sqlcompat.ToLower(attr.Attr.Name)] = i
 			}
 		}
 		for _, def := range defs {
@@ -120,6 +120,9 @@ func GenColumnsFromDefs(accountId uint32, tableName, databaseName string,
 			continue
 		}
 		if attrDef.Attr.Type.Oid == types.T_enum {
+			if err := types.ValidateEnumCollation(attrDef.Attr.Type.GetEnumCollation()); err != nil {
+				return nil, err
+			}
 			if _, err := types.DecodeEnumMembers(attrDef.Attr.EnumVlaues, attrDef.Attr.Type.GetEnumEncoding()); err != nil {
 				return nil, err
 			}

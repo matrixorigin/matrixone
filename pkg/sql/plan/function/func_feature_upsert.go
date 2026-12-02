@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	utiljson "github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -75,7 +76,6 @@ func moFeatureEscapeSQLString(s string) string {
 }
 
 func moFeatureRegistryQueryOne(exec executor.SQLExecutor, proc *process.Process, featureCode string) (*featureRegistryRow, error) {
-	featureCode = strings.ToUpper(strings.TrimSpace(featureCode))
 	sql := fmt.Sprintf(
 		"select feature_code, description, scope_spec, enabled from %s.%s where feature_code = '%s' limit 2",
 		moCatalog, catalog.MO_FEATURE_REGISTRY, moFeatureEscapeSQLString(featureCode),
@@ -115,7 +115,6 @@ func moFeatureRegistryQueryOne(exec executor.SQLExecutor, proc *process.Process,
 }
 
 func moFeatureLimitQueryOne(exec executor.SQLExecutor, proc *process.Process, accountID int64, featureCode, scope string) (*featureLimitRow, error) {
-	featureCode = strings.ToUpper(strings.TrimSpace(featureCode))
 	sql := fmt.Sprintf(
 		"select quota from %s.%s where account_id = %d and feature_code = '%s' and scope = '%s' limit 2",
 		moCatalog,
@@ -198,7 +197,6 @@ func moFeatureValidateLimitTarget(proc *process.Process, exec executor.SQLExecut
 		return moerr.NewInvalidInputf(proc.Ctx, "feature %q is disabled", featureCode)
 	}
 
-	scope = strings.ToLower(strings.TrimSpace(scope))
 	if scope == "" {
 		return nil
 	}
@@ -208,7 +206,7 @@ func moFeatureValidateLimitTarget(proc *process.Process, exec executor.SQLExecut
 		return moerr.NewInvalidInputf(proc.Ctx, "invalid scope_spec for feature %q: %v", featureCode, err)
 	}
 	for _, allowed := range spec.AllowedScope {
-		if scope == strings.ToLower(strings.TrimSpace(allowed)) {
+		if scope == sqlcompat.ToLower(strings.TrimSpace(allowed)) {
 			return nil
 		}
 	}
@@ -237,7 +235,7 @@ func MoFeatureRegistryUpsert(parameters []*vector.Vector, result vector.Function
 		return moerr.NewInvalidInput(proc.Ctx, "mo_feature_registry_upsert does not support null args")
 	}
 
-	featureCode := strings.ToUpper(strings.TrimSpace(string(featureCodeBytes)))
+	featureCode := sqlcompat.ToUpper(strings.TrimSpace(string(featureCodeBytes)))
 	description := string(descriptionBytes)
 	scopeSpec := string(scopeSpecBytes)
 
@@ -309,8 +307,8 @@ func MoFeatureLimitUpsert(parameters []*vector.Vector, result vector.FunctionRes
 		return moerr.NewInvalidInputf(proc.Ctx, "quota must be within [-1, %d]", math.MaxInt16)
 	}
 
-	featureCode := strings.ToUpper(strings.TrimSpace(string(featureCodeBytes)))
-	scope := strings.ToLower(strings.TrimSpace(string(scopeBytes)))
+	featureCode := sqlcompat.ToUpper(strings.TrimSpace(string(featureCodeBytes)))
+	scope := sqlcompat.ToLower(strings.TrimSpace(string(scopeBytes)))
 
 	exec, err := moFeatureGetInternalExecutor(proc)
 	if err != nil {

@@ -177,12 +177,6 @@ func (vq *VisitPlan) exploreNode(ctx context.Context, rule VisitPlanRule, node *
 
 	typ := types.New(types.T_varchar, 65000, 0)
 	toTyp := makePlan2Type(&typ)
-	targetTyp := &plan.Expr{
-		Typ: toTyp,
-		Expr: &plan.Expr_T{
-			T: &plan.TargetType{},
-		},
-	}
 
 	applyAndResetType := func(e *Expr) (*Expr, error) {
 		oldType := e.Typ
@@ -191,7 +185,7 @@ func (vq *VisitPlan) exploreNode(ctx context.Context, rule VisitPlanRule, node *
 			return nil, err
 		}
 		if (oldType.Id == int32(types.T_float32) || oldType.Id == int32(types.T_float64)) && (e.Typ.Id == int32(types.T_decimal64) || e.Typ.Id == int32(types.T_decimal128)) {
-			e, err = forceCastExpr2(ctx, e, typ, targetTyp)
+			e, err = forceAssignmentCastExpr(ctx, e, toTyp)
 			if err != nil {
 				return nil, err
 			}

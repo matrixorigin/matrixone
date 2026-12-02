@@ -3,7 +3,7 @@ CREATE TABLE test_vector_edge_cases (
 id INT PRIMARY KEY,
 name VARCHAR(100),
 score FLOAT,
-embedding vecf32(16)
+embedding vecf32(16) NOT NULL
 );
 CREATE INDEX idx_vec_edge USING ivfflat ON test_vector_edge_cases(embedding) lists=2 op_type "vector_l2_ops";
 INSERT INTO test_vector_edge_cases (id, name, score, embedding) VALUES

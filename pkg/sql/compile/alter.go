@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -737,7 +738,7 @@ func alterCopyVisibleColumns(cols []*plan.ColDef) (map[string]*plan.ColDef, bool
 		if col == nil || col.Hidden {
 			continue
 		}
-		name := strings.ToLower(col.Name)
+		name := sqlcompat.ToLower(col.Name)
 		if name == "" || byName[name] != nil {
 			return nil, false
 		}
@@ -776,7 +777,7 @@ func getAlterCopyPkPrecheck(qry *plan.AlterTable) (pkCols []string, checkNotNull
 	}
 	seenParts := make(map[string]struct{}, len(pkCols))
 	for _, colName := range pkCols {
-		name := strings.ToLower(colName)
+		name := sqlcompat.ToLower(colName)
 		if name == "" {
 			return nil, false
 		}
@@ -790,7 +791,7 @@ func getAlterCopyPkPrecheck(qry *plan.AlterTable) (pkCols []string, checkNotNull
 			return nil, false
 		}
 		mapped := qry.ChangeTblColIdMap[oldCol.ColId]
-		if mapped == nil || !strings.EqualFold(mapped.Name, newCol.Name) {
+		if mapped == nil || !sqlcompat.EqualFold(mapped.Name, newCol.Name) {
 			return nil, false
 		}
 		// Floating-point key identity is bit-preserving, unlike SQL GROUP BY.
@@ -840,7 +841,7 @@ func alterCopySameStatementColumnReplacement(qry *plan.AlterTable) (string, bool
 		}
 		inherited := false
 		for _, mappedCol := range qry.ChangeTblColIdMap {
-			if mappedCol != nil && strings.EqualFold(mappedCol.Name, newCol.Name) {
+			if mappedCol != nil && sqlcompat.EqualFold(mappedCol.Name, newCol.Name) {
 				inherited = true
 				break
 			}
@@ -1038,7 +1039,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	type indexKey struct{ name, algo, tableType string }
 	sourceIndexes := make(map[indexKey]*plan.IndexDef, len(src.Indexes))
 	for _, index := range src.Indexes {
-		key := indexKey{strings.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
+		key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 		sourceIndexes[key] = index
 	}
 	// The copied plan retains a surviving index's original hidden-table name.
@@ -1046,7 +1047,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	surviving := make(map[indexKey]*plan.IndexDef, len(copyDef.Indexes))
 	survivingNames := make(map[string]bool)
 	for _, index := range copyDef.Indexes {
-		key := indexKey{strings.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
+		key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 		old, ok := sourceIndexes[key]
 		if ok && old.IndexTableName != "" && old.IndexTableName == index.IndexTableName {
 			surviving[key] = old
@@ -1069,7 +1070,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 				continue
 			}
 			for _, index := range indexes.Indexes {
-				key := indexKey{strings.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
+				key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 				old, ok := surviving[key]
 				if !ok {
 					continue
@@ -1125,7 +1126,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		for i := 0; i < rows; i++ {
 			name := cols[0].GetStringAt(i)
-			if survivingNames[strings.ToLower(name)] {
+			if survivingNames[sqlcompat.ToLower(name)] {
 				invisible = append(invisible, name)
 			}
 		}
@@ -1810,7 +1811,7 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 			})
 		}()
 
-		name := strings.ToLower(col.ColName)
+		name := sqlcompat.ToLower(col.ColName)
 		effectiveOffset := max(copyDef.AutoIncrOffset, copiedMax, sourceOffsets[name])
 		if err := incrservice.ValidateAutoColumnOffset(
 			c.proc.Ctx,

@@ -133,7 +133,7 @@ id
 1
 drop table t_edge;
 drop table if exists t_phase6;
-create table t_phase6(id int primary key, vec vecf32(3), filter_col int);
+create table t_phase6(id int primary key, vec vecf32(3) not null, filter_col int);
 insert into t_phase6 values (1, '[1,0,0]', 0);
 insert into t_phase6 values (2, '[0,1,0]', 0);
 insert into t_phase6 values (3, '[0,0,1]', 0);

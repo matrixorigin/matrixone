@@ -17,7 +17,7 @@ package external
 import (
 	"bytes"
 	"context"
-	"github.com/parquet-go/parquet-go"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,7 +64,33 @@ func TestEnumExternalDomain(t *testing.T) {
 	require.NotNil(t, param.enumMembers)
 	op.Free(proc, true, nil)
 	require.Nil(t, param.enumMembers)
+}
 
+func TestEnumCSVNumericFallback(t *testing.T) {
+	members := types.EnumMembers{"0x2", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	col := &plan.ColDef{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(members, ",")}}
+	for _, tc := range []struct {
+		collation uint32
+		input     string
+		ordinal   types.Enum
+		valid     bool
+	}{
+		{types.EnumCollationUTF8Bin, "010 ", 8, true},
+		{types.EnumCollationGeneralCI, "0X2 ", 1, true},
+		{types.EnumCollationUTF8Bin, "08", 0, false},
+		{types.EnumCollationGeneralCI, "0", 0, false},
+		{types.EnumCollationLegacy, "010", 10, true},
+		{types.EnumCollationLegacy, "010 ", 0, false},
+		{types.EnumCollationLegacy, "0x2", 1, true},
+		{types.EnumCollationLegacy, "0", 0, true},
+	} {
+		col.Typ.EnumCollation = tc.collation
+		fields := []csvparser.Field{{Val: tc.input}}
+		require.Equal(t, tc.valid, isLegalLine(&tree.ExternParam{}, []*plan.ColDef{col}, fields), "line boundary: %+v", tc)
+		ordinal, err := parseExternalEnum(members, tc.input, tc.collation)
+		require.Equal(t, tc.valid, err == nil, "%+v: %v", tc, err)
+		require.Equal(t, tc.ordinal, ordinal, "%+v", tc)
+	}
 }
 
 func TestEnumParquetDomain(t *testing.T) {

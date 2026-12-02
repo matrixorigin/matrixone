@@ -308,10 +308,12 @@ func TestProjectColumnsByNameKeepsCompactResidualLayout(t *testing.T) {
 		{Name: "device_id", Path: "metadata.device_id"},
 		{Name: "site_id", Path: "metadata.site_id"},
 		{Name: "ts", Path: "event.ts"},
+		{Name: "Ɤ", Path: "event.upper"},
+		{Name: "ɤ", Path: "event.lower"},
 	}
-	projected, err := ProjectColumnsByName(t.Context(), columns, []string{"ts", "device_id"})
+	projected, err := ProjectColumnsByName(t.Context(), columns, []string{"ts", "ɤ", "Ɤ", "device_id"})
 	require.NoError(t, err)
-	require.Equal(t, []ColumnMapping{columns[2], columns[0]}, projected)
+	require.Equal(t, []ColumnMapping{columns[2], columns[4], columns[3], columns[0]}, projected)
 
 	_, err = ProjectColumnsByName(t.Context(), columns, []string{"missing"})
 	require.ErrorContains(t, err, "has no mapping")

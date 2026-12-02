@@ -16,7 +16,9 @@ package instr
 
 import (
 	"strings"
-	"unicode"
+
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 )
 
 func isASCII(s string) bool {
@@ -62,9 +64,9 @@ func Single(str string, substr string) int64 {
 		if !isASCII(substr) {
 			return 0
 		}
-		return int64(strings.Index(strings.ToLower(str), strings.ToLower(substr)) + 1)
+		return int64(strings.Index(sqlcompat.ToLower(str), sqlcompat.ToLower(substr)) + 1)
 	}
 
-	r1, r2 := []rune(strings.ToLower(str)), []rune(strings.ToLower(substr))
+	r1, r2 := []rune(sqlcompat.ToLower(str)), []rune(sqlcompat.ToLower(substr))
 	return kmp(r1, r2)
 }

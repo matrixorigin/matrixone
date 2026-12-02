@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -118,7 +119,7 @@ func alterCopyKeyPartsValueUnchanged(
 		// (or generated) value instead of reading the old column. Dedup can only be
 		// skipped when the planner's source mapping proves this exact target key is
 		// copied from the corresponding old key column.
-		if !ok || source.sexprType != exprColumnName || !strings.EqualFold(source.sexprStr, name) {
+		if !ok || source.sexprType != exprColumnName || !sqlcompat.EqualFold(source.sexprStr, name) {
 			return false
 		}
 		oldCol := FindColumn(old.Cols, name)
