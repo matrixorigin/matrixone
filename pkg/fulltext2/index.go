@@ -501,8 +501,11 @@ func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
 		return 0
 	}
 	if idx.liveOrd[si] == nil {
-		df, _ := seg.lookupLoadedDF(term)
-		return df
+		directory, ok := seg.validatedPhraseDirectory(term)
+		if !ok {
+			return 0
+		}
+		return directory.df
 	}
 	c := seg.newPhraseCursor(term)
 	if c == nil {

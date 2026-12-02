@@ -361,6 +361,27 @@ type loadedPhraseCursor struct {
 	docLimit  int64
 }
 
+// validatedPhraseDirectory checks every encoded entry before either counting
+// its document frequency or emitting hits. The reader copy avoids retaining
+// a directory of decoded block offsets.
+func (s *Segment) validatedPhraseDirectory(term string) (termDirectoryReader, bool) {
+	off, found, err := s.dict.get(term)
+	if err != nil || !found || off >= uint64(len(s.ranking)) {
+		return termDirectoryReader{}, false
+	}
+	directory, ok := s.readTermDirectory(int(off))
+	if !ok {
+		return termDirectoryReader{}, false
+	}
+	validation := directory
+	for range directory.blockCount {
+		if _, ok := validation.next(); !ok {
+			return termDirectoryReader{}, false
+		}
+	}
+	return directory, true
+}
+
 func (s *Segment) newPhraseCursor(term string) *phraseCursor {
 	var c *phraseCursor
 	if s.dict == nil {
@@ -370,22 +391,9 @@ func (s *Segment) newPhraseCursor(term string) *phraseCursor {
 		}
 		c = &phraseCursor{tp: tp, df: tp.df()}
 	} else {
-		off, found, err := s.dict.get(term)
-		if err != nil || !found || off >= uint64(len(s.ranking)) {
-			return nil
-		}
-		directory, ok := s.readTermDirectory(int(off))
+		directory, ok := s.validatedPhraseDirectory(term)
 		if !ok {
 			return nil
-		}
-		// Validate the full directory before emitting any hit, just as an
-		// eager lookup would. The copy walks the encoded bytes without
-		// retaining any block offsets.
-		validation := directory
-		for range directory.blockCount {
-			if _, ok := validation.next(); !ok {
-				return nil
-			}
 		}
 		loaded := &loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
 		c = &loaded.cursor
