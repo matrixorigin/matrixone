@@ -654,6 +654,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 			RowLimit:     uint64(rowLimit),
 			OutputRows:   rows,
 			Exhausted:    cursor.Exhausted,
+			Partitioned:  r.req.Identity.PartitionCount > 1,
 		}))
 }
 
