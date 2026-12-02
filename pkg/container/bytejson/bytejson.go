@@ -508,18 +508,6 @@ func mysqlOpaqueEncodedLen(payloadLen int) (int, error) {
 	return groups * 4, nil
 }
 
-func mysqlOpaqueText(fieldType uint8, payload []byte) string {
-	encodedLen := base64.StdEncoding.EncodedLen(len(payload))
-	buf := make([]byte, 0, len(mysqlOpaquePrefix)+3+1+encodedLen)
-	buf = append(buf, mysqlOpaquePrefix...)
-	buf = strconv.AppendUint(buf, uint64(fieldType), 10)
-	buf = append(buf, ':')
-	start := len(buf)
-	buf = append(buf, make([]byte, encodedLen)...)
-	base64.StdEncoding.Encode(buf[start:], payload)
-	return string(buf)
-}
-
 // mysqlOpaqueValue parses only the bounded tag header. Consumers validate or
 // decode the returned payload once for their own terminal operation.
 func mysqlOpaqueValue(payload []byte) (uint8, []byte, bool) {

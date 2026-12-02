@@ -688,10 +688,11 @@ func TestJSONAggregateOpaqueValueSurfaces(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, appended, size)
 
-			build := jsonAggregateValueBuilder(input, nil)
-			built, err := build(0)
+			marshal := jsonAggregateValueMarshaler(input, nil)
+			raw, err := marshal(0)
 			require.NoError(t, err)
-			require.Equal(t, appended, append([]byte{byte(built.Type)}, built.Data...))
+			require.Equal(t, appended, raw)
+			built := types.DecodeJson(raw)
 			unquoted, err := built.Unquote()
 			require.NoError(t, err)
 			require.Equal(t, tc.wantValue, unquoted)
@@ -712,6 +713,24 @@ func TestJSONAggregateOpaqueValueSurfaces(t *testing.T) {
 		})
 	}
 	require.Zero(t, mg.CurrNB())
+}
+
+func TestJSONAggregateOpaqueMarshalerAllocatesOnce(t *testing.T) {
+	mg := mpool.MustNewZero()
+	input := vector.NewVec(types.T_blob.ToType(), mg)
+	defer input.Free(mg)
+	payload := bytes.Repeat([]byte{0, 0xff}, 1<<10)
+	require.NoError(t, vector.AppendBytes(input, payload, false, mg))
+	marshal := jsonAggregateValueMarshaler(input, nil)
+
+	var raw []byte
+	var err error
+	allocations := testing.AllocsPerRun(10, func() {
+		raw, err = marshal(0)
+	})
+	require.NoError(t, err)
+	requireExactMySQLOpaqueValue(t, types.DecodeJson(raw), 252, payload)
+	require.Equal(t, float64(1), allocations)
 }
 
 func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {

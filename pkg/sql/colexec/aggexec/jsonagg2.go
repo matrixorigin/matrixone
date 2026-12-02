@@ -116,32 +116,20 @@ func (exec *jsonArrayAggExec) bindRowFill(vectors []*vector.Vector) (func(group,
 	if exec.allocation != nil {
 		return exec.bindAccountedFill(vectors)
 	}
-	buildValue := jsonAggregateValueBuilder(vectors[0], exec.timeZone)
+	marshalValue := jsonAggregateValueMarshaler(vectors[0], exec.timeZone)
 	stride := jsonAggregateRowStride(vectors[0])
 	return func(group, row int) error {
 		row *= stride
-		var (
-			val bytejson.ByteJson
-			err error
-		)
-		if vectors[0].IsNull(uint64(row)) {
-			val = bytejson.Null
-		} else {
-			if exec.distinct {
-				need, err := exec.distinctHash.fill(group, vectors, row)
-				if err != nil {
-					return err
-				}
-				if !need {
-					return nil
-				}
-			}
-			val, err = buildValue(uint64(row))
+		if exec.distinct && !vectors[0].IsNull(uint64(row)) {
+			need, err := exec.distinctHash.fill(group, vectors, row)
 			if err != nil {
 				return err
 			}
+			if !need {
+				return nil
+			}
 		}
-		bs, err := val.Marshal()
+		bs, err := marshalValue(row)
 		if err != nil {
 			return err
 		}
@@ -326,7 +314,7 @@ func (exec *jsonObjectAggExec) bindRowFill(vectors []*vector.Vector) (func(group
 	if exec.allocation != nil {
 		return exec.bindAccountedFill(vectors)
 	}
-	buildValue := jsonAggregateValueBuilder(vectors[1], exec.timeZone)
+	marshalValue := jsonAggregateValueMarshaler(vectors[1], exec.timeZone)
 	keyStride := jsonAggregateRowStride(vectors[0])
 	valueStride := jsonAggregateRowStride(vectors[1])
 	return func(group, row int) error {
@@ -347,14 +335,7 @@ func (exec *jsonObjectAggExec) bindRowFill(vectors []*vector.Vector) (func(group
 		if err != nil {
 			return err
 		}
-		val := bytejson.Null
-		if !vectors[1].IsNull(uint64(valRow)) {
-			val, err = buildValue(uint64(valRow))
-			if err != nil {
-				return err
-			}
-		}
-		valBytes, err := val.Marshal()
+		valBytes, err := marshalValue(valRow)
 		if err != nil {
 			return err
 		}
@@ -780,18 +761,21 @@ func jsonAggregateValueEncoder(vec *vector.Vector, loc *time.Location, array boo
 	}
 }
 
-func jsonAggregateValueBuilder(vec *vector.Vector, loc *time.Location) func(uint64) (bytejson.ByteJson, error) {
+func jsonAggregateValueMarshaler(vec *vector.Vector, loc *time.Location) func(int) ([]byte, error) {
 	if encoder, ok := jsonvalue.NewOpaqueValueEncoder(context.Background(), vec); ok {
-		return func(row uint64) (bytejson.ByteJson, error) {
-			data, err := encoder.Append(nil, int(row))
-			if err != nil {
-				return bytejson.ByteJson{}, err
-			}
-			return types.DecodeJson(data), nil
+		return func(row int) ([]byte, error) {
+			return encoder.Append(nil, row)
 		}
 	}
-	return func(row uint64) (bytejson.ByteJson, error) {
-		return buildValueByteJsonWithLocation(vec, row, loc)
+	return func(row int) ([]byte, error) {
+		if vec.IsNull(uint64(row)) {
+			return bytejson.Null.Marshal()
+		}
+		val, err := buildValueByteJsonWithLocation(vec, uint64(row), loc)
+		if err != nil {
+			return nil, err
+		}
+		return val.Marshal()
 	}
 }
 
