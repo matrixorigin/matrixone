@@ -525,6 +525,42 @@ func TestRebalanceCandidateChecksCurrentRouteAndRegistration(t *testing.T) {
 	tun.mu.Unlock()
 }
 
+func TestRebalanceCandidateSkipsBalanceWhenOnlySourceRemains(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("single-route-balance")
+	tenantLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	}
+	otherLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t2"}},
+	}
+	source := prepareCN("source", hc, hash, labels, tenantLabels)
+	target := prepareCN("target", hc, hash, labels, tenantLabels)
+	prepareCN("shared", hc, hash, labels, nil)
+	mc.ForceRefresh(true)
+	re := &rebalancer{mc: mc, connManager: newConnManager()}
+	for range 2 {
+		tun := newTunnel(t.Context(), rt.Logger(), nil)
+		tun.cc = &clientConn{clientInfo: clientInfo{labelInfo: labels, hash: hash}}
+		re.connManager.connect(source, tun)
+	}
+	pass := re.startRebalancePass()
+	candidates := re.collectRebalanceCandidatesContext(t.Context(), hash, pass)
+	require.Len(t, candidates, 1)
+	require.False(t, candidates[0].evacuate)
+	require.True(t, re.shouldTransferCandidate(t.Context(), candidates[0]))
+
+	hc.updateCN(target.uuid, target.addr, otherLabels)
+	mc.ForceRefresh(true)
+	require.False(t, re.shouldTransferCandidate(t.Context(), candidates[0]))
+}
+
 func TestCollectTunnelsUsesSysSessionFallback(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)

@@ -432,10 +432,6 @@ func (r *rebalancer) shouldTransferCandidate(ctx context.Context, candidate reba
 	if !registered || current != candidate.reg {
 		return false
 	}
-	if !candidate.evacuate {
-		return true
-	}
-
 	var source metadata.CNService
 	var sourcePresent bool
 	cns := make([]metadata.CNService, 0)
@@ -448,7 +444,7 @@ func (r *rebalancer) shouldTransferCandidate(ctx context.Context, candidate reba
 		}
 		return true
 	})
-	if candidate.reg.origin == routeOriginPlugin {
+	if candidate.reg.origin == routeOriginPlugin && candidate.evacuate {
 		return !sourcePresent || !canRouteToCN(source)
 	}
 	if !sourcePresent || !canRouteToCN(source) {
@@ -463,7 +459,9 @@ func (r *rebalancer) shouldTransferCandidate(ctx context.Context, candidate reba
 	candidate.tunnel.mu.Unlock()
 	selector := label.genSelector(clusterservice.EQ_Globbing)
 	eligible := false
+	eligibleCount := 0
 	appendCN := func(cn *metadata.CNService) {
+		eligibleCount++
 		if cn.ServiceID == candidate.source {
 			eligible = true
 		}
@@ -474,7 +472,15 @@ func (r *rebalancer) shouldTransferCandidate(ctx context.Context, candidate reba
 	} else {
 		err = route.RouteForCommonTenantCandidates(ctx, cns, selector, nil, appendCN)
 	}
-	return err == nil && !eligible
+	if err != nil {
+		return false
+	}
+	if candidate.evacuate {
+		return !eligible
+	}
+	// A balancing choice also becomes stale when its only other tenant CN
+	// leaves the route. Excluding the remaining source would hit fallback.
+	return !eligible || eligibleCount > 1
 }
 
 // handlerTransfer gets the tunnel transfer request from queue and handles it.

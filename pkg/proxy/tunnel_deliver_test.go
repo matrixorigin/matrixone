@@ -109,4 +109,6 @@ func TestTunnelDeliverBusyScalingRetainsIntent(t *testing.T) {
 	require.True(t, tun.transferIntent.Load())
 	require.NoError(t, tun.Close())
 	require.False(t, tun.transferIntent.Load())
+	tun.setTransferIntentForType(true, transferByScaling)
+	require.False(t, tun.transferIntent.Load(), "closed tunnel cannot regain scaling intent")
 }

@@ -1131,14 +1131,13 @@ func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
 		typ == transferByRebalance {
 		return
 	}
-	if t.transferIntent.Swap(i) == i {
-		return
-	}
-	t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
-	if i {
-		v2.ProxyConnectionsTransferIntentGauge.Inc()
-	} else {
-		v2.ProxyConnectionsTransferIntentGauge.Dec()
+	if t.transferIntent.Swap(i) != i {
+		t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
+		if i {
+			v2.ProxyConnectionsTransferIntentGauge.Inc()
+		} else {
+			v2.ProxyConnectionsTransferIntentGauge.Dec()
+		}
 	}
 	if i && t.ctx != nil && t.ctx.Err() != nil {
 		t.setTransferIntentForType(false, typ)
