@@ -136,6 +136,13 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 			Value: &plan.Literal_Dval{Dval: 2},
 		}}},
 	}
+	_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2)}, 1)
+	require.NoError(t, err)
+	if !gpumode.GpuMode {
+		require.Contains(t, statement, "CASE WHEN l2_distance(")
+		require.Contains(t, statement, " <= 2e+00 THEN ")
+		require.Contains(t, statement, "ORDER BY vec_dist IS NULL, vec_dist LIMIT 4")
+	}
 	f64 := &IvfflatSearchIndex[float64]{Version: 9}
 	_, _, err = f64.Search(sqlproc, idxcfg, tblcfg, []float64{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2)}, 1)
 	require.NoError(t, err)
