@@ -964,21 +964,12 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
-// Read reads the entries of vector. A read of several streamed entries takes a slot of
-// openStreams for each at once before it reads, and fails when they are more than its
-// limit. A read that fails, or ends without returning, closes the streams it gave its
-// entries and leaves their slots empty.
+// Read reads the entries of vector, and fails before it reads any when more of them stream
+// than the limit of openStreams. A read that fails, or ends without returning, closes the
+// streams it gave its entries and leaves their slots empty.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
-	if n := int64(streamEntries(vector)); n > 1 {
-		if limit := openStreams.limit(); n > limit {
-			return moerr.NewInvalidInputNoCtxf("%d stream entries in one read, at most %d allowed", n, limit)
-		}
-		if err := openStreams.acquire(ctx, n); err != nil {
-			return err
-		}
-		held := &heldStreamSlots{n: n}
-		defer held.releaseRest()
-		ctx = context.WithValue(ctx, heldStreamSlotsKey{}, held)
+	if n, limit := int64(streamEntries(vector)), openStreams.limit(); n > limit {
+		return moerr.NewInvalidInputNoCtxf("%d stream entries in one read, at most %d allowed", n, limit)
 	}
 	clearStreams(vector)
 	returned := false
@@ -1441,6 +1432,15 @@ read_s3:
 		}
 	}
 	s3ReadStart := time.Now()
+	// The streamed entries the caches did not serve take their slots at once.
+	if n := int64(streamEntries(vector)); n > 1 {
+		if err = openStreams.acquire(ctx, n); err != nil {
+			return err
+		}
+		held := &heldStreamSlots{n: n}
+		defer held.releaseRest()
+		ctx = context.WithValue(ctx, heldStreamSlotsKey{}, held)
+	}
 	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
 		return err
 	}
@@ -2518,8 +2518,8 @@ func (o *openStreamSlots) grantLocked() {
 // heldStreamSlotsKey is the context key of the heldStreamSlots of a read.
 type heldStreamSlotsKey struct{}
 
-// heldStreamSlots is the slots of openStreams a read of several streamed entries took for
-// them, of which each stream it opens takes one.
+// heldStreamSlots is the slots of openStreams a read of several streamed entries the
+// caches did not serve took for them, of which each stream it opens takes one.
 type heldStreamSlots struct {
 	mu sync.Mutex
 	n  int64

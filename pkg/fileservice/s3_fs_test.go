@@ -6595,8 +6595,9 @@ func newStreamPartFS(t *testing.T, sizes ...int) (*S3FS, *partRecordingStorage, 
 }
 
 // One read with several stream entries, of ReadCloserForRead and WriterForRead, reads them
-// all, beside an entry that does not stream, cached or not; one with more than the open
-// stream limit fails with invalid input before it reads anything.
+// all, beside an entry that does not stream, cached or not, and cached ones take no slot;
+// one with more than the open stream limit fails with invalid input before it reads
+// anything.
 func TestReadSeveralStreamEntries(t *testing.T) {
 	setOpenStreamLimit(t, 4)
 	fs, p, objects := newStreamPartFS(t, 64<<10)
@@ -6609,9 +6610,13 @@ func TestReadSeveralStreamEntries(t *testing.T) {
 			var policy Policy = SkipAllCache
 			if cached {
 				policy = SkipMemoryCache
-				warm := &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 100}, {Offset: 101, Size: 100}, {Offset: 201, Size: 100}}}
+				warm := &IOVector{FilePath: name, Policy: policy, Entries: []IOEntry{{Size: 1}, {Offset: 1, Size: 100}, {Offset: 101, Size: 100}, {Offset: 201, Size: 100}}}
 				require.NoError(t, fs.Read(ctx, warm))
 				warm.Release()
+				waitFillsIdle(t, fs.diskCache)
+				// Cache hits take no slot: the read needs none while all are held.
+				require.NoError(t, openStreams.acquire(ctx, 4))
+				defer openStreams.release(4)
 			}
 			var r1, r2 io.ReadCloser
 			var w bytes.Buffer
@@ -6630,9 +6635,12 @@ func TestReadSeveralStreamEntries(t *testing.T) {
 				require.Equal(t, data[1+200*i:101+200*i], got)
 				require.NoError(t, r.Close())
 			}
-			require.Zero(t, openStreamsInUse())
+			if !cached {
+				require.Zero(t, openStreamsInUse())
+			}
 		})
 	}
+	require.Zero(t, openStreamsInUse())
 	reads := p.reads()
 	var w bytes.Buffer
 	entries := make([]IOEntry, 5)
