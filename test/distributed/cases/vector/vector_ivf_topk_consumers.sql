@@ -11,7 +11,8 @@ use ivf_topk_consumers;
 
 set experimental_ivf_index = 1;
 
-create table t_ivf(id bigint primary key, v vecf32(4), tag int);
+-- This fixture isolates covering-plan behavior from the separate NULL-only input.
+create table t_ivf(id bigint primary key, v vecf32(4) not null, tag int);
 insert into t_ivf values
     (1,'[1,1,1,1]',10),(2,'[3,3,3,3]',20),(3,'[5,5,5,5]',30),
     (4,'[50,50,50,50]',40),(5,'[52,52,52,52]',50),(6,'[54,54,54,54]',60);
