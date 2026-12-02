@@ -1022,11 +1022,27 @@ func (proof releasedBitCountProof) checkIsBounded(expr tree.Expr) bool {
 			tree.GREAT_THAN, tree.GREAT_THAN_EQUAL, tree.NULL_SAFE_EQUAL:
 			return proof.arithmeticIsBounded(e.Left) && proof.arithmeticIsBounded(e.Right)
 		}
+	case *tree.IsNullExpr:
+		return proof.checkUsesNumericColumn(e.Expr)
+	case *tree.IsNotNullExpr:
+		return proof.checkUsesNumericColumn(e.Expr)
 	case *tree.RangeCond:
 		return proof.arithmeticIsBounded(e.Left) &&
 			proof.arithmeticIsBounded(e.From) && proof.arithmeticIsBounded(e.To)
 	}
 	return false
+}
+
+func (proof releasedBitCountProof) checkUsesNumericColumn(expr tree.Expr) bool {
+	col, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok && col.NumParts == 1 && proof.columnOperandType(col) != types.T_any
+}
+
+func releasedBitCountBytewiseCheckMatches(table *planpb.TableDef, origin tree.Expr, expr *planpb.Expr) bool {
+	proof := releasedBitCountProof{table: table}
+	return releasedV1BytewiseCheckMatches(table, origin, expr, func(ast tree.Expr, _ *planpb.Expr) bool {
+		return proof.checkIsBounded(ast)
+	})
 }
 
 type releasedBitCountBounds struct {
@@ -1623,9 +1639,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// v1 records neither SQL mode nor the resolved operand type. Recover
 			// only a mode-independent floating binding. Integer bindings must
 			// still round-trip through an ordinary v1 dump.
-			proveBitCount := false
+			proveBitCount, proveBytewiseCheck := false, false
 			if recovery != nil && recovery.verifiedBitCountRelease && visit.hasBitCount && ordinaryParserModes == 1 {
 				proveBitCount = releasedBitCountExpressionIsBounded(target, item, ast)
+				if !proveBitCount && item.kind == "check" {
+					proveBytewiseCheck = releasedBitCountBytewiseCheckMatches(target, ast, item.expr)
+					proveBitCount = proveBytewiseCheck
+				}
 			}
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
@@ -1808,7 +1828,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						releasedWitness := mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay
 						// For a qualified DEFAULT, accept only the literal produced
 						// by the released default binder's assignment and fold.
-						if err != nil || proveBitCount && item.kind == "default" && candidate.GetLit() == nil {
+						if err != nil || proveBitCount && item.kind == "default" && candidate.GetLit() == nil ||
+							proveBitCount && proveBytewiseCheck && !releasedBitCountBytewiseCheckMatches(target, ast, candidate) {
 							if releasedWitness {
 								proof.ambiguous = true
 							}

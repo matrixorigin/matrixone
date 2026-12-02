@@ -405,18 +405,21 @@ func TestLoadReleasedBitCountJSONAndVectorArchives(t *testing.T) {
 
 func TestLoadReleasedBitCountBytewiseArchives(t *testing.T) {
 	const (
-		indexedChecksum = "a5317e5a4662136909cfdfbe1370e10601bd7abfd809ede3b7dc94091727a546"
-		hotfixChecksum  = "1bcf7ce113f2f4b23493802f6a8c4cac91ce3256b4863a87373d1b133dffca3f"
-		checkChecksum   = "acb14ae91c723b1b2f038694267d7b89939556f4983b1afbecd0841f8d77fcae"
+		indexedChecksum  = "a5317e5a4662136909cfdfbe1370e10601bd7abfd809ede3b7dc94091727a546"
+		hotfixChecksum   = "1bcf7ce113f2f4b23493802f6a8c4cac91ce3256b4863a87373d1b133dffca3f"
+		checkChecksum    = "acb14ae91c723b1b2f038694267d7b89939556f4983b1afbecd0841f8d77fcae"
+		compoundChecksum = "c4b498f68d237f5fcb066fb016bbda2468eb98658164f1dbc8952f1d9416dc0d"
 	)
 	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_bytewise"))
 	require.NoError(t, err)
 	indexed := filepath.Join(fixtures, "indexed_v428")
 	hotfix := filepath.Join(fixtures, "mixed_hotfix_v421")
-	collated := filepath.Join(fixtures, "text_check_v428")
+	textCheck := filepath.Join(fixtures, "text_check_v428")
+	compound := filepath.Join(fixtures, "compound_check_v428")
 	indexedManifest := readBitCountArchive(t, indexed, indexedChecksum)
 	hotfixManifest := readBitCountArchive(t, hotfix, hotfixChecksum)
-	collatedManifest := readBitCountArchive(t, collated, checkChecksum)
+	checkManifest := readBitCountArchive(t, textCheck, checkChecksum)
+	compoundManifest := readBitCountArchive(t, compound, compoundChecksum)
 	const bytewise = " COLLATE=utf8mb4_bin"
 
 	withBitCountDumpSession(t, "bit_count_release_bytewise", func(s bitCountDumpSession) {
@@ -444,11 +447,31 @@ func TestLoadReleasedBitCountBytewiseArchives(t *testing.T) {
 		require.ErrorContains(t, err, "bytewise VARCHAR")
 		s.scalar("select count(*) from wrong_collation", "0")
 
-		s.exec(collatedManifest.CreateSQL + bytewise)
-		_, err = s.conn.ExecContext(s.ctx, "load table text_check from '"+collated+
-			"' with release 'v4.2.8' checksum '"+checkChecksum+"'")
-		require.ErrorContains(t, err, "requires a collation-independent schema")
+		checkLoad := "load table text_check from '" + textCheck + "'"
+		s.exec(checkManifest.CreateSQL + bytewise)
+		_, err = s.conn.ExecContext(s.ctx, checkLoad)
+		require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 		s.scalar("select count(*) from text_check", "0")
+		s.exec(checkLoad + " with release 'v4.2.8' checksum '" + checkChecksum + "'")
+		s.scalar("select count(*) from text_check", "6")
+		s.exec("insert into text_check(id,d,payload) values (10,3.9,'FORBIDDEN'),(11,3.9,'forbidden '),(12,null,null)")
+		s.scalar("select count(*) from text_check where id in (10,11) and b=1", "2")
+		s.scalar("select count(*) from text_check where id=12 and payload is null and b is null", "1")
+		_, err = s.conn.ExecContext(s.ctx, "update text_check set payload='forbidden' where id=10")
+		require.ErrorContains(t, err, "Check constraint 'txt_ok' is violated")
+		s.scalar("select payload from text_check where id=10", "FORBIDDEN")
+
+		s.exec(compoundManifest.CreateSQL + bytewise)
+		s.exec("load table compound from '" + compound + "' with release 'v4.2.8' checksum '" + compoundChecksum + "'")
+		s.scalar("select count(*) from compound", "4")
+		s.exec("insert into compound(id,d,payload) values (10,3.9,'ok'),(11,null,'allowed')")
+		s.scalar("select b from compound where id=10", "1")
+		s.scalar("select count(*) from compound where id=11 and b is null", "1")
+		for _, values := range []string{"(12,-0.6,'ok')", "(12,3.9,'forbidden')"} {
+			_, err = s.conn.ExecContext(s.ctx, "insert into compound(id,d,payload) values "+values)
+			require.ErrorContains(t, err, "constraint violation")
+		}
+		s.scalar("select count(*) from compound where id=12", "0")
 	})
 }
 

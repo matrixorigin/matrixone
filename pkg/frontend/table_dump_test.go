@@ -2071,9 +2071,9 @@ func TestTableDumpV1CollationIndependentExpression(t *testing.T) {
 		Cols:   []*plan.ColDef{{Name: "b", Typ: base.Typ}},
 		Checks: []*plan.CheckDef{{Name: "c", Check: numericCheck}},
 	}
-	require.True(t, tableDumpV1CollationIndependent(def))
+	require.True(t, tableDumpV1CollationIndependent(t.Context(), def))
 	def.Checks[0].Check = textCheck
-	require.False(t, tableDumpV1CollationIndependent(def), "numeric columns do not make a string expression collation-independent")
+	require.False(t, tableDumpV1CollationIndependent(t.Context(), def), "numeric columns do not make a string expression collation-independent")
 
 	t.Run("generated-only schema fingerprint", func(t *testing.T) {
 		// SQL and fingerprint are from the v4.2.9 gen_m metadata-only archive.
@@ -2324,7 +2324,7 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 				} else {
 					changed.Checks[0].OriginSql = target.Checks[0].OriginSql
 					changed.Checks[0].Check = &plan.Expr{Typ: tc.column.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}}}
-					require.False(t, tableDumpV1CollationIndependent(changed), "the type is allowed only without expression use")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), changed), "the type is allowed only without expression use")
 
 					show := proto.Clone(target).(*plan.TableDef)
 					show.Createsql = strings.Replace(show.Createsql, ",constraint", " DEFAULT NULL,constraint", 1)
@@ -2336,10 +2336,10 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 					require.Equal(t, tc.hash, hash, "an explicit native NULL has no sorting dependency")
 
 					column.Default.Expr.GetLit().Src = sqlplan.MakePlan2StringConstExprWithType("converted")
-					require.False(t, tableDumpV1CollationIndependent(show), "a folded source is still relevant")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), show), "a folded source is still relevant")
 					column.Default.Expr.GetLit().Src = nil
 					column.Default.OriginString = "cast('converted' as json)"
-					require.False(t, tableDumpV1CollationIndependent(show), "the SQL origin must be NULL itself")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), show), "the SQL origin must be NULL itself")
 				}
 			}
 		})

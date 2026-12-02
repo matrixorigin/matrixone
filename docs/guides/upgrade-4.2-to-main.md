@@ -142,7 +142,11 @@ empty target with `COLLATE=utf8mb4_bin`, or use a bytewise database default
 when LOAD creates the table. The text columns must retain the revision-zero
 bytewise comparison, including distinctions for trailing spaces. The
 verified text scope covers payload columns with an implicit or direct NULL
-default and independent persisted expressions and keys. Composite primary
+default and independently encoded keys. A CHECK may compare a bytewise
+VARCHAR column to an ordinary string literal using `=` or `<>` when both
+the original SQL and the bound expression prove the released bytewise
+comparison. Boolean combinations can include those comparisons and
+independently verified predicates. Composite primary
 keys must reproduce the released key order and schema fingerprint.
 Secondary indexes also require matching relation fingerprints and object
 checksums. Differences in historical schema rendering can prevent a match,

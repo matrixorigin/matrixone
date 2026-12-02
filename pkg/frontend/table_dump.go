@@ -1899,7 +1899,7 @@ func tableDumpReleasedSchemaHashWithCollationProof(
 		sourceImplicit = sourceCompositeShow || tableDumpMatchesReleasedCompositeShow(ctx, target, sourceDDL)
 	}
 	// Only a collation-independent live definition can use the released hash.
-	if sourceImplicit && targetCanUseReleasedCollation && tableDumpV1CollationIndependent(target) {
+	if sourceImplicit && targetCanUseReleasedCollation && tableDumpV1CollationIndependent(ctx, target) {
 		if legacyCollation != nil {
 			*legacyCollation = true
 		}
@@ -2137,14 +2137,6 @@ func tableDumpReleasedV1Emission(def *plan.TableDef) (string, bool) {
 	return out.String(), true
 }
 
-// tableDumpReleasedV1BytewiseVarchar recognizes the two catalog spellings
-// of the revision-zero VARCHAR emitted without a collation clause.
-func tableDumpReleasedV1BytewiseVarchar(typ plan.Type) bool {
-	return typ.Id == int32(types.T_varchar) && typ.Scale == 0 && typ.Enumvalues == "" &&
-		typ.Width >= 0 && typ.CollationVersion == 0 &&
-		(typ.Charset == uint32(types.CharsetLegacy) || typ.Charset == uint32(types.CharsetUTF8MB4Bin))
-}
-
 // tableDumpReleasedV1TypeText renders the proven column type strings of the
 // released v1 emission: int32 integers, sized varchar members, ENUM
 // declarations carrying their member lists, and SET declarations (stored as
@@ -2163,7 +2155,7 @@ func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 		return "int", true
 	case types.T_varchar:
 		// The ordinary v1 replay path supplies the bytewise spelling.
-		if typ.Charset != uint32(types.CharsetUTF8MB4Bin) || !tableDumpReleasedV1BytewiseVarchar(*typ) {
+		if typ.Charset != uint32(types.CharsetUTF8MB4Bin) || !sqlplan.IsReleasedV1TableDumpBytewiseVarchar(*typ) {
 			return "", false
 		}
 		return fmt.Sprintf("varchar(%d)", typ.Width), true
@@ -2320,7 +2312,7 @@ func tableDumpReleasedPackedIndex(master, def *plan.TableDef, index tableDumpRel
 }
 
 func tableDumpMatchesReleasedCompositeShow(ctx context.Context, target *plan.TableDef, source *tree.CreateTable) bool {
-	if source == nil || !tableDumpNativeCompositePK(target) || !tableDumpV1CollationIndependent(target) {
+	if source == nil || !tableDumpNativeCompositePK(target) || !tableDumpV1CollationIndependent(ctx, target) {
 		return false
 	}
 	witness := *target
@@ -2637,11 +2629,11 @@ func tableDumpV1CollationIndependentType(typ types.T) bool {
 		typ == types.T_uuid || typ == types.T_binary || typ == types.T_varbinary
 }
 
-func tableDumpV1CollationIndependent(def *plan.TableDef) bool {
-	return tableDumpV1CollationIndependentWithPayload(def, false)
+func tableDumpV1CollationIndependent(ctx context.Context, def *plan.TableDef) bool {
+	return tableDumpV1CollationIndependentWithPayload(ctx, def, false)
 }
 
-func tableDumpV1CollationIndependentWithPayload(def *plan.TableDef, verifiedBytewiseText bool) bool {
+func tableDumpV1CollationIndependentWithPayload(ctx context.Context, def *plan.TableDef, verifiedBytewiseText bool) bool {
 	expressions := def
 	for i, col := range def.Cols {
 		if col.Hidden {
@@ -2649,7 +2641,7 @@ func tableDumpV1CollationIndependentWithPayload(def *plan.TableDef, verifiedByte
 		}
 		typ := types.T(col.Typ.Id)
 		// These payloads are proved by their storage layout. The expression
-		// walk still rejects dependencies on their conversion or comparison.
+		// walk still checks expressions that consume these payloads.
 		payload := typ == types.T_json || typ.IsArray() || verifiedBytewiseText && typ == types.T_varchar
 		if !tableDumpV1CollationIndependentType(typ) && !payload {
 			return false
@@ -2667,6 +2659,18 @@ func tableDumpV1CollationIndependentWithPayload(def *plan.TableDef, verifiedByte
 			column.Default = &defaultValue
 			expressions.Cols[i] = &column
 		}
+	}
+	if verifiedBytewiseText {
+		for _, check := range def.Checks {
+			if check != nil && !tableDumpV1CollationIndependentExpression(check.Check) &&
+				!sqlplan.ProveReleasedV1TableDumpBytewiseCheck(ctx, def, check, tableDumpV1CollationIndependentExpression) {
+				return false
+			}
+		}
+		// All other owners still use the original expression guard.
+		withoutChecks := *expressions
+		withoutChecks.Checks = nil
+		expressions = &withoutChecks
 	}
 	err := plan.VisitExpressionsInOwner(expressions, func(expr *plan.Expr) error {
 		if !tableDumpV1CollationIndependentExpression(expr) {
@@ -2788,7 +2792,7 @@ func matchReleasedV1TableDumpSchema(
 					needsIndependentProof = true
 					continue
 				case types.T_varchar:
-					if !col.Primary && !col.Typ.PadSpace && tableDumpReleasedV1BytewiseVarchar(col.Typ) {
+					if !col.Primary && !col.Typ.PadSpace && sqlplan.IsReleasedV1TableDumpBytewiseVarchar(col.Typ) {
 						if bytewiseText == nil {
 							bytewiseText = make(map[string]struct{})
 						}
@@ -2814,7 +2818,7 @@ func matchReleasedV1TableDumpSchema(
 	}
 	legacyCharset := def.DefaultCharset == uint32(types.CharsetLegacy)
 	independent := (needsIndependentProof || legacyCharset) &&
-		tableDumpV1CollationIndependentWithPayload(def, hasBytewiseText)
+		tableDumpV1CollationIndependentWithPayload(ctx, def, hasBytewiseText)
 	if needsIndependentProof && !independent {
 		return tableDumpSchemaMatch{}, moerr.NewInvalidInputNoCtx("release-qualified LOAD TABLE requires a collation-independent schema")
 	}
