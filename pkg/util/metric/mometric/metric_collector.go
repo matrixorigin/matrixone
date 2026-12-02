@@ -261,6 +261,8 @@ func (c *metricFSCollector) Start(ctx context.Context) bool {
 
 const metricDrainTimeout = 10 * time.Second
 
+var causeMetricDrain = moerr.NewInternalErrorNoCtx("metric upload drain timed out")
+
 func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
@@ -278,7 +280,7 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 		if !graceful || drainer == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), metricDrainTimeout)
+		ctx, cancel := context.WithTimeoutCause(context.Background(), metricDrainTimeout, causeMetricDrain)
 		defer cancel()
 		if err := drainer.DrainMetricUploads(ctx, tbl.Account, tbl.Table); err != nil {
 			logutil.Errorf("[Metric] pending %s uploads were not drained: %v", tbl.Table, err)
@@ -306,7 +308,7 @@ func (c *metricFSCollector) SendMetrics(ctx context.Context, mfs []*pb.MetricFam
 				v2.GetTraceCollectorDiscardItemCounter(destination).Inc()
 			}
 			if sendErr == nil {
-				sendErr = fmt.Errorf("%s: %w", destination, err)
+				sendErr = err
 			}
 		}
 	}

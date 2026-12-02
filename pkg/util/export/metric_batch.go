@@ -44,7 +44,10 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-var errMetricFileRetained = moerr.NewInvalidStateNoCtx("metric file retained for reconciliation")
+var (
+	errMetricFileRetained  = moerr.NewInvalidStateNoCtx("metric file retained for reconciliation")
+	causeMetricUploadRetry = moerr.NewInternalErrorNoCtx("metric upload retry timed out")
+)
 
 // Sequenced files contain a 16-byte publisher UUID and an 8-byte sequence,
 // followed by the unchanged CSV payload. Only actual publications consume
@@ -55,6 +58,7 @@ const (
 	maxMetricPendingFiles     = 16
 	maxMetricPendingBytes     = 4 << 20
 	metricUploadRetryInterval = 250 * time.Millisecond
+	metricUploadRetryTimeout  = time.Second
 )
 
 type metricPublisher struct {
@@ -104,14 +108,14 @@ func (w *metricFileWriter) WriteString(payload string) (int, error) {
 	// Prefer a retry of this request's own key. It already has a sequence.
 	for i, pending := range publisher.pending {
 		if pending.path == w.path {
-			if err := w.retryPending(i); err != nil {
+			if err := w.retryPending(w.ctx, i); err != nil {
 				return 0, err
 			}
 			return len(payload), nil
 		}
 	}
 	if len(publisher.pending) > 0 {
-		_ = w.retryPending(0)
+		w.retryOlderPublication()
 	}
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
@@ -141,17 +145,24 @@ func (w *metricFileWriter) WriteString(payload string) (int, error) {
 			return 0, w.ctx.Err()
 		case <-time.After(metricUploadRetryInterval):
 		}
-		_ = w.retryPending(0)
+		w.retryOlderPublication()
 		if err := w.ctx.Err(); err != nil {
 			return 0, err
 		}
 	}
 }
 
-func (w *metricFileWriter) retryPending(index int) error {
+// Limit the time spent on another key while the current upload holds the slot.
+func (w *metricFileWriter) retryOlderPublication() {
+	ctx, cancel := context.WithTimeoutCause(w.ctx, metricUploadRetryTimeout, causeMetricUploadRetry)
+	defer cancel()
+	_ = w.retryPending(ctx, 0)
+}
+
+func (w *metricFileWriter) retryPending(ctx context.Context, index int) error {
 	publisher := w.publisher
 	pending := publisher.pending[index]
-	err := w.publish(w.ctx, pending)
+	err := w.publish(ctx, pending)
 	publisher.pending = slices.Delete(publisher.pending, index, index+1)
 	if err == nil || moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
 		publisher.pendingBytes -= len(pending.payload)

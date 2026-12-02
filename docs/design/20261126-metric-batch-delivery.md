@@ -26,7 +26,10 @@ uploads remain pending. The retry buffer holds up to 16 files and 4 MiB
 of payload per account and table, with an exception for one oversized
 batch. A new request still attempts its own upload at capacity. If that
 upload also fails, the active writer keeps its existing buffer and the stream
-slot while retrying the same key and sequence. Pending uploads still rotate.
+slot while retrying the same key and sequence. When a writer retries an
+older key, that attempt has a one-second deadline so the writer can proceed
+with its own key. Failed pending uploads retain their key, sequence and bytes
+and rotate to the end of the queue.
 The active request ends when its upload is acknowledged, retry capacity opens,
 or its context is canceled. This leaves at most one active upload in addition
 to the retry queue per stream. The collector gives each table an independent
