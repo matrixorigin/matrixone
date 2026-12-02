@@ -658,16 +658,28 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 	includeCols []string,
 	limit uint,
 ) ([]any, []float64, error) {
+	entry := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
 	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
+	orderBy := "vec_dist"
+	_, float32Query := any(query).([]float32)
+	entryType := types.T(idxcfg.Ivfflat.VectorType)
+	distanceMetric := metric.MetricType(idxcfg.Ivfflat.Metric)
+	if !gpumode.GpuMode && float32Query && (entryType == 0 || entryType == types.T_array_float32) &&
+		(distanceMetric == metric.Metric_L2sqDistance || distanceMetric == metric.Metric_L2Distance) {
+		// Both CPU L2 kernels round float32 scores identically. Defer the
+		// wide column until after PK filtering and put NULL entries last.
+		orderBy = entry + " IS NULL, vec_dist"
+	} else {
+		// A NULL in a batch can select a different scoring kernel. In
+		// particular, VECF64 scalar and batch scores have different precision.
+		predicate = entry + " IS NOT NULL AND " + predicate
+	}
 	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL, sqlproc.IndexReaderParam)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Filter eligible keys before reading the vector column. Sorting NULL
-	// entries last keeps them out of the Top-K of valid distances, and
-	// readSearchRows discards them when fewer than K entries qualify.
-	sql += fmt.Sprintf(" ORDER BY %s IS NULL, vec_dist", sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry))
+	sql += " ORDER BY " + orderBy
 	if limit > 0 {
 		sql += fmt.Sprintf(" LIMIT %d", limit)
 	}

@@ -262,6 +262,7 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	require.Contains(t, capturedSQL, "vecint8_from_base64('"+wantPayload+"')")
 	require.NotContains(t, capturedSQL, "vecf32_from_base64")
 	require.Contains(t, capturedSQL, "`__mo_index_pri_col`, ?)")
-	require.Contains(t, capturedSQL, "ORDER BY `__mo_index_centroid_fk_entry` IS NULL, vec_dist LIMIT 3")
+	require.Contains(t, capturedSQL, "`__mo_index_centroid_fk_entry` IS NOT NULL")
+	require.Contains(t, capturedSQL, "ORDER BY vec_dist LIMIT 3")
 	require.True(t, rt.SearchCursor.Exhausted)
 }

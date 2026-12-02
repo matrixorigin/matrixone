@@ -100,6 +100,17 @@ order by l2_distance(v,'[8400,0]') limit 4 offset 7 by rank with option 'mode=pr
 select count(*) as rows_found from (
 select seq from bkeys where seq<0 order by l2_distance(v,'[8400,0]') limit 4 by rank with option 'mode=pre'
 ) as p;
+-- A NULL in another row of a multi-chunk PRE domain must preserve the score
+-- for identical VECF64 entries, including at a float32 rounding boundary.
+create table f64keys(id varchar(16) primary key, seq int, v vecf64(2));
+insert into f64keys select lpad(result,10,'0'), result, if(result=3,null,cast('[1.00000005,0]' as vecf64(2))) from generate_series(1,8300) g;
+create index f64idx using ivfflat on f64keys(v) lists=1 op_type 'vector_l2_ops';
+create table f64_scores(d double);
+insert into f64_scores select l2_distance(v,'[0,0]') from f64keys where seq=1
+order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+insert into f64_scores select l2_distance(v,'[0,0]') from f64keys where seq>0
+order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+select count(d) as rows_found, count(distinct d) as distinct_scores from f64_scores;
 set time_zone = @old_zone;
 set enable_vector_prefilter_by_default = @old_pre;
 set probe_limit = @old_probe;
