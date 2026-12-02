@@ -1135,6 +1135,7 @@ func (exec *jsonArrayAggExec) flushAccounted() (_ []*vector.Vector, retErr error
 
 func (exec *jsonObjectAggExec) flushAccounted() (_ []*vector.Vector, retErr error) {
 	vecs := make([]*vector.Vector, len(exec.state))
+	deduplicateOpaquePairs := exec.distinct && jsonvalue.IsOpaqueAggregateType(exec.argTypes[1].Oid)
 	defer func() {
 		if retErr != nil {
 			for _, vec := range vecs {
@@ -1175,6 +1176,29 @@ func (exec *jsonObjectAggExec) flushAccounted() (_ []*vector.Vector, retErr erro
 				}
 				return err
 			})
+			if err == nil && deduplicateOpaquePairs {
+				// DISTINCT keeps the first occurrence of each raw (key, value)
+				// pair. Do this before key normalization and last-value selection.
+				slices.SortFunc(entries[:count], func(left, right jsonAggregateEntry) int {
+					if cmp := bytes.Compare(left.key, right.key); cmp != 0 {
+						return cmp
+					}
+					if cmp := bytes.Compare(left.value, right.value); cmp != 0 {
+						return cmp
+					}
+					return int(left.ordinal) - int(right.ordinal)
+				})
+				out := 0
+				for _, entry := range entries[:count] {
+					if out > 0 && bytes.Equal(entries[out-1].key, entry.key) &&
+						bytes.Equal(entries[out-1].value, entry.value) {
+						continue
+					}
+					entries[out] = entry
+					out++
+				}
+				count = out
+			}
 			var normalized []byte
 			if err == nil {
 				normalized, err = normalizeJSONAggregateEntries(entries[:count], true, jsonAggregateTextType(exec.argTypes[1].Oid), exec.allocation, exec.mp)

@@ -65,6 +65,13 @@ func mysqlOpaqueFieldType(oid types.T) (uint8, bool) {
 	}
 }
 
+// IsOpaqueAggregateType reports whether a JSON aggregate encodes this SQL type
+// as a tagged opaque value.
+func IsOpaqueAggregateType(oid types.T) bool {
+	_, binaryType := mysqlOpaqueFieldType(oid)
+	return binaryType || oid == types.T_bit
+}
+
 // OpaqueValueEncoder holds the size and append operations bound to one vector.
 // The caller passes physical row indexes (zero for a constant vector).
 type OpaqueValueEncoder struct {

@@ -841,7 +841,7 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 					tc.replacement)
 			})
 
-			t.Run("object-last-wins", func(t *testing.T) {
+			testObject := func(t *testing.T, distinct bool) {
 				mp := mpool.MustNewZero()
 				buildValues := func(values [][]byte, nulls []bool) *vector.Vector {
 					v := vector.NewVec(tc.typ, mp)
@@ -866,7 +866,7 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 					require.Zero(t, mp.CurrNB())
 				})
 				newExec := func(grow bool) AggFuncExec {
-					exec, err := MakeAgg(mp, AggIdOfJsonObjectAgg, false,
+					exec, err := MakeAgg(mp, AggIdOfJsonObjectAgg, distinct,
 						types.T_varchar.ToType(), tc.typ)
 					require.NoError(t, err)
 					owner := exec.(AllocationAccountOwner)
@@ -893,15 +893,20 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 				t.Cleanup(func() { leftKeys.Free(mp) })
 				leftValues := buildValues(
 					[][]byte{tc.duplicate, tc.empty, nil}, []bool{false, false, true})
-				rightKeys := buildVarlenVec(t, mp, types.T_varchar.ToType(),
-					[]string{"dup", "empty", "nulbytes", "tail"})
+				keys := []string{"dup", "empty", "nulbytes", "tail"}
+				values := [][]byte{tc.replacement, tc.empty, tc.nulbytes, tc.tail}
+				if distinct {
+					// This is A, B, A for the same key across two independent
+					// partials. The final A must not override the distinct B.
+					keys = append(keys, "dup")
+					values = append(values, tc.duplicate)
+				}
+				rightKeys := buildVarlenVec(t, mp, types.T_varchar.ToType(), keys)
 				t.Cleanup(func() { rightKeys.Free(mp) })
-				rightValues := buildValues(
-					[][]byte{tc.replacement, tc.empty, tc.nulbytes, tc.tail},
-					[]bool{false, false, false, false})
+				rightValues := buildValues(values, make([]bool, len(values)))
 
 				leftGroups := []uint64{1, 1, 1}
-				rightGroups := []uint64{1, 1, 1, 1}
+				rightGroups := slices.Repeat([]uint64{1}, len(keys))
 				require.NoError(t, left.(BatchCapacityPreflight).PreflightBatchFill(
 					0, leftGroups, []*vector.Vector{leftKeys, leftValues}))
 				require.NoError(t, left.BatchFill(0, leftGroups, []*vector.Vector{leftKeys, leftValues}))
@@ -946,7 +951,9 @@ func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
 				requireExactMySQLOpaqueValue(t, objectValue("nulbytes"), tc.fieldType,
 					tc.nulbytes)
 				requireExactMySQLOpaqueValue(t, objectValue("tail"), tc.fieldType, tc.tail)
-			})
+			}
+			t.Run("object-last-wins", func(t *testing.T) { testObject(t, false) })
+			t.Run("object-distinct-first-pair", func(t *testing.T) { testObject(t, true) })
 		})
 	}
 }

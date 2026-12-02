@@ -319,6 +319,15 @@ SELECT JSON_ARRAYAGG(varbinary_value) AS empty_array
 FROM t_json_opaque_agg WHERE id = 99;
 SELECT JSON_OBJECTAGG(CAST(id AS CHAR), varbinary_value) AS empty_object FROM t_json_opaque_agg WHERE id = 99;
 DROP TABLE t_json_opaque_agg;
+
+CREATE TABLE t_json_opaque_ordered (id INT, ts DATETIME PRIMARY KEY, k VARCHAR(8), v VARBINARY(1));
+INSERT INTO t_json_opaque_ordered VALUES (1,'2024-01-01 00:00:00','k',X'41'),(2,'2024-01-01 00:00:01','k',X'42'),(3,'2024-01-01 00:00:02','k',X'41');
+SELECT JSON_OBJECTAGG(DISTINCT k, v) AS distinct_object FROM (SELECT k, v FROM t_json_opaque_ordered ORDER BY id LIMIT 3) ordered_values;
+SELECT JSON_TYPE(JSON_EXTRACT(JSON_ARRAYAGG(v), '$[0]')) AS item_type, JSON_TYPE(JSON_EXTRACT(JSON_OBJECTAGG(k, v), '$.k')) AS object_value_type FROM t_json_opaque_ordered WHERE id = 1 INTERVAL(ts, 1, second);
+SELECT JSON_ARRAYAGG(v) FROM t_json_opaque_ordered INTERVAL(ts, 2, second) SLIDING(1, second);
+SELECT JSON_OBJECTAGG(k, v) FROM t_json_opaque_ordered INTERVAL(ts, 2, second) SLIDING(1, second);
+SELECT JSON_OBJECTAGG(k, v) FROM t_json_opaque_ordered GROUP BY k INTERVAL(ts, 1, second) GAPFILL(partition);
+DROP TABLE t_json_opaque_ordered;
 drop database test_json;
 
 # Prepared aggregate value parameters keep their execute-time JSON atom type.
