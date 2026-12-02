@@ -15,13 +15,17 @@
 package plan
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -32,6 +36,66 @@ import (
 type queryPublicationMetadataPlanContext struct{ *MockCompilerContext }
 
 func (*queryPublicationMetadataPlanContext) CanReadQueryPublicationMetadata() bool { return true }
+
+func TestQueryPublicationColumnCollationMetadata(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	proc := ctx.GetProcess()
+	def := &TableDef{Cols: []*ColDef{{Name: "character_set_name"}, {Name: "collation_name"}}}
+	infoProjection, _, _ := strings.Cut(queryPublicationMetadataSQL("columns", def), " from ")
+	showProjection := "select " + sysview.ColumnCollationSQL("type_bin", false)
+	for _, tc := range []struct {
+		name               string
+		typ                types.Type
+		enumCollation      uint32
+		charset, collation string
+		showCollation      string
+	}{
+		{name: "legacy VARCHAR", typ: types.New(types.T_varchar, 10, 0), charset: "utf8", collation: "utf8_bin"},
+		{name: "explicit VARCHAR", typ: types.New(types.T_varchar, 10, types.UTF8MB4BinColumnScale), charset: "utf8mb4", collation: "utf8mb4_bin", showCollation: "utf8mb4_bin"},
+		{name: "legacy ENUM", typ: types.T_enum.ToType()},
+		{name: "binary ENUM", typ: types.T_enum.ToType(), enumCollation: types.EnumCollationUTF8Bin, charset: "utf8mb4", collation: "utf8mb4_bin", showCollation: "utf8mb4_bin"},
+		{name: "general-ci ENUM", typ: types.T_enum.ToType(), enumCollation: types.EnumCollationGeneralCI, charset: "utf8mb4", collation: "utf8mb4_general_ci", showCollation: "utf8mb4_general_ci"},
+		{name: "integer", typ: types.T_int32.ToType()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.typ.SetEnumCollation(tc.enumCollation)
+			encoded, err := types.Encode(&tc.typ)
+			require.NoError(t, err)
+			typeLiteral := "unhex('" + hex.EncodeToString(encoded) + "')"
+			for _, query := range []struct {
+				projection string
+				want       []string
+			}{
+				{infoProjection, []string{tc.charset, tc.collation}},
+				{showProjection, []string{tc.showCollation}},
+			} {
+				func() {
+					stmt, err := mysql.ParseOne(t.Context(), strings.ReplaceAll(query.projection, "type_bin", typeLiteral), 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					projections := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+					require.Len(t, projections, len(query.want))
+					binder := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil)
+					for i, projection := range projections {
+						func() {
+							expr, err := binder.BindExpr(projection.Expr, 0, true)
+							require.NoError(t, err)
+							executor, err := colexec.NewExpressionExecutor(proc, expr)
+							require.NoError(t, err)
+							defer executor.Free()
+							result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+							require.NoError(t, err)
+							require.Equal(t, query.want[i] == "", result.IsNull(0))
+							if query.want[i] != "" {
+								require.Equal(t, query.want[i], result.GetStringAt(0))
+							}
+						}()
+					}
+				}()
+			}
+		})
+	}
+}
 
 func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 	ctx := &queryPublicationMetadataPlanContext{NewMockCompilerContext(true)}

@@ -45,18 +45,51 @@ func (c *Compile) lockQueryPublicationPublisher(account uint32) error {
 	if defines.QueryPublicationPublisherLocked(ctx, account) {
 		return nil
 	}
-	c.proc.Ctx = defines.WithExactCatalogRows(ctx)
-	defer func() { c.proc.Ctx = ctx }()
-	result, err := c.runSqlWithResultAndOptions(pubsub.QueryPublicationPublisherLockSQL(account),
-		int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
+
+	// Only RC can refresh after taking a shared lock and see a registration
+	// that committed after the statement began. Keep the write conflict for
+	// transactions with a fixed snapshot.
+	txn := c.proc.GetTxnOperator().Txn()
+	shared := txn.IsPessimistic() && txn.IsRCIsolation()
+	sql := pubsub.QueryPublicationPublisherLockSQL(account)
+	if shared {
+		sql = pubsub.QueryPublicationPublisherShareSQL(account)
+	}
+	result, err := c.runExactQueryPublicationCatalogSQL(sql)
 	if err != nil {
 		return err
 	}
 	defer result.Close()
-	if result.AffectedRows != 1 {
+	if !shared {
+		if result.AffectedRows != 1 {
+			return moerr.NewTxnNeedRetry(ctx)
+		}
+		return nil
+	}
+
+	count := 0
+	valid := false
+	result.ReadRows(func(n int, cols []*vector.Vector) bool {
+		count += n
+		if count > 1 {
+			return false
+		}
+		if n == 1 && !cols[0].IsNull(0) {
+			valid = uint32(vector.GetFixedAtWithTypeCheck[int32](cols[0], 0)) == account
+		}
+		return true
+	})
+	if count != 1 || !valid {
 		return moerr.NewTxnNeedRetry(ctx)
 	}
 	return nil
+}
+
+func (c *Compile) runExactQueryPublicationCatalogSQL(sql string) (executor.Result, error) {
+	ctx := c.proc.Ctx
+	c.proc.Ctx = defines.WithExactCatalogRows(ctx)
+	defer func() { c.proc.Ctx = ctx }()
+	return c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
 }
 
 // Source DDL locks the publisher first, as DROP ACCOUNT already locks this
@@ -97,13 +130,11 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 		return err
 	}
 	opts := executor.StatementOption{}.WithDisableLog()
-	sql := fmt.Sprintf("select pub_name,query_definition from mo_catalog.mo_pubs where account_id=%d and database_id=%d and scope_kind=%d",
+	filter := fmt.Sprintf("account_id=%d and database_id=%d and scope_kind=%d",
 		account, old.DbId, pubsub.PublicationScopeQuery)
-	// Lock catalog rows before decoding them so ACCOUNT changes or DROP cannot
-	// replace an observed row between comparison and the definition update.
-	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		sql += " for update"
-	}
+	// The account barrier prevents registration of new candidates. Read the
+	// current candidates without locking unrelated publications in this database.
+	sql := "select pub_name,query_definition from mo_catalog.mo_pubs where " + filter + " order by pub_name"
 	res, err := c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), opts)
 	if err != nil {
 		return err
@@ -116,6 +147,7 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 		return true
 	})
 	res.Close()
+	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
 	for _, row := range rows {
 		definition, err := pubsub.DecodeQueryPublication(row.definition)
 		if err != nil {
@@ -124,6 +156,31 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 		if !remapQueryPublicationSource(definition, name, old, replacement, mapping, renamed) {
 			continue
 		}
+		point := filter + " and pub_name=" + sqlquote.String(row.name)
+		if pessimistic {
+			// Another DDL may have updated a different source in the same
+			// publication. Remap the locked version so both changes survive.
+			// The inner executor returns retry errors to the owning statement
+			// if locking refreshed its snapshot.
+			var current string
+			locked, err := c.runExactQueryPublicationCatalogSQL(
+				"select query_definition from mo_catalog.mo_pubs where " + point + " for update")
+			if err != nil {
+				return err
+			}
+			locked.ReadRows(func(n int, cols []*vector.Vector) bool {
+				if n == 0 {
+					return true
+				}
+				current = cols[0].GetStringAt(0)
+				return false
+			})
+			locked.Close()
+			definition, err = pubsub.DecodeQueryPublication(current)
+			if err != nil || !remapQueryPublicationSource(definition, name, old, replacement, mapping, renamed) {
+				continue
+			}
+		}
 		raw, err := json.Marshal(definition)
 		if err != nil {
 			return err
@@ -131,11 +188,13 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 		if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
 			return moerr.NewInvalidInput(c.proc.Ctx, "query publication definition exceeds catalog limit after ALTER")
 		}
-		update := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition=unhex('%s') where account_id=%d and pub_name=%s and scope_kind=%d",
-			hex.EncodeToString(raw), account, sqlquote.String(row.name), pubsub.PublicationScopeQuery)
-		if err := c.runSqlWithAccountIdAndOptions(update, int32(catalog.System_Account), opts); err != nil {
+		update := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition=unhex('%s') where %s",
+			hex.EncodeToString(raw), point)
+		updated, err := c.runExactQueryPublicationCatalogSQL(update)
+		if err != nil {
 			return err
 		}
+		updated.Close()
 	}
 	return nil
 }

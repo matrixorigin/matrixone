@@ -90,6 +90,35 @@ func TestQueryPublicationMetadataResetClosesPartialReader(t *testing.T) {
 	require.Equal(t, 1, cursor.closes)
 }
 
+func TestQueryPublicationMetadataEncodesCatalogColumnType(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	tf := &TableFunction{FuncName: plan2.QueryPublicationColumnsFunction, Attrs: []string{"type_bin"}}
+	tf.ctr.retSchema = []types.Type{types.T_varbinary.ToType()}
+	enumType := plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue", EnumCollation: types.EnumCollationGeneralCI}
+	textType := plan.Type{Id: int32(types.T_varchar), Width: 10, Scale: types.UTF8MB4BinColumnScale}
+	intType := plan.Type{Id: int32(types.T_int32)}
+	cursor := &testQueryPublicationMetadataCursor{
+		pages: [][]pubsub.QueryPublicationMetadata{{{Columns: []pubsub.QueryPublicationColumn{
+			{Name: "declared_enum", Type: textType, Charset: 3, DeclaredType: &enumType},
+			{Name: "explicit_text", Type: textType},
+			{Name: "integer", Type: intType, Charset: 1},
+		}}}},
+	}
+	state := &queryPublicationMetadataState{cursor: cursor}
+	defer state.free(tf, proc, false, nil)
+	out, err := state.call(tf, proc)
+	require.NoError(t, err)
+	require.Equal(t, 3, out.Batch.RowCount())
+
+	catalogEnum := types.T_enum.ToType()
+	catalogEnum.SetEnumCollation(types.EnumCollationGeneralCI)
+	for i, want := range []types.Type{catalogEnum, types.New(types.T_varchar, 10, types.UTF8MB4BinColumnScale), types.T_int32.ToType()} {
+		var got types.Type
+		require.NoError(t, got.Unmarshal(out.Batch.Vecs[0].GetBytesAt(i)))
+		require.Equal(t, want, got)
+	}
+}
+
 type queryPublicationBrokenMetadataCursor struct {
 	testQueryPublicationMetadataCursor
 }

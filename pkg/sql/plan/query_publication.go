@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -1017,7 +1018,7 @@ func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContex
 	}
 	sql := "SELECT attname AS Field, CASE WHEN length(attr_enum) > 0 OR upper(mo_show_visible_bin(atttyp, 2)) = 'ENUM' THEN mo_show_visible_bin_enum(atttyp, attr_enum) ELSE mo_show_visible_bin(atttyp, 3) END AS Type"
 	if stmt.Full {
-		sql += ", " + "case internal_column_character_set(atttyp) when 1 then 'utf8mb4_bin' else null end" + " AS Collation"
+		sql += ", " + sysview.ColumnCollationSQL("atttyp", false) + " AS Collation"
 	}
 	sql += ", iff(attnotnull = 0, 'YES', 'NO') AS `Null`, '' AS `Key`, cast(null as varchar) AS `Default`, '' AS Extra"
 	if stmt.Full {

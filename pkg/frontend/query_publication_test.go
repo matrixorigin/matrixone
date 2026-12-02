@@ -14,6 +14,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -692,6 +693,44 @@ func TestQueryPublicationWrappedExecutorPreservesPublisherLock(t *testing.T) {
 		}
 	}
 	require.Equal(t, 2, writes)
+}
+
+func TestQueryPublicationPublisherSharedLockChecksAccount(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	failure := errors.New("locking read failed")
+	for _, tc := range []struct {
+		name string
+		rows [][]any
+		err  error
+	}{
+		{name: "publisher", rows: [][]any{{int32(4)}}},
+		{name: "missing publisher"},
+		{name: "different publisher", rows: [][]any{{int32(5)}}},
+		{name: "more than one result", rows: [][]any{{int32(4)}, {int32(5)}}},
+		{name: "lock error", err: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &queryPublicationMetadataTestExec{t: t}
+			backend.init()
+			backend.read = func(lockCtx context.Context, sql string) (ExecResult, error) {
+				account, err := defines.GetAccountId(lockCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(catalog.System_Account), account)
+				require.True(t, defines.ExactCatalogRows(lockCtx))
+				require.Equal(t, "select account_id from mo_catalog.mo_account where account_id=4 for share", sql)
+				return &MysqlResultSet{Columns: make([]Column, 1), Data: tc.rows}, tc.err
+			}
+			err := lockQueryPublicationPublisherShared(ctx, backend, 4)
+			switch tc.name {
+			case "publisher":
+				require.NoError(t, err)
+			case "lock error":
+				require.ErrorIs(t, err, failure)
+			default:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+			}
+		})
+	}
 }
 
 func TestQueryPublicationLocksPublisherInAccountOrder(t *testing.T) {

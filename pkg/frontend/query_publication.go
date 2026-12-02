@@ -312,6 +312,29 @@ func lockQueryPublicationPublisher(ctx context.Context, bh BackgroundExec, accou
 	return nil
 }
 
+func lockQueryPublicationPublisherShared(ctx context.Context, bh BackgroundExec, account uint32) error {
+	system := defines.WithExactCatalogRows(defines.AttachAccountId(ctx, catalog.System_Account))
+	bh.ClearExecResultSet()
+	if err := bh.Exec(system, pubsub.QueryPublicationPublisherShareSQL(account)); err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if len(results) != 1 || results[0].GetRowCount() != 1 {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	id, err := results[0].GetUint64(ctx, 0, 0)
+	if err != nil {
+		return err
+	}
+	if id != uint64(account) {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
 func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64, replay *pubsub.QueryPublicationDefinition) ([]byte, error) {
 	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {

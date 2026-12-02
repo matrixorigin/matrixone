@@ -71,14 +71,23 @@ func lockDataBranchDeleteDatabaseTarget(ctx context.Context, ses *Session, bh Ba
 		return ctx, moerr.NewInternalError(ctx, "database branch lock requires a background executor")
 	}
 	txnOp := cloneSnapshotTxnOperator(ses, bh)
-	if !txnOp.Txn().IsPessimistic() {
+	txn := txnOp.Txn()
+	if !txn.IsPessimistic() {
 		return ctx, moerr.NewNotSupportedNoCtx("DATA BRANCH DELETE DATABASE requires a pessimistic transaction")
 	}
 	if !defines.QueryPublicationPublisherLocked(ctx, accountID) {
-		if err := lockQueryPublicationPublisher(ctx, bh, accountID); err != nil {
-			return ctx, err
+		if txn.IsRCIsolation() {
+			// Nested DROP DATABASE can reacquire the shared lock. Only
+			// an exclusive lock can be recorded in the restore context.
+			if err := lockQueryPublicationPublisherShared(ctx, bh, accountID); err != nil {
+				return ctx, err
+			}
+		} else {
+			if err := lockQueryPublicationPublisher(ctx, bh, accountID); err != nil {
+				return ctx, err
+			}
+			ctx = defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{accountID: {}})
 		}
-		ctx = defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{accountID: {}})
 	}
 	// Lock the database row through the ordinary statement executor so its RC
 	// retry owner refreshes a lock wait before branch validation.

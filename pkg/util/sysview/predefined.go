@@ -155,13 +155,32 @@ var (
 
 // `information_schema` database
 // They are all Tenant level system tables/system views
+const (
+	columnUTF8MB4CharacterSetCases = "WHEN 1 then 'utf8mb4' WHEN 2 then 'utf8mb4' WHEN 3 then 'utf8mb4' else NULL"
+	columnUTF8MB4CollationCases    = "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL"
+)
+
 // InformationSchemaColumnsUTF8MB4DDL projects the explicit selector while keeping
 // the original view definition available to released catalog migrations.
 func InformationSchemaColumnsUTF8MB4DDL() string {
 	return strings.NewReplacer(
-		"WHEN 1 then 'utf8' else NULL", "WHEN 1 then 'utf8mb4' WHEN 2 then 'utf8mb4' WHEN 3 then 'utf8mb4' else NULL",
-		"WHEN 1 then 'utf8_bin' else NULL", "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL",
+		"WHEN 1 then 'utf8' else NULL", columnUTF8MB4CharacterSetCases,
+		"WHEN 1 then 'utf8_bin' else NULL", columnUTF8MB4CollationCases,
 	).Replace(InformationSchemaColumnsDDL)
+}
+
+// InformationSchemaColumnCharacterSetSQL uses the same selectors as the 4.2 COLUMNS view.
+func InformationSchemaColumnCharacterSetSQL(encodedType string) string {
+	return "case internal_column_character_set(" + encodedType + ") WHEN 0 then 'utf8' " + columnUTF8MB4CharacterSetCases + " end"
+}
+
+// ColumnCollationSQL reports the legacy selector only for information_schema.
+func ColumnCollationSQL(encodedType string, includeLegacy bool) string {
+	sql := "case internal_column_character_set(" + encodedType + ") "
+	if includeLegacy {
+		sql += "WHEN 0 then 'utf8_bin' "
+	}
+	return sql + columnUTF8MB4CollationCases + " end"
 }
 
 var (

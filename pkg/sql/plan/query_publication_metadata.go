@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
 const (
@@ -92,8 +93,8 @@ func queryPublicationMetadataSQL(view string, def *TableDef) string {
 		fields["NUMERIC_PRECISION"] = "internal_numeric_precision(type_bin)"
 		fields["NUMERIC_SCALE"] = "internal_numeric_scale(type_bin)"
 		fields["DATETIME_PRECISION"] = "internal_datetime_scale(type_bin)"
-		fields["CHARACTER_SET_NAME"] = "case internal_column_character_set(type_bin) when 0 then 'utf8' when 1 then 'utf8' else null end"
-		fields["COLLATION_NAME"] = "case internal_column_character_set(type_bin) when 0 then 'utf8_bin' when 1 then 'utf8_bin' else null end"
+		fields["CHARACTER_SET_NAME"] = sysview.InformationSchemaColumnCharacterSetSQL("type_bin")
+		fields["COLLATION_NAME"] = sysview.ColumnCollationSQL("type_bin", true)
 		fields["COLUMN_KEY"] = "''"
 		fields["EXTRA"] = "''"
 		fields["PRIVILEGES"] = "'select'"

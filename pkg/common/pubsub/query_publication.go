@@ -46,6 +46,12 @@ func QueryPublicationPublisherLockSQL(account uint32) string {
 	return fmt.Sprintf("update mo_catalog.mo_account set comments=comments where account_id=%d", account)
 }
 
+// QueryPublicationPublisherShareSQL locks the same publisher key for source
+// DDL in a pessimistic RC transaction without excluding other source DDL.
+func QueryPublicationPublisherShareSQL(account uint32) string {
+	return fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id=%d for share", account)
+}
+
 type QueryPublicationColumn struct {
 	Name     string
 	Sequence uint32

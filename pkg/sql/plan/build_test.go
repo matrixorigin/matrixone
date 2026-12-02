@@ -5542,11 +5542,13 @@ func TestExactAccountLockScope(t *testing.T) {
 	proc := &process.Process{Ctx: t.Context()}
 	ctx.GetProcessFunc = func() *process.Process { return proc }
 	builder := &QueryBuilder{compCtx: ctx}
-	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
-	require.True(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
-	require.False(t, builder.requiresExactAccountRows("app", catalog.MOAccountTable))
-	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MO_TABLES))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_PUBS))
+	require.False(t, builder.requiresExactCatalogRows("app", catalog.MOAccountTable))
+	require.False(t, builder.requiresExactCatalogRows("app", catalog.MO_PUBS))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_TABLES))
 
 	account, index := &plan.LockTarget{RequireExactRows: true}, &plan.LockTarget{}
 	node := &plan.Node{Stats: &plan.Stats{Outcnt: 2}, LockTargets: []*plan.LockTarget{account, index}}
@@ -5562,11 +5564,13 @@ func TestExactAccountUpdateLockScope(t *testing.T) {
 		table string
 		exact bool
 		want  bool
+		share bool
 	}{
-		{"publisher pessimistic", txnpb.TxnMode_Pessimistic, "mo_account", true, true},
-		{"publisher optimistic", txnpb.TxnMode_Optimistic, "mo_account", true, true},
-		{"ordinary account UPDATE", txnpb.TxnMode_Pessimistic, "mo_account", false, false},
-		{"another catalog table", txnpb.TxnMode_Pessimistic, "other_account", true, false},
+		{"publisher pessimistic", txnpb.TxnMode_Pessimistic, "mo_account", true, true, false},
+		{"publisher optimistic", txnpb.TxnMode_Optimistic, "mo_account", true, true, false},
+		{"ordinary account UPDATE", txnpb.TxnMode_Pessimistic, "mo_account", false, false, false},
+		{"another catalog table", txnpb.TxnMode_Pessimistic, "other_account", true, false, false},
+		{"source DDL publisher barrier", txnpb.TxnMode_Pessimistic, "mo_account", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true)
@@ -5593,6 +5597,9 @@ func TestExactAccountUpdateLockScope(t *testing.T) {
 			mock.ctxt.id2name[tableID] = tc.table
 			mock.ctxt.pks[tc.table] = []int{0}
 			stmt := fmt.Sprintf("update mo_catalog.%s set comments=comments where account_id=7", tc.table)
+			if tc.share {
+				stmt = fmt.Sprintf("select account_id from mo_catalog.%s where account_id=7 for share", tc.table)
+			}
 			logicalPlan, err := runOneStmt(mock, t, stmt)
 			require.NoError(t, err)
 			var target *plan.LockTarget
@@ -5613,6 +5620,9 @@ func TestExactAccountUpdateLockScope(t *testing.T) {
 			require.NotNil(t, target)
 			require.Equal(t, tc.want, target.RequireExactRows)
 			require.Equal(t, !tc.want, target.LockTable)
+			if tc.share {
+				require.Equal(t, lockpb.LockMode_Shared, target.Mode)
+			}
 		})
 	}
 }
