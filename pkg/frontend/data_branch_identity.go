@@ -76,17 +76,14 @@ func lockDataBranchDeleteDatabaseTarget(ctx context.Context, ses *Session, bh Ba
 		return ctx, moerr.NewNotSupportedNoCtx("DATA BRANCH DELETE DATABASE requires a pessimistic transaction")
 	}
 	if !defines.QueryPublicationPublisherLocked(ctx, accountID) {
-		if txn.IsRCIsolation() {
-			// Nested DROP DATABASE can reacquire the shared lock. Only
-			// an exclusive lock can be recorded in the restore context.
-			if err := lockQueryPublicationPublisherShared(ctx, bh, accountID); err != nil {
-				return ctx, err
-			}
-		} else {
-			if err := lockQueryPublicationPublisher(ctx, bh, accountID); err != nil {
-				return ctx, err
-			}
-			ctx = defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{accountID: {}})
+		lockCtx := ctx
+		if !txn.IsRCIsolation() {
+			lockCtx = defines.WithQueryPublicationSourcePublisher(ctx, accountID)
+		}
+		// The nested DROP can reacquire the shared lock. Leave the caller's
+		// context unchanged so the marker applies only to this account probe.
+		if err := lockQueryPublicationPublisherShared(lockCtx, bh, accountID); err != nil {
+			return ctx, err
 		}
 	}
 	// Lock the database row through the ordinary statement executor so its RC

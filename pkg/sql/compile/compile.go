@@ -48,6 +48,7 @@ import (
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -6194,6 +6195,16 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 }
 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
+	if publisherSnapshotCheck {
+		if len(node.LockTargets) != 1 {
+			return nil, moerr.NewInternalError(c.proc.Ctx, "query publication publisher lock requires one target")
+		}
+		target := node.LockTargets[0]
+		if !target.RequireExactRows || target.Mode != lock.LockMode_Shared || target.PrimaryColTyp.GetId() != int32(types.T_int32) {
+			return nil, moerr.NewInternalError(c.proc.Ctx, "query publication publisher lock requires an exact shared account key")
+		}
+	}
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	for _, tbl := range node.LockTargets {
 		if tbl.RequireExactRows && tbl.LockTable {
@@ -6226,7 +6237,10 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// pipeline must be merged into it first or the others' rows reach the
 	// writer unlocked -- a multi-file LOAD fanout hands a TP-classified plan one
 	// scope per file shard, the same case compileMultiUpdate merges on.
-	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 { // todo: don't support dml with multi steps for now
+	// The publisher snapshot check uses a statement-context marker. Keep
+	// the lock operator on the coordinator where that context is available.
+	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
+		(publisherSnapshotCheck && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}

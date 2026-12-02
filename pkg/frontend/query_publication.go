@@ -143,6 +143,8 @@ func historicalPublicationProjection(ctx context.Context, bh BackgroundExec, sql
 	return publicationCatalogProjection(ctx, bh, sql, ts), nil
 }
 
+const queryPublicationDatabaseIdentityChanged = "query publication database identity changed"
+
 // ResolveQueryPublicationSource opens an admitted publisher database directly in
 // the statement's data transaction. Its caller owns the restricted name scope
 // and verifies the resulting logical table and column identities.
@@ -165,7 +167,7 @@ func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 		return nil, nil, err
 	}
 	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(meta.QueryDatabaseId, 10) {
-		return nil, nil, moerr.NewInvalidInput(ctx, "query publication database identity changed")
+		return nil, nil, moerr.NewInvalidInput(ctx, queryPublicationDatabaseIdentityChanged)
 	}
 	table, err := db.Relation(ctx, name, nil)
 	if err != nil {
@@ -173,12 +175,82 @@ func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 	}
 	def := table.GetTableDef(ctx)
 	if def == nil {
-		return nil, nil, moerr.NewInvalidInput(ctx, "query publication source definition is unavailable")
+		return nil, nil, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
 	}
 	return &plan2.ObjectRef{
 		SchemaName: meta.DbName, ObjName: name, Obj: int64(table.GetTableID(ctx)),
 		PubInfo: &plan.PubInfo{TenantId: meta.AccountId},
 	}, def, nil
+}
+
+// queryPublicationSourcesAvailable verifies that the catalog binding belongs to
+// the storage snapshot of the executor that read it. A DROP can leave the
+// frozen definition untouched, even when the same table name is reused.
+func queryPublicationSourcesAvailable(
+	ctx context.Context, bh BackgroundExec, publisher uint32, database string, databaseID uint64, definition *pubsub.QueryPublicationDefinition,
+) (bool, error) {
+	reader, ok := unwrapBackgroundExec(bh).(interface {
+		queryPublicationSourcesAvailable(context.Context, uint32, string, uint64, *pubsub.QueryPublicationDefinition) (bool, error)
+	})
+	if !ok {
+		return false, moerr.NewInternalError(ctx, "query publication source lookup requires a SQL executor")
+	}
+	return reader.queryPublicationSourcesAvailable(ctx, publisher, database, databaseID, definition)
+}
+
+func (back *backExec) queryPublicationSourcesAvailable(
+	ctx context.Context, publisher uint32, database string, databaseID uint64, definition *pubsub.QueryPublicationDefinition,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	handler := back.backSes.GetTxnHandler()
+	txn := handler.GetTxn()
+	if txn == nil {
+		return false, moerr.NewInternalError(ctx, "query publication source lookup requires a transaction")
+	}
+	ctx = defines.AttachAccountId(ctx, publisher)
+	db, err := handler.GetStorage().Database(ctx, database, txn)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return false, nil
+		}
+		return false, err
+	}
+	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(databaseID, 10) {
+		return false, nil
+	}
+	for _, source := range definition.Sources {
+		if defines.IsTempTableName(source.Name) || catalog.IsHiddenTable(source.Name) {
+			return false, nil
+		}
+		table, err := db.Relation(ctx, source.Name, nil)
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && err.Error() == moerr.NewNoSuchTableNoCtx(database, source.Name).Error() {
+				return false, nil
+			}
+			return false, err
+		}
+		if table.GetTableID(ctx) != source.PhysicalID {
+			return false, nil
+		}
+		tableDef := table.GetTableDef(ctx)
+		if tableDef == nil {
+			return false, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
+		}
+		if tableDef.TableType != catalog.SystemOrdinaryRel || tableDef.IsTemporary ||
+			tableDef.DbId != databaseID || tableDef.TblId != source.PhysicalID || catalog.IsSystemTable(tableDef.TblId) ||
+			plan2.QueryPublicationLogicalID(tableDef) != source.LogicalID {
+			return false, nil
+		}
+		for _, column := range source.Columns {
+			bound := plan2.FindColumn(tableDef.Cols, column.Name)
+			if bound == nil || bound.Seqnum != column.Sequence || !column.MatchesSourceColumn(bound) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 func queryPublicationSubscriptionAtStatement(
@@ -195,12 +267,12 @@ func queryPublicationSubscriptionAtStatement(
 	unavailable := func() error {
 		return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", sub.PubName)
 	}
-	if meta.QueryDefinition != "" && (sub.Status != pubsub.SubStatusNormal || sub.PubTables != "" || sub.PubAccountId != meta.AccountId) {
+	if meta.QueryDefinition != "" && (sub.Status != pubsub.SubStatusNormal || sub.PubTables != "" || sub.PubAccountId != meta.AccountId || sub.PubDbName != meta.DbName) {
 		return nil, unavailable()
 	}
 	if data != authority {
-		// The publication row in D must describe the same admitted definition
-		// as A. A reused name cannot redirect an old D alias.
+		// Require the same publication and local alias on both snapshots.
+		// Freeze authorization at A and bind the physical definition from D.
 		publisherID := uint32(sub.PubAccountId)
 		if meta.QueryDefinition != "" {
 			publisherID = uint32(meta.AccountId)
@@ -213,7 +285,13 @@ func queryPublicationSubscriptionAtStatement(
 			return meta, nil
 		}
 		if meta.QueryDefinition == "" || historical == nil || historical.InvalidScope ||
-			historical.QueryDefinition != meta.QueryDefinition || historical.DbId != meta.QueryDatabaseId {
+			!historical.IsQuery() || historical.PubAccountId != publisherID ||
+			historical.PubAccountName != meta.AccountName || historical.PubName != meta.Name ||
+			historical.DbName != meta.DbName || historical.DbId != meta.QueryDatabaseId {
+			return nil, unavailable()
+		}
+		_, authorityDefinition := pubsub.MatchQueryPublicationReadDefinitions(historical.QueryDefinition, meta.QueryDefinition)
+		if authorityDefinition == nil {
 			return nil, unavailable()
 		}
 		current, lookupErr := getSubInfosFromSub(ctx, authority, sub.SubName)
@@ -222,18 +300,27 @@ func queryPublicationSubscriptionAtStatement(
 		}
 		if len(current) != 1 || current[0].Status != pubsub.SubStatusNormal ||
 			current[0].PubName != sub.PubName || current[0].PubAccountName != sub.PubAccountName ||
-			current[0].PubAccountId != meta.AccountId || current[0].PubTables != "" {
+			current[0].PubAccountId != meta.AccountId || current[0].PubTables != "" || current[0].PubDbName != meta.DbName {
 			return nil, unavailable()
 		}
 		subscriber, lookupErr := defines.GetAccountId(ctx)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
-		dataID, _, dataErr := getDbIdAndTypeForAccount(ctx, data, sub.SubName, subscriber)
+		dataID, dataType, dataErr := getDbIdAndTypeForAccount(ctx, data, sub.SubName, subscriber)
 		authorityID, authorityType, authorityErr := getDbIdAndTypeForAccount(ctx, authority, sub.SubName, subscriber)
-		if dataErr != nil || authorityErr != nil || dataID == 0 || dataID != authorityID || authorityType != catalog.SystemDBTypeSubscription {
+		if dataErr != nil || authorityErr != nil || dataID == 0 || dataID != authorityID ||
+			dataType != catalog.SystemDBTypeSubscription || authorityType != catalog.SystemDBTypeSubscription {
 			return nil, unavailable()
 		}
+		available, lookupErr := queryPublicationSourcesAvailable(ctx, authority, publisherID, meta.DbName, meta.QueryDatabaseId, authorityDefinition)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if !available {
+			return nil, unavailable()
+		}
+		meta.QueryDefinition = historical.QueryDefinition
 	}
 	return meta, nil
 }

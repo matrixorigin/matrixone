@@ -208,8 +208,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	defer putter.Put()
 
 	// 1. Get id and columns infortmation to prepate delete batch
+	expectedRestoreID := defines.QueryPublicationRestoreDropID(ctx, db.databaseName, name)
 	rel, err := db.Relation(ctx, name, nil)
 	if err != nil {
+		if expectedRestoreID != 0 && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) &&
+			err.Error() == moerr.NewNoSuchTableNoCtx(db.databaseName, name).Error() {
+			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+		}
 		return nil, err
 	}
 
@@ -225,10 +230,18 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 
 	defs = toDelTbl.defs
 	id = toDelTbl.tableId
+	if expectedRestoreID != 0 && id != expectedRestoreID {
+		return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+	}
 	colPKs = getColPks(accountId, db.databaseName, name, toDelTbl.tableDef.Cols, packer)
 
 	// 1.1 table rowid
 	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
+	if expectedRestoreID != 0 {
+		// An optimistic writer on another CN does not take the name lock.
+		// The delete tuple must still refer to the proved physical row.
+		sql += fmt.Sprintf(" and %s = %d", catalog.SystemRelAttr_ID, expectedRestoreID)
+	}
 
 	rmFault := func() {}
 
@@ -246,6 +259,10 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		return nil, err
 	}
 	if len(res.Batches) != 1 || res.Batches[0].Vecs[0].Length() != 1 {
+		if expectedRestoreID != 0 {
+			res.Close()
+			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+		}
 		logutil.Error(
 			"FIND_TABLE deleteTableError",
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
@@ -260,6 +277,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic("delete table failed: query failed")
 	}
 	rowid = vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+	res.Close()
 
 	// 1.2 table column rowids
 	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)

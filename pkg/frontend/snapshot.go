@@ -719,6 +719,10 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId); err != nil {
 			return stats, err
 		}
+	} else if stmt.Level == tree.RESTORELEVELTABLE && restoreAccount == toAccountId {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, bh, toAccountId, dbName, tblName, snapshot.ts); err != nil {
+			return stats, err
+		}
 	}
 
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshot.ts, restoreAccount, toAccountId, dbName, tblName)
@@ -831,6 +835,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
+	}
 	if err = replayScopedQueryPublications(ctx, bh, toAccountId); err != nil {
 		return stats, err
 	}
@@ -1041,7 +1048,7 @@ func deleteCurFkTables(
 			}
 
 			getLogger(sid).Debug(fmt.Sprintf("start to drop table: %v", tblInfo.tblName))
-			if err = bh.Exec(ctx, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
+			if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
 				return
 			}
 		}
@@ -1678,7 +1685,7 @@ func recreateTable(
 
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop table: %v,", snapshotName, tblInfo.tblName))
 	sql := dropTableIfExistsSQL("", tblInfo.tblName)
-	if err = bh.Exec(ctx, sql); err != nil {
+	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, sql); err != nil {
 		return
 	}
 
@@ -1723,19 +1730,23 @@ func recreateTable(
 	if !tableRecreated {
 		return nil
 	}
-	if err = restoreBranchLineage(ctx, bh, &cloneReceipt{
-		srcDb:      tblInfo.dbName,
-		srcTbl:     tblInfo.tblName,
-		dstDb:      tblInfo.dbName,
-		dstTbl:     tblInfo.tblName,
-		srcAccount: toAccountId,
-		toAccount:  toAccountId,
-		snapshotTS: snapshotTs,
-	}); err != nil {
-		return err
+	var receipt *cloneReceipt
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
+		receipt = &cloneReceipt{
+			srcDb:      tblInfo.dbName,
+			srcTbl:     tblInfo.tblName,
+			dstDb:      tblInfo.dbName,
+			dstTbl:     tblInfo.tblName,
+			srcAccount: toAccountId,
+			toAccount:  toAccountId,
+			snapshotTS: snapshotTs,
+		}
+		if err = restoreBranchLineage(ctx, bh, receipt); err != nil {
+			return err
+		}
 	}
-	recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo)
-	return nil
+	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, receipt)
 }
 
 func needSkipDb(dbName string) bool {

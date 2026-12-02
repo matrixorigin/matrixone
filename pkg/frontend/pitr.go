@@ -1119,6 +1119,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, tenantInfo.TenantID); err != nil {
 			return stats, err
 		}
+	} else if restoreLevel == tree.RESTORELEVELTABLE {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, bh, tenantInfo.TenantID, dbName, tblName, ts); err != nil {
+			return stats, err
+		}
 	}
 
 	var partialPrivileges *partialRestorePrivileges
@@ -1199,6 +1203,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
+	}
 	if err = replayScopedQueryPublications(ctx, bh, tenantInfo.TenantID); err != nil {
 		return stats, err
 	}
@@ -1564,7 +1571,7 @@ func reCreateTableWithPitr(
 	}
 
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to drop table: '%v',", pitrName, tblInfo.tblName))
-	if err = bh.Exec(ctx, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
+	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
 		return
 	}
 
@@ -1593,21 +1600,23 @@ func reCreateTableWithPitr(
 	if err != nil {
 		return err
 	}
-	recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo)
-
+	var receipt *cloneReceipt
 	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
-	if level != tree.RestoreCloneLevelTable && level != tree.RestoreCloneLevelDatabase {
-		return nil
+	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
+		receipt = &cloneReceipt{
+			srcDb:      tblInfo.dbName,
+			srcTbl:     tblInfo.tblName,
+			dstDb:      tblInfo.dbName,
+			dstTbl:     tblInfo.tblName,
+			srcAccount: accountID,
+			toAccount:  accountID,
+			snapshotTS: ts,
+		}
+		if err = restoreBranchLineage(ctx, bh, receipt); err != nil {
+			return err
+		}
 	}
-	return restoreBranchLineage(ctx, bh, &cloneReceipt{
-		srcDb:      tblInfo.dbName,
-		srcTbl:     tblInfo.tblName,
-		dstDb:      tblInfo.dbName,
-		dstTbl:     tblInfo.tblName,
-		srcAccount: accountID,
-		toAccount:  accountID,
-		snapshotTS: ts,
-	})
+	return recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo, receipt)
 }
 
 func getTableInfoWithPitr(
@@ -1757,7 +1766,7 @@ func deleteCurFkTableInPitrRestore(ctx context.Context,
 			}
 
 			getLogger(sid).Info(fmt.Sprintf("start to drop table: %v", tblInfo.tblName))
-			if err = bh.Exec(ctx, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
+			if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
 				return
 			}
 		}

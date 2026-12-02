@@ -135,3 +135,74 @@ func TestQueryPublicationJSONUsesCatalogCharset(t *testing.T) {
 	require.NoError(t, json.Unmarshal(derivedJSON, &decoded))
 	require.Equal(t, derived, decoded)
 }
+
+func TestMatchQueryPublicationReadDefinitions(t *testing.T) {
+	newDefinition := func() *QueryPublicationDefinition {
+		return &QueryPublicationDefinition{
+			Version: QueryPublicationVersion,
+			ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+			SQL:     "select t.id from t",
+			Sources: []QueryPublicationSource{{
+				Name: "t", LogicalID: 1, PhysicalID: 2,
+				Columns: []QueryPublicationColumn{{Name: "id", Sequence: 3}},
+			}},
+			Columns: []QueryPublicationColumn{{Name: "id"}},
+		}
+	}
+	encode := func(d *QueryPublicationDefinition) string {
+		t.Helper()
+		raw, err := json.Marshal(d)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	data := newDefinition()
+	for _, tc := range []struct {
+		name   string
+		change func(*QueryPublicationDefinition)
+		valid  bool
+	}{
+		{"same", func(*QueryPublicationDefinition) {}, true},
+		{"truncate", func(d *QueryPublicationDefinition) { d.Sources[0].PhysicalID++ }, true},
+		{"alter copy", func(d *QueryPublicationDefinition) {
+			d.Sources[0].PhysicalID++
+			d.Sources[0].Columns[0].Sequence++
+		}, true},
+		{"same physical table with different column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].Columns[0].Sequence++
+		}, false},
+		{"recreated publication", func(d *QueryPublicationDefinition) {
+			d.ID = "f6fc634f-d5c5-4d6c-808f-e99117f04fb4"
+		}, false},
+		{"changed SQL", func(d *QueryPublicationDefinition) { d.SQL += " where 1=0" }, false},
+		{"changed author settings", func(d *QueryPublicationDefinition) { d.SQLMode = "MATRIXONE_NATIVE" }, false},
+		{"changed output contract", func(d *QueryPublicationDefinition) { d.Columns[0].Type.NotNullable = true }, false},
+		{"changed source column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].PhysicalID++
+			d.Sources[0].Columns[0].Type.Id = int32(types.T_int32)
+		}, false},
+		{"different logical table", func(d *QueryPublicationDefinition) { d.Sources[0].LogicalID++ }, false},
+		{"missing physical table", func(d *QueryPublicationDefinition) { d.Sources[0].PhysicalID = 0 }, false},
+		{"invalid table", func(d *QueryPublicationDefinition) { d.Sources[0].LogicalID = InvalidQueryPublicationTable }, false},
+		{"invalid column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].Columns[0].Sequence = InvalidQueryPublicationColumn
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authority := newDefinition()
+			tc.change(authority)
+			gotData, gotAuthority := MatchQueryPublicationReadDefinitions(encode(data), encode(authority))
+			if tc.valid {
+				require.Equal(t, data, gotData)
+				require.Equal(t, authority, gotAuthority)
+			} else {
+				require.Nil(t, gotData)
+				require.Nil(t, gotAuthority)
+			}
+		})
+	}
+	invalid := newDefinition()
+	invalid.Sources[0].Columns[0].Sequence = InvalidQueryPublicationColumn
+	gotData, gotAuthority := MatchQueryPublicationReadDefinitions(encode(invalid), encode(invalid))
+	require.Nil(t, gotData)
+	require.Nil(t, gotAuthority)
+}

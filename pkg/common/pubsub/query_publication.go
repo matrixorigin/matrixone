@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -47,7 +48,7 @@ func QueryPublicationPublisherLockSQL(account uint32) string {
 }
 
 // QueryPublicationPublisherShareSQL locks the same publisher key for source
-// DDL in a pessimistic RC transaction without excluding other source DDL.
+// DDL in a pessimistic transaction without excluding other source DDL.
 func QueryPublicationPublisherShareSQL(account uint32) string {
 	return fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id=%d for share", account)
 }
@@ -124,6 +125,59 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 
 	}
 	return d, nil
+}
+
+// MatchQueryPublicationReadDefinitions compares the frozen logical contract in
+// the data and authorization snapshots. A source DDL can replace its physical
+// table and remap column sequences in one commit while retaining that contract.
+// The caller must verify both bindings against their own storage snapshots.
+func MatchQueryPublicationReadDefinitions(data, authority string) (historical, current *QueryPublicationDefinition) {
+	historical, err := DecodeQueryPublication(data)
+	if err != nil {
+		return nil, nil
+	}
+	current = historical
+	if authority != data {
+		current, err = DecodeQueryPublication(authority)
+		if err != nil {
+			return nil, nil
+		}
+	}
+	if historical.Version != current.Version || historical.ID != current.ID ||
+		historical.SQL != current.SQL || historical.SQLMode != current.SQLMode ||
+		historical.LowerCaseTableNames != current.LowerCaseTableNames ||
+		historical.DivPrecisionIncrement != current.DivPrecisionIncrement ||
+		!reflect.DeepEqual(historical.Columns, current.Columns) || len(historical.Sources) != len(current.Sources) {
+		return nil, nil
+	}
+	for i, old := range historical.Sources {
+		next := current.Sources[i]
+		if old.Name != next.Name || old.LogicalID != next.LogicalID || old.LogicalID == InvalidQueryPublicationTable ||
+			old.PhysicalID == 0 || next.PhysicalID == 0 || len(old.Columns) != len(next.Columns) {
+			return nil, nil
+		}
+		for j, before := range old.Columns {
+			after := next.Columns[j]
+			if before.Sequence == InvalidQueryPublicationColumn || after.Sequence == InvalidQueryPublicationColumn {
+				return nil, nil
+			}
+			if old.PhysicalID != next.PhysicalID {
+				before.Sequence, after.Sequence = 0, 0
+			}
+			if !reflect.DeepEqual(before, after) {
+				return nil, nil
+			}
+		}
+	}
+	return historical, current
+}
+
+// MatchesSourceColumn checks the binding-independent part of a source column.
+func (c QueryPublicationColumn) MatchesSourceColumn(col *plan.ColDef) bool {
+	t := col.Typ
+	t.Table = ""
+	return !col.Hidden && (col.GeneratedCol == nil || col.GeneratedCol.IsStored) &&
+		c.Charset == QueryPublicationCharset(t, false) && reflect.DeepEqual(c.Type, t)
 }
 
 func (c QueryPublicationColumn) validOutputType() bool {

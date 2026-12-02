@@ -29,8 +29,8 @@ import (
 )
 
 type queryPublicationMetadataRow struct {
-	database, publication, definition string
-	localID, sourceID, publisherID    uint64
+	database, publication, definition, sourceDatabase string
+	localID, sourceID, publisherID                    uint64
 }
 
 type queryPublicationMetadataCursor struct {
@@ -126,14 +126,34 @@ func (c *queryPublicationMetadataCursor) Next(ctx context.Context) ([]pubsub.Que
 		}
 		var rows []pubsub.QueryPublicationMetadata
 		for _, row := range batch {
-			if _, ok := visible[row.database]; !ok || observed[row.localID] != row {
+			if _, ok := visible[row.database]; !ok {
 				continue
 			}
-			definition, err := pubsub.DecodeQueryPublication(row.definition)
+			dataRow, ok := observed[row.localID]
+			if !ok || dataRow.database != row.database || dataRow.publication != row.publication ||
+				dataRow.publisherID != row.publisherID || dataRow.sourceID != row.sourceID ||
+				dataRow.sourceDatabase != row.sourceDatabase {
+				continue
+			}
+			historical, current := pubsub.MatchQueryPublicationReadDefinitions(dataRow.definition, row.definition)
+			if current == nil {
+				continue
+			}
+			available, err := queryPublicationSourcesAvailable(ctx, c.authority, uint32(row.publisherID), row.sourceDatabase, row.sourceID, current)
 			if err != nil {
+				return nil, err
+			}
+			if !available {
 				continue
 			}
-			rows = append(rows, pubsub.QueryPublicationMetadata{Database: row.database, Name: row.publication, Columns: definition.Columns})
+			available, err = queryPublicationSourcesAvailable(ctx, c.data, uint32(dataRow.publisherID), dataRow.sourceDatabase, dataRow.sourceID, historical)
+			if err != nil {
+				return nil, err
+			}
+			if !available {
+				continue
+			}
+			rows = append(rows, pubsub.QueryPublicationMetadata{Database: row.database, Name: row.publication, Columns: historical.Columns})
 		}
 		if len(rows) > 0 {
 			return rows, nil
@@ -165,7 +185,7 @@ func queryPublicationMetadataVisibility(ctx context.Context, bh BackgroundExec, 
 }
 
 func readQueryPublicationMetadata(ctx context.Context, bh BackgroundExec, account uint32, start uint64, ids []string, lookup pubsub.QueryPublicationMetadataLookup) ([]queryPublicationMetadataRow, error) {
-	sql := fmt.Sprintf(`select d.datname,p.pub_name,p.query_definition,d.dat_id,p.database_id,p.account_id
+	sql := fmt.Sprintf(`select d.datname,p.pub_name,p.query_definition,d.dat_id,p.database_id,p.account_id,p.database_name
  from mo_catalog.mo_subs s
  join mo_catalog.mo_pubs p on p.account_id=s.pub_account_id and p.account_name=s.pub_account_name and p.pub_name=s.pub_name
  join mo_catalog.mo_database d on d.account_id=s.sub_account_id and d.datname=s.sub_name and d.dat_type='subscription'
@@ -225,7 +245,14 @@ func readQueryPublicationMetadata(ctx context.Context, bh BackgroundExec, accoun
 			if err != nil {
 				return nil, err
 			}
-			rows = append(rows, queryPublicationMetadataRow{database, publication, definition, localID, sourceID, publisherID})
+			sourceDatabase, err := r.GetString(system, i, 6)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, queryPublicationMetadataRow{
+				database: database, publication: publication, definition: definition, sourceDatabase: sourceDatabase,
+				localID: localID, sourceID: sourceID, publisherID: publisherID,
+			})
 		}
 	}
 	return rows, nil

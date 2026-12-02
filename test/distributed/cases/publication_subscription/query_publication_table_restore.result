@@ -1,0 +1,69 @@
+drop snapshot if exists qp_table_restore_snap;
+drop snapshot if exists qp_table_restore_replaced;
+drop publication if exists qp_table_restore_join;
+drop publication if exists qp_table_restore_retired;
+drop database if exists qp_table_restore;
+drop account if exists qp_table_restore_reader;
+drop account if exists qp_table_restore_revoked;
+create account qp_table_restore_reader admin_name 'admin' identified by '111';
+create account qp_table_restore_revoked admin_name 'admin' identified by '111';
+create database qp_table_restore;
+create table qp_table_restore.orders(id int primary key, customer_id int);
+create table qp_table_restore.customers(id int primary key, label varchar(10));
+insert into qp_table_restore.orders values (1,10);
+insert into qp_table_restore.customers values (10,'old peer');
+create publication qp_table_restore_join database qp_table_restore query
+(select o.id as order_id, c.label from orders o join customers c on o.customer_id = c.id)
+account qp_table_restore_reader, qp_table_restore_revoked;
+create publication qp_table_restore_retired database qp_table_restore query
+(select id from orders) account qp_table_restore_reader;
+create database qp_table_sub from sys publication qp_table_restore_join;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  old peer
+create database qp_table_sub from sys publication qp_table_restore_join;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  old peer
+create snapshot qp_table_restore_snap for table qp_table_restore orders;
+truncate table qp_table_restore.orders;
+insert into qp_table_restore.orders values (2,10);
+truncate table qp_table_restore.customers;
+insert into qp_table_restore.customers values (10,'new peer');
+alter publication qp_table_restore_join account drop qp_table_restore_revoked;
+drop publication qp_table_restore_retired;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+2  ¦  new peer
+restore table qp_table_restore.orders{snapshot='qp_table_restore_snap'};
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  new peer
+select * from qp_table_sub.qp_table_restore_join;
+internal error: the account qp_table_restore_revoked is not allowed to subscribe the publication qp_table_restore_join
+select pub_name, account_list from mo_catalog.mo_pubs
+where account_id = 0 and database_name = 'qp_table_restore' order by pub_name;
+➤ pub_name[12,-1,0]  ¦  account_list[12,0,0]  𝄀
+qp_table_restore_join  ¦  qp_table_restore_reader
+update qp_table_restore.orders set id=3 where id=1;
+restore table qp_table_restore.orders{snapshot='qp_table_restore_snap'};
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  new peer
+create snapshot qp_table_restore_replaced for table qp_table_restore orders;
+alter table qp_table_restore.orders drop column customer_id;
+alter table qp_table_restore.orders add column customer_id int;
+restore table qp_table_restore.orders{snapshot='qp_table_restore_replaced'};
+select * from qp_table_restore.orders;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+1  ¦  10
+select * from qp_table_sub.qp_table_restore_join;
+invalid input: query publication result qp_table_restore_join is unavailable
+drop database qp_table_sub;
+drop database qp_table_sub;
+drop snapshot qp_table_restore_replaced;
+drop snapshot qp_table_restore_snap;
+drop publication qp_table_restore_join;
+drop database qp_table_restore;
+drop account qp_table_restore_reader;
+drop account qp_table_restore_revoked;

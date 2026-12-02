@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -307,9 +308,10 @@ func TestQueryPublicationResultWireMetadata(t *testing.T) {
 
 type queryPublicationMetadataTestExec struct {
 	backgroundExecTest
-	t      *testing.T
-	read   func(context.Context, string) (ExecResult, error)
-	closes int
+	t           *testing.T
+	read        func(context.Context, string) (ExecResult, error)
+	checkSource func(context.Context, uint32, string, uint64, *pubsub.QueryPublicationDefinition) (bool, error)
+	closes      int
 }
 
 func (e *queryPublicationMetadataTestExec) Exec(ctx context.Context, sql string) error {
@@ -323,6 +325,14 @@ func (e *queryPublicationMetadataTestExec) Exec(ctx context.Context, sql string)
 }
 
 func (e *queryPublicationMetadataTestExec) Close() { e.closes++ }
+
+func (e *queryPublicationMetadataTestExec) queryPublicationSourcesAvailable(
+	ctx context.Context, publisher uint32, database string, databaseID uint64, definition *pubsub.QueryPublicationDefinition,
+) (bool, error) {
+	e.t.Helper()
+	require.NotNil(e.t, e.checkSource, "unexpected lookup of publisher source")
+	return e.checkSource(ctx, publisher, database, databaseID, definition)
+}
 
 func TestBackSessionOpenQueryPublicationMetadata(t *testing.T) {
 	owner := &Session{}
@@ -344,45 +354,60 @@ func TestBackSessionOpenQueryPublicationMetadata(t *testing.T) {
 
 func TestQueryPublicationMetadataCursorSkipsInvisibleAndInvalidRows(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 4)
-	definition, err := json.Marshal(pubsub.QueryPublicationDefinition{
+	frozen := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "0cb30205-6369-40e9-a847-45ac784c0d5b", SQL: "select a as exported from t",
-		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1, PhysicalID: 10}},
 		Columns: []pubsub.QueryPublicationColumn{{Name: "exported"}},
-	})
+	}
+	definition, err := json.Marshal(frozen)
 	require.NoError(t, err)
-	hidden := []any{"hidden", "private", string(definition), uint64(2), uint64(8), uint64(11)}
-	bad := []any{"bad", "result", "invalid JSON", uint64(3), uint64(8), uint64(11)}
-	different := []any{"stale", "result", string(definition), uint64(4), uint64(8), uint64(11)}
-	allowed := []any{"shared", "result", string(definition), uint64(5), uint64(8), uint64(11)}
+	frozen.Sources[0].PhysicalID = 20
+	remapped, err := json.Marshal(frozen)
+	require.NoError(t, err)
+	hidden := []any{"hidden", "private", string(definition), uint64(2), uint64(8), uint64(11), "source"}
+	bad := []any{"bad", "result", "invalid JSON", uint64(3), uint64(8), uint64(11), "source"}
+	different := []any{"stale", "result", string(definition), uint64(4), uint64(8), uint64(11), "source"}
+	allowed := []any{"shared", "result", string(remapped), uint64(5), uint64(8), uint64(11), "source"}
+	dropped := []any{"unavailable", "result", string(remapped), uint64(6), uint64(8), uint64(11), "source"}
+	checkSource := func(physicalID uint64) func(context.Context, uint32, string, uint64, *pubsub.QueryPublicationDefinition) (bool, error) {
+		return func(_ context.Context, publisher uint32, database string, databaseID uint64, def *pubsub.QueryPublicationDefinition) (bool, error) {
+			require.Equal(t, uint32(11), publisher)
+			require.Equal(t, uint64(8), databaseID)
+			require.Equal(t, "source", database)
+			return def.Sources[0].PhysicalID == physicalID, nil
+		}
+	}
 
-	auth := &queryPublicationMetadataTestExec{t: t, read: func(ctx context.Context, query string) (ExecResult, error) {
+	auth := &queryPublicationMetadataTestExec{t: t, checkSource: checkSource(20), read: func(ctx context.Context, query string) (ExecResult, error) {
 		account, err := defines.GetAccountId(ctx)
 		require.NoError(t, err)
 		switch {
 		case strings.Contains(query, "d.dat_id>0"):
 			require.Equal(t, uint32(0), account)
-			return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{hidden}}, nil
+			return &MysqlResultSet{Columns: make([]Column, 7), Data: [][]any{hidden}}, nil
 		case strings.Contains(query, "d.dat_id>2"):
 			require.Equal(t, uint32(0), account)
-			return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{bad, different, allowed}}, nil
-		case strings.Contains(query, "d.dat_id>5"):
+			return &MysqlResultSet{Columns: make([]Column, 7), Data: [][]any{bad, different, allowed, dropped}}, nil
+		case strings.Contains(query, "d.dat_id>6"):
 			return &MysqlResultSet{}, nil
 		case strings.Contains(query, "'hidden'"):
 			require.Equal(t, uint32(4), account)
 			return &MysqlResultSet{}, nil
-		case strings.Contains(query, "'bad','stale','shared'"):
+		case strings.Contains(query, "'bad','stale','shared','unavailable'"):
 			require.Equal(t, uint32(4), account)
-			return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{"bad"}, {"stale"}, {"shared"}}}, nil
+			return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{"bad"}, {"stale"}, {"shared"}, {"unavailable"}}}, nil
 		default:
 			t.Fatalf("unexpected authorization query %s", query)
 			return nil, nil
 		}
 	}}
-	data := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
-		require.Contains(t, query, "d.dat_id in (3,4,5)")
+	data := &queryPublicationMetadataTestExec{t: t, checkSource: checkSource(10), read: func(_ context.Context, query string) (ExecResult, error) {
+		require.Contains(t, query, "d.dat_id in (3,4,5,6)")
 		changed := append([]any(nil), different...)
 		changed[4] = uint64(9)
-		return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{bad, changed, allowed}}, nil
+		before := append([]any(nil), allowed...)
+		before[2] = string(definition)
+		return &MysqlResultSet{Columns: make([]Column, 7), Data: [][]any{bad, changed, before, dropped}}, nil
 	}}
 	auth.init()
 	data.init()
@@ -397,6 +422,14 @@ func TestQueryPublicationMetadataCursorSkipsInvisibleAndInvalidRows(t *testing.T
 	require.Empty(t, page)
 	require.Len(t, data.executedSQLs, 1)
 	require.Len(t, auth.executedSQLs, 5)
+	// A storage error aborts the page instead of looking like a hidden row.
+	c.start = 0
+	data.checkSource = func(context.Context, uint32, string, uint64, *pubsub.QueryPublicationDefinition) (bool, error) {
+		return false, io.ErrUnexpectedEOF
+	}
+	page, err = c.Next(ctx)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Empty(t, page)
 	c.Close()
 	c.Close()
 	require.Equal(t, 1, auth.closes)
@@ -430,7 +463,7 @@ func TestQueryPublicationMetadataCursorAppliesCatalogKeys(t *testing.T) {
 					require.NotContains(t, query, "and p.pub_name='")
 				}
 			}
-			row := &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{{db, name, "ignored invalid definition", uint64(2), uint64(5), uint64(11)}}}
+			row := &MysqlResultSet{Columns: make([]Column, 7), Data: [][]any{{db, name, "ignored invalid definition", uint64(2), uint64(5), uint64(11), "source"}}}
 			auth := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
 				switch {
 				case strings.Contains(query, "d.dat_id>0"):
@@ -463,13 +496,13 @@ func TestQueryPublicationMetadataCursorAppliesCatalogKeys(t *testing.T) {
 }
 
 func TestQueryPublicationMetadataCursorRejectsMalformedColumns(t *testing.T) {
-	for i := range 6 {
+	for i := range 7 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			auth := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
 				require.Contains(t, query, "d.dat_id>0")
-				columns := []any{"sub", "export", "definition", uint64(2), uint64(5), uint64(11)}
+				columns := []any{"sub", "export", "definition", uint64(2), uint64(5), uint64(11), "source"}
 				columns[i] = struct{}{}
-				return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{columns}}, nil
+				return &MysqlResultSet{Columns: make([]Column, 7), Data: [][]any{columns}}, nil
 			}}
 			auth.init()
 			c := &queryPublicationMetadataCursor{authority: auth, account: 4}
@@ -511,41 +544,60 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 	ctx := defines.AttachAccountId(t.Context(), 4)
 	ses := newValidateSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: "reader", User: "analyst", TenantID: 4, UserID: 8, DefaultRoleID: 5})
-	encode := func(id string) string {
+	encode := func(id string, physical uint64, sequence uint32) string {
 		t.Helper()
 		result, err := json.Marshal(pubsub.QueryPublicationDefinition{
 			Version: pubsub.QueryPublicationVersion, ID: id, SQL: "select a as exported from t",
-			Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+			Sources: []pubsub.QueryPublicationSource{{
+				Name: "t", LogicalID: 1, PhysicalID: physical, Columns: []pubsub.QueryPublicationColumn{{Name: "a", Sequence: sequence}},
+			}},
 			Columns: []pubsub.QueryPublicationColumn{{Name: "exported"}},
 		})
 		require.NoError(t, err)
 		return string(result)
 	}
-	expected := encode("0cb30205-6369-40e9-a847-45ac784c0d5b")
-	replacement := encode("0cb30205-6369-40e9-a847-45ac784c0d5c")
+	const publicationID = "0cb30205-6369-40e9-a847-45ac784c0d5b"
+	expected := encode(publicationID, 101, 4)
+	remapped := encode(publicationID, 100, 9)
+	replacement := encode("0cb30205-6369-40e9-a847-45ac784c0d5c", 100, 9)
+	invalid := encode(publicationID, 102, pubsub.InvalidQueryPublicationColumn)
 	sub := pubsub.SubInfo{
 		SubName: "local", PubAccountId: 5, PubAccountName: "publisher", PubName: "published",
-		Status: pubsub.SubStatusNormal,
+		Status: pubsub.SubStatusNormal, PubDbName: "source",
 	}
 	accountSQL, err := getSqlForAccountIdAndStatus(ctx, sub.PubAccountName, true)
 	require.NoError(t, err)
 	dbSQL, err := getSqlForGetDbIdAndType(ctx, sub.SubName, true, 4)
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		name           string
-		dataDefinition string
-		dataID         uint64
-		status         pubsub.SubStatus
-		wantErr        bool
+		name                string
+		dataDefinition      string
+		authorityDefinition string
+		dataID              uint64
+		status              pubsub.SubStatus
+		sourceAvailable     bool
+		wantErr             bool
+		sourceErr           error
 	}{
-		{"matched authorization and data", expected, 12, pubsub.SubStatusNormal, false},
-		{"replaced publication", replacement, 12, pubsub.SubStatusNormal, true},
-		{"recreated local subscription", expected, 11, pubsub.SubStatusNormal, true},
-		{"revoked local subscription", expected, 12, pubsub.SubStatusNotAuthorized, true},
+		{"matched authorization and data", expected, expected, 12, pubsub.SubStatusNormal, true, false, nil},
+		{"remapped source binds prior physical table and column", remapped, expected, 12, pubsub.SubStatusNormal, true, false, nil},
+		{"replaced publication", replacement, expected, 12, pubsub.SubStatusNormal, true, true, nil},
+		{"recreated local subscription", expected, expected, 11, pubsub.SubStatusNormal, true, true, nil},
+		{"revoked local subscription", remapped, expected, 12, pubsub.SubStatusNotAuthorized, true, true, nil},
+		{"invalidated current column", remapped, invalid, 12, pubsub.SubStatusNormal, true, true, nil},
+		{"dropped or replaced current source", remapped, expected, 12, pubsub.SubStatusNormal, false, true, nil},
+		{"source lookup I/O failure", expected, expected, 12, pubsub.SubStatusNormal, false, true, io.ErrUnexpectedEOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := func(isAuthority bool) *queryPublicationMetadataTestExec {
-				result := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+				result := &queryPublicationMetadataTestExec{t: t, checkSource: func(_ context.Context, publisher uint32, database string, databaseID uint64, definition *pubsub.QueryPublicationDefinition) (bool, error) {
+					require.True(t, isAuthority)
+					require.Equal(t, uint32(5), publisher)
+					require.Equal(t, "source", database)
+					require.Equal(t, uint64(20), databaseID)
+					require.Equal(t, uint64(101), definition.Sources[0].PhysicalID)
+					return tc.sourceAvailable, tc.sourceErr
+				}, read: func(_ context.Context, query string) (ExecResult, error) {
 					switch {
 					case strings.Contains(query, "where account_id = 0 and att_database"):
 						return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{1}}}, nil
@@ -553,7 +605,7 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 						return &MysqlResultSet{Columns: make([]Column, 2), Data: [][]any{{int64(5), "open"}}}, nil
 					case strings.Contains(query, "from mo_catalog.mo_pubs"):
 						require.Contains(t, query, "pub_name = 'published'")
-						raw := expected
+						raw := tc.authorityDefinition
 						if !isAuthority {
 							raw = tc.dataDefinition
 						}
@@ -579,12 +631,15 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 				return result
 			}
 			got, err := queryPublicationSubscriptionAtStatement(ctx, ses, &sub, fake(false), fake(true))
-			if tc.wantErr {
+			if tc.sourceErr != nil {
+				require.ErrorIs(t, err, tc.sourceErr)
+				require.Nil(t, got)
+			} else if tc.wantErr {
 				require.ErrorContains(t, err, "query publication result published is unavailable")
 				require.Nil(t, got)
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, expected, got.GetQueryDefinition())
+				require.Equal(t, tc.dataDefinition, got.GetQueryDefinition())
 				require.Equal(t, uint64(20), got.GetQueryDatabaseId())
 			}
 		})
@@ -661,9 +716,9 @@ func TestQueryPublicationWrappedExecutorUsesNativeCatalog(t *testing.T) {
 		Do(requireDatabaseAccount(target.target)).Return(database, nil)
 	database.EXPECT().Relation(gomock.Any(), target.table, nil).Return(restored, nil)
 	restored.EXPECT().GetTableID(gomock.Any()).Return(uint64(101))
-	recordQueryPublicationRestoreTable(ctx, wrapped, target.source, target.target, &tableInfo{
+	require.NoError(t, recordQueryPublicationRestoreTable(ctx, wrapped, target.source, target.target, &tableInfo{
 		dbName: target.db, tblName: target.table, relKind: catalog.SystemOrdinaryRel,
-	})
+	}, nil))
 	require.Equal(t, uint64(101), state.recreated[target])
 }
 
@@ -1136,6 +1191,96 @@ func TestQueryPublicationRestoreDefinitionAtCatalogLimit(t *testing.T) {
 			require.Equal(t, raw, replayed)
 			_, err = pubsub.DecodeQueryPublication(string(replayed))
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestQueryPublicationSourcesAvailableAtExecutorSnapshot(t *testing.T) {
+	const publisher, databaseID, logicalID, physicalID = 5, 100, 1001, 1002
+	const databaseName = "source"
+	typ := plan.Type{Id: int32(types.T_int32), NotNullable: true}
+	contract := &pubsub.QueryPublicationDefinition{Sources: []pubsub.QueryPublicationSource{
+		{Name: "t", LogicalID: logicalID, PhysicalID: physicalID, Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 3, Type: typ}}},
+	}}
+	for _, tc := range []struct {
+		name   string
+		change func(*plan.TableDef)
+		valid  bool
+	}{
+		{"same source", func(*plan.TableDef) {}, true},
+		{"recreated table", func(d *plan.TableDef) { d.TblId++; d.LogicalId++ }, false},
+		{"new logical table", func(d *plan.TableDef) { d.LogicalId++ }, false},
+		{"recreated column", func(d *plan.TableDef) { d.Cols[0].Seqnum++ }, false},
+		{"incompatible column", func(d *plan.TableDef) { d.Cols[0].Typ.NotNullable = false }, false},
+		{"non-publisher table", func(d *plan.TableDef) { d.DbId++ }, false},
+		{"external table", func(d *plan.TableDef) { d.TableType = catalog.SystemExternalRel }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(t.Context(), 4)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			database := mock_frontend.NewMockDatabase(ctrl)
+			relation := mock_frontend.NewMockRelation(ctrl)
+			back := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+				txnHandler: &TxnHandler{storage: storage, txnOp: txn},
+			}}}
+			d := &plan.TableDef{
+				TblId: physicalID, LogicalId: logicalID, DbId: databaseID, TableType: catalog.SystemOrdinaryRel,
+				Cols: []*plan.ColDef{{Name: "id", Seqnum: 3, Typ: typ}},
+			}
+			tc.change(d)
+			storage.EXPECT().Database(gomock.Any(), databaseName, txn).
+				Do(func(ctx context.Context, _ string, _ TxnOperator) {
+					account, err := defines.GetAccountId(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(publisher), account)
+				}).Return(database, nil)
+			database.EXPECT().IsSubscription(gomock.Any()).Return(false)
+			database.EXPECT().GetDatabaseId(gomock.Any()).Return("100")
+			database.EXPECT().Relation(gomock.Any(), "t", nil).Return(relation, nil)
+			relation.EXPECT().GetTableID(gomock.Any()).Return(d.TblId)
+			if d.TblId == physicalID {
+				relation.EXPECT().GetTableDef(gomock.Any()).Return(d)
+			}
+			available, err := queryPublicationSourcesAvailable(ctx, back, publisher, databaseName, databaseID, contract)
+			require.NoError(t, err)
+			require.Equal(t, tc.valid, available)
+		})
+	}
+}
+
+func TestQueryPublicationSourceLookupDistinguishesMissingTableFromFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lookupError error
+		missing     bool
+	}{
+		{"missing source", moerr.NewNoSuchTableNoCtx("source", "t"), true},
+		{"missing other relation", moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_tables"), false},
+		{"storage failure", io.ErrUnexpectedEOF, false},
+		{"cancelled", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			database := mock_frontend.NewMockDatabase(ctrl)
+			back := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+				txnHandler: &TxnHandler{storage: storage, txnOp: txn},
+			}}}
+			storage.EXPECT().Database(gomock.Any(), "source", txn).Return(database, nil)
+			database.EXPECT().IsSubscription(gomock.Any()).Return(false)
+			database.EXPECT().GetDatabaseId(gomock.Any()).Return("100")
+			database.EXPECT().Relation(gomock.Any(), "t", nil).Return(nil, tc.lookupError)
+			definition := &pubsub.QueryPublicationDefinition{Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 901, PhysicalID: 902}}}
+			available, err := queryPublicationSourcesAvailable(t.Context(), back, 5, "source", 100, definition)
+			require.False(t, available)
+			if tc.missing {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, tc.lookupError, err)
+			}
 		})
 	}
 }

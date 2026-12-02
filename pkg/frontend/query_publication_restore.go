@@ -13,7 +13,10 @@ package frontend
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,6 +89,7 @@ type queryPublicationRestore struct {
 	recreated    map[queryPublicationRestoreTarget]uint64
 	publications []*pubsub.PubInfo
 	physicalPITR map[string][]*pubsub.PubInfo
+	table        *tableQueryPublicationRestore
 	ts           int64
 }
 
@@ -271,29 +275,392 @@ func replayScopedQueryPublications(ctx context.Context, bh BackgroundExec, targe
 	return nil
 }
 
-func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, source, target uint32, tbl *tableInfo) {
+type tableQueryPublicationRestore struct {
+	target       queryPublicationRestoreTarget
+	publications []tableQueryPublicationRestoreCandidate
+	dropped      bool
+}
+
+type tableQueryPublicationRestoreCandidate struct {
+	publication *pubsub.PubInfo
+	definition  *pubsub.QueryPublicationDefinition
+	sourceIndex int
+}
+
+type tableQueryPublicationSourceResolver func(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+
+type tableQueryPublicationBindingContext struct {
+	plan2.CompilerContext
+	resolve   tableQueryPublicationSourceResolver
+	sourceErr error
+}
+
+func (c *tableQueryPublicationBindingContext) ResolveQueryPublicationSource(
+	meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot,
+) (*plan.ObjectRef, *plan.TableDef, error) {
+	obj, table, err := c.resolve(meta, name, snapshot)
+	if err != nil && !tableQueryPublicationSourceUnavailable(err, meta.DbName, name) {
+		c.sourceErr = err
+	}
+	return obj, table, err
+}
+
+func tableQueryPublicationSourceUnavailable(err error, database, table string) bool {
+	return moerr.IsMoErrCode(err, moerr.OkExpectedEOB) ||
+		(moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) &&
+			err.Error() == moerr.NewNoSuchTableNoCtx(database, table).Error()) ||
+		(moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
+			err.Error() == moerr.NewInvalidInput(context.Background(), queryPublicationDatabaseIdentityChanged).Error())
+}
+
+func lockTableQueryPublicationRestorePublisher(ctx context.Context, bh BackgroundExec, account uint32) error {
+	if defines.QueryPublicationPublisherLocked(ctx, account) {
+		return nil
+	}
+	// Table restore runs in pessimistic RC. Registration takes the same key
+	// exclusively and source DDL can share it before locking its own table.
+	return lockQueryPublicationPublisherShared(ctx, bh, account)
+}
+
+func prepareTableQueryPublicationRestore(
+	ctx context.Context, bh BackgroundExec, account uint32, dbName, tableName string, ts int64,
+) (context.Context, error) {
+	state := queryPublicationRestoreState(ctx)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
+	if state == nil || !ok || needSkipDb(dbName) {
+		return ctx, nil
+	}
+	// CREATE PUBLICATION and source DDL take the same publisher key. Hold it
+	// before reading dependencies or taking FK and table locks.
+	if err := lockTableQueryPublicationRestorePublisher(ctx, bh, account); err != nil {
+		return ctx, err
+	}
+	owner := defines.AttachAccountId(ctx, account)
+	publications, err := readCurrentTableQueryPublications(owner, bh, account, dbName)
+	if err != nil {
+		return ctx, err
+	}
+	if len(publications) == 0 {
+		return ctx, nil
+	}
+	tcc := InitTxnCompilerContext(dbName)
+	tcc.SetExecCtx(&ExecCtx{reqCtx: owner, ses: back.backSes})
+	currentTS := tcc.GetTxnHandler().GetTxn().SnapshotTS()
+	currentSnapshot := &plan.Snapshot{TS: &currentTS}
+	historicalSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
+	// Historical catalog reads can advance the RC transaction. Keep the
+	// publication candidates and their current JOIN sources on one snapshot.
+	currentResolver := func(meta *plan.SubscriptionMeta, name string, _ *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+		return tcc.ResolveQueryPublicationSource(meta, name, currentSnapshot)
+	}
+	historicalResolver := func(meta *plan.SubscriptionMeta, name string, _ *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+		if name == tableName {
+			return tcc.ResolveQueryPublicationSource(meta, name, historicalSnapshot)
+		}
+		return currentResolver(meta, name, nil)
+	}
+	target := queryPublicationRestoreTarget{source: account, target: account, db: dbName, table: tableName}
+	pending := &tableQueryPublicationRestore{target: target}
+	for _, pub := range publications {
+		if !pub.IsQuery() || pub.InvalidScope {
+			continue
+		}
+		definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
+		if err != nil {
+			continue
+		}
+		index := slices.IndexFunc(definition.Sources, func(source pubsub.QueryPublicationSource) bool { return source.Name == tableName })
+		if index < 0 {
+			continue
+		}
+		current, err := bindTableQueryPublicationForRestore(tcc, currentResolver, pub, definition)
+		if err != nil {
+			return ctx, err
+		}
+		if current == nil || !plan2.QueryPublicationContractMatches(definition, current, true) {
+			continue
+		}
+		previous, err := bindTableQueryPublicationForRestore(tcc, historicalResolver, pub, definition)
+		if err != nil {
+			return ctx, err
+		}
+		if previous == nil || !plan2.QueryPublicationContractMatches(definition, previous, false) {
+			continue
+		}
+		currentSource, previousSource := definition.Sources[index], previous.Sources[index]
+		var earlier *pubsub.QueryPublicationDefinition
+		if currentSource.LogicalID != previousSource.LogicalID || currentSource.PhysicalID != previousSource.PhysicalID {
+			earlier, err = readTableQueryPublicationAtRestoreTime(owner, bh, pub, ts)
+			if err != nil {
+				return ctx, err
+			}
+		}
+		if !tableQueryPublicationHistoryMatches(definition, index, previousSource, earlier) {
+			continue
+		}
+		pending.publications = append(pending.publications, tableQueryPublicationRestoreCandidate{pub, definition, index})
+	}
+	if len(pending.publications) != 0 {
+		state.table = pending
+		state.needed = map[queryPublicationRestoreSource]struct{}{{account: account, db: dbName, table: tableName}: {}}
+	}
+	return ctx, nil
+}
+
+// The first actual DROP must delete the same table verified before restore.
+// The FK cleanup may have performed it already in this transaction.
+func dropQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, database, table, sql string) error {
+	state := queryPublicationRestoreState(ctx)
+	if state == nil || state.table == nil ||
+		state.table.target.db != database || state.table.target.table != table {
+		return bh.Exec(ctx, sql)
+	}
+	pending := state.table
+	if pending.dropped {
+		return nil
+	}
+	candidate := pending.publications[0]
+	expectedID := candidate.definition.Sources[candidate.sourceIndex].PhysicalID
+	dropCtx := defines.WithQueryPublicationRestoreDrop(ctx, pending.target.target, database, table, expectedID)
+	if err := bh.Exec(dropCtx, sql); err != nil {
+		return err
+	}
+	if !defines.QueryPublicationRestoreDropState(dropCtx).Deleted.Load() {
+		return defines.NewQueryPublicationRestoreGenerationError(ctx)
+	}
+	pending.dropped = true
+	return nil
+}
+
+func bindTableQueryPublicationForRestore(
+	compiler plan2.CompilerContext, resolve tableQueryPublicationSourceResolver, pub *pubsub.PubInfo, definition *pubsub.QueryPublicationDefinition,
+) (*pubsub.QueryPublicationDefinition, error) {
+	reqCtx := compiler.GetContext()
+	stmt, err := plan2.ParseQueryPublicationSelect(reqCtx, definition)
+	if err != nil {
+		return nil, CancelCheck(reqCtx)
+	}
+	defer stmt.Free()
+	meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(pub.PubAccountId), QueryDatabaseId: pub.DbId}
+	resolveCtx := &tableQueryPublicationBindingContext{CompilerContext: compiler, resolve: resolve}
+	bound, err := plan2.RebindQueryPublicationDefinition(resolveCtx, stmt, meta, nil, definition)
+	if resolveCtx.sourceErr != nil {
+		// Preserve storage errors even if the binder rewrites or suppresses
+		// the failure while attempting to resolve the frozen SELECT.
+		return nil, resolveCtx.sourceErr
+	}
+	if err != nil {
+		if cancelErr := CancelCheck(reqCtx); cancelErr != nil {
+			return nil, cancelErr
+		}
+		if moerr.IsMoErrCode(err, moerr.ErrInvalidInput) ||
+			moerr.IsMoErrCode(err, moerr.ErrNotSupported) ||
+			moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
+			moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return bound, nil
+}
+
+func hasTableQueryPublicationCatalog(ctx context.Context, bh BackgroundExec, ts int64) (bool, error) {
+	table, err := publicationCatalogTableDef(ctx, bh, ts)
+	if err != nil {
+		return false, err
+	}
+	scope := plan2.FindColumn(table.Cols, "scope_kind") != nil
+	definition := plan2.FindColumn(table.Cols, "query_definition") != nil
+	if scope != definition {
+		return false, moerr.NewInvalidInput(ctx, "query publication catalog is incomplete")
+	}
+	return scope, nil
+}
+
+func readCurrentTableQueryPublications(ctx context.Context, bh BackgroundExec, account uint32, dbName string) ([]*pubsub.PubInfo, error) {
+	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, 0)
+	if err != nil || !hasCatalog {
+		return nil, err
+	}
+	sql := strings.Replace(getAllPubInfoSql, "comment from mo_catalog.mo_pubs",
+		"comment, all_table, scope_kind, query_definition from mo_catalog.mo_pubs", 1)
+	sql += fmt.Sprintf(" where account_id = %d and database_name = %s and scope_kind = %d order by pub_name",
+		account, sqlquote.String(dbName), pubsub.PublicationScopeQuery)
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(system, sql); err != nil {
+		return nil, err
+	}
+	rows, err := getResultSet(system, bh)
+	if err != nil {
+		return nil, err
+	}
+	return extractPubInfosFromExecResult(system, rows)
+}
+
+func readTableQueryPublicationAtRestoreTime(
+	ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64,
+) (*pubsub.QueryPublicationDefinition, error) {
+	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, ts)
+	if err != nil || !hasCatalog {
+		return nil, err
+	}
+	sql := fmt.Sprintf("select query_definition from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and database_id = %d and scope_kind = %d and pub_name = %s",
+		ts, pub.PubAccountId, pub.DbId, pubsub.PublicationScopeQuery, sqlquote.String(pub.PubName))
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(system, sql); err != nil {
+		return nil, err
+	}
+	rs, err := getResultSet(system, bh)
+	if err != nil {
+		return nil, err
+	}
+	if len(rs) != 1 || rs[0].GetRowCount() != 1 {
+		return nil, nil
+	}
+	missing, err := rs[0].ColumnIsNull(system, 0, 0)
+	if err != nil || missing {
+		return nil, err
+	}
+	raw, err := rs[0].GetString(system, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	historical, err := pubsub.DecodeQueryPublication(raw)
+	if err != nil {
+		return nil, nil
+	}
+	return historical, nil
+}
+
+func tableQueryPublicationHistoryMatches(
+	current *pubsub.QueryPublicationDefinition, index int, previous pubsub.QueryPublicationSource, earlier *pubsub.QueryPublicationDefinition,
+) bool {
+	source := current.Sources[index]
+	if source.LogicalID == previous.LogicalID && source.PhysicalID == previous.PhysicalID {
+		return reflect.DeepEqual(source, previous)
+	}
+	// ALTER COPY can reuse column sequences and a prior table restore can
+	// replace a logical ID. Within this database incarnation an exact binding
+	// in the historical row of the same publication proves the old source.
+	if earlier == nil || earlier.ID != current.ID || earlier.Version != current.Version ||
+		earlier.SQL != current.SQL || earlier.SQLMode != current.SQLMode ||
+		earlier.LowerCaseTableNames != current.LowerCaseTableNames || earlier.DivPrecisionIncrement != current.DivPrecisionIncrement ||
+		!reflect.DeepEqual(earlier.Columns, current.Columns) {
+		return false
+	}
+	return slices.ContainsFunc(earlier.Sources, func(candidate pubsub.QueryPublicationSource) bool {
+		return reflect.DeepEqual(candidate, previous)
+	})
+}
+
+func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh BackgroundExec) error {
+	state := queryPublicationRestoreState(ctx)
+	if state == nil || state.table == nil {
+		return nil
+	}
+	pending := state.table
+	recreated := state.recreated[pending.target]
+	if recreated == 0 {
+		if pending.dropped {
+			return moerr.NewInvalidInput(ctx, "restore could not recreate the dropped query publication source table")
+		}
+		return nil
+	}
+	if !pending.dropped {
+		return defines.NewQueryPublicationRestoreGenerationError(ctx)
+	}
+	back := unwrapBackgroundExec(bh).(*backExec)
+	tcc := InitTxnCompilerContext(pending.target.db)
+	tcc.SetExecCtx(&ExecCtx{reqCtx: defines.AttachAccountId(ctx, pending.target.target), ses: back.backSes})
+	system := defines.WithExactCatalogRows(defines.AttachAccountId(ctx, catalog.System_Account))
+	for _, candidate := range pending.publications {
+		// Source DDL on another JOIN table may have committed while we cloned
+		// this one. The exact row lock and comparison reject that stale proof.
+		if err := lockPublicationForAlter(system, bh, candidate.publication); err != nil {
+			return err
+		}
+		bound, err := bindTableQueryPublicationForRestore(tcc, tcc.ResolveQueryPublicationSource, candidate.publication, candidate.definition)
+		if err != nil {
+			return err
+		}
+		definition := remapRestoredTableQueryPublication(candidate.definition, bound, candidate.sourceIndex, recreated)
+		if definition == nil {
+			return defines.NewQueryPublicationRestoreGenerationError(ctx)
+		}
+		raw, err := json.Marshal(definition)
+		if err != nil {
+			return err
+		}
+		if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
+			return moerr.NewInvalidInput(ctx, "query publication definition exceeds catalog limit after table restore")
+		}
+		sql := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition = unhex('%s') where account_id = %d and pub_name = %s",
+			hex.EncodeToString(raw), candidate.publication.PubAccountId, sqlquote.String(candidate.publication.PubName))
+		bh.ClearExecResultSet()
+		if err := bh.Exec(system, sql); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func remapRestoredTableQueryPublication(
+	current, bound *pubsub.QueryPublicationDefinition, index int, recreated uint64,
+) *pubsub.QueryPublicationDefinition {
+	if bound == nil || !plan2.QueryPublicationContractMatches(current, bound, false) ||
+		recreated == 0 || bound.Sources[index].PhysicalID != recreated ||
+		current.Sources[index].PhysicalID == recreated {
+		return nil
+	}
+	result := *current
+	result.Sources = slices.Clone(current.Sources)
+	result.Sources[index] = bound.Sources[index]
+	// A different source of the same SELECT must still have its exact binding.
+	if !plan2.QueryPublicationContractMatches(&result, bound, true) {
+		return nil
+	}
+	return &result
+}
+
+func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, source, target uint32, tbl *tableInfo, receipt *cloneReceipt) error {
 	state := queryPublicationRestoreState(ctx)
 	if state == nil || tbl.relKind != catalog.SystemOrdinaryRel || needSkipDb(tbl.dbName) {
-		return
+		return nil
 	}
 	if _, needed := state.needed[queryPublicationRestoreSource{account: source, db: tbl.dbName, table: tbl.tblName}]; !needed {
-		return
+		return nil
 	}
-	back, ok := unwrapBackgroundExec(bh).(*backExec)
-	if !ok {
-		return
+	var tableID uint64
+	if receipt != nil {
+		tableID = receipt.dstTableID
+	} else {
+		back, ok := unwrapBackgroundExec(bh).(*backExec)
+		if !ok {
+			return moerr.NewInternalError(ctx, "query publication restore requires a background transaction")
+		}
+		handler := back.backSes.GetTxnHandler()
+		targetCtx := defines.AttachAccountId(ctx, target)
+		db, err := handler.GetStorage().Database(targetCtx, tbl.dbName, handler.GetTxn())
+		if err != nil {
+			return err
+		}
+		if db != nil {
+			relation, err := db.Relation(targetCtx, tbl.tblName, nil)
+			if err != nil {
+				return err
+			}
+			if relation != nil {
+				tableID = relation.GetTableID(targetCtx)
+			}
+		}
 	}
-	handler := back.backSes.GetTxnHandler()
-	targetCtx := defines.AttachAccountId(ctx, target)
-	db, err := handler.GetStorage().Database(targetCtx, tbl.dbName, handler.GetTxn())
-	if err != nil {
-		return
+	if tableID == 0 {
+		return moerr.NewInternalErrorf(ctx, "missing restored query publication table ID for %s.%s", tbl.dbName, tbl.tblName)
 	}
-	relation, err := db.Relation(targetCtx, tbl.tblName, nil)
-	if err != nil {
-		return
-	}
-	state.recreated[queryPublicationRestoreTarget{source: source, target: target, db: tbl.dbName, table: tbl.tblName}] = relation.GetTableID(targetCtx)
+	state.recreated[queryPublicationRestoreTarget{source: source, target: target, db: tbl.dbName, table: tbl.tblName}] = tableID
+	return nil
 }
 
 // queryPublicationRestoreSourceMatches checks the frozen table identity at the

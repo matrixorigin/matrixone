@@ -18,7 +18,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -46,14 +45,17 @@ func (c *Compile) lockQueryPublicationPublisher(account uint32) error {
 		return nil
 	}
 
-	// Only RC can refresh after taking a shared lock and see a registration
-	// that committed after the statement began. Keep the write conflict for
-	// transactions with a fixed snapshot.
+	// Pessimistic source DDL can share the publisher's lock. RC can
+	// refresh, while SI validates the publisher version at its fixed snapshot.
 	txn := c.proc.GetTxnOperator().Txn()
-	shared := txn.IsPessimistic() && txn.IsRCIsolation()
+	shared := txn.IsPessimistic()
 	sql := pubsub.QueryPublicationPublisherLockSQL(account)
 	if shared {
 		sql = pubsub.QueryPublicationPublisherShareSQL(account)
+		if !txn.IsRCIsolation() {
+			c.proc.Ctx = defines.WithQueryPublicationSourcePublisher(ctx, account)
+			defer func() { c.proc.Ctx = ctx }()
+		}
 	}
 	result, err := c.runExactQueryPublicationCatalogSQL(sql)
 	if err != nil {
@@ -258,7 +260,7 @@ func remapQueryPublicationColumn(dep pubsub.QueryPublicationColumn, old, replace
 	before := plan2.FindColumn(old.Cols, dep.Name)
 	after := plan2.FindColumn(replacement.Cols, dep.Name)
 	if before == nil || after == nil || before.Seqnum != dep.Sequence ||
-		!queryPublicationColumnMatches(before, dep) || !queryPublicationColumnMatches(after, dep) {
+		!dep.MatchesSourceColumn(before) || !dep.MatchesSourceColumn(after) {
 		return pubsub.InvalidQueryPublicationColumn
 	}
 	if old.TblId == replacement.TblId {
@@ -272,11 +274,4 @@ func remapQueryPublicationColumn(dep pubsub.QueryPublicationColumn, old, replace
 		}
 	}
 	return pubsub.InvalidQueryPublicationColumn
-}
-
-func queryPublicationColumnMatches(col *plan.ColDef, dep pubsub.QueryPublicationColumn) bool {
-	t := col.Typ
-	t.Table = ""
-	return !col.Hidden && (col.GeneratedCol == nil || col.GeneratedCol.IsStored) &&
-		dep.Charset == pubsub.QueryPublicationCharset(t, false) && reflect.DeepEqual(dep.Type, t)
 }

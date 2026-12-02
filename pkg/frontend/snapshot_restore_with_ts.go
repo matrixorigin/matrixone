@@ -560,8 +560,7 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
-	recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo)
-	return
+	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, nil)
 }
 
 func restoreSystemDatabaseFromTS(

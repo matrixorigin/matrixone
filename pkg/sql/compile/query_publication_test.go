@@ -28,10 +28,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	executor_test "github.com/matrixorigin/matrixone/pkg/util/executor/test"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -126,18 +130,18 @@ func TestQueryPublicationDDLPublisherLockUsesOneExactRow(t *testing.T) {
 		account uint32
 		query   string
 		rows    uint64
-		mode    txn.TxnMode
 	}{
-		{30, "update mo_catalog.mo_account set comments=comments where account_id=30", 1, txn.TxnMode_Optimistic},
-		{31, "update mo_catalog.mo_account set comments=comments where account_id=31", 1, txn.TxnMode_Pessimistic},
-		{32, "update mo_catalog.mo_account set comments=comments where account_id=32", 0, txn.TxnMode_Optimistic},
+		{30, "update mo_catalog.mo_account set comments=comments where account_id=30", 1},
+		{32, "update mo_catalog.mo_account set comments=comments where account_id=32", 0},
 	} {
 		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-		txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: tc.mode, Isolation: txn.TxnIsolation_SI})
+		txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic, Isolation: txn.TxnIsolation_SI})
 		c.proc.Base.TxnOperator = txnOp
 		backend.EXPECT().Exec(gomock.Any(), tc.query, gomock.Any()).
 			DoAndReturn(func(ctx context.Context, _ string, options executor.Options) (executor.Result, error) {
 				require.True(t, defines.ExactCatalogRows(ctx))
+				_, marked := defines.QueryPublicationSourcePublisher(ctx)
+				require.False(t, marked)
 				require.Equal(t, uint32(catalog.System_Account), options.AccountID())
 				require.Equal(t, c.proc.GetTxnOperator(), options.Txn())
 				return executor.Result{AffectedRows: tc.rows}, nil
@@ -152,31 +156,43 @@ func TestQueryPublicationDDLPublisherLockUsesOneExactRow(t *testing.T) {
 	}
 }
 
-func TestQueryPublicationDDLPublisherSharesExactRowInPessimisticRC(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	backend := executor_test.NewMockSQLExecutor(ctrl)
-	c := newAlterCopyPrecheckCompile(t, ctrl, backend)
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_RC}).AnyTimes()
-	c.proc.Base.TxnOperator = txnOp
+func TestQueryPublicationDDLPublisherSharesExactRowInPessimisticTransactions(t *testing.T) {
 	const sql = "select account_id from mo_catalog.mo_account where account_id=30 for share"
-	original := c.proc.Ctx
+	conflict := moerr.NewTxnWWConflict(t.Context(), 42, "publisher changed")
 	for _, tc := range []struct {
-		name  string
-		batch [][]int32
-		want  bool
+		name      string
+		isolation txn.TxnIsolation
+		batch     [][]int32
+		err       error
 	}{
-		{name: "publisher", batch: [][]int32{{30}}, want: true},
-		{name: "missing publisher"},
-		{name: "different publisher", batch: [][]int32{{31}}},
-		{name: "more than one result", batch: [][]int32{{30}, {30}}},
+		{name: "RC publisher", isolation: txn.TxnIsolation_RC, batch: [][]int32{{30}}},
+		{name: "SI publisher", isolation: txn.TxnIsolation_SI, batch: [][]int32{{30}}},
+		{name: "SI publisher changed", isolation: txn.TxnIsolation_SI, err: conflict},
+		{name: "missing publisher", isolation: txn.TxnIsolation_SI},
+		{name: "different publisher", isolation: txn.TxnIsolation_RC, batch: [][]int32{{31}}},
+		{name: "more than one result", isolation: txn.TxnIsolation_RC, batch: [][]int32{{30}, {30}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			backend := executor_test.NewMockSQLExecutor(ctrl)
+			c := newAlterCopyPrecheckCompile(t, ctrl, backend)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: tc.isolation})
+			c.proc.Base.TxnOperator = txnOp
+			original := c.proc.Ctx
 			backend.EXPECT().Exec(gomock.Any(), sql, gomock.Any()).
 				DoAndReturn(func(ctx context.Context, _ string, options executor.Options) (executor.Result, error) {
 					require.True(t, defines.ExactCatalogRows(ctx))
+					account, marked := defines.QueryPublicationSourcePublisher(ctx)
+					require.Equal(t, tc.isolation == txn.TxnIsolation_SI, marked)
+					if marked {
+						require.Equal(t, uint32(30), account)
+					}
 					require.Equal(t, uint32(catalog.System_Account), options.AccountID())
 					require.Same(t, txnOp, options.Txn())
+					if tc.err != nil {
+						return executor.Result{}, tc.err
+					}
 					rows := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, c.proc.Mp())
 					for _, values := range tc.batch {
 						rows.NewBatchWithRowCount(len(values))
@@ -185,7 +201,9 @@ func TestQueryPublicationDDLPublisherSharesExactRowInPessimisticRC(t *testing.T)
 					return rows.GetResult(), nil
 				})
 			err := c.lockQueryPublicationPublisher(30)
-			if tc.want {
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			} else if len(tc.batch) == 1 && tc.batch[0][0] == 30 {
 				require.NoError(t, err)
 			} else {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
@@ -193,6 +211,42 @@ func TestQueryPublicationDDLPublisherSharesExactRowInPessimisticRC(t *testing.T)
 			require.Equal(t, original, c.proc.Ctx)
 		})
 	}
+}
+
+func TestCompileQueryPublicationPublisherLockStaysOnCoordinator(t *testing.T) {
+	c := NewMockCompile(t)
+	c.addr = "coordinator:6001"
+	c.execType = plan2.ExecTypeTP
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+		StmtType: plan.Query_SELECT,
+		Steps:    []int32{0},
+	}}}
+	c.lockTables = make(map[uint64]*plan.LockTarget)
+	c.anal = &AnalyzeModule{qry: &plan.Query{}}
+	c.proc.Ctx = defines.WithQueryPublicationSourcePublisher(c.proc.Ctx, 42)
+	txnOp := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_SI})
+	c.proc.Base.TxnOperator = txnOp
+
+	source := &Scope{
+		Magic:    Remote,
+		NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1},
+		Proc:     c.proc.NewNoContextChildProc(0),
+	}
+	target := &plan.LockTarget{
+		TableId:          73,
+		PrimaryColTyp:    plan.Type{Id: int32(types.T_int32)},
+		Mode:             lock.LockMode_Shared,
+		RequireExactRows: true,
+	}
+	got, err := c.compileLock(&plan.Node{LockTargets: []*plan.LockTarget{target}}, []*Scope{source})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, c.addr, got[0].NodeInfo.Addr)
+	require.Equal(t, []*Scope{source}, got[0].PreScopes)
+	require.IsType(t, &lockop.LockOp{}, got[0].RootOp)
+	_, remoteHasLock := source.RootOp.(*lockop.LockOp)
+	require.False(t, remoteHasLock)
 }
 
 func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing.T) {

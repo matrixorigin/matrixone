@@ -3693,6 +3693,10 @@ func (s *Scope) DropTable(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
+	if drop := defines.QueryPublicationRestoreDropState(c.proc.Ctx); drop != nil {
+		// An internal RC retry must prove the deletion in its new attempt.
+		drop.Deleted.Store(false)
+	}
 	qry := s.Plan.GetDdl().GetDropTable()
 	if len(qry.GetTables()) > 0 {
 		for _, entry := range qry.GetTables() {
@@ -3725,6 +3729,7 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	var err error
 	var isTemp bool
 	var originTableName string
+	expectedRestoreID := defines.QueryPublicationRestoreDropID(c.proc.Ctx, dbName, tblName)
 
 	if session := c.proc.GetSession(); session != nil {
 		if real, ok := session.GetTempTable(dbName, tblName); ok {
@@ -3733,6 +3738,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 			qry.Table = real
 			isTemp = true
 		}
+	}
+
+	if expectedRestoreID != 0 && (qry.GetTableId() != expectedRestoreID || qry.TableDef == nil ||
+		qry.TableDef.GetIsTemporary() || isTemp || isView || isSource) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
 	}
 
 	// A plan built for a temporary table must not delete a same-named
@@ -3759,6 +3769,12 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	tblID := qry.GetTableId()
 	dbSource, err = c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
@@ -3766,10 +3782,20 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	}
 
 	if rel, err = dbSource.Relation(c.proc.Ctx, tblName, nil); err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && err.Error() == moerr.NewNoSuchTableNoCtx(dbName, tblName).Error() {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
 		return err
+	}
+
+	if expectedRestoreID != 0 && rel.GetTableID(c.proc.Ctx) != expectedRestoreID {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
 	}
 
 	// Check if the table is a CCPR shared table
@@ -3931,6 +3957,9 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
+	}
+	if expectedRestoreID != 0 {
+		defines.QueryPublicationRestoreDropState(c.proc.Ctx).Deleted.Store(true)
 	}
 	// Try to remove temp table alias from session if it exists.
 	// tblName is the real name here (because Binder resolved it using the temp name from session if it was an alias).
