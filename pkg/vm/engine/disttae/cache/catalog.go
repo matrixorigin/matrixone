@@ -17,11 +17,11 @@ package cache
 import (
 	"cmp"
 	"slices"
-	"strings"
 	"sync"
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
@@ -830,21 +830,22 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	name2index := make(map[string]int32)
 	for _, def := range coldefs {
 		if attr, ok := def.(*engine.AttributeDef); ok {
-			name := strings.ToLower(attr.Attr.Name)
+			name := sqlcompat.ToLower(attr.Attr.Name)
 			name2index[name] = i
 			cols = append(cols, &plan.ColDef{
 				ColId:      attr.Attr.ID,
 				Name:       name,
 				OriginName: attr.Attr.Name,
 				Typ: plan.Type{
-					Id:           int32(attr.Attr.Type.Oid),
-					Width:        attr.Attr.Type.Width,
-					Scale:        attr.Attr.Type.Scale,
-					AutoIncr:     attr.Attr.AutoIncrement,
-					Table:        tblItem.Name,
-					NotNullable:  attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-					Enumvalues:   attr.Attr.EnumVlaues,
-					EnumEncoding: attr.Attr.Type.GetEnumEncoding(),
+					Id:            int32(attr.Attr.Type.Oid),
+					Width:         attr.Attr.Type.Width,
+					Scale:         attr.Attr.Type.Scale,
+					AutoIncr:      attr.Attr.AutoIncrement,
+					Table:         tblItem.Name,
+					NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
+					Enumvalues:    attr.Attr.EnumVlaues,
+					EnumEncoding:  attr.Attr.Type.GetEnumEncoding(),
+					EnumCollation: attr.Attr.Type.GetEnumCollation(),
 				},
 				Primary:      attr.Attr.Primary,
 				Default:      attr.Attr.Default,

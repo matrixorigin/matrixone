@@ -285,3 +285,64 @@ func TestCNS3WriterCloseFreesBlockInfoWhenDeleteFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, files)
 }
+
+func TestCNS3WriterTransfersOnlyUnpersistedTail(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	fs, err := fileservice.Get[fileservice.FileService](proc.Base.FileService, defines.SharedFileServiceName)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		threshold int
+		tailCap   int
+		retained  bool
+	}{
+		{name: "already spilled", threshold: 1, tailCap: 1 << 20},
+		{name: "small staged tail", threshold: 1 << 20, tailCap: 1 << 20, retained: true},
+		{name: "staged tail exceeds retention budget", threshold: 1 << 20, tailCap: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := NewCNS3DataWriter(proc.Mp(), fs, testCNS3WriterTableDef(), tc.threshold, false)
+			defer writer.Close()
+			input := batch.NewWithSize(2)
+			input.Vecs[0] = testutil.MakeInt64Vector([]int64{7}, nil, proc.Mp())
+			input.Vecs[1] = testutil.MakeVarcharVector([]string{"tail"}, nil, proc.Mp())
+			input.SetRowCount(1)
+			defer input.Clean(proc.Mp())
+			require.NoError(t, writer.Write(proc.Ctx, input))
+			tail := writer.TakeStagedBatches(tc.tailCap)
+			defer func() {
+				for _, bat := range tail {
+					bat.Clean(proc.Mp())
+				}
+			}()
+			stats, err := writer.Sync(proc.Ctx)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			var keys []int64
+			var values []string
+			for _, bat := range tail {
+				keys = append(keys, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+				values = append(values, bat.Vecs[1].GetStringAt(0))
+			}
+			for _, stat := range stats {
+				reader, err := ioutil.NewObjectReader(fs, stat.ObjectLocation())
+				require.NoError(t, err)
+				for block := range stat.BlkCnt() {
+					bat, release, err := reader.LoadColumns(proc.Ctx, []uint16{0, 1}, nil, uint16(block), proc.Mp())
+					require.NoError(t, err)
+					keys = append(keys, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+					values = append(values, bat.Vecs[1].GetStringAt(0))
+					release()
+				}
+			}
+			require.Equal(t, []int64{7}, keys)
+			require.Equal(t, []string{"tail"}, values)
+			if tc.retained {
+				require.Empty(t, stats, "a transferred tail must not also be persisted")
+			} else {
+				require.Empty(t, tail, "rows outside the retention budget remain represented by durable object stats")
+			}
+		})
+	}
+}

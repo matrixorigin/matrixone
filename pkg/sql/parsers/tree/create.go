@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -974,7 +975,7 @@ func InheritedEnumTypes(table *planpb.TableDef) map[string]planpb.Type {
 			if inherited == nil {
 				inherited = make(map[string]planpb.Type)
 			}
-			inherited[strings.ToLower(col.Name)] = col.Typ
+			inherited[sqlcompat.ToLower(col.Name)] = col.Typ
 		}
 	}
 	return inherited

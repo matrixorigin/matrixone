@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -107,11 +108,11 @@ func (a *PartitionAtom) EvalPartial(values map[string]string, colTypes map[strin
 	if a == nil {
 		return MatchUnknown
 	}
-	dirValue, ok := values[strings.ToLower(a.ColName)]
+	dirValue, ok := values[sqlcompat.ToLower(a.ColName)]
 	if !ok {
 		return MatchUnknown
 	}
-	colType, ok := colTypes[strings.ToLower(a.ColName)]
+	colType, ok := colTypes[sqlcompat.ToLower(a.ColName)]
 	if !ok {
 		colType = tree.HivePartColType{Id: int32(types.T_any)}
 	}
@@ -135,7 +136,7 @@ func (a *PartitionAtom) ReferencedCols() map[string]bool {
 	if a == nil || a.ColName == "" {
 		return nil
 	}
-	return map[string]bool{strings.ToLower(a.ColName): true}
+	return map[string]bool{sqlcompat.ToLower(a.ColName): true}
 }
 
 func (a *PartitionAnd) EvalPartial(values map[string]string, colTypes map[string]tree.HivePartColType) MatchResult {
@@ -428,7 +429,7 @@ func ExtractPartitionValues(filePath, basePath string, partCols []string) (map[s
 		if !isHive {
 			continue
 		}
-		values[strings.ToLower(seg.Key)] = seg.Value
+		values[sqlcompat.ToLower(seg.Key)] = seg.Value
 	}
 	return values, nil
 }
@@ -440,7 +441,7 @@ func IsHiddenFile(name string) bool {
 
 // IsParquetFile returns true for files with .parquet or .snappy.parquet suffix.
 func IsParquetFile(name string) bool {
-	lower := strings.ToLower(name)
+	lower := sqlcompat.ToLower(name)
 	return strings.HasSuffix(lower, ".parquet")
 }
 
@@ -613,7 +614,7 @@ func toPartitionColTypeMap(partCols []string, colTypes []tree.HivePartColType) m
 		if i < len(colTypes) {
 			ct = colTypes[i]
 		}
-		m[strings.ToLower(col)] = ct
+		m[sqlcompat.ToLower(col)] = ct
 	}
 	return m
 }
@@ -624,7 +625,7 @@ func predicateListToPruneExpr(predicates []PartitionPredicate) PartitionPruneExp
 	}
 	children := make([]PartitionPruneExpr, 0, len(predicates))
 	for _, pred := range predicates {
-		pred.ColName = strings.ToLower(pred.ColName)
+		pred.ColName = sqlcompat.ToLower(pred.ColName)
 		children = append(children, &PartitionAtom{
 			ColName: pred.ColName,
 			Op:      pred.Op,
@@ -678,7 +679,7 @@ func discoverRecursive(
 				continue
 			}
 
-			if strings.ToLower(seg.Key) != partCols[level] {
+			if sqlcompat.ToLower(seg.Key) != partCols[level] {
 				continue
 			}
 
@@ -1219,13 +1220,13 @@ func collectBareColNames(tableDef *plan.TableDef, expr *plan.Expr) map[string]bo
 		case *plan.Expr_Col:
 			colPos := v.Col.ColPos
 			if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-				names[strings.ToLower(tableDef.Cols[colPos].Name)] = true
+				names[sqlcompat.ToLower(tableDef.Cols[colPos].Name)] = true
 			} else {
 				name := v.Col.Name
 				if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
 					name = name[idx+1:]
 				}
-				names[strings.ToLower(name)] = true
+				names[sqlcompat.ToLower(name)] = true
 			}
 		case *plan.Expr_F:
 			for _, arg := range v.F.Args {
@@ -1674,13 +1675,13 @@ func getPartColName(tableDef *plan.TableDef, expr *plan.Expr, partColSet map[str
 	colPos := col.Col.ColPos
 	var name string
 	if colPos >= 0 && int(colPos) < len(tableDef.Cols) {
-		name = strings.ToLower(tableDef.Cols[colPos].Name)
+		name = sqlcompat.ToLower(tableDef.Cols[colPos].Name)
 	} else {
 		name = col.Col.Name
 		if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
 			name = name[idx+1:]
 		}
-		name = strings.ToLower(name)
+		name = sqlcompat.ToLower(name)
 	}
 	if !partColSet[name] {
 		return "", false

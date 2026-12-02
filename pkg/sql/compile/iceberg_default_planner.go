@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"unicode"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -28,6 +27,7 @@ import (
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
 	icebergmetadata "github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 )
 
 const IcebergTokenResolverRuntimeKey = "iceberg.token.resolver"

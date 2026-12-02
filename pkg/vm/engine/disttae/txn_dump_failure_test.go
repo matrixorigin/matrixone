@@ -106,7 +106,7 @@ func TestDumpInsertFailureRollsBackFlushedObjects(t *testing.T) {
 	txn.engine.gcPool = pool
 	var pkCount int
 	txn.Lock()
-	err = txn.dumpInsertBatchLocked(context.Background(), fail, 1, &pkCount)
+	err = txn.dumpInsertBatchLocked(context.Background(), fail, 1, &pkCount, false)
 	txn.Unlock()
 	require.ErrorIs(t, err, errDumpSecondWrite)
 	require.EqualValues(t, 2, fail.writes.Load())

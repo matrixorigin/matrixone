@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -295,18 +296,7 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 		case defines.MYSQL_TYPE_LONG_BLOB:
 			return plan.Type{Id: int32(types.T_blob)}, nil
 		case defines.MYSQL_TYPE_ENUM:
-			if len(n.InternalType.EnumValues) > types.MaxEnumLen {
-				return plan.Type{}, moerr.NewNYI(ctx, "enum type out of max length")
-			}
-			if len(n.InternalType.EnumValues) == 0 {
-				return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
-			}
-
-			payload, encoding, err := types.EncodeEnumMembers(n.InternalType.EnumValues)
-			if err != nil {
-				return plan.Type{}, err
-			}
-			return plan.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: encoding}, nil
+			return makeEnumType(ctx, n.InternalType.EnumValues, types.EnumCollationLegacy)
 		case defines.MYSQL_TYPE_SET:
 			setValues, err := types.NormalizeSetValues(n.InternalType.EnumValues)
 			if err != nil {
@@ -1219,7 +1209,7 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 		colNameToPos := make(map[string]int)
 		if len(stmt.Columns) > 0 {
 			for i, col := range stmt.Columns {
-				colNameToPos[strings.ToLower(string(col))] = i
+				colNameToPos[sqlcompat.ToLower(string(col))] = i
 			}
 		} else {
 			// Implicit column list: same visible-column rule as

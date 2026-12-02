@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -278,22 +279,26 @@ func TestPreInsertHasAutoCol(t *testing.T) {
 	require.Equal(t, int64(0), proc.GetMPool().CurrNB())
 }
 
-func TestShouldConvertZeroToNullSkipOnUpdate(t *testing.T) {
+func TestPreInsertPreparesAutoColumnsPerExecution(t *testing.T) {
 	proc := testutil.NewProc(t)
 	defer proc.Free()
-
-	pre := &PreInsert{HasAutoCol: true}
-	proc.SetResolveVariableFunc(func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {
-		return "STRICT_TRANS_TABLES", nil
-	})
-	require.True(t, shouldConvertZeroToNull(pre, proc))
-
+	auto := plan.Type{AutoIncr: true}
+	pre := &PreInsert{HasAutoCol: true, ColOffset: 2, PreservedAutoCols: []string{"kept"},
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{{Name: "kept", Typ: auto}, {Name: "promoted", Typ: auto}}}}
+	// Remote processes receive the initiating session's serialized SQL mode.
+	proc.Base.SessionInfo.SqlMode = process.EmptySqlModeSentinel
+	require.NoError(t, pre.Prepare(proc))
+	require.Equal(t, []int32{3}, pre.ctr.zeroToNullCols)
+	proc.Base.SessionInfo.SqlMode = "NO_AUTO_VALUE_ON_ZERO"
+	require.NoError(t, pre.Prepare(proc))
+	require.Empty(t, pre.ctr.zeroToNullCols)
+	proc.Base.SessionInfo.SqlMode = process.EmptySqlModeSentinel
 	pre.IsOldUpdate = true
-	require.False(t, shouldConvertZeroToNull(pre, proc))
-
-	pre.IsOldUpdate = false
-	pre.IsNewUpdate = true
-	require.False(t, shouldConvertZeroToNull(pre, proc))
+	require.NoError(t, pre.Prepare(proc))
+	require.Empty(t, pre.ctr.zeroToNullCols)
+	pre.IsOldUpdate, pre.IsNewUpdate = false, true
+	require.NoError(t, pre.Prepare(proc))
+	require.Empty(t, pre.ctr.zeroToNullCols)
 }
 
 func TestPreInsertRejectsZeroTemporalInStrictNoZeroDateMode(t *testing.T) {

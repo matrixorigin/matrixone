@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -472,7 +473,7 @@ func matchesPartitionColumn(col *plan.ColRef, position int32, partitionExpr *pla
 			scanName, unambiguous = p.ColRefColumnName(col), true
 		}
 		return consistent && unambiguous && partitionName != "" &&
-			strings.EqualFold(scanName, partitionName)
+			sqlcompat.EqualFold(scanName, partitionName)
 	}
 	return col.ColPos == position
 }
@@ -490,7 +491,7 @@ func partitionExpressionColumnName(expr *plan.Expr) (string, bool) {
 		var name string
 		for _, arg := range fn.Args {
 			other, ok := partitionExpressionColumnName(arg)
-			if !ok || (name != "" && other != "" && !strings.EqualFold(name, other)) {
+			if !ok || (name != "" && other != "" && !sqlcompat.EqualFold(name, other)) {
 				return "", false
 			}
 			if other != "" {

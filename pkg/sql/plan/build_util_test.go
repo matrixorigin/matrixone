@@ -748,18 +748,7 @@ func TestAssignmentCastProtocolGate(t *testing.T) {
 		require.Equal(t, test.want, assignmentCastFunctionName(target, test.ignore, proc))
 
 		source := makePlan2Int64ConstExprWithType(1)
-		targetType := &plan.Expr{
-			Typ:  target,
-			Expr: &plan.Expr_T{T: &plan.TargetType{}},
-		}
-		casted, err := forceCastExpr2WithProcess(
-			t.Context(),
-			source,
-			makeTypeByPlan2Type(target),
-			targetType,
-			test.ignore,
-			proc,
-		)
+		casted, err := forceAssignmentCastExprWithProcess(t.Context(), source, target, test.ignore, proc)
 		require.NoError(t, err)
 		require.Equal(t, test.want, casted.GetF().GetFunc().GetObjName())
 	}

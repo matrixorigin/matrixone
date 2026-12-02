@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -530,6 +531,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ClusterByExpr = t.ClusterByExpr
 		op.ColOffset = t.ColOffset
 		op.RejectZeroTemporal = t.RejectZeroTemporal
+		op.PreservedAutoCols = t.PreservedAutoCols
 		op.SetInfo(&info)
 		return op
 	case vm.Deletion:
@@ -816,6 +818,9 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
 	op.ColOffset = preCtx.ColOffset
+	if opts := executor.InternalInsertFromContext(proc.Ctx); opts.IsCopyTarget(schemaName, preCtx.TableDef.Name) {
+		op.PreservedAutoCols = opts.PreservedAutoCols
+	}
 	op.RejectZeroTemporal, err = util.RejectZeroTemporalWritePolicy(proc)
 	if err != nil {
 		return nil, err
@@ -2595,7 +2600,7 @@ func constructTableClone(
 				return nil, err
 			}
 			if len(state.Offsets) > 0 {
-				metaCopy.Ctx.IndexAutoIncrStates[strings.ToLower(table.stateKey)] = state
+				metaCopy.Ctx.IndexAutoIncrStates[sqlcompat.ToLower(table.stateKey)] = state
 			}
 		}
 	}
@@ -2689,7 +2694,7 @@ func mapCloneIndexAutoIncrementTables(
 		if tableDef == nil {
 			continue
 		}
-		dstTableByName[strings.ToLower(tableDef.Name)] = tableDef
+		dstTableByName[sqlcompat.ToLower(tableDef.Name)] = tableDef
 	}
 
 	result := make([]cloneIndexAutoIncrementTable, 0, len(srcDef.Indexes))
@@ -2701,7 +2706,7 @@ func mapCloneIndexAutoIncrementTables(
 		if dstIndex == nil {
 			continue
 		}
-		dstTableDef := dstTableByName[strings.ToLower(dstIndex.IndexTableName)]
+		dstTableDef := dstTableByName[sqlcompat.ToLower(dstIndex.IndexTableName)]
 		if dstTableDef == nil || len(incrservice.GetAutoColumnFromDef(dstTableDef)) == 0 {
 			continue
 		}
@@ -2718,7 +2723,7 @@ func cloneIndexTableKey(index *plan.IndexDef) string {
 	if index == nil {
 		return ""
 	}
-	return strings.ToLower(index.IndexName) + "\x00" + strings.ToLower(index.IndexAlgoTableType)
+	return sqlcompat.ToLower(index.IndexName) + "\x00" + strings.ToLower(index.IndexAlgoTableType)
 }
 
 func (c *Compile) readClonePartitionIndexAutoIncrementTables(
@@ -2731,7 +2736,7 @@ func (c *Compile) readClonePartitionIndexAutoIncrementTables(
 	}
 	destinationKeyBySource := make(map[string]string, len(mapped))
 	for _, table := range mapped {
-		destinationKeyBySource[strings.ToLower(table.sourceKey)] = table.stateKey
+		destinationKeyBySource[sqlcompat.ToLower(table.sourceKey)] = table.stateKey
 	}
 	hint := ""
 	if clonePlan.ScanSnapshot != nil && clonePlan.ScanSnapshot.TS != nil {
@@ -2766,7 +2771,7 @@ func (c *Compile) readClonePartitionIndexAutoIncrementTables(
 			tableNames := executor.GetStringRows(cols[3])
 			for i := 0; i < rows; i++ {
 				sourceKey := indexNames[i] + "." + tableTypes[i]
-				destinationKey, ok := destinationKeyBySource[strings.ToLower(sourceKey)]
+				destinationKey, ok := destinationKeyBySource[sqlcompat.ToLower(sourceKey)]
 				if !ok {
 					continue
 				}
@@ -2819,7 +2824,7 @@ func (c *Compile) readCloneIndexAutoIncrementState(
 			names := executor.GetStringRows(cols[0])
 			offsets := executor.GetFixedRows[uint64](cols[1])
 			for i := 0; i < rows; i++ {
-				key := strings.ToLower(names[i])
+				key := sqlcompat.ToLower(names[i])
 				sourceColNames[key] = names[i]
 				state.Offsets[key] = offsets[i]
 			}
@@ -2868,43 +2873,47 @@ func (c *Compile) readCloneIndexAutoIncrementState(
 // column names. ALTER COPY can reorder or rename columns while retaining their
 // planner column IDs, so source indexes must not be used as destination indexes.
 func mapCloneAutoIncrColumns(src, dst *plan.TableDef, sameColumnIDSpace bool) map[int32]string {
-	result := make(map[int32]string)
 	if src == nil || dst == nil {
-		return result
+		return nil
 	}
+	if sameColumnIDSpace && src != dst {
+		return matchAutoIncrColumns(src, dst, func(col *plan.ColDef) uint64 { return col.ColId })
+	}
+	// Fresh CREATE plans have independent column IDs. A clone of the exact
+	// same definition also has identical names, including hidden columns.
+	return matchAutoIncrColumns(src, dst, func(col *plan.ColDef) string { return sqlcompat.ToLower(col.Name) })
+}
 
-	srcIDCounts := make(map[uint64]int, len(src.Cols))
-	dstByID := make(map[uint64][]*plan.ColDef, len(dst.Cols))
-	dstByName := make(map[string]*plan.ColDef, len(dst.Cols))
-	for _, col := range src.Cols {
-		srcIDCounts[col.ColId]++
+func matchAutoIncrColumns[K comparable](src, dst *plan.TableDef, key func(*plan.ColDef) K) map[int32]string {
+	source := make(map[K]int32)
+	for i, col := range src.Cols {
+		if col.Typ.AutoIncr {
+			source[key(col)] = int32(i)
+		}
+	}
+	if len(source) == 0 {
+		return nil
+	}
+	matched := make(map[int32]string, len(source))
+	// Only an unambiguous source and destination may share an allocator.
+	for i, col := range src.Cols {
+		k := key(col)
+		if idx, ok := source[k]; ok && idx != int32(i) {
+			delete(source, k)
+		}
 	}
 	for _, col := range dst.Cols {
-		dstByID[col.ColId] = append(dstByID[col.ColId], col)
-		dstByName[strings.ToLower(col.Name)] = col
-	}
-
-	for idx, srcCol := range src.Cols {
-		if !srcCol.Typ.AutoIncr {
+		k := key(col)
+		idx, ok := source[k]
+		if !ok {
 			continue
 		}
-		var dstCol *plan.ColDef
-		if sameColumnIDSpace && srcIDCounts[srcCol.ColId] == 1 {
-			if len(dstByID[srcCol.ColId]) == 1 {
-				dstCol = dstByID[srcCol.ColId][0]
-			} else {
-				// The source column was dropped. A new column reusing its name
-				// must not inherit the old allocator.
-				continue
-			}
-		} else {
-			// Fresh CREATE plans use a different column-ID coordinate system,
-			// so the cloned name is the stable identity.
-			dstCol = dstByName[strings.ToLower(srcCol.Name)]
+		if _, seen := matched[idx]; seen || !col.Typ.AutoIncr {
+			delete(matched, idx)
+			delete(source, k)
+			continue
 		}
-		if dstCol != nil && dstCol.Typ.AutoIncr {
-			result[int32(idx)] = strings.ToLower(dstCol.Name)
-		}
+		matched[idx] = sqlcompat.ToLower(col.Name)
 	}
-	return result
+	return matched
 }

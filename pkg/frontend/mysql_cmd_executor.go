@@ -38,6 +38,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -1198,7 +1199,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if sv.Like.Op == tree.ILIKE {
 			isIlike = true
 		}
-		likePattern = strings.ToLower(sv.Like.Right.String())
+		likePattern = sqlcompat.ToLower(sv.Like.Right.String())
 	}
 
 	rows := make([][]interface{}, 0, len(gSysVarsDefs))
@@ -1206,7 +1207,7 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if hasLike {
 			s := name
 			if isIlike {
-				s = strings.ToLower(s)
+				s = sqlcompat.ToLower(s)
 			}
 			if !WildcardMatch(likePattern, s) {
 				continue
@@ -2664,7 +2665,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		if sc.Like.Op == tree.ILIKE {
 			isIlike = true
 		}
-		likePattern = strings.ToLower(sc.Like.Right.String())
+		likePattern = sqlcompat.ToLower(sc.Like.Right.String())
 	}
 
 	// Construct the rows.
@@ -2673,7 +2674,7 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		if hasLike {
 			s := collation.collationName
 			if isIlike {
-				s = strings.ToLower(s)
+				s = sqlcompat.ToLower(s)
 			}
 			if !WildcardMatch(likePattern, s) {
 				continue
@@ -3096,7 +3097,20 @@ func buildPlanWithPrepareMode(
 	}()
 
 	// NOTE: The context used by buildPlan comes from the CompilerContext object
-	planContext := ctx.GetContext()
+	baseContext := ctx.GetContext()
+	planContext := baseContext
+	defer func() {
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+			return
+		}
+		// Rewrites may select a system catalog for the execution that follows
+		// planning (SHOW PITR/publications). End only this planning counter;
+		// restoring the whole request would erase that catalog read scope.
+		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+	}()
 	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 

@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -335,7 +336,7 @@ func newIcebergTableColumnIndex(ctx context.Context, tableDef *plan.TableDef) (i
 			return icebergTableColumnIndex{}, moerr.NewInvalidInputf(ctx,
 				"duplicate iceberg MO column name %s", name)
 		}
-		folded := strings.ToLower(name)
+		folded := sqlcompat.ToLower(name)
 		if prev, exists := index.folded[folded]; exists {
 			ambiguousFolded[folded] = tableDef.Cols[int(prev)].Name
 		}
@@ -360,7 +361,7 @@ func (index icebergTableColumnIndex) find(name string) (int32, bool) {
 	if idx, ok := index.exact[name]; ok {
 		return idx, true
 	}
-	if idx, ok := index.folded[strings.ToLower(name)]; ok {
+	if idx, ok := index.folded[sqlcompat.ToLower(name)]; ok {
 		return idx, true
 	}
 	return 0, false

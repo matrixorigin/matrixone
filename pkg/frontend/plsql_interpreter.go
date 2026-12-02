@@ -18,10 +18,10 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -158,7 +158,7 @@ func (interpreter *Interpreter) executeSQL(sql string) (SpStatus, error) {
 
 func (interpreter *Interpreter) GetSpVar(varName string) (interface{}, error) {
 	interpreter.ensureVariableScopes()
-	varName = strings.ToLower(varName)
+	varName = sqlcompat.ToLower(varName)
 	for i := len(*interpreter.varScope) - 1; i >= 0; i-- {
 		curScope := (*interpreter.varScope)[i]
 		val, ok := curScope[varName]
@@ -171,7 +171,7 @@ func (interpreter *Interpreter) GetSpVar(varName string) (interface{}, error) {
 
 func (interpreter *Interpreter) GetSpVarType(varName string) (plan.Type, bool) {
 	interpreter.ensureVariableScopes()
-	varName = strings.ToLower(varName)
+	varName = sqlcompat.ToLower(varName)
 	for i := len(*interpreter.varScope) - 1; i >= 0; i-- {
 		if _, ok := (*interpreter.varScope)[i][varName]; ok {
 			typ, typeOK := (*interpreter.varTypeScope)[i][varName]
@@ -184,7 +184,7 @@ func (interpreter *Interpreter) GetSpVarType(varName string) (plan.Type, bool) {
 // Return error if variable is not declared yet. PARAM is an exception!
 func (interpreter *Interpreter) SetSpVar(name string, value interface{}) error {
 	interpreter.ensureVariableScopes()
-	name = strings.ToLower(name)
+	name = sqlcompat.ToLower(name)
 	for i := len(*interpreter.varScope) - 1; i >= 0; i-- {
 		curScope := (*interpreter.varScope)[i]
 		if _, ok := curScope[name]; ok {
@@ -342,8 +342,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	*interpreter.varScope = append(*interpreter.varScope, curScope)
 	*interpreter.varTypeScope = append(*interpreter.varTypeScope, curTypeScope)
 	interpreter.ctx = interpreter.storedProcedureContext()
-	for k, v := range interpreter.argsMap {
-		name := strings.ToLower(k)
+	for name, v := range interpreter.argsMap {
 		argType, hasArgType := interpreter.argsType[name]
 		if hasArgType {
 			curTypeScope[name] = argType
@@ -628,7 +627,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 		}
 		for _, v := range st.Variables {
-			name := strings.ToLower(v)
+			name := sqlcompat.ToLower(v)
 			(*interpreter.varScope)[len(*interpreter.varScope)-1][name] = value
 			(*interpreter.varTypeScope)[len(*interpreter.varTypeScope)-1][name] = declaredType
 		}

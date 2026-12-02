@@ -34,6 +34,8 @@ message Type {
   string table = 6;
   string enumvalues = 7;
   uint32 enum_encoding = 8;
+  // ENUM member-assignment identity; zero retains legacy lookup.
+  uint32 enum_collation = 15;
 }
 
 message msgHeader {
@@ -1835,7 +1837,8 @@ message AlterTable {
   repeated string updateFkSqls = 11;
   string RawSQL = 12;
   AlterCopyOpt Options = 13;
-  repeated string AffectedCols = 14;
+  reserved 14;
+  reserved "AffectedCols";
   AlterPartitionOption alterPartition = 15;
 }
 

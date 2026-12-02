@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -2092,7 +2093,7 @@ func runFilePathFilters(
 func toLowerSet(cols []string) map[string]bool {
 	m := make(map[string]bool, len(cols))
 	for _, col := range cols {
-		m[strings.ToLower(col)] = true
+		m[sqlcompat.ToLower(col)] = true
 	}
 	return m
 }
@@ -3021,7 +3022,7 @@ func compileParquetIsHivePartitionCol(param *tree.ExternParam, colName string) b
 	if param == nil || !param.HivePartitioning {
 		return false
 	}
-	lower := strings.ToLower(colName)
+	lower := sqlcompat.ToLower(colName)
 	for _, pc := range param.HivePartitionCols {
 		if pc == lower {
 			return true

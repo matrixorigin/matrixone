@@ -323,7 +323,7 @@ func (d *DiskCache) Read(
 	ctx context.Context,
 	vector *IOVector,
 ) error {
-	_, err := d.read(ctx, vector, false)
+	_, err := d.read(ctx, vector, false, nil)
 	return err
 }
 
@@ -331,6 +331,7 @@ func (d *DiskCache) read(
 	ctx context.Context,
 	vector *IOVector,
 	fullFileOnly bool,
+	beforeFullFileRead func(context.Context, *IOEntry, string) error,
 ) (
 	openedFullFile bool,
 	err error,
@@ -376,52 +377,64 @@ func (d *DiskCache) read(
 		}
 		LogEvent(ctx, str_close_disk_files_end)
 	}()
-	openPath := func(diskPath string, timeout time.Duration) (opened openedDiskCacheFile, newlyOpened bool, ok bool) {
-		if opened, ok = openedFiles[diskPath]; ok {
-			return opened, false, true
+	openPath := func(diskPath string, timeout time.Duration, fullFileEntry *IOEntry) (opened openedDiskCacheFile, newlyOpened bool, prepareErr error) {
+		opened, alreadyOpen := openedFiles[diskPath]
+		var generation uint64
+		if !alreadyOpen {
+			var ok bool
+			generation, ok = d.startPathReadWithin(ctx, diskPath, &waitDeadline, timeout)
+			if !ok {
+				return openedDiskCacheFile{}, false, nil
+			}
+			defer func() {
+				if opened.file == nil {
+					d.finishPathRead(diskPath, generation)
+				}
+			}()
 		}
-		generation, ok := d.startPathReadWithin(
-			ctx,
-			diskPath,
-			&waitDeadline,
-			timeout,
-		)
-		if !ok {
-			return openedDiskCacheFile{}, false, false
+		// The path wait has ended and its lock has been released. A memory
+		// hit here can avoid the open without changing the path wait budget.
+		if fullFileEntry != nil && beforeFullFileRead != nil {
+			err := beforeFullFileRead(ctx, fullFileEntry, diskPath)
+			if err != nil || fullFileEntry.done {
+				return openedDiskCacheFile{}, false, err
+			}
+		}
+		if alreadyOpen {
+			return opened, false, nil
 		}
 		LogEvent(ctx, str_disk_cache_file_open_begin)
 		diskFile, err := os.Open(diskPath)
 		LogEvent(ctx, str_disk_cache_file_open_end)
 		if err != nil {
-			d.finishPathRead(diskPath, generation)
-			return openedDiskCacheFile{}, false, false
+			return openedDiskCacheFile{}, false, nil
 		}
 		opened = openedDiskCacheFile{
 			file:       diskFile,
 			generation: generation,
 		}
 		openedFiles[diskPath] = opened
-		return opened, true, true
+		return opened, true, nil
 	}
 
 	fullPath := d.pathForFile(path.File)
 	if fullFileOnly {
-		if _, _, ok := openPath(fullPath, 0); !ok {
+		if f, _, _ := openPath(fullPath, 0, nil); f.file == nil {
 			return false, ctx.Err()
 		}
 		openedFullFile = true
 	}
 
-	fillEntry := func(entry *IOEntry) error {
+	fillEntry := func(entry *IOEntry) (diskErr, prepareErr error) {
 		LogEvent(ctx, str_disk_cache_fill_entry_begin)
 		defer LogEvent(ctx, str_disk_cache_fill_entry_end)
 
 		if entry.done {
-			return nil
+			return nil, nil
 		}
 		if entry.Size < 0 {
 			// ignore size unknown entry
-			return nil
+			return nil, nil
 		}
 
 		numRead++
@@ -433,7 +446,7 @@ func (d *DiskCache) read(
 		if !fullFileOnly {
 			// entry file
 			diskPath = d.pathForIOEntry(path.File, *entry)
-			if f, newlyOpened, ok := openPath(diskPath, shortIOWaitDuration); ok {
+			if f, newlyOpened, _ := openPath(diskPath, shortIOWaitDuration, nil); f.file != nil {
 				if newlyOpened {
 					opened = f
 					openedOK = true
@@ -455,7 +468,15 @@ func (d *DiskCache) read(
 		if !openedOK {
 			// try full file
 			diskPath = fullPath
-			if f, _, ok := openPath(diskPath, shortIOWaitDuration); ok {
+			f, _, err := openPath(diskPath, shortIOWaitDuration, entry)
+			if err != nil {
+				return nil, err
+			}
+			if entry.done {
+				numRead--
+				return nil, nil
+			}
+			if f.file != nil {
 				openedFullFile = true
 				LogEvent(ctx, str_disk_cache_file_seek_begin)
 				_, err = f.file.Seek(entry.Offset, io.SeekStart)
@@ -469,7 +490,7 @@ func (d *DiskCache) read(
 
 		if !openedOK {
 			// no file available
-			return nil
+			return nil, nil
 		}
 		file := opened.file
 
@@ -480,7 +501,7 @@ func (d *DiskCache) read(
 			stat, err := file.Stat()
 			LogEvent(ctx, str_disk_cache_file_stat_end)
 			if err != nil {
-				return err
+				return err, nil
 			}
 			if doneReindex, ok := d.tryStartReadReindex(diskPath, opened.generation); ok {
 				var reindexErr error
@@ -489,7 +510,7 @@ func (d *DiskCache) read(
 					d.cache.Set(ctx, diskPath, struct{}{}, fileSize(stat))
 				}()
 				if reindexErr != nil {
-					return reindexErr
+					return reindexErr, nil
 				}
 			}
 		}
@@ -507,7 +528,7 @@ func (d *DiskCache) read(
 			readOffset = entry.Offset
 		}
 		if err := entry.ReadFromOSFile(ctx, file, allocator); err != nil {
-			return err
+			return err, nil
 		}
 		fadviseDontNeed(file, readOffset, readSize)
 
@@ -515,14 +536,18 @@ func (d *DiskCache) read(
 		entry.fromCache = d
 		numHit++
 
-		return nil
+		return nil, nil
 	}
 
 	for i := range vector.Entries {
 		if err := ctx.Err(); err != nil {
 			return openedFullFile, err
 		}
-		if err := fillEntry(&vector.Entries[i]); err != nil {
+		err, prepareErr := fillEntry(&vector.Entries[i])
+		if prepareErr != nil {
+			return openedFullFile, prepareErr
+		}
+		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return openedFullFile, ctxErr
 			}

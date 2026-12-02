@@ -104,6 +104,38 @@ func TestGroupedMySQLSpecialNumericContexts(t *testing.T) {
 	}
 }
 
+func TestGroupByEnumWithEmptyMemberUsesOneOrdinalKey(t *testing.T) {
+	for _, labels := range [][]string{{"A", "a", ""}, {"", "a,b"}, {""}} {
+		domain, encoding, err := types.EncodeEnumMembers(labels)
+		require.NoError(t, err)
+		mock := newMySQLSpecialOrderMock()
+		typ := &mock.ctxt.tables["enum_order_t"].Cols[1].Typ
+		typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = domain, encoding, types.EnumCollationUTF8Bin
+
+		groupKey := func(sql string) (*planpb.Plan, *planpb.Expr) {
+			t.Helper()
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			var keys []*planpb.Expr
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_AGG {
+					keys = append(keys, node.GroupBy...)
+				}
+			}
+			require.Len(t, keys, 1)
+			return p, keys[0]
+		}
+		p, key := groupKey("select e as k, e+0, count(*) from enum_order_t group by k having e+0 >= 0 order by k")
+		require.NotNil(t, key.GetCol())
+		require.Equal(t, *typ, key.Typ)
+		require.Empty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+		requireSingleSortKeyType(t, p, types.T_enum)
+
+		_, key = groupKey("select concat(e,''),count(*) from enum_order_t group by concat(e,'')")
+		require.True(t, types.T(key.Typ.Id).IsMySQLString())
+	}
+}
+
 func TestNoFromSpecialScalarInUsesOneRecovery(t *testing.T) {
 	for _, op := range []string{"in", "not in"} {
 		t.Run(op, func(t *testing.T) {
@@ -258,13 +290,18 @@ func TestGroupedNumericFramedEnumPlan(t *testing.T) {
 
 func TestGroupedEnumNumericExecution(t *testing.T) {
 	for _, domain := range []struct {
-		name    string
-		members []string
-	}{{"legacy", []string{"2", "red"}}, {"framed", []string{"a,b", "red"}}} {
+		name      string
+		members   []string
+		collation uint32
+	}{
+		{"legacy", []string{"2", "red"}, types.EnumCollationLegacy},
+		{"framed", []string{"a,b", "red"}, types.EnumCollationLegacy},
+		{"binary", []string{"A", "a"}, types.EnumCollationUTF8Bin},
+	} {
 		t.Run(domain.name, func(t *testing.T) {
 			payload, encoding, err := types.EncodeEnumMembers(domain.members)
 			require.NoError(t, err)
-			typ := &planpb.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: encoding}
+			typ := &planpb.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: encoding, EnumCollation: domain.collation}
 			proc := testutil.NewProcess(t)
 			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 			null := makePlan2NullConstExprWithType()
@@ -277,7 +314,7 @@ func TestGroupedEnumNumericExecution(t *testing.T) {
 			}{
 				{"zero", makePlan2StringConstExprWithType(""), 0, false},
 				{"first", makePlan2StringConstExprWithType(domain.members[0]), 1, false},
-				{"second", makePlan2StringConstExprWithType("red"), 2, false},
+				{"second", makePlan2StringConstExprWithType(domain.members[1]), 2, false},
 				{"null", null, 0, true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {

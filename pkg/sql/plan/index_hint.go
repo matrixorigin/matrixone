@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -122,12 +123,12 @@ func validateIndexHintNames(ctx context.Context, tableDef *plan.TableDef, names 
 		if idx == nil || !idx.TableExist {
 			continue
 		}
-		lowerName := strings.ToLower(idx.IndexName)
+		lowerName := sqlcompat.ToLower(idx.IndexName)
 		existing[lowerName] = lowerName
 	}
 	normalized := make([]string, 0, len(names))
 	for _, name := range names {
-		lowerName := strings.ToLower(name)
+		lowerName := sqlcompat.ToLower(name)
 		if exact, ok := existing[lowerName]; ok {
 			normalized = append(normalized, exact)
 			continue
@@ -248,7 +249,7 @@ func (builder *QueryBuilder) regularIndexScanAllowedByOrderHints(node *plan.Node
 }
 
 func indexAllowedByHintScope(indexName string, scope indexHintScopeSet) bool {
-	name := strings.ToLower(indexName)
+	name := sqlcompat.ToLower(indexName)
 	if _, ignored := scope.ignore[name]; ignored {
 		return false
 	}

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/postgresql"
@@ -395,7 +396,7 @@ func SplitRewriteKey(key string) (db, table string, ok bool) {
 // RoleRuleKey follows table binding, including case-insensitive system schemas.
 func RoleRuleKey(db, table string, lower int64) string {
 	if lower == 1 || RoleRuleAlwaysFolds(db) {
-		return strings.ToLower(db + "." + table)
+		return sqlcompat.ToLower(db + "." + table)
 	}
 	return db + "." + table
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -132,11 +133,11 @@ func isLegacyTemporaryTable(ctx context.Context, relKind, relName, database, cre
 }
 
 func createTableNamesRelation(createTable *tree.CreateTable, name, database string) bool {
-	if !strings.EqualFold(string(createTable.Table.ObjectName), name) {
+	if !sqlcompat.EqualFold(string(createTable.Table.ObjectName), name) {
 		return false
 	}
 	schemaName := string(createTable.Table.SchemaName)
-	return schemaName == "" || strings.EqualFold(schemaName, database)
+	return schemaName == "" || sqlcompat.EqualFold(schemaName, database)
 }
 
 func legacyTemporaryTableLogicalName(relName, database string) (string, bool) {
@@ -150,7 +151,7 @@ func legacyTemporaryTableLogicalName(relName, database string) (string, bool) {
 	}
 	databasePrefix := database + "_"
 	if len(physicalName) <= len(databasePrefix) ||
-		!strings.EqualFold(physicalName[:len(databasePrefix)], databasePrefix) {
+		!sqlcompat.EqualFold(physicalName[:len(databasePrefix)], databasePrefix) {
 		return "", false
 	}
 	return physicalName[len(databasePrefix):], true

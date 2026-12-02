@@ -30,41 +30,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMarkScanGuardSQL(t *testing.T) {
-	cluster, err := embed.NewCluster(embed.WithTesting(), embed.WithDataPath(t.TempDir()), embed.WithCNCount(1))
+// Each plan case owns its schema on the same single-CN cluster.
+func TestSingleCNQueryPlans(t *testing.T) {
+	cluster, err := embed.StartTestCluster(embed.WithDataPath(t.TempDir()), embed.WithCNCount(1))
 	if cluster != nil {
-		t.Cleanup(func() {
-			if e := cluster.Close(); e != nil {
-				t.Errorf("close cluster: %v", e)
-			}
-		})
+		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	require.NoError(t, cluster.Start())
-	runMarkScanGuardSQL(t, cluster)
-}
-
-func runMarkScanGuardSQL(t *testing.T, cluster embed.Cluster) {
-	t.Helper()
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
+	t.Run("MarkScanGuardSQL", func(t *testing.T) { testMarkScanGuardSQL(t, cn) })
+	t.Run("PointIndexSelectionAfterAnalyze", func(t *testing.T) { testPointIndexSelectionAfterAnalyze(t, cn) })
+	t.Run("ReplaceCompositeKeyPrunesFlushedObjects", func(t *testing.T) { testReplaceCompositeKeyPrunesFlushedObjects(t, cn) })
+}
+
+func testMarkScanGuardSQL(t *testing.T, cn embed.ServiceOperator) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
 	db.SetMaxOpenConns(2)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	schema := strings.ToLower(testutils.GetDatabaseName(t))
+	const schema = "mark_scan_guard"
 	exec := func(q string) { t.Helper(); _, e := db.ExecContext(ctx, q); require.NoError(t, e, q) }
 	exec("create database " + schema)
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
-		defer stop()
-		_, e := db.ExecContext(cleanup, "drop database if exists "+schema)
-		if e != nil {
-			t.Errorf("drop test database: %v", e)
-		}
-	}()
 	executions := schema + ".executions"
 	cases := schema + ".cases"
 	exec("create table " + executions + " (id varchar(64) not null primary key, workspace_id varchar(64) not null, workflow_id varchar(64) not null, status int not null, case_id varchar(64) not null, payload longtext, index idx_workspace (workspace_id,workflow_id), index idx_case (case_id))")

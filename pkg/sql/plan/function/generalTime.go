@@ -17,7 +17,8 @@ package function
 import (
 	"fmt"
 	"strings"
-	"unicode"
+
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 )
 
 // GeneralTime is the internal struct type for Time.

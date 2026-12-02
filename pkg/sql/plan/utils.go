@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -1978,7 +1979,7 @@ func parseHiveOptionKV(param *tree.ExternParam, key, val string) (bool, error) {
 		for _, p := range strings.Split(val, ",") {
 			p = strings.TrimSpace(p)
 			if p != "" {
-				param.HivePartitionCols = append(param.HivePartitionCols, strings.ToLower(p))
+				param.HivePartitionCols = append(param.HivePartitionCols, sqlcompat.ToLower(p))
 			}
 		}
 		return true, nil
@@ -2648,7 +2649,9 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 		if !exists {
 			return false
 		}
-		if f.IsRealTimeRelated() {
+		// Rendering a stored ENUM column depends only on that column and its
+		// literal domain, including when the column comes from an outer group.
+		if f.IsRealTimeRelated() && enumDisplayColumn(expr) == nil {
 			return true
 		}
 
