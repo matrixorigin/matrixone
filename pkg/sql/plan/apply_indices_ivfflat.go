@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1477,14 +1478,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if err != nil {
 		return nodeID, err
 	}
-	if distRange != nil {
-		// An exact WHERE bound needs the current source vector in its original precision.
-		// A quantized or asynchronously maintained entry can straddle that bound.
-		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		if asyncIndex || quantization.Exists() {
-			return nodeID, nil
-		}
-	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 	if err != nil {
 		return 0, err
@@ -1518,8 +1511,21 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
 		coveredBounds = distRange
 		coveredScalar = coveredIvfScalar(scanNode, filtersWithoutRange[0])
-		// The source or the covered entries search evaluates the original L2.
-		// A squared storage bound can reject a qualifying float32 distance.
+	}
+	// The explicit PRE producer below copies remainingFilters before ranking.
+	// If it enforces the complete source range, the reader must not round it again.
+	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
+		distRange = nil
+	} else if distRange != nil {
+		// An exact WHERE bound needs the current source vector in its original precision.
+		// A quantized or asynchronously maintained entry can straddle that bound.
+		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
+		if asyncIndex || quantization.Exists() {
+			return nodeID, nil
+		}
+	}
+	if coveredBounds != nil {
+		// Covered entries search applies the original L2 range before ranking.
 		distRange = nil
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
@@ -2315,4 +2321,24 @@ func extractColRefs(expr *plan.Expr, tag int32, colRefCnt map[[2]int32]int) {
 			extractColRefs(sub, tag, colRefCnt)
 		}
 	}
+}
+
+// A PRE key producer can evaluate the original L2 predicate before LIMIT.
+// Reapplying it in a reader that ranks by squared L2 can lose keys at a
+// float32 rounding boundary. Keep the reader range when the producer only
+// enforces a scalar domain or the entries have different distance semantics.
+func (builder *QueryBuilder) ivfPreSourceOwnsL2Range(ivf *ivfIndexContext, filters []*plan.Expr, bounds *plan.DistRange, async bool) bool {
+	if bounds == nil || len(filters) == 0 || !ivf.pushdownEnabled || async || gpumode.GpuMode ||
+		ivf.vecCtx.rankOption.GetMode() != "pre" || ivf.vecCtx.hasMembership ||
+		ivf.origFuncName != metric.DistFn_L2Distance || types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
+		name, err := q.String()
+		if err != nil || !strings.EqualFold(name, "float32") {
+			return false
+		}
+	}
+	_, sourceRange := builder.getDistRangeFromFilters(filters, ivf.partPos, ivf.origFuncName, ivf.vecLitArg)
+	return proto.Equal(sourceRange, bounds)
 }
