@@ -442,8 +442,8 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, error) {
 	pattern, hasPatternCollation := collationForExpression(args[2])
 	patternType := makeTypeByPlan2Expr(args[2])
-	numericPattern := function.JSONSearchNumericStringArgument(patternType)
-	if !hasPatternCollation && !numericPattern {
+	scalarPattern := function.JSONSearchScalarStringArgument(patternType)
+	if !hasPatternCollation && !scalarPattern {
 		// An untyped pattern must retain its domain for prepared rebinding.
 		return args, nil
 	}
@@ -476,7 +476,7 @@ func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, e
 		return args, nil
 	}
 	target := args[2].Typ
-	if numericPattern {
+	if scalarPattern {
 		target = types.T_varchar.ToType().PlanType()
 	}
 	selected.apply(&target)
