@@ -2730,10 +2730,17 @@ func TestPreparedExecutePreservesFloatValues(t *testing.T) {
 	packet = binary.LittleEndian.AppendUint64(packet, math.Float64bits(100000010))
 	require.NoError(t, protocol.ParseExecuteData(context.Background(), proc, stmt, packet, 0))
 
-	for i, want := range []float64{100000008, 100000010} {
-		got, err := strconv.ParseFloat(stmt.params.GetStringAt(i), 64)
+	// Both values have the same shortest text at their original widths.
+	// The parameter type distinguishes their exact numeric values.
+	for i, tc := range []struct {
+		bitSize int
+		value   float64
+	}{{32, 100000008}, {64, 100000010}} {
+		text := stmt.params.GetStringAt(i)
+		require.Equal(t, "1.0000001e+08", text)
+		got, err := strconv.ParseFloat(text, tc.bitSize)
 		require.NoError(t, err)
-		require.Equal(t, want, got)
+		require.Equal(t, tc.value, got)
 	}
 }
 

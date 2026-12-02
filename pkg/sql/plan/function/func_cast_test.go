@@ -195,6 +195,7 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 		5, 2024, math.MaxInt64, math.MaxUint64,
 	}, false)
 	run("float rounds", vector.PrepareParamFloat, []string{"5", "5.6"}, bit64, []uint64{5, 6}, false)
+	run("float32 precision", vector.PrepareParamFloat32, []string{"1.0000001e+08"}, bit64, []uint64{100000008}, false)
 	run("decimal truncates", vector.PrepareParamDecimal,
 		[]string{"5.9", "18446744073709551615.9"}, bit64,
 		[]uint64{5, math.MaxUint64}, false)

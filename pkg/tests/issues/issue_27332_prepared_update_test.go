@@ -17,18 +17,60 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
+
+const issue27332FloatValue = 100000008
+
+// go-sql-driver sends Go float32 values as MYSQL_TYPE_DOUBLE. Send the
+// precision test's single parameter using the FLOAT packet layout instead.
+type issue27332FloatParamConn struct {
+	net.Conn
+	sentFloat *atomic.Bool
+}
+
+func (c issue27332FloatParamConn) Write(packet []byte) (int, error) {
+	const commandOffset, typeOffset, valueOffset = 4, 16, 18
+	const stmtExecute = 0x17
+	if len(packet) != valueOffset+8 || packet[commandOffset] != stmtExecute ||
+		packet[typeOffset] != byte(defines.MYSQL_TYPE_DOUBLE) {
+		return c.Conn.Write(packet)
+	}
+	value := math.Float64frombits(binary.LittleEndian.Uint64(packet[valueOffset:]))
+	if value != issue27332FloatValue && value != 1.2 {
+		return c.Conn.Write(packet)
+	}
+	var floatPacket [valueOffset + 4]byte
+	copy(floatPacket[:valueOffset], packet[:valueOffset])
+	floatPacket[0] = byte(len(floatPacket) - commandOffset)
+	floatPacket[typeOffset] = byte(defines.MYSQL_TYPE_FLOAT)
+	binary.LittleEndian.PutUint32(floatPacket[valueOffset:], math.Float32bits(float32(value)))
+	n, err := c.Conn.Write(floatPacket[:])
+	if err != nil {
+		return n, err
+	}
+	if n != len(floatPacket) {
+		return n, io.ErrShortWrite
+	}
+	c.sentFloat.Store(true)
+	return len(packet), nil
+}
 
 func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
@@ -37,7 +79,17 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
+		const network = "issue27332-tcp"
+		var sentFloat atomic.Bool
+		mysqlDriver.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return issue27332FloatParamConn{Conn: raw, sentFloat: &sentFloat}, nil
+		})
+		defer mysqlDriver.DeregisterDialContext(network)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/?interpolateParams=false", network, port))
 		require.NoError(t, err)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
@@ -216,7 +268,7 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 		mustExec(t, ctx, conn, "create table wide_set (v set("+strings.Join(members, ",")+"))")
 		mustExec(t, ctx, conn, "insert into wide_set values ('m0')")
 		const wideUpdate = "update wide_set set v=?"
-		assertBitmap := func(want uint64) {
+		assertBitmap := func(t *testing.T, want uint64) {
 			t.Helper()
 			var got uint64
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(v as unsigned) from wide_set").Scan(&got))
@@ -237,14 +289,50 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 		} {
 			mustExec(t, ctx, conn, "set @bitmap="+tc.value)
 			mustExec(t, ctx, conn, "execute wide using @bitmap")
-			assertBitmap(tc.want)
+			assertBitmap(t, tc.want)
 		}
 
 		stmt, err := conn.PrepareContext(ctx, wideUpdate)
 		require.NoError(t, err)
 		defer stmt.Close()
-		_, err = stmt.ExecContext(ctx, float64(100000010))
-		require.NoError(t, err)
-		assertBitmap(100000010)
+		t.Run("binary_float_precision", func(t *testing.T) {
+			_, err := stmt.ExecContext(ctx, float64(100000010))
+			require.NoError(t, err)
+			assertBitmap(t, 100000010)
+
+			sentFloat.Store(false)
+			_, err = stmt.ExecContext(ctx, float64(issue27332FloatValue))
+			require.NoError(t, err)
+			require.True(t, sentFloat.Load(), "expected an outgoing MYSQL_TYPE_FLOAT parameter")
+			assertBitmap(t, issue27332FloatValue)
+		})
+
+		mustExec(t, ctx, conn, "create table float_text (v varchar(3))")
+		mustExec(t, ctx, conn, "insert into float_text values ('')")
+		const textUpdate = "update float_text set v=?"
+		checkText := func(t *testing.T) {
+			t.Helper()
+			var value string
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from float_text").Scan(&value))
+			require.Equal(t, "1.2", value)
+		}
+		t.Run("text_float_varchar", func(t *testing.T) {
+			mustExec(t, ctx, conn, "prepare update_text from '"+textUpdate+"'")
+			defer mustExec(t, ctx, conn, "deallocate prepare update_text")
+			mustExec(t, ctx, conn, "set @v=cast(1.2 as float)")
+			mustExec(t, ctx, conn, "execute update_text using @v")
+			checkText(t)
+		})
+		t.Run("binary_float_varchar", func(t *testing.T) {
+			mustExec(t, ctx, conn, "update float_text set v=''")
+			textStmt, err := conn.PrepareContext(ctx, textUpdate)
+			require.NoError(t, err)
+			defer textStmt.Close()
+			sentFloat.Store(false)
+			_, err = textStmt.ExecContext(ctx, float64(1.2))
+			require.True(t, sentFloat.Load(), "expected an outgoing MYSQL_TYPE_FLOAT parameter")
+			require.NoError(t, err)
+			checkText(t)
+		})
 	})
 }

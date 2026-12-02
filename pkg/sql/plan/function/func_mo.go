@@ -1447,10 +1447,10 @@ func preparedEnumSetNumber(input string, kind vector.PrepareParamKind) (uint64, 
 	case vector.PrepareParamBoolean:
 		number, _, err := preparedBooleanToBit(input)
 		return number, err
-	case vector.PrepareParamFloat, vector.PrepareParamDecimal:
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32, vector.PrepareParamDecimal:
 		// MySQL's ENUM and SET assignment converts DECIMAL through DOUBLE
 		// before truncating, including rounding at the binary64 boundary.
-		number, err := strconv.ParseFloat(input, 64)
+		number, err := parsePreparedFloat(input, kind)
 		if err != nil {
 			return 0, err
 		}

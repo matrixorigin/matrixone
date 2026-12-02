@@ -139,7 +139,7 @@ func AppendAnyToStringVector(proc *process.Process, val any, vec *vector.Vector)
 	if val == nil {
 		return vector.AppendBytes(vec, []byte{}, true, proc.Mp())
 	}
-	return vector.AppendBytes(vec, []byte(preparedParamText(val)), false, proc.Mp())
+	return vector.AppendBytes(vec, []byte(getVal(val)), false, proc.Mp())
 }
 
 func SetAnyToStringVector(proc *process.Process, val any, vec *vector.Vector, idx int) error {
@@ -147,16 +147,7 @@ func SetAnyToStringVector(proc *process.Process, val any, vec *vector.Vector, id
 		vec.GetNulls().Set(uint64(idx))
 		return nil
 	}
-	return vector.SetBytesAt(vec, idx, []byte(preparedParamText(val)), proc.Mp())
-}
-
-func preparedParamText(val any) string {
-	if v, ok := val.(float32); ok {
-		// FLOAT and DOUBLE share a transport kind and are decoded as
-		// binary64. Widen the value before formatting to keep it exact.
-		return strconv.FormatFloat(float64(v), 'g', -1, 64)
-	}
-	return getVal(val)
+	return vector.SetBytesAt(vec, idx, []byte(getVal(val)), proc.Mp())
 }
 
 func SetBytesToAnyVector(ctx context.Context, val string, row int,

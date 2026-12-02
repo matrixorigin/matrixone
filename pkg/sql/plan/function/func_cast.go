@@ -7577,8 +7577,8 @@ func strToBit(
 				switch kind {
 				case vector.PrepareParamInteger:
 					value, inRange, err = preparedIntegerToBit(input, bitSize)
-				case vector.PrepareParamFloat:
-					value, inRange, err = preparedFloatToBit(input, bitSize)
+				case vector.PrepareParamFloat, vector.PrepareParamFloat32:
+					value, inRange, err = preparedFloatToBit(input, kind, bitSize)
 				case vector.PrepareParamDecimal:
 					value, inRange, err = preparedDecimalToBit(input, bitSize)
 				case vector.PrepareParamBoolean:
@@ -7640,8 +7640,17 @@ func preparedIntegerToBit(input string, bitSize int) (value uint64, inRange bool
 	return unsigned, true, nil
 }
 
-func preparedFloatToBit(input string, bitSize int) (value uint64, inRange bool, err error) {
-	floating, parseErr := strconv.ParseFloat(input, 64)
+func parsePreparedFloat(input string, kind vector.PrepareParamKind) (float64, error) {
+	// FLOAT is transported as the shortest decimal that round-trips to
+	// float32. Recover that value before widening it for numeric conversion.
+	if kind == vector.PrepareParamFloat32 {
+		return strconv.ParseFloat(input, 32)
+	}
+	return strconv.ParseFloat(input, 64)
+}
+
+func preparedFloatToBit(input string, kind vector.PrepareParamKind, bitSize int) (value uint64, inRange bool, err error) {
+	floating, parseErr := parsePreparedFloat(input, kind)
 	if parseErr != nil {
 		return 0, false, parseErr
 	}
