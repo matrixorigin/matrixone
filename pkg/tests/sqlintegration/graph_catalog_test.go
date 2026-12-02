@@ -108,6 +108,18 @@ func TestPropertyGraphCatalogLifecycle(t *testing.T) {
 		require.Equal(t, want, n, q)
 	}
 	_, second := open(t, 1, "dump", database)
+	t.Run("graph_key_and_identifier_admission", func(t *testing.T) {
+		execOneHopSQL(t, ctx, first, "create table float_vertices(id double primary key)")
+		t.Cleanup(func() { execOneHopSQL(t, ctx, first, "drop table float_vertices") })
+		_, err := first.ExecContext(ctx, "create property graph `café` vertex tables (float_vertices as v key(id) label person no properties)")
+		require.ErrorContains(t, err, "graph key float_vertices.id")
+		execOneHopSQL(t, ctx, first, "create property graph `café` vertex tables (staff as v key(id) label person properties(name as `prénom`))")
+		t.Cleanup(func() { execOneHopSQL(t, ctx, first, "drop property graph `café`") })
+		var name, ddl string
+		require.NoError(t, first.QueryRowContext(ctx, "show create property graph `café`").Scan(&name, &ddl))
+		require.Equal(t, "café", name)
+		require.Contains(t, ddl, "`prénom`")
+	})
 	t.Run("three_hop_snapshot", func(t *testing.T) {
 		const dbName = "pgq_three_hop_snapshot"
 		withOneHopGraph(t, ctx, cluster, dbName, func(reader *sql.Conn) {
@@ -332,7 +344,7 @@ func TestPropertyGraphCatalogLifecycle(t *testing.T) {
 		})
 	})
 	_, observer := open(t, 0, "dump", database)
-	checkGraphBaseDDL(t, ctx, first, second, observer)
+	checkGraphBaseDDL(t, ctx, cluster, first, second, observer)
 	// A tenant with the same database and graph names owns independent rows.
 	const account = "pgq_catalog_tenant"
 	execOneHopSQL(t, ctx, first, "create account "+account+" admin_name 'root' identified by '111'")
@@ -650,7 +662,7 @@ func checkGraphSelectAuthorization(t *testing.T, ctx context.Context, admin, rea
 	})
 }
 
-func checkGraphBaseDDL(t *testing.T, ctx context.Context, first, second, observer *sql.Conn) {
+func checkGraphBaseDDL(t *testing.T, ctx context.Context, cluster embed.Cluster, first, second, observer *sql.Conn) {
 	t.Helper()
 	const ddl = "create property graph chain vertex tables (nodes as n key(id) label vertex properties(id)) edge tables (nodes as e key(id) source key(id) references n(id) destination key(parent) references n(id) label edge_type no properties)"
 	const query = "select x from graph_table(chain match(v is vertex)-[is edge_type]->(w is vertex) columns(w.id as x))"
@@ -685,6 +697,11 @@ func checkGraphBaseDDL(t *testing.T, ctx context.Context, first, second, observe
 	fail("drop table nodes")
 	execOneHopSQL(t, ctx, first, "truncate table nodes")
 	execOneHopSQL(t, ctx, first, "insert into nodes values (2,2,'x','z')")
+	writerCN, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	readerCN, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	testutils.WaitLogtailApplied(t, writerCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS(), readerCN)
 	require.NoError(t, second.QueryRowContext(ctx, query).Scan(&value))
 	require.Equal(t, 2, value)
 	execOneHopSQL(t, ctx, first, "drop property graph chain")
@@ -712,7 +729,7 @@ func checkGraphBaseDDL(t *testing.T, ctx context.Context, first, second, observe
 	execOneHopSQL(t, ctx, first, "drop property graph chain")
 	waitForGraphDDL(t, ctx, first, second, observer, []string{"drop table nodes"}, ddl, "nodes")
 	var name, declaration string
-	err := second.QueryRowContext(ctx, "show create property graph chain").Scan(&name, &declaration)
+	err = second.QueryRowContext(ctx, "show create property graph chain").Scan(&name, &declaration)
 	require.ErrorContains(t, err, "unknown property graph")
 }
 

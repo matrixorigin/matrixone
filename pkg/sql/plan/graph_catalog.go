@@ -21,6 +21,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -159,6 +160,11 @@ func graphDDLWrite(compiler CompilerContext, sql string) error {
 
 func CreateGraphInCatalog(compiler CompilerContext, database string, stmt *tree.CreatePropertyGraph, owner uint32) error {
 	ctx, name := compiler.GetContext(), string(stmt.Name)
+	// Catalog JSON replaces malformed UTF-8 in both string values and map
+	// keys. The formatted declaration includes every persisted identifier.
+	if !utf8.ValidString(tree.String(stmt, dialect.MYSQL)) {
+		return moerr.NewInvalidInput(ctx, "property graph identifiers must be valid UTF-8")
+	}
 	dbID, predicate, err := graphCatalogPredicate(compiler, database, name, nil)
 	if err != nil {
 		return err

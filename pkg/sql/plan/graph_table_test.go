@@ -220,12 +220,28 @@ func TestGraphEdgeSourceIdentity(t *testing.T) {
 	require.False(t, got, "the graph declaration cannot stand in for the current catalog primary key")
 }
 
+func TestCreateGraphRejectsInvalidIdentifierBytes(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, sql := range []string{
+		"create property graph `caf\xe9` vertex tables (staff as v key(id) label person no properties)",
+		"create property graph org vertex tables (staff as v key(id) label person properties(name as `caf\xe9`))",
+	} {
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		err = CreateGraphInCatalog(&mock.ctxt, "tpch", stmt.(*tree.CreatePropertyGraph), 0)
+		require.ErrorContains(t, err, "property graph identifiers must be valid UTF-8")
+	}
+}
+
 func TestBindCreatePropertyGraph(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	compiler := &mock.ctxt
 	for _, tc := range []struct{ table, ddl string }{
 		{"staff", "create table staff (site int, id bigint, name varchar(32), primary key(site,id))"},
 		{"reports", "create table reports (edge_id bigint primary key, office int, emp bigint, boss bigint, day_key date, embedding vecf32(3))"},
+		{"sites", "create table sites (region int, code double, primary key(region,code))"},
+		{"links", "create table links (name varchar(16) collate utf8mb4_general_ci primary key, office int, emp bigint, boss bigint)"},
 	} {
 		p, err := runOneStmt(mock, t, tc.ddl)
 		require.NoError(t, err)
@@ -255,6 +271,8 @@ func TestBindCreatePropertyGraph(t *testing.T) {
 		require.Error(t, err)
 	}
 	for _, tc := range []struct{ from, to, msg string }{
+		{"staff as people key (site,id)", "sites as people key (region,code)", "graph key sites.code"},
+		{"reports as r key (edge_id)", "links as r key (name)", "graph key links.name"},
 		{"destination key (office,boss)", "destination key (office,embedding)", "incomparable graph endpoint"},
 		{"source key (office,emp)", "source key (office,day_key)", "incomparable graph endpoint"},
 		{"destination key (office,boss)", "destination key (office,day_key)", "incomparable graph endpoint"},

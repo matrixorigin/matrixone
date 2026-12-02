@@ -124,6 +124,11 @@ func bindGraphElementTable(compiler CompilerContext, database string, decl tree.
 		if col.Hidden || col.Name != string(decl.Key[i]) {
 			return nil, moerr.NewInvalidInputf(ctx, "graph key for %s must match its declared primary key in order", table)
 		}
+		// Repeated variables and undirected self-loops compare element keys
+		// with SQL equality. Each component must distinguish physical rows.
+		if !primaryKeyColumnTypeSupportsSQLEqualityProof(col.Typ) {
+			return nil, moerr.NewNotSupportedf(ctx, "graph key %s.%s requires SQL equality to distinguish stored primary keys", table, col.Name)
+		}
 		t.Key = append(t.Key, col.Name)
 	}
 	for _, col := range def.Cols {
