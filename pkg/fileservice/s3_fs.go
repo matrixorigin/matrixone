@@ -723,6 +723,10 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
 		return false
 	}
+	// HDFS rejects a seek past EOF before the full-file path can classify the short read.
+	if _, isHDFS := s.rawStorage.(*HDFS); isHDFS {
+		return false
+	}
 	e := &v.Entries[0]
 	return e.ToCacheData != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
 		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&

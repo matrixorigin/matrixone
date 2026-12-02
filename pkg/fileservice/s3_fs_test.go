@@ -3594,13 +3594,34 @@ type hdfsSeekStorage struct {
 }
 
 func (s *hdfsSeekStorage) Read(_ context.Context, key string, min, max *int64) (io.ReadCloser, error) {
-	s.ranges = append(s.ranges, [2]int64{*min, *max})
+	end := int64(-1) // unbounded full-file read
+	if max != nil {
+		end = *max
+	}
+	s.ranges = append(s.ranges, [2]int64{*min, end})
 	reader, err := readObjectRange(&hdfsSeekReader{size: s.size}, key, min, max)
 	if err != nil {
 		s.closes++ // HDFS.Read closes its opened file on an error.
 		return nil, err
 	}
 	return &readCloser{r: reader, closeFunc: func() error { s.closes++; return nil }}, nil
+}
+
+func TestS3FSColdLockReadHDFSPastEOF(t *testing.T) {
+	ctx := WithSmallExtentReads(t.Context())
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20), DiskCapacity: ptrTo[toml.ByteSize](32 << 20),
+			DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	fs.SetAsyncUpdate(false)
+	storage := &hdfsSeekStorage{size: minExpensiveRangeReadSpan}
+	fs.storage, fs.rawStorage = storage, &HDFS{}
+	v := IOVector{FilePath: "object", Entries: []IOEntry{{Offset: storage.size + 7, Size: 16, ToCacheData: CacheOriginalData}}}
+	defer v.Release()
+	err = fs.Read(ctx, &v)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	require.Equal(t, [][2]int64{{0, -1}}, storage.ranges)
 }
 
 func TestS3FSOrdinarySparseHDFSSeekBounds(t *testing.T) {
