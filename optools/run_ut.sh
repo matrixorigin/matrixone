@@ -2788,6 +2788,26 @@ function run_batched_race_fallback(){
     return "${status}"
 }
 
+# In the eight-batch embed profile, several minute-long tests can land in a
+# late batch while other workers finish early. Match their current batches by
+# root name because round-robin indices shift as tests are added.
+function prioritize_slow_embed_batches(){
+    local pattern root
+    local -a first=() rest=()
+    for pattern in "${race_patterns[@]}"; do
+        for root in TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
+            TestCDCTargetGenerationContractsOnMO TestCDCSourceGenerationGuardAcrossCN \
+            TestSnapshotDatabasePublicationReplayBoundaries TestDropAccountConcurrentPublicationGrant; do
+            if [[ "${root}" =~ ${pattern} ]]; then
+                first+=("${pattern}")
+                continue 2
+            fi
+        done
+        rest+=("${pattern}")
+    done
+    race_patterns=(${first[@]+"${first[@]}"} ${rest[@]+"${rest[@]}"})
+}
+
 function run_race_test_batches_impl(){
     local package=$1 binary=$2 batches=$3 parallel=${4:-1}
     local child_go_budget=${5:-} main_contract=${6:-independent}
@@ -2895,6 +2915,11 @@ function run_race_test_batches_impl(){
         race_patterns+=("${shard_patterns[index]}")
         race_deadlines+=("${deadline}")
     done
+    if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+          "${batches}" == 8 && "${parallel}" == 4 ]]; then
+        # All command fields except the root filter are identical in this pool.
+        prioritize_slow_embed_batches
+    fi
     # Execution alone owns the smaller CPU and cluster-admission budget.
     # Compilation, inventory and the caller retain their ordinary CPU budget.
     if [[ -n "${child_go_budget}" ]]; then
