@@ -161,7 +161,6 @@ func TestCRC32JSONBinaryPrepared(t *testing.T) {
 		export := func() (*query.Response, error) {
 			request := queryClient.NewRequest(query.CmdMethod_MigrateConnFrom)
 			request.MigrateConnFromRequest = &query.MigrateConnFromRequest{
-				Action: query.MigrateConnFromAction_MigrateConnFromExport,
 				ConnID: sourceID, TempTableMigrationSupported: true, LastInsertIDMigrationSupported: true,
 				PreparedStatementProtocolSupported: true,
 			}

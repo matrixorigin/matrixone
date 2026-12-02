@@ -133,6 +133,7 @@ func TestRenameUserProxyMigrationPrincipal(t *testing.T) {
 			require.Equal(t, "migration_rb", role)
 			require.Equal(t, 9, value)
 			require.ErrorContains(t, old.QueryRowContext(ctx, "select v from migration_identity.a").Scan(&value), "privilege")
+			t.Logf("backend %s -> %s, active role %q, allowed read on b and denied read on a", before, after, role)
 		}
 		checkSwitchedRole()
 

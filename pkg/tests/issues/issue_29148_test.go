@@ -238,8 +238,8 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	}
 	assertSourceUsable()
 	request := client.NewRequest(query.CmdMethod_MigrateConnFrom)
+	// The same-binary path does not require a feature-specific capability bit.
 	request.MigrateConnFromRequest = &query.MigrateConnFromRequest{
-		Action: query.MigrateConnFromAction_MigrateConnFromExport,
 		ConnID: sourceID, TempTableMigrationSupported: true, LastInsertIDMigrationSupported: true,
 	}
 	response, err := client.SendMessage(ctx, sourceAddress, request)

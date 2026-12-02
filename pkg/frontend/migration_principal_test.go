@@ -34,7 +34,7 @@ func TestMigrationPrincipalGuard(t *testing.T) {
 	}{
 		{"same", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, true},
 		{"zero-ids", &TenantInfo{DefaultRole: moAdminRoleName}, &query.MigrateSessionPrincipal{PrimaryRoleName: moAdminRoleName}, true},
-		{"account-user-only", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8}, false},
+		{"missing-role-name", &TenantInfo{}, &query.MigrateSessionPrincipal{}, false},
 		{"role-id", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 10, PrimaryRoleName: "reader"}, false},
 		{"role-name", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "other"}, false},
 		{"secondary-roles", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader", AllSecondaryRoles: true}, false},
@@ -95,9 +95,6 @@ func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
 	require.ErrorIs(t, rt.migrateConnectionTo(ctx, req), context.Canceled)
 	require.NoError(t, rt.migrateConnectionTo(context.Background(), req), "canceled preflight permits retry")
 	exported := &query.MigrateConnFromResponse{}
-	err := rt.migrateConnectionFromActionWithContext(t.Context(), query.MigrateConnFromAction_MigrateConnFromUnspecified, exported)
-	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
-	require.Nil(t, exported.Principal)
 	require.NoError(t, rt.migrateConnectionFrom(exported))
 	require.Equal(t, principal, exported.Principal)
 	exported.Principal.UserID++

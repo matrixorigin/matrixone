@@ -41,7 +41,6 @@ func (c *clientConn) migrateConnFromContext(
 	req := c.queryClient.NewRequest(query.CmdMethod_MigrateConnFrom)
 	req.MigrateConnFromRequest = &query.MigrateConnFromRequest{
 		ConnID:                             c.connID,
-		Action:                             query.MigrateConnFromAction_MigrateConnFromExport,
 		TempTableMigrationSupported:        true,
 		LastInsertIDMigrationSupported:     true,
 		PreparedStatementProtocolSupported: true,

@@ -40,10 +40,4 @@ func TestMigrationPrincipalWirePresence(t *testing.T) {
 	var got MigrateConnToResponse
 	require.NoError(t, got.Unmarshal(b))
 	require.Equal(t, ack, &got)
-
-	// An older CN sets Success (field 1) and the account/user-only ack (field 2).
-	var old MigrateConnToResponse
-	require.NoError(t, old.Unmarshal([]byte{0x08, 1, 0x10, 1}))
-	require.True(t, old.Success)
-	require.False(t, old.PrincipalVerified)
 }

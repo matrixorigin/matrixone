@@ -833,10 +833,6 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
 		ses.userLevelLocksMigrated = false
 		return nil
-	case query.MigrateConnFromAction_MigrateConnFromExport:
-		// The proxy verifies the full principal on the destination.
-	default:
-		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	tenant := ses.GetTenantInfo()
 	if tenant == nil || resp == nil {

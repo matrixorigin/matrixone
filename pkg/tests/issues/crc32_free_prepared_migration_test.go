@@ -137,7 +137,6 @@ func TestCRC32AndPlainPreparedMigrateBetweenCNs(t *testing.T) {
 		defer client.Close()
 		request := client.NewRequest(query.CmdMethod_MigrateConnFrom)
 		request.MigrateConnFromRequest = &query.MigrateConnFromRequest{
-			Action: query.MigrateConnFromAction_MigrateConnFromExport,
 			ConnID: sourceID, TempTableMigrationSupported: true, LastInsertIDMigrationSupported: true,
 			PreparedStatementProtocolSupported: true,
 		}
