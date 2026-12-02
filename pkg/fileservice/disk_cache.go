@@ -76,6 +76,8 @@ type DiskCache struct {
 	// the largest whole-object file written.
 	wholeFills   atomic.Int64
 	wholeFileMax atomic.Int64
+	// writeCopies is the bytes of the temporary files writes copy their bytes into.
+	writeCopies atomic.Int64
 	// wholePublications holds, by range file, the whole-object fills publishing it.
 	wholePublications sync.Map
 	// statFilesystem overrides statDiskCacheFilesystem in tests.

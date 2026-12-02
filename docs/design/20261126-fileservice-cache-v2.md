@@ -137,9 +137,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   no floor: its room is at least 1, half of it, rounded down, for background requests;
   with a room of 1 there is no background share, and a background request runs as a
   foreground one.
-  The configured settings have a floor of 64: a setting below 64 is rejected, and when
+  The configured settings have a floor of 8: a setting below 8 is rejected, and when
   one process runs several services (a launch with CN, TN and log services), the room is
-  divided among them, never below 64; no upper bound. The pool holds as many connections
+  divided among them, never below 8; no upper bound. The pool holds as many connections
   per host as the room.
 - **One order for room.** Foreground before background, then larger share, sooner due
   time, arrival. Background holds at most half the room. A running request is never
@@ -167,6 +167,17 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 | A fill's buffer | the fill is file-backed |
 | A write part read from the caller's reader | the part is read into a temporary file |
 | A write of bytes in memory (`IOEntry.Data`) | takes no memory: sent without a copy |
+
+- **Write parts are also bounded per process (decision, 2026-12-02).** The part buffers
+  of the writes of every file service of the process take at most `NumCPU` × 64 MiB, as
+  on main, beside the memory of their own server; a part that does not fit both now is
+  read into a temporary file. File services made per path (ETL, SQL file paths) so never
+  hold more part buffers together than main allowed.
+- **A write's copy for the disk cache fits the cache (decision, 2026-12-02).** A write
+  whose bytes come from the caller's reader copies them into a temporary file of the disk
+  cache while the copies of all writes of that cache fit its capacity. A copy that would
+  pass it is emptied and dropped: the write uploads without filling the cache, and does
+  not fail. Main kept this copy in memory, without a bound.
 
 ### Caller code never runs inside a request
 
@@ -196,7 +207,9 @@ snapshots, `load_file` and datalinks, legacy column replay.
   request of its range whose body the caller reads: no parts, no read-ahead, no buffers of
   its own and no memory budget. Its retries, and the object version a retry reads, are
   those of the object storage, as on main. A response body closed before its end is read
-  for at most 64 KiB more, then its connection is dropped; main read the rest.
+  for at most 64 KiB more, within 100 ms, then its request is canceled and its connection
+  dropped; main read the rest. A body that stops giving bytes holds neither its close nor
+  its slot past that time.
 - **Open streams are limited per process.** At most max(256, `GOMAXPROCS` × 16) streams
   of every file service of the process are open at once; the limit is not a setting. A
   LOAD opens about `GOMAXPROCS` streams on a CN, so about 16 LOADs run on a CN with all
@@ -211,10 +224,13 @@ snapshots, `load_file` and datalinks, legacy column replay.
   connection, and holds its own backing until it closes: a section of the cache file it
   holds open, or the entry's bytes; an open stream keeps its bytes after the file is
   evicted or deleted. A stream never joins a fill and caches nothing.
-- **One stream entry per read.** A read with more than one stream entry fails with invalid
-  input before it opens or reads anything. Its other entries take the cache path before
-  its stream entry is read, except in a read of entries apart, which reads them by offset.
-- A read owns the stream slot of its entry. It empties it when it starts; a stream the slot
+- **A read takes the slots of its streams at once.** A read with several stream entries
+  takes a slot for each in one grant, in arrival order, before it reads, so it never holds
+  some while waiting for others; a read with more stream entries than the limit fails
+  with invalid input before it reads anything. Its other entries take the cache path
+  before its stream entries are read, each by itself, except in a read of entries apart,
+  which reads them by offset; a slot no stream took is freed when the read returns.
+- A read owns the stream slots of its entries. It empties it when it starts; a stream the slot
   held before is neither closed nor kept. A read that fails closes the stream it opened
   and leaves its slot empty. Each read is a new request with its own entries.
 - **Later, not now.** A stream may use the disk cache by a lookup and a tee above the
@@ -328,11 +344,15 @@ on its own streams: it has at most one.
 - **Room is not a multiple of the CPU count.** The requests in flight needed are about
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
   defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
-- **The configured room has a floor of 64 (decision, 2026-12-01).** A
-  `max-conns-per-host` or `concurrency` in the configuration set below 64 is a
-  misconfiguration: the file service fails to start with an invalid-input error naming
-  the setting, rather than running with more or fewer connections than configured. 0
-  means the default; 64 or more is a ceiling, as on main. The object storage server has
+- **The configured room has a floor of 8 (decision, 2026-12-02; replaces the floor of 64
+  of 2026-12-01).** A `max-conns-per-host` or `concurrency` in the configuration set from
+  1 to 7 is a misconfiguration: the scans, index reads, prefetches, fills and writes of a
+  database share the room of its file service, and fewer than 8 requests in flight do
+  not serve them. The file service fails to start with an invalid-input error naming the
+  setting. It never runs with more requests or connections than configured: a value is
+  not raised to the floor. 0 means the default; 8 or more is a ceiling, honored exactly,
+  as on main. A configuration main accepted with a value from 1 to 7 must be changed
+  before the upgrade; every other value starts as before. The object storage server has
   no floor of its own.
 - **A SQL file path's request cap is per file service (decision, 2026-12-01).** A
   `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)

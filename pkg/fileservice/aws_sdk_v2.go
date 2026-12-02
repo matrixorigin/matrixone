@@ -829,6 +829,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 				rang = fmt.Sprintf("bytes=%d-", offset)
 			}
 			params.Range = &rang
+			reqCtx, cancel := context.WithCancel(ctx)
 			output, err := DoWithRetryContext(
 				ctx,
 				"s3 get object",
@@ -838,12 +839,13 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 						counter.FileService.S3.Get.Add(1)
 					}, a.perfCounterSets...)
-					return a.client.GetObject(ctx, params, withoutSDKRetries(optFns)...)
+					return a.client.GetObject(reqCtx, params, withoutSDKRetries(optFns)...)
 				},
 				maxRetryAttemps,
 				awsRetryable(),
 			)
 			if err != nil {
+				cancel()
 				if etag != "" {
 					return nil, mapAWSConditionalReadError(err)
 				}
@@ -854,7 +856,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 			return &readCloser{
 				r: output.Body,
 				closeFunc: func() error {
-					return drainAndClose(output.Body, output.Body)
+					return drainAndClose(output.Body, output.Body, cancel)
 				},
 			}, nil
 		},

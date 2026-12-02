@@ -755,7 +755,8 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		if writeDiskCache && !replayDiskCache {
 			// The bytes read for the upload are copied into a temporary file of the disk
 			// cache, removed when the write returns. A file the cache cannot create is a
-			// disk-cache error: the write uploads without filling the cache.
+			// disk-cache error: the write uploads without filling the cache, as it does when
+			// its copy is dropped.
 			f, err := s.diskCache.createCacheTempFile(s.diskCache.path)
 			if err != nil {
 				if err := s.diskCache.observeWriteResult(s.diskCache.path, err); err != nil {
@@ -763,7 +764,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 				}
 				writeDiskCache = false
 			} else {
-				diskCacheCopy = &cacheCopy{f: f}
+				diskCacheCopy = &cacheCopy{d: s.diskCache, f: f}
 				defer diskCacheCopy.remove()
 				reader = io.TeeReader(reader, diskCacheCopy)
 			}
@@ -811,14 +812,16 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	if writeDiskCache {
 		diskCacheStart := time.Now()
 		var cacheErr error
-		if replayDiskCache {
+		switch {
+		case replayDiskCache:
 			consumed := n.Load()
 			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(&replayDataReader{ctx: context.Background(), entries: vector.Entries, remaining: consumed}), nil
 			}, true, contentFill, nil)
-		} else if diskCacheCopy.err != nil {
+		case diskCacheCopy.dropped:
+		case diskCacheCopy.err != nil:
 			cacheErr = s.diskCache.observeWriteResult(diskCacheCopy.f.Name(), diskCacheCopy.err)
-		} else {
+		default:
 			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(io.NewSectionReader(diskCacheCopy.f, 0, diskCacheCopy.n)), nil
 			}, true, contentFill, nil)
@@ -832,25 +835,46 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	return bytesWritten, nil
 }
 
-// cacheCopy is a temporary file the bytes of a write are copied into for the disk cache.
-// A failed write to it ends the copy, not the write: err holds the failure.
+// cacheCopy is a temporary file of d the bytes of a write are copied into for the disk
+// cache. A failed write to it ends the copy, not the write: err holds the failure. A copy
+// that would take the temporary files of the writes of d past its capacity is dropped:
+// its file is emptied and dropped is set.
 type cacheCopy struct {
-	f   *os.File
-	n   int64
-	err error
+	d       *DiskCache
+	f       *os.File
+	n       int64
+	err     error
+	dropped bool
 }
 
 func (c *cacheCopy) Write(p []byte) (int, error) {
-	if c.err == nil {
-		var n int
-		n, c.err = c.f.Write(p)
-		c.n += int64(n)
+	if c.err != nil || c.dropped {
+		return len(p), nil
 	}
+	if c.d.writeCopies.Add(int64(len(p))) > c.d.capacityFunc() {
+		c.d.writeCopies.Add(-int64(len(p)))
+		c.drop()
+		return len(p), nil
+	}
+	n, err := c.f.Write(p)
+	c.n += int64(n)
+	c.d.writeCopies.Add(int64(n - len(p)))
+	c.err = err
 	return len(p), nil
+}
+
+// drop empties the file and sets dropped.
+func (c *cacheCopy) drop() {
+	c.dropped = true
+	c.d.writeCopies.Add(-c.n)
+	c.n = 0
+	_ = c.f.Truncate(0)
 }
 
 // remove closes and removes the file.
 func (c *cacheCopy) remove() {
+	c.d.writeCopies.Add(-c.n)
+	c.n = 0
 	_ = c.f.Close()
 	_ = os.Remove(c.f.Name())
 }
@@ -940,11 +964,21 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
-// Read reads the entries of vector, of which at most one streams. A read that fails, or
-// ends without returning, closes the stream it gave its entry and leaves its slot empty.
+// Read reads the entries of vector. A read of several streamed entries takes a slot of
+// openStreams for each at once before it reads, and fails when they are more than its
+// limit. A read that fails, or ends without returning, closes the streams it gave its
+// entries and leaves their slots empty.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
-	if n := streamEntries(vector); n > 1 {
-		return moerr.NewInvalidInputNoCtxf("%d stream entries in one read, at most 1 allowed", n)
+	if n := int64(streamEntries(vector)); n > 1 {
+		if limit := openStreams.limit(); n > limit {
+			return moerr.NewInvalidInputNoCtxf("%d stream entries in one read, at most %d allowed", n, limit)
+		}
+		if err := openStreams.acquire(ctx, n); err != nil {
+			return err
+		}
+		held := &heldStreamSlots{n: n}
+		defer held.releaseRest()
+		ctx = context.WithValue(ctx, heldStreamSlotsKey{}, held)
 	}
 	clearStreams(vector)
 	returned := false
@@ -1450,8 +1484,9 @@ type storageGroup struct {
 var errReadApart = moerr.NewInternalErrorNoCtx("fileservice: read entries apart")
 
 // planStorage returns the groups the entries of vector not done read object storage in,
-// in order: with apart, each entry alone, by offset; with a streamed entry beside entries
-// that do not stream, those entries, then the streamed entry alone; otherwise all of them.
+// in order: with apart, each entry alone, by offset; with a streamed entry beside other
+// entries, the entries that do not stream, if any, then each streamed entry alone;
+// otherwise all of them.
 // minimal is set on every group but the entries read alone, which read only their own
 // range.
 func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup {
@@ -1481,6 +1516,9 @@ func (s *S3FS) planStorage(vector *IOVector, minimal, apart bool) []storageGroup
 		} else {
 			joined = append(joined, i)
 		}
+	}
+	if len(streamed) > 1 && len(joined) == 0 {
+		return alone(streamed)
 	}
 	if len(joined) > 0 && len(streamed) > 0 {
 		return append([]storageGroup{{entries: joined, minimal: minimal}}, alone(streamed)...)
@@ -1544,8 +1582,9 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 
 // readStream reads the streamed entry of vector not done by streams of its bytes: one
 // written to its WriterForRead and closed before readStream returns, and one given to its
-// ReadCloserForRead. With later, a 416 is a short object, as is a stream for a writer that
-// ends short of the entry.
+// ReadCloserForRead, then sets the cached data of the entry from its Data, as main does.
+// With later, a 416 is a short object, as is a stream for a writer that ends short of the
+// entry.
 func (s *S3FS) readStream(ctx context.Context, vector *IOVector, later bool) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
@@ -1606,7 +1645,7 @@ func (s *S3FS) readStream(ctx context.Context, vector *IOVector, later bool) err
 		}
 		*ptr = r
 	}
-	return nil
+	return entry.setCachedData(ctx, s)
 }
 
 func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
@@ -2413,6 +2452,7 @@ type openStreamSlots struct {
 }
 
 type openStreamWaiter struct {
+	n       int64
 	granted chan struct{}
 	done    bool
 }
@@ -2425,18 +2465,18 @@ func (o *openStreamSlots) limit() int64 {
 	return max(openStreamsMin, int64(runtime.GOMAXPROCS(0))*openStreamsPerCPU)
 }
 
-// acquire takes a slot, waiting in arrival order until one is free or ctx ends.
-func (o *openStreamSlots) acquire(ctx context.Context) error {
+// acquire takes n slots at once, waiting in arrival order until they are free or ctx ends.
+func (o *openStreamSlots) acquire(ctx context.Context, n int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	o.mu.Lock()
-	if len(o.waiters) == 0 && o.used < o.limit() {
-		o.used++
+	if len(o.waiters) == 0 && o.used+n <= o.limit() {
+		o.used += n
 		o.mu.Unlock()
 		return nil
 	}
-	w := &openStreamWaiter{granted: make(chan struct{})}
+	w := &openStreamWaiter{n: n, granted: make(chan struct{})}
 	o.waiters = append(o.waiters, w)
 	o.mu.Unlock()
 	select {
@@ -2446,7 +2486,7 @@ func (o *openStreamSlots) acquire(ctx context.Context) error {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		if w.done {
-			o.used--
+			o.used -= w.n
 		} else {
 			o.waiters = slices.DeleteFunc(o.waiters, func(x *openStreamWaiter) bool { return x == w })
 		}
@@ -2455,24 +2495,65 @@ func (o *openStreamSlots) acquire(ctx context.Context) error {
 	}
 }
 
-// release frees a slot.
-func (o *openStreamSlots) release() {
+// release frees n slots.
+func (o *openStreamSlots) release(n int64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.used--
+	o.used -= n
 	o.grantLocked()
 }
 
-// grantLocked grants the waiters in arrival order while a slot is free.
+// grantLocked grants the waiters in arrival order while the slots of the first are free.
 func (o *openStreamSlots) grantLocked() {
-	for len(o.waiters) > 0 && o.used < o.limit() {
+	for len(o.waiters) > 0 && o.used+o.waiters[0].n <= o.limit() {
 		w := o.waiters[0]
 		o.waiters[0] = nil
 		o.waiters = o.waiters[1:]
 		w.done = true
-		o.used++
+		o.used += w.n
 		close(w.granted)
 	}
+}
+
+// heldStreamSlotsKey is the context key of the heldStreamSlots of a read.
+type heldStreamSlotsKey struct{}
+
+// heldStreamSlots is the slots of openStreams a read of several streamed entries took for
+// them, of which each stream it opens takes one.
+type heldStreamSlots struct {
+	mu sync.Mutex
+	n  int64
+}
+
+// take takes a slot of h, and reports whether one was left.
+func (h *heldStreamSlots) take() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.n == 0 {
+		return false
+	}
+	h.n--
+	return true
+}
+
+// releaseRest frees the slots of h no stream took.
+func (h *heldStreamSlots) releaseRest() {
+	h.mu.Lock()
+	n := h.n
+	h.n = 0
+	h.mu.Unlock()
+	if n > 0 {
+		openStreams.release(n)
+	}
+}
+
+// acquireStreamSlot takes a slot of openStreams for a stream opened under ctx: one the read
+// of ctx took for its streams when it has one left, otherwise one waited for.
+func acquireStreamSlot(ctx context.Context) error {
+	if held, ok := ctx.Value(heldStreamSlotsKey{}).(*heldStreamSlots); ok && held.take() {
+		return nil
+	}
+	return openStreams.acquire(ctx, 1)
 }
 
 // inUse returns the slots taken.
@@ -2510,7 +2591,7 @@ func (s *S3FS) openStream(ctx context.Context, key string, start, end int64, ide
 	tracker := ReadWaitTrackerFromContext(ctx)
 	waitStart := tracker.Start()
 	defer tracker.Stop(waitStart)
-	if err := openStreams.acquire(ctx); err != nil {
+	if err := acquireStreamSlot(ctx); err != nil {
 		return nil, err
 	}
 	min, max := &start, (*int64)(nil)
@@ -2528,7 +2609,7 @@ func (s *S3FS) openStream(ctx context.Context, key string, start, end int64, ide
 	}
 	if err != nil {
 		cancel()
-		openStreams.release()
+		openStreams.release(1)
 		return nil, err
 	}
 	activeReads.Inc()
@@ -2569,7 +2650,7 @@ func (r *objectStream) endLocked() {
 	r.closeErr = r.body.Close()
 	r.cancel()
 	activeReads.Dec()
-	openStreams.release()
+	openStreams.release(1)
 }
 
 // Close ends r and returns the error closing its body.

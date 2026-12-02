@@ -1549,7 +1549,8 @@ func TestServerRoomSplitAmongProcessServices(t *testing.T) {
 		{0, 384, 384},
 		{1, 384, 384},
 		{3, 384, 128},
-		{3, 0, minRequestRoom},
+		{3, 0, 42},
+		{32, 0, minRequestRoom},
 		{2, 1000, 500},
 	} {
 		SetProcessServices(tc.services)
@@ -2330,5 +2331,86 @@ func TestRejectedConfigSetsNoConnectionLimit(t *testing.T) {
 		require.NoError(t, err)
 		defer configured.Close(ctx)
 		require.True(t, moerr.IsMoErrCode(etlErr, moerr.ErrInvalidInput), "%v", etlErr)
+	}
+}
+
+// freeMemoryWriter is a partWriter whose memory always fits.
+type freeMemoryWriter struct{ partWriter }
+
+func (freeMemoryWriter) takeMemory(int64, requestClass) bool { return true }
+func (freeMemoryWriter) freeMemory(int64, requestClass)      {}
+
+// The part buffers of writes in parts of every file service of the process fit
+// uploadPartMemoryMax: a part that would pass it is read into a file, though the memory of
+// its own server fits it, and fits again once a buffer is released.
+func TestUploadPartBuffersFitTheProcess(t *testing.T) {
+	const size, partSize = 64 << 10, defaultParallelMultipartPartSize
+	charge := partBufferCharge(size, partSize)
+	require.Zero(t, uploadPartMemory.Load())
+	uploadPartMemory.Store(uploadPartMemoryMax() - charge)
+	defer uploadPartMemory.Store(0)
+	data := bytes.Repeat([]byte{7}, size)
+	read := func() *writePart {
+		p, err := readWritePart(context.Background(), freeMemoryWriter{}, bytes.NewReader(data), size, partSize)
+		require.NoError(t, err)
+		got := make([]byte, size)
+		_, err = p.body().ReadAt(got, 0)
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+		return p
+	}
+	inMemory := read()
+	require.NotNil(t, inMemory.buf)
+	inFile := read()
+	require.Nil(t, inFile.buf, "a part past the process's part memory took a buffer")
+	require.NotNil(t, inFile.file)
+	require.Equal(t, uploadPartMemoryMax(), uploadPartMemory.Load())
+	inMemory.release()
+	inFile.release()
+	again := read()
+	require.NotNil(t, again.buf)
+	again.release()
+	require.Equal(t, uploadPartMemoryMax()-charge, uploadPartMemory.Load())
+}
+
+// A write of bytes of unknown size copies them for the disk cache only while the copies of
+// the writes of the cache fit its capacity: one larger than the capacity uploads without
+// filling the cache, and its copy never holds more than the capacity; a smaller one fills
+// the cache.
+func TestWriteCacheCopyFitsTheCacheCapacity(t *testing.T) {
+	const capacity = 1 << 20
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](capacity),
+		MemoryCapacity: ptrTo[toml.ByteSize](0),
+	}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	<-fs.diskCache.load.done
+	for _, tc := range []struct {
+		size   int
+		cached bool
+	}{{4 * capacity, false}, {capacity / 2, true}} {
+		t.Run(fmt.Sprint(tc.size), func(t *testing.T) {
+			name := fmt.Sprintf("object-%d", tc.size)
+			data := bytes.Repeat([]byte{byte(tc.size)}, tc.size)
+			var most int64
+			r := readerFunc(func(b []byte) (int, error) {
+				most = max(most, fs.diskCache.writeCopies.Load())
+				return 0, io.EOF
+			})
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Entries: []IOEntry{
+				{Size: -1, ReaderForWrite: io.MultiReader(bytes.NewReader(data), r)}}}))
+			require.LessOrEqual(t, most, int64(capacity))
+			require.Zero(t, fs.diskCache.writeCopies.Load())
+			cached := &IOVector{FilePath: name, Entries: []IOEntry{{Size: int64(tc.size)}}}
+			require.NoError(t, readCache(ctx, fs.diskCache, cached))
+			require.Equal(t, tc.cached, cached.Entries[0].done, "cached")
+			cached.Release()
+			read := &IOVector{FilePath: name, Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(tc.size)}}}
+			require.NoError(t, fs.Read(ctx, read))
+			require.Equal(t, data, read.Entries[0].Data)
+			read.Release()
+		})
 	}
 }

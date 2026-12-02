@@ -158,12 +158,32 @@ func (p *writePart) release() {
 		p.put(p.buf)
 		p.buf = nil
 		p.w.freeMemory(p.charge, p.class)
+		uploadPartMemory.Add(-p.charge)
 	}
 }
 
+// uploadPartMemory is the bytes of the part buffers of the writes in parts of the process.
+var uploadPartMemory atomic.Int64
+
+// uploadPartMemoryMax returns the most bytes of part buffers of the writes in parts of the
+// process: runtime.NumCPU() parts of defaultParallelMultipartPartSize bytes.
+func uploadPartMemoryMax() int64 {
+	return int64(runtime.NumCPU()) * defaultParallelMultipartPartSize
+}
+
+// takeUploadPartMemory charges n bytes of part buffers to the process when they fit
+// uploadPartMemoryMax, and reports whether it did.
+func takeUploadPartMemory(n int64) bool {
+	if uploadPartMemory.Add(n) <= uploadPartMemoryMax() {
+		return true
+	}
+	uploadPartMemory.Add(-n)
+	return false
+}
+
 // readWritePart reads at most size bytes of r into a part of a write in parts of partSize
-// bytes: into a buffer when the memory of w fits it now, otherwise into an unlinked
-// temporary file. It returns io.EOF, with the part, when r ends within it.
+// bytes: into a buffer when the memory of w and uploadPartMemoryMax fit it now, otherwise
+// into an unlinked temporary file. It returns io.EOF, with the part, when r ends within it.
 func readWritePart(ctx context.Context, w partWriter, r io.Reader, size, partSize int64) (*writePart, error) {
 	p := &writePart{w: w, class: requestClassOf(ctx)}
 	// The part's buffer or file is released unless the part is returned.
@@ -174,7 +194,13 @@ func readWritePart(ctx context.Context, w partWriter, r io.Reader, size, partSiz
 		}
 	}()
 	var err error
-	if charge := partBufferCharge(size, partSize); w.takeMemory(charge, p.class) {
+	charge := partBufferCharge(size, partSize)
+	inMemory := takeUploadPartMemory(charge)
+	if inMemory && !w.takeMemory(charge, p.class) {
+		uploadPartMemory.Add(-charge)
+		inMemory = false
+	}
+	if inMemory {
 		p.charge = charge
 		p.buf, p.put = partBuffer(size, partSize)
 		// The part ends at EOF of r; any other error of r is returned.

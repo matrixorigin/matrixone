@@ -587,8 +587,9 @@ func (a *AliyunSDK) getObject(
 				return nil, err
 			}
 			var header http.Header
+			reqCtx, cancel := context.WithCancel(ctx)
 			opts := []oss.Option{
-				oss.WithContext(ctx),
+				oss.WithContext(reqCtx),
 				oss.GetResponseHeader(&header),
 			}
 			opts = append(opts, extraOptions...)
@@ -619,6 +620,7 @@ func (a *AliyunSDK) getObject(
 				IsRetryableError,
 			)
 			if err != nil {
+				cancel()
 				if etag != "" {
 					return nil, mapAliyunConditionalReadError(err)
 				}
@@ -629,7 +631,7 @@ func (a *AliyunSDK) getObject(
 			return &readCloser{
 				r: r,
 				closeFunc: func() error {
-					return drainAndClose(r, r)
+					return drainAndClose(r, r, cancel)
 				},
 			}, nil
 		},

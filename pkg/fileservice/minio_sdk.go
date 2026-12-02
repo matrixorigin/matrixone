@@ -713,6 +713,7 @@ func (a *MinioSDK) getObjectWithOptions(
 					return nil, err
 				}
 			}
+			reqCtx, cancel := context.WithCancel(ctx)
 			obj, err := DoWithRetryContext(
 				ctx,
 				"s3 get object",
@@ -720,26 +721,32 @@ func (a *MinioSDK) getObjectWithOptions(
 					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 						counter.FileService.S3.Get.Add(1)
 					}, a.perfCounterSets...)
-					return a.retryingClient.GetObject(ctx, a.bucket, key, options)
+					return a.retryingClient.GetObject(reqCtx, a.bucket, key, options)
 				},
 				maxRetryAttemps,
 				IsRetryableError,
 			)
 			if err != nil {
+				cancel()
 				return nil, err
 			}
 			last = obj
+			closeObj := func() error {
+				err := obj.Close()
+				cancel()
+				return err
+			}
 			if max != nil {
 				// Seek would replace the bounded Range with an open-ended one.
 				// Close the bounded response directly, without draining unread data.
 				if etag != "" {
-					return mapReadCloserErrors(obj, mapMinioConditionalReadError), nil
+					return mapReadCloserErrors(&readCloser{r: obj, closeFunc: closeObj}, mapMinioConditionalReadError), nil
 				}
-				return &readCloser{r: &minioETagNoter{obj: obj, retry: retry}, closeFunc: obj.Close}, nil
+				return &readCloser{r: &minioETagNoter{obj: obj, retry: retry}, closeFunc: closeObj}, nil
 			}
 			if offset > 0 {
 				if _, err := obj.Seek(offset, 0); err != nil {
-					obj.Close()
+					_ = closeObj()
 					if etag != "" {
 						return nil, mapMinioConditionalReadError(err)
 					}
@@ -753,7 +760,7 @@ func (a *MinioSDK) getObjectWithOptions(
 			return &readCloser{
 				r: body,
 				closeFunc: func() error {
-					return drainAndClose(obj, obj)
+					return drainAndClose(obj, obj, cancel)
 				},
 			}, nil
 		},

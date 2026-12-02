@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -40,10 +41,18 @@ var (
 // maxDrainBytes is the most a response body closed before its end is read on close.
 const maxDrainBytes = 64 << 10
 
-// drainAndClose reads at most maxDrainBytes of r, then closes c.
-func drainAndClose(r io.Reader, c io.Closer) error {
+// maxDrainWait is the longest a response body closed before its end is read on close.
+const maxDrainWait = 100 * time.Millisecond
+
+// drainAndClose reads at most maxDrainBytes of r, canceling its request with cancel if that
+// takes longer than maxDrainWait, then closes c and cancels the request.
+func drainAndClose(r io.Reader, c io.Closer, cancel context.CancelFunc) error {
+	t := time.AfterFunc(maxDrainWait, cancel)
 	_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
-	return c.Close()
+	t.Stop()
+	err := c.Close()
+	cancel()
+	return err
 }
 
 var dnsResolver = dns.NewCachingResolver(

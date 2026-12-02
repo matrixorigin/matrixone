@@ -103,7 +103,7 @@ func requestOrderOf(ctx context.Context) requestOrder {
 var errServerClosed = moerr.NewInternalErrorNoCtx("fileservice: object storage server closed")
 
 // minRequestRoom is the least room of a server.
-const minRequestRoom = 64
+const minRequestRoom = 8
 
 // configuredConns is the largest max-conns-per-host of the configured file services of
 // the process; 0 when none is configured.
