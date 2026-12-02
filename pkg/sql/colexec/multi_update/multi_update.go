@@ -700,6 +700,12 @@ func filterODKUPhysicalRows(
 		return nil, false, 0, err
 	}
 	defer keep.Free()
+	if keep.IsEmpty() && !input.HasSelection() {
+		// Preserve the logical count and return an owned batch without copying payloads.
+		empty := batch.NewWithTypes(input.Types(), proc.Mp())
+		empty.Recursive, empty.ShuffleIDX = input.Recursive, input.ShuffleIDX
+		return empty, true, affectedRows, nil
+	}
 	filtered, err := input.Clone(proc.Mp())
 	if err != nil {
 		return nil, false, 0, err

@@ -108,10 +108,11 @@ LOAD TABLE restored FROM '/archive/table'
 This option checks the released numeric schema fingerprint and each object
 checksum. It recovers `BIT_COUNT` on a FLOAT or DOUBLE column or a direct
 floating cast of a numeric column. In generated columns and CHECK comparison
-operands, addition and multiplication of these counts and nonnegative integer
-literals are supported when every intermediate result is an exactly
-representable integer in DOUBLE. CHECK predicates can combine verified
-comparisons and boolean constants using AND, OR, XOR and NOT. An anonymous
+operands, addition, subtraction and multiplication of these counts and
+nonnegative integer literals are supported when every intermediate result is
+nonnegative and exactly representable in DOUBLE. CHECK predicates can combine
+verified comparisons, BETWEEN predicates and boolean constants using AND, OR,
+XOR and NOT. An anonymous
 CHECK uses its released name only for matching the archive fingerprint.
 
 The target must have numeric columns and use the default table collation or

@@ -152,7 +152,7 @@ func TestRecoverVerifiedBitCountWithReleasedPower(t *testing.T) {
 		id INT PRIMARY KEY, d DOUBLE,
 		b BIGINT GENERATED ALWAYS AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,
 		p DOUBLE GENERATED ALWAYS AS (POW(d, 2)) STORED)`))
-	restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	restored, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 	require.NoError(t, err)
 	require.True(t, releasedPower)
 	for _, tc := range []struct {
@@ -176,12 +176,13 @@ func TestRecoverVerifiedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 	for _, expr := range []string{
 		"bit_count(cast(d as double)) / 3",
 		"bit_count(cast(d as double)) - 2",
+		"64 - bit_count(cast(d as double)) - 1",
 		"bit_count(cast(d as double)) + 9007199254740992",
 	} {
 		t.Run(expr, func(t *testing.T) {
 			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, "create table t(d double, g bigint as ("+expr+") stored)"))
-			restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
+			restored, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 			require.Nil(t, restored)
 			require.False(t, releasedPower)
@@ -194,12 +195,13 @@ func TestRecoverVerifiedBitCountRejectsUnprovedCheck(t *testing.T) {
 		"bit_count(cast(d as double)) + cast(d as decimal(20,4)) / 3 < 2",
 		"bit_count(cast(d as double)) < 2 and cast(d as decimal(20,4)) / 3 < 2",
 		"not (cast(d as decimal(20,4)) / 3 < 2 or bit_count(cast(d as double)) < 2)",
+		"bit_count(cast(d as double)) between 0 and cast(d as decimal(20,4)) / 3",
 	} {
 		t.Run(expr, func(t *testing.T) {
 			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
 				"create table t(d double, constraint ck check("+expr+"))"))
-			restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
+			restored, releasedPower, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 			require.Nil(t, restored)
 			require.False(t, releasedPower)
@@ -213,7 +215,7 @@ func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
 	other := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, strings.Replace(ddl, "+ 1", "+ 2", 1)))
 	FindColumn(target.Cols, "g").GeneratedCol.Expr = FindColumn(other.Cols, "g").GeneratedCol.Expr
-	restored, _, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	restored, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 	require.ErrorContains(t, err, "cannot verify bound generated expression")
 	require.Nil(t, restored)
 }
@@ -225,7 +227,7 @@ func TestRecoverVerifiedBitCountRequiresUnambiguousSQLMode(t *testing.T) {
 	// The same origin denotes the column under ANSI_QUOTES and a string
 	// literal in the default mode. The v1 manifest omits the writer's mode.
 	FindColumn(target.Cols, "g").GeneratedCol.OriginString = `bit_count(cast("d" as double))`
-	restored, _, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	restored, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
 	require.ErrorContains(t, err, "cannot verify")
 	require.Nil(t, restored)
 }

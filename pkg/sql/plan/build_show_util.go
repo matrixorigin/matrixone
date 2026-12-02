@@ -127,7 +127,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -150,9 +150,19 @@ func ConstructCreateTableSQLForReleasedNumericDumpHash(tableDef *plan.TableDef) 
 
 func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, omitTableCharset bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, omitTableCharset, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, omitTableCharset, "", nil, nil, nil,
 	)
 	return sql, err
+}
+
+// ConstructCreateTableSQLForDump renders the current schema for replay in the
+// default parser mode, with explicit database-independent defaults.
+func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
+	var replay string
+	_, _, err := constructCreateTableSQLWithCommentFormat(
+		nil, tableDef, nil, false, nil, true, nil, false, false, true, false, "", &replay, nil, nil,
+	)
+	return replay, err
 }
 
 func constructCreateTableSQLWithCommentFormat(
@@ -165,6 +175,7 @@ func constructCreateTableSQLWithCommentFormat(
 	sourceSubscription *SubscriptionMeta,
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
+	omitImplicitNullDefault bool,
 	omitTableCharset bool,
 	sqlMode string,
 	replayOut *string,
@@ -309,7 +320,9 @@ func constructCreateTableSQLWithCommentFormat(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					buf.WriteString(" DEFAULT NULL")
+					if !omitImplicitNullDefault || col.Default.OriginString != "" {
+						buf.WriteString(" DEFAULT NULL")
+					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
@@ -1229,6 +1242,10 @@ func constructCheckDefs(tableDef *plan.TableDef, historicalDumpIdent bool) []str
 	checks := make([]string, 0, len(tableDef.Checks))
 	for _, check := range tableDef.Checks {
 		if check == nil || check.OriginSql == "" {
+			continue
+		}
+		if check.Name == "" {
+			checks = append(checks, "CHECK ("+check.OriginSql+")")
 			continue
 		}
 		// CHECK names are identifiers. Backtick quoting must not also apply

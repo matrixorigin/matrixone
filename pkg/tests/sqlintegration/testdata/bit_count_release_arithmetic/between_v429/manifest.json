@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "interval_writer",
+  "source_table": "between_check",
+  "create_sql": "CREATE TABLE between_check (id INT PRIMARY KEY,d DOUBLE, CONSTRAINT bw CHECK (BIT_COUNT(CAST(d AS DOUBLE)) BETWEEN 0 AND 1), CONSTRAINT nbw CHECK (BIT_COUNT(CAST(d AS DOUBLE)) NOT BETWEEN 2 AND 64))",
+  "schema_hash": "9d04362fb4bd1491211ab521bc5e58e288ed52e02d037bc6677f6864505238b7",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "between_check",
+      "schema_hash": "9d04362fb4bd1491211ab521bc5e58e288ed52e02d037bc6677f6864505238b7",
+      "objects": [
+        {
+          "name": "01a235f6-3ea8-7294-bfb8-635723141f1f_00000",
+          "stats": "AaI19j6ocpS/uGNXIxQfHwAAMDFhMjM1ZjYtM2VhOC03Mjk0LWJmYjgtNjM1NzIzMTQxZjFmXzAwMDAwAc0BAABnAQAANwUAAAQAAAABAAAAAQAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FnQDAADZBwAAAg==",
+          "tombstone": false,
+          "size": 884,
+          "sha256": "68b66408a9cf06ef3042b8eec007c77d02298e7518cc672e7bf07fd4879602c0",
+          "fixture_path": "objects/01a235f6-3ea8-7294-bfb8-635723141f1f_00000"
+        }
+      ]
+    }
+  ]
+}

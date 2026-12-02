@@ -181,6 +181,46 @@ func TestLoadReleasedBitCountArithmeticArchives(t *testing.T) {
 	}
 }
 
+func TestLoadReleasedBitCountBoundedExpressions(t *testing.T) {
+	const subtractionChecksum = "d9ba4db87bf7a6cfa5dba70957e4a2d38e63397fa9a4e858c63854619f8e0314"
+	const betweenChecksum = "8dfbda1bf6ee4d99888da3f36ac0904cd717429f4a1e480419bdec5053a516b2"
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_arithmetic"))
+	require.NoError(t, err)
+	subtraction := filepath.Join(fixtures, "subtraction_v428")
+	between := filepath.Join(fixtures, "between_v429")
+	subtractionManifest := readBitCountArchive(t, subtraction, subtractionChecksum)
+	betweenManifest := readBitCountArchive(t, between, betweenChecksum)
+
+	withBitCountDumpSession(t, "bit_count_bounded_v1", func(s bitCountDumpSession) {
+		s.exec(subtractionManifest.CreateSQL)
+		s.exec(betweenManifest.CreateSQL)
+		for _, filename := range []string{
+			"load table subtract from '" + subtraction + "'",
+			"load table between_check from '" + between + "'",
+		} {
+			_, err := s.conn.ExecContext(s.ctx, filename)
+			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+		}
+		s.scalar("select count(*) from subtract", "0")
+		s.scalar("select count(*) from between_check", "0")
+		s.exec("load table subtract from '" + subtraction + "' with release 'v4.2.8' checksum '" + subtractionChecksum + "'")
+		s.scalar("select count(*) from subtract where (id=1 and c=63) or (id=2 and c=0) or (id=3 and c is null) or (id=4 and c=64)", "4")
+		s.exec("insert into subtract(id,d) values (5,3.9)")
+		s.exec("update subtract set d=-0.6 where id=1")
+		s.scalar("select group_concat(concat_ws(':',id,c) order by id) from subtract where id in(1,5)", "1:0,5:63")
+
+		s.exec("load table between_check from '" + between + "' with release 'v4.2.9' checksum '" + betweenChecksum + "'")
+		s.scalar("select count(*) from between_check where (id=1 and d=3.9) or (id=2 and d=1.0) or (id=3 and d is null) or (id=4 and d=0)", "4")
+		s.exec("insert into between_check values (5,3.9),(6,null)")
+		_, err = s.conn.ExecContext(s.ctx, "insert into between_check values (7,2.9)")
+		require.ErrorContains(t, err, "Check constraint 'bw' is violated")
+		_, err = s.conn.ExecContext(s.ctx, "update between_check set d=2.9 where id=5")
+		require.ErrorContains(t, err, "Check constraint 'bw' is violated")
+		s.scalar("select count(*) from between_check where (id=5 and d=3.9) or (id=6 and d is null)", "2")
+		s.scalar("select count(*) from between_check", "6")
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))

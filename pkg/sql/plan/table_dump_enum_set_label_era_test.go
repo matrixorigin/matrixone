@@ -111,7 +111,7 @@ func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 		sensitive, err := AnalyzeTableDumpBindings(compiler, plain, plain)
 		require.NoError(t, err)
 		require.False(t, sensitive, "no era candidate applies without an ENUM/SET reference")
-		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, plain, false)
+		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, plain)
 		require.NoError(t, err)
 		require.False(t, releasedPower)
 		require.Nil(t, replaced)
@@ -123,7 +123,7 @@ func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 		proc.Ctx = eraProcCtx
 		genLegacy := buildTableDumpLabelEraTableDef(t, compiler, genOnly)
 		proc.Ctx = previousProcCtx
-		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, genCurrent, false)
+		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, genCurrent)
 		require.NoError(t, err, "a SQL-only v1 manifest predates the label change")
 		require.False(t, releasedPower, "the released-power return keeps its own contract")
 		require.NotNil(t, replaced)
@@ -142,7 +142,7 @@ func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 		proc.Ctx = eraProcCtx
 		checkLegacy := buildTableDumpLabelEraTableDef(t, tableDumpEnumSetEraContext{MockCompilerContext: compiler}, checkOnly)
 		proc.Ctx = previousProcCtx
-		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, checkCurrent, false)
+		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, checkCurrent)
 		require.NoError(t, err)
 		require.False(t, releasedPower)
 		require.NotNil(t, replaced)
@@ -156,7 +156,7 @@ func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
 		fns := generatedColEnumSetFnsForTest(tableDumpLabelEraGeneratedExpr(t, bad), moEnumCastIndexToValueFun)
 		require.NotEmpty(t, fns)
 		fns[0].Args[0] = MakePlan2Int64ConstExprWithType(99)
-		_, _, err := RecoverTableDumpV1Bindings(compiler, bad, false)
+		_, _, err := RecoverTableDumpV1Bindings(compiler, bad)
 		require.Error(t, err, "recovery must prove the exact binding")
 		_, err = AnalyzeTableDumpBindings(compiler, bad, bad)
 		require.Error(t, err, "verification rejects bindings no era can reach")
@@ -242,7 +242,7 @@ func TestTableDumpEnumSetLabelEraReleasedPowerProvenance(t *testing.T) {
 	t.Run("label-era recovery alone never claims released power", func(t *testing.T) {
 		current := buildTableDumpLabelEraTableDef(t, compiler,
 			"create table t(e enum('a','b'), g varchar(20) generated always as (cast(e as char)) stored)")
-		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
+		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current)
 		require.NoError(t, err)
 		require.False(t, releasedPower, "no released POW witness exists to claim")
 		require.NotNil(t, replaced)
@@ -251,7 +251,7 @@ func TestTableDumpEnumSetLabelEraReleasedPowerProvenance(t *testing.T) {
 	t.Run("no pow means no released witness even in check form", func(t *testing.T) {
 		current := buildTableDumpLabelEraTableDef(t, compiler,
 			"create table t(e enum('a','b'), g int generated always as (e+1) stored, check (e='b'))")
-		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
+		replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current)
 		require.NoError(t, err)
 		require.False(t, releasedPower)
 		require.NotNil(t, replaced)
@@ -274,7 +274,7 @@ func TestTableDumpEnumSetPlusReleasedPowerRecovery(t *testing.T) {
 		generatedColEnumSetFnsForTest(tableDumpLabelEraGeneratedExpr(t, current), moEnumCastIndexToValueFun),
 		"the current binding displays the label")
 
-	replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
+	replaced, releasedPower, err := RecoverTableDumpV1Bindings(compiler, current)
 	require.NoError(t, err,
 		"a pre-label v1 manifest recovering one expression over both operations must not be rejected")
 	require.True(t, releasedPower, "a genuine released POW witness exists")
@@ -306,7 +306,7 @@ func TestTableDumpEnumSetPlusReleasedPowerRecovery(t *testing.T) {
 		fns := generatedColEnumSetFnsForTest(tableDumpLabelEraGeneratedExpr(t, bad), moEnumCastIndexToValueFun)
 		require.NotEmpty(t, fns)
 		fns[0].Args[0] = MakePlan2Int64ConstExprWithType(99)
-		_, _, recoverErr := RecoverTableDumpV1Bindings(compiler, bad, false)
+		_, _, recoverErr := RecoverTableDumpV1Bindings(compiler, bad)
 		require.Error(t, recoverErr, "recovery must prove the exact released binding")
 		_, verifyErr := AnalyzeTableDumpBindings(compiler, bad, bad)
 		require.Error(t, verifyErr, "verification rejects bindings no era can reach")

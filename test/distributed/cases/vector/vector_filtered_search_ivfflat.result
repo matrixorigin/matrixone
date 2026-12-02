@@ -181,6 +181,11 @@ Project  𝄀
 select group_concat(id order by id) from (select id from t where id in (3, 700, 999) order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 3,700,999
+select count(*) from (select id from t
+where id >= 600 or hex(random_bytes(category + 1)) < '16'
+order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=10') x;
+➤ count(*)[-5,64,0]  𝄀
+10
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 501,502,503,504,505,506,507,508,509,510
