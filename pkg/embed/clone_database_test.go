@@ -490,17 +490,23 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 		t.Run("system catalog copies remain cloneable", func(t *testing.T) {
 			ctx := newContext(t)
 			const first, second = "clone_inventory_catalog_first", "clone_inventory_catalog_second"
-			defer func() {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				defer cancel()
+			t.Cleanup(func() {
 				for _, database := range []string{second, first} {
-					_, err := conn.ExecContext(cleanupCtx, "drop database if exists "+database)
-					assert.NoError(t, err)
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+					_, err := db.ExecContext(cleanupCtx, "drop database if exists "+database)
+					cancel()
+					assert.NoError(t, err, database)
 				}
-			}()
-			exec(ctx, t, "create database "+first+" clone mo_catalog")
-			exec(ctx, t, "create database "+second+" clone "+first)
-			count(ctx, t, "select count(*) from "+second+".mo_database where datname='"+source+"'", 1)
+			})
+			// These statements use fully qualified names and need no session state.
+			// Keep their deadlines away from the connection shared by the other cases.
+			_, err := db.ExecContext(ctx, "create database "+first+" clone mo_catalog")
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, "create database "+second+" clone "+first)
+			require.NoError(t, err)
+			var rows int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+second+".mo_database where datname=?", source).Scan(&rows))
+			require.Equal(t, 1, rows)
 		})
 
 		t.Run("restored views retain their database resolution", func(t *testing.T) {
