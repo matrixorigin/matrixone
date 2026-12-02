@@ -58,6 +58,19 @@ select c.id,channels.channel from jt_checkpoints c,json_table(json_keys(c.checkp
 2  ¦  😀
 create table jt_sources(id int,doc text);
 insert into jt_sources values(1,'[1,2]'),(2,'[2,3]'),(3,'[]'),(4,null);
+select t.id,jt.n from jt_sources t left join json_table('[]', '$[*]' columns(n int path '$')) jt on true order by t.id;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select t.id,jt.n from jt_sources t left join json_table('[1,2,2]', '$[*]' columns(n int path '$')) jt on jt.n=t.id order by t.id,jt.n;
+➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+2  ¦  2  𝄀
+3  ¦  null  𝄀
+4  ¦  null
 select t.id,jt.n from jt_sources t,json_table(t.doc, '$[*]' columns(n int path '$')) jt order by t.id,jt.n;
 ➤ id[4,32,0]  ¦  n[4,32,0]  𝄀
 1  ¦  1  𝄀
@@ -213,6 +226,14 @@ select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n 
 ➤ n[4,32,0]  𝄀
 7
 create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
+7  ¦  615C622763
+drop view jt_literal_replay;
 set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 ➤ encoded[12,160,0]  𝄀
@@ -224,6 +245,15 @@ select n,hex(v) as encoded from jt_literal_view;
 ➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
 7  ¦  615C622763
 alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
+8  ¦  615C622763
+drop view jt_literal_replay;
+set @jt_replay_sql=null;
 set sql_mode='';
 select n,hex(v) as encoded from jt_literal_view;
 ➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀

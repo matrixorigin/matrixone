@@ -15025,7 +15025,8 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		right := builder.qry.Nodes[rightChildID]
-		if right.TableDef.TblFunc.Name == "json_table" && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
+		isJSONTable := right.TableDef.TblFunc.Name == "json_table"
+		if isJSONTable && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
 			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
 				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated JSON_TABLE requires INNER or CROSS JOIN")
 			}
@@ -15092,7 +15093,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			}
 			return nodeID, nil
 		}
-		if joinType != plan.Node_INNER {
+		if joinType != plan.Node_INNER && !(isJSONTable && joinType == plan.Node_LEFT) {
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "table function can only be used in a inner join")
 		}
 	}

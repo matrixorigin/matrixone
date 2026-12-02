@@ -453,15 +453,16 @@ func genViewTableDef(
 	if inferred.requiredProtocol > 0 {
 		persistedRequiredProtocol = &inferred.requiredProtocol
 	}
+	parserSQLMode := parserSQLModeFromContext(ctx)
 	viewData, err := json.Marshal(ViewData{
 		Stmt: viewSql,
 		// Definition must be generated from the same star-expanded SELECT that is
 		// persisted in Stmt. Formatting the original AST would let metadata replay
 		// a later schema's columns even though the View itself remains frozen.
-		Definition:              tree.StringWithOpts(definitionStmt, dialect.MYSQL, tree.WithViewDefinition()),
+		Definition:              formatViewSQL(definitionStmt, *parserSQLMode, tree.WithViewDefinition()),
 		CheckOption:             strings.ToUpper(checkOption),
 		DefaultDatabase:         ctx.DefaultDatabase(),
-		SQLMode:                 parserSQLModeFromContext(ctx),
+		SQLMode:                 parserSQLMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
@@ -558,13 +559,16 @@ func stableViewSQLWithExpandedStarsAndSelect(
 }
 
 func formatStableViewSQL(stmt *tree.CreateView, parserSQLMode string) string {
-	opts := []tree.FmtCtxOption{
+	return formatViewSQL(stmt, parserSQLMode,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
 		tree.WithModeIndependentStringLiterals(),
-	}
-	// ViewData.Stmt is reparsed in the creation mode. JSON_TABLE paths and
-	// defaults require string tokens, so they cannot use mode-independent casts.
+	)
+}
+
+func formatViewSQL(stmt tree.NodeFormatter, parserSQLMode string, opts ...tree.FmtCtxOption) string {
+	// JSON_TABLE paths and defaults take string tokens. Match the view's
+	// creation mode in both stored SQL and the exported SELECT definition.
 	if mysql.HasSQLMode(parserSQLMode, "NO_BACKSLASH_ESCAPES") {
 		opts = append(opts, tree.WithNoBackslashEscape())
 	}

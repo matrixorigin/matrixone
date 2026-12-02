@@ -154,6 +154,28 @@ func TestJSONTableLeftJoinOnTrue(t *testing.T) {
 	t.Fatal("missing OUTER APPLY")
 }
 
+func TestJSONTableIndependentLeftJoin(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		`SELECT n.n_nationkey,jt.v FROM nation n LEFT JOIN JSON_TABLE('[1,2]','$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey=jt.v`)
+	require.NoError(t, err)
+
+	nodes := p.GetQuery().Nodes
+	joins, scans := 0, 0
+	for _, node := range nodes {
+		require.NotEqual(t, planpb.Node_APPLY, node.NodeType)
+		switch node.NodeType {
+		case planpb.Node_JOIN:
+			joins++
+			require.Equal(t, planpb.Node_LEFT, node.JoinType)
+		case planpb.Node_FUNCTION_SCAN:
+			scans++
+			require.Empty(t, node.Children, "independent function must run as a separate source")
+		}
+	}
+	require.Equal(t, 1, joins)
+	require.Equal(t, 1, scans)
+}
+
 func TestJSONTableViewStoredLiterals(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, escapedBackslash string
@@ -183,13 +205,19 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 			require.NoError(t, err)
 			defer parsed.free()
 			require.Nil(t, parsed.data.RequiredProtocolVersion)
-			clause := parsed.selectStmt.Select.(*tree.SelectClause)
-			require.NotContains(t, tree.String(clause.Exprs[0].Expr, dialect.MYSQL), "*")
-			from := clause.From.Tables[0].(*tree.JoinTableExpr)
-			aliased := from.Left.(*tree.AliasedTableExpr)
-			spec := aliased.Expr.(*tree.TableFunction).JSONTable
-			require.Equal(t, rootPath, spec.Path)
-			require.Equal(t, defaultJSON, spec.Columns[0].OnEmpty.Default)
+
+			exported, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, parsed.data.Definition, 1, tc.mode)
+			require.NoError(t, err)
+			defer exported.Free()
+			for _, selectStmt := range []*tree.Select{parsed.selectStmt, exported.(*tree.Select)} {
+				clause := selectStmt.Select.(*tree.SelectClause)
+				require.NotContains(t, tree.String(clause.Exprs[0].Expr, dialect.MYSQL), "*")
+				from := clause.From.Tables[0].(*tree.JoinTableExpr)
+				aliased := from.Left.(*tree.AliasedTableExpr)
+				spec := aliased.Expr.(*tree.TableFunction).JSONTable
+				require.Equal(t, rootPath, spec.Path)
+				require.Equal(t, defaultJSON, spec.Columns[0].OnEmpty.Default)
+			}
 		})
 	}
 }

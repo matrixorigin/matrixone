@@ -37,6 +37,9 @@ select c.id,channels.channel from jt_checkpoints c,json_table(json_keys(c.checkp
 -- Correlated CROSS, ON, USING and NATURAL must not silently become Cartesian.
 create table jt_sources(id int,doc text);
 insert into jt_sources values(1,'[1,2]'),(2,'[2,3]'),(3,'[]'),(4,null);
+-- Independent LEFT JOIN preserves all left rows with an empty or filtered right side.
+select t.id,jt.n from jt_sources t left join json_table('[]', '$[*]' columns(n int path '$')) jt on true order by t.id;
+select t.id,jt.n from jt_sources t left join json_table('[1,2,2]', '$[*]' columns(n int path '$')) jt on jt.n=t.id order by t.id,jt.n;
 select t.id,jt.n from jt_sources t,json_table(t.doc, '$[*]' columns(n int path '$')) jt order by t.id,jt.n;
 select t.id,jt.n from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on t.id=jt.n order by t.id,jt.n;
 select count(*) as rejected_rows from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n<0;
@@ -108,11 +111,24 @@ select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path
 select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n int path '$')) jt;
 -- Star expansion preserves string tokens under the view's own SQL mode.
 create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+drop view jt_literal_replay;
 set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\b''c',7), '$."a\\b''c"' columns(n int path '$')) jt;
 select n,hex(v) as encoded from jt_literal_view;
 alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+drop view jt_literal_replay;
+set @jt_replay_sql=null;
 set sql_mode='';
 select n,hex(v) as encoded from jt_literal_view;
 -- Direct and correlated stage-DATALINK, plus reader failure and next-query health.
