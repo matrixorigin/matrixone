@@ -226,6 +226,13 @@ insert into check_fold_generated_key(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 
     on duplicate key update x = if(x = 1, 2, 1), v = if(values(id) = 3, -1, v + 1);
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
 
+-- A later invalid input must not mask an earlier generated-key collision.
+-- The valid leading insert must roll back whichever error wins.
+insert into check_fold_generated_key(id, x, v) values (2, 2, 0);
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (1, 1, 0), (3, 3, -1) on duplicate key update x = 2;
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (3, 3, -1), (1, 1, 0) on duplicate key update x = 2;
+select id, x, v, g from check_fold_generated_key order by id;
+
 -- Each input sees the generated key published by the preceding action.
 create table fold_generated_key_only(
     id int primary key, x int, v int,

@@ -289,6 +289,15 @@ constraint violation: Check constraint '__mo_chk_1' is violated
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
 id    x    v    g
 1    1    0    2
+insert into check_fold_generated_key(id, x, v) values (2, 2, 0);
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (1, 1, 0), (3, 3, -1) on duplicate key update x = 2;
+Duplicate entry '4' for key 'g'
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (3, 3, -1), (1, 1, 0) on duplicate key update x = 2;
+constraint violation: Check constraint '__mo_chk_1' is violated
+select id, x, v, g from check_fold_generated_key order by id;
+id    x    v    g
+1    1    0    2
+2    2    0    4
 create table fold_generated_key_only(
 id int primary key, x int, v int,
 g int generated always as(x * 2) stored, unique key ug(g)

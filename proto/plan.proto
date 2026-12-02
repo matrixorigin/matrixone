@@ -1269,6 +1269,9 @@ message OdkuActionCtx {
   repeated int32 change_check_columns = 18;
   // One-based source position; zero means final rows need no deferred FK check.
   uint32 physical_changed_column = 19;
+  // Prefix of update_checks that also validates the materialized incoming
+  // image at the start of each ordered action. Excludes action-only NOT NULL.
+  uint32 input_check_count = 20;
 }
 
 message OdkuPriorData {
