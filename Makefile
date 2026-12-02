@@ -1593,9 +1593,14 @@ generate-frontend-mocks: cgo
 .PHONY: static-check static-check-analysis static-check-golangci
 GOLANGCI_LINT_CONCURRENCY ?=
 GOLANGCI_LINT_CONCURRENCY_FLAG := $(if $(strip $(GOLANGCI_LINT_CONCURRENCY)),--concurrency $(strip $(GOLANGCI_LINT_CONCURRENCY)))
+STATIC_CHECK_ENV = $(CGO_OPTS)
+ifneq ($(filter-out 0,$(strip $(GOLANGCI_LINT_CONCURRENCY))),)
+# The Go subprocesses that build packages have their own concurrency limit.
+STATIC_CHECK_ENV += GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-p=$(strip $(GOLANGCI_LINT_CONCURRENCY))"
+endif
 STATIC_CHECK_PACKAGES ?= ./...
-STATIC_CHECK_MOLINT = $(CGO_OPTS) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
-STATIC_CHECK_GOLANGCI = $(CGO_OPTS) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
+STATIC_CHECK_MOLINT = $(STATIC_CHECK_ENV) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
+STATIC_CHECK_GOLANGCI = $(STATIC_CHECK_ENV) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
 static-check: override STATIC_CHECK_PACKAGES = ./...
 static-check: config err-check
 	$(STATIC_CHECK_MOLINT)
@@ -1609,7 +1614,7 @@ static-check: config err-check
 static-check-analysis: err-check
 	@set -e; packages='./...'; \
 	if [ "$${GITHUB_ACTIONS:-}" = true ] && command -v node >/dev/null 2>&1; then \
-		packages=$$($(CGO_OPTS) node .github/ci/static-analysis.cjs); \
+		packages=$$($(STATIC_CHECK_ENV) node .github/ci/static-analysis.cjs); \
 	else \
 		if [ "$${GITHUB_ACTIONS:-}" = true ]; then \
 			echo "SCA selection: full graph (Node unavailable on PATH in CI)" >&2; \
@@ -1631,7 +1636,7 @@ static-check-selected:
 STATIC_CHECK_BASE ?= $(shell git rev-parse --verify -q upstream/main >/dev/null && echo upstream/main || echo origin/main)
 .PHONY: static-check-changed
 static-check-changed: err-check
-	@set -e; packages=$$(SCA_LOCAL_BASE='$(STATIC_CHECK_BASE)' $(CGO_OPTS) node .github/ci/static-analysis.cjs); \
+	@set -e; packages=$$(SCA_LOCAL_BASE='$(STATIC_CHECK_BASE)' $(STATIC_CHECK_ENV) node .github/ci/static-analysis.cjs); \
 	$(MAKE) --no-print-directory static-check-selected STATIC_CHECK_PACKAGES="$$packages"
 
 # Trusted cache producers only need to populate golangci-lint's analysis

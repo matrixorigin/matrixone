@@ -176,8 +176,8 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const realGo = execFileSync('which', ['go'], { encoding: 'utf8' }).trim();
   const tools = {
     go: '#!/bin/sh\nexec "$REAL_GO" "$@"\n',
-    'golangci-lint': '#!/bin/sh\nprintf "lint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_LINT:-0}"\n',
-    molint: '#!/bin/sh\nprintf "molint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_MOLINT:-0}"\n',
+    'golangci-lint': '#!/bin/sh\nprintf "lint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_LINT:-0}"\n',
+    molint: '#!/bin/sh\nprintf "molint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_MOLINT:-0}"\n',
   };
   for (const [name, contents] of Object.entries(tools)) fs.writeFileSync(path.join(bin, name), contents, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REAL_GO: realGo, COMMAND_LOG: log,
@@ -189,10 +189,11 @@ test('real Make consumer shares selection, keeps full override, and propagates a
       { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', timeout: 60000 });
     return { result, commands: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
   }
-  const first = run();
+  const first = run({ GOFLAGS: '-trimpath' });
   assert.equal(first.result.status, 0, first.result.stderr + first.result.stdout);
   assert.equal(first.commands.length, 2);
-  assert.ok(first.commands[0].startsWith('molint check -mod=readonly '));
+  assert.ok(first.commands[0].startsWith('molint -trimpath -p=1 check -mod=readonly '));
+  assert.ok(first.commands[1].startsWith('lint -trimpath -p=1 run '));
   assert.match(first.result.stderr, /SCA selection: 3\/8 packages/);
   for (const command of first.commands) assert.ok(command.endsWith('./pkg/a ./pkg/b ./pkg/c'), command);
   assert.ok(first.commands[1].includes('--concurrency 1'));
