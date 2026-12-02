@@ -718,7 +718,7 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 		"show databases",
 		"show variables",
 		"show status",
-		"use target_db",
+		"use `target_db`",
 	} {
 		require.Contains(t, rewritten[0].body, show)
 	}
@@ -726,6 +726,7 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 	require.NotContains(t, rewritten[0].body, "from source_db")
 	require.NotContains(t, rewritten[0].body, "from `source_db`")
 	require.NotContains(t, rewritten[0].body, "use source_db")
+	require.NotContains(t, rewritten[0].body, "use `source_db`")
 }
 
 func TestRewriteCloneRoutineBodiesPreserveOpaqueLanguagesAndRejectInvalidSQL(t *testing.T) {
