@@ -475,8 +475,10 @@ func TestMongoDBSystemTablesAreInitializedAndDroppedForTenants(t *testing.T) {
 	for _, table := range mongodb.SystemTableDDLs {
 		require.Contains(t, predefinedTables, table.Name)
 		require.Contains(t, createSqls, table.DDL)
-		require.NotContains(t, dropSqls, "drop table if exists mo_catalog."+table.Name+";")
-		require.Contains(t, dropMongoDBSqls, "drop table if exists mo_catalog."+table.Name+";")
+		for _, sql := range dropSqls {
+			require.NotContains(t, sql, "mo_catalog."+table.Name)
+		}
+		require.Contains(t, dropIntegrationTables, table.Name)
 	}
 }
 
