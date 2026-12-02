@@ -53,7 +53,9 @@ func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator)
 		       case when mod(result * 79, 150000) < 15665 then 7 else mod(result * 79, 150000) + 10 end,
 		       mod(result * 173, 200003), repeat('x', 200)
 		from generate_series(1, 150000) g`)
-	exec("analyze table runs")
+	// Point sampling only observes resident predicate columns. Analyzing the
+	// wide payload too can evict those columns from the embedded cache.
+	exec("analyze table runs (workspace_id, workflow_id, task_id)")
 
 	query := func(hint string, key int) string {
 		return fmt.Sprintf("select * from runs%s where workspace_id = 1 and workflow_id = 1 and task_id = %d order by created_at, id limit 1", hint, key)
