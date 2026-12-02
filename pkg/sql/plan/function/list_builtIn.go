@@ -17239,7 +17239,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	// function `_check_constraint_assert`
 	{
 		functionId: CHECK_CONSTRAINT_ASSERT,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		class:      plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{{
@@ -17260,41 +17260,71 @@ var supportedOthersBuiltIns = []FuncNew{
 					proc *process.Process,
 					length int,
 				) error {
-					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
-					value, null := errMsgs.GetStrValue(0)
-					if null {
+					flags, message := parameters[0], parameters[1]
+					if message.IsNull(0) {
 						return moerr.NewInternalError(
 							proc.Ctx,
 							"the CHECK constraint error message should not be null",
 						)
 					}
-					// The warning can outlive this invocation when it is forwarded to
-					// a session/remote diagnostic sink. Own the bytes instead of
-					// retaining a string view into the input vector.
-					errMsg := string(value)
 					res := vector.MustFunctionResult[bool](result)
-					ignore := statementIgnore(proc)
+					var errMsg string
 					var warnings process.WarningAccumulator
-					warnings.SetWarningRetentionForProcess(proc)
-					defer warnings.Reset()
-					for i := uint64(0); i < uint64(length); i++ {
-						flag, isNull := checkFlags.GetValue(i)
-						if isNull || !flag {
-							if !ignore {
-								return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+					for i := range length {
+						// A SQL CHECK accepts TRUE and UNKNOWN.
+						ok := flags.IsNull(uint64(i)) || vector.GetFixedAtNoTypeCheck[bool](flags, i)
+						if !ok {
+							if warnings.Total == 0 {
+								// The diagnostic can outlive the input vector.
+								errMsg = string(message.GetBytesAt(0))
+								if !statementIgnore(proc) {
+									return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+								}
+								warnings.SetWarningRetentionForProcess(proc)
+								defer warnings.Reset()
 							}
-							// Keep the value false so the surrounding FILTER
-							// removes this row, while retaining one bounded
-							// warning record per ignored row.
 							warnings.Add(moerr.ER_CHECK_CONSTRAINT_VIOLATED, errMsg)
-							res.AppendMustValue(false)
-							continue
 						}
-						res.AppendMustValue(true)
+						res.AppendMustValue(ok)
 					}
-					if ignore {
+					if warnings.Total != 0 {
 						warnings.Flush(proc)
+					}
+					return nil
+				}
+			},
+		}},
+	},
+
+	{
+		functionId: NOT_NULL_ASSERT,
+		class:      plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) == 2 && inputs[1].Oid == types.T_varchar {
+				return newCheckResultWithSuccess(0)
+			}
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		},
+		Overloads: []overload{{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload {
+				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					if length > 0 && parameters[0].HasNull() {
+						column := parameters[1]
+						if column.IsNull(0) {
+							return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
+						}
+						return moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+					}
+					res := vector.MustFunctionResult[bool](result)
+					for range length {
+						res.AppendMustValue(true)
 					}
 					return nil
 				}

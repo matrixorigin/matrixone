@@ -40,10 +40,12 @@ func TestCheckConstraintAssert(t *testing.T) {
 		return fn
 	}
 
-	t.Run("success", func(t *testing.T) {
-		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true}, &nulls.Nulls{})
+	t.Run("true and unknown both pass", func(t *testing.T) {
+		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false}, &nulls.Nulls{})
 		defer flag.Free(mp)
-		message := newVectorByType(mp, types.T_varchar.ToType(), []string{"unused"}, &nulls.Nulls{})
+		flag.SetNull(1)
+		message, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("unused"), 2, mp)
+		require.NoError(t, err)
 		defer message.Free(mp)
 
 		fn := resolve()
@@ -51,11 +53,11 @@ func TestCheckConstraintAssert(t *testing.T) {
 			proc,
 			fn.GetEncodedOverloadID(),
 			[]*vector.Vector{flag, message},
-			1,
+			2,
 		)
 		require.NoError(t, err)
 		defer result.Free(mp)
-		require.Equal(t, []bool{true}, vector.MustFixedColWithTypeCheck[bool](result))
+		require.Equal(t, []bool{true, true}, vector.MustFixedColWithTypeCheck[bool](result))
 	})
 
 	t.Run("constraint violation", func(t *testing.T) {
@@ -165,8 +167,9 @@ func TestCheckConstraintAssertIgnoreAddsBoundedWarningsAndFiltersRows(t *testing
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
 	mp := proc.Mp()
 
-	flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false, false}, &nulls.Nulls{})
+	flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false, false, false}, &nulls.Nulls{})
 	defer flag.Free(mp)
+	flag.SetNull(3)
 	message := newVectorByType(
 		mp,
 		types.T_varchar.ToType(),
@@ -185,12 +188,12 @@ func TestCheckConstraintAssertIgnoreAddsBoundedWarningsAndFiltersRows(t *testing
 		proc,
 		fn.GetEncodedOverloadID(),
 		[]*vector.Vector{flag, message},
-		3,
+		4,
 	)
 	require.NoError(t, err)
 	defer result.Free(mp)
 
-	require.Equal(t, []bool{true, false, false}, vector.MustFixedColWithTypeCheck[bool](result))
+	require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColWithTypeCheck[bool](result))
 	require.Len(t, session.warnings, 2)
 	for _, warning := range session.warnings {
 		require.Equal(t, moerr.ER_CHECK_CONSTRAINT_VIOLATED, warning.code)
