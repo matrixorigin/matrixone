@@ -36,7 +36,7 @@ func (builder *QueryBuilder) scalarVectorContext(proj *plan.Node) (*vectorSortCo
 	scan := builder.directScanWithVectorIndex(builder.qry.Nodes[join.Children[0]])
 	provider := builder.qry.Nodes[join.Children[1]]
 	if scan == nil || !builder.isSingleRowVectorProvider(provider) || !builder.scalarVectorProviderSafe(provider) ||
-		!builder.adaptiveVectorReplaySafe(proj.NodeId) {
+		!builder.vectorReplaySafe(proj.NodeId, true) {
 		return nil, nil
 	}
 	fn := sort.OrderBy[0].Expr.GetF()
@@ -56,6 +56,15 @@ func (builder *QueryBuilder) scalarVectorContext(proj *plan.Node) (*vectorSortCo
 		limit: candidate, resultLimit: DeepCopyExpr(limit), resultOffset: DeepCopyExpr(offset), rankOption: rank,
 		providerNodeID: provider.NodeId, vecArgExpr: arg, membershipNodeID: -1,
 	}, join
+}
+
+// INSERT SELECT can introduce cast_assign even for a constant output tag.
+// Only the DML owner's lossless integer literal proof is safe to replay;
+// do not waive assignment diagnostics for a parameter or an arbitrary row.
+func scalarVectorSafeAssignmentLiteral(e *plan.Expr) bool {
+	f := e.GetF()
+	return f != nil && f.Func.GetObjName() == "cast_assign" && len(f.Args) == 2 &&
+		f.Args[1].GetT() != nil && integerLiteralFitsAssignmentTarget(f.Args[0], e.Typ)
 }
 
 func (builder *QueryBuilder) scalarVectorProviderSafe(node *plan.Node) bool {
@@ -191,7 +200,8 @@ func (builder *QueryBuilder) applyScalarVectorIndex(nodeID int32) (int32, error)
 
 func (builder *QueryBuilder) scalarVectorHasAccessPath(root int32) bool {
 	node := builder.qry.Nodes[root]
-	if node.NodeType == plan.Node_INDEX_SEARCH_SCAN || node.NodeType == plan.Node_FUNCTION_SCAN {
+	if node.NodeType == plan.Node_INDEX_SEARCH_SCAN || node.NodeType == plan.Node_FUNCTION_SCAN ||
+		(node.NodeType == plan.Node_FILTER && node.ExtraOptions == ivfGuardedExactFilter) {
 		return true
 	}
 	for _, child := range node.Children {
