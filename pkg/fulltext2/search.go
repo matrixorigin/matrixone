@@ -341,36 +341,40 @@ func sortedIndexInt64(a []int64, v int64) int {
 // directory entry and one decoded block of each payload. Skipped blocks need
 // only their directory entry.
 type phraseCursor struct {
-	tp        *termPostings // build-side postings
-	directory termDirectoryReader
-	block     termDirectoryBlock
-	dirIndex  int
-	docLimit  int64
+	tp        *termPostings
+	loaded    *loadedPhraseCursor
+	df        int
 	idx       int
 	curDocBlk int
 	curPosBlk int
 	blen      int
-	bDocs     []int64
-	bPos      [][]int32
 	buf       *phraseBuf
 }
 
+// Keep encoded directory state with the loaded cursor allocation so build-side
+// searches only allocate the common cursor.
+type loadedPhraseCursor struct {
+	cursor    phraseCursor
+	directory termDirectoryReader
+	block     termDirectoryBlock
+	dirIndex  int
+	docLimit  int64
+}
+
 func (s *Segment) newPhraseCursor(term string) *phraseCursor {
-	var tp *termPostings
-	var directory termDirectoryReader
+	var c *phraseCursor
 	if s.dict == nil {
-		tp = s.terms[term]
+		tp := s.terms[term]
 		if tp == nil {
 			return nil
 		}
-		directory.df, directory.blockCount = tp.df(), tp.nblk()
+		c = &phraseCursor{tp: tp, df: tp.df()}
 	} else {
 		off, found, err := s.dict.get(term)
 		if err != nil || !found || off >= uint64(len(s.ranking)) {
 			return nil
 		}
-		var ok bool
-		directory, ok = s.readTermDirectory(int(off))
+		directory, ok := s.readTermDirectory(int(off))
 		if !ok {
 			return nil
 		}
@@ -383,17 +387,17 @@ func (s *Segment) newPhraseCursor(term string) *phraseCursor {
 				return nil
 			}
 		}
+		loaded := &loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
+		c = &loaded.cursor
+		c.loaded, c.df = loaded, directory.df
 	}
-	buf := getPhraseBuf()
-	return &phraseCursor{
-		tp: tp, directory: directory, dirIndex: -1, docLimit: s.N,
-		curDocBlk: -1, curPosBlk: -1, bDocs: buf.docs, bPos: buf.pos, buf: buf,
-	}
+	c.buf, c.curDocBlk, c.curPosBlk = getPhraseBuf(), -1, -1
+	return c
 }
 
-func (c *phraseCursor) atEnd() bool { return c.idx >= c.directory.df }
+func (c *phraseCursor) atEnd() bool { return c.idx >= c.df }
 
-func (c *phraseCursor) seekDirectory(b int) {
+func (c *loadedPhraseCursor) seekDirectory(b int) {
 	for c.dirIndex < b {
 		// The entire directory was validated before the cursor was returned.
 		c.block, _ = c.directory.next()
@@ -402,15 +406,15 @@ func (c *phraseCursor) seekDirectory(b int) {
 }
 
 func (c *phraseCursor) lastDoc(b int) int64 {
-	if c.tp != nil {
+	if c.loaded == nil {
 		return c.tp.blockLastDoc[b]
 	}
-	c.seekDirectory(b)
-	return c.block.lastDoc
+	c.loaded.seekDirectory(b)
+	return c.loaded.block.lastDoc
 }
 
 func (c *phraseCursor) blockLen(b int) int {
-	return min(BlockSize, c.directory.df-b*BlockSize)
+	return min(BlockSize, c.df-b*BlockSize)
 }
 
 // ensureDocBlock leaves positions compressed until the phrase needs them.
@@ -418,11 +422,12 @@ func (c *phraseCursor) ensureDocBlock(b int) {
 	if b == c.curDocBlk {
 		return
 	}
-	if c.tp != nil {
-		c.blen = c.tp.fillBlockDocs(b, c.bDocs)
+	if c.loaded == nil {
+		c.blen = c.tp.fillBlockDocs(b, c.buf.docs)
 	} else {
-		c.seekDirectory(b)
-		c.blen = decodeBlockDocs(c.block.docs, c.block.prevDoc, c.bDocs[:c.blockLen(b)])
+		c.loaded.seekDirectory(b)
+		block := &c.loaded.block
+		c.blen = decodeBlockDocs(block.docs, block.prevDoc, c.buf.docs[:c.blockLen(b)])
 	}
 	c.curDocBlk = b
 }
@@ -433,34 +438,41 @@ func (c *phraseCursor) doc() int64 {
 	}
 	c.ensureDocBlock(c.idx / BlockSize)
 	i := c.idx % BlockSize
-	if i >= c.blen || c.bDocs[i] < 0 || c.bDocs[i] >= c.docLimit {
+	doc := c.buf.docs[i]
+	if c.loaded != nil && (i >= c.blen || doc < 0 || doc >= c.loaded.docLimit) {
 		return math.MaxInt64
 	}
-	return c.bDocs[i]
+	return doc
 }
 
 func (c *phraseCursor) positions() []int32 {
 	b := c.idx / BlockSize
 	if b != c.curPosBlk {
-		if c.tp != nil {
+		if c.loaded == nil {
 			if c.tp.positions == nil {
 				return nil
 			}
-			c.tp.fillBlockPositions(b, c.bPos)
+			c.tp.fillBlockPositions(b, c.buf.pos)
 		} else {
-			c.seekDirectory(b)
-			decodeBlockPositions(c.block.positions, c.bPos[:c.blockLen(b)])
+			c.loaded.seekDirectory(b)
+			decodeBlockPositions(c.loaded.block.positions, c.buf.pos[:c.blockLen(b)])
 		}
 		c.curPosBlk = b
 	}
-	return c.bPos[c.idx%BlockSize]
+	return c.buf.pos[c.idx%BlockSize]
 }
 
 // skipTo advances to the first document at or after target. Only a block
 // that can contain target needs its document IDs decoded.
 func (c *phraseCursor) skipTo(target int64) {
 	initialBlock := c.idx / BlockSize
-	for b := initialBlock; b < c.directory.blockCount; b++ {
+	var blockCount int
+	if c.loaded == nil {
+		blockCount = c.tp.nblk()
+	} else {
+		blockCount = c.loaded.directory.blockCount
+	}
+	for b := initialBlock; b < blockCount; b++ {
 		if c.lastDoc(b) < target {
 			continue
 		}
@@ -471,7 +483,7 @@ func (c *phraseCursor) skipTo(target int64) {
 		}
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
-			if c.bDocs[mid] < target {
+			if c.buf.docs[mid] < target {
 				lo = mid + 1
 			} else {
 				hi = mid
@@ -482,7 +494,7 @@ func (c *phraseCursor) skipTo(target int64) {
 			return
 		}
 	}
-	c.idx = c.directory.df
+	c.idx = c.df
 }
 
 // matchPhraseCursor runs the block-cursor conjunctive phrase intersection over EXACT
@@ -533,7 +545,7 @@ func (s *Segment) visitExactPhrase(slots []phraseSlot, visit func(int64, int)) {
 			return
 		}
 		cursors[i] = c
-		if c.directory.df < cursors[rare].directory.df {
+		if c.df < cursors[rare].df {
 			rare = i
 		}
 	}

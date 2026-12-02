@@ -321,8 +321,8 @@ func TestPhraseCursorDefersPositionsAcrossBlocks(t *testing.T) {
 			if c.tp != nil {
 				c.tp.positions[BlockSize] = nil
 			} else {
-				require.NotEmpty(t, c.block.positions)
-				c.block.positions[0] = 0
+				require.NotEmpty(t, c.loaded.block.positions)
+				c.loaded.block.positions[0] = 0
 			}
 			require.Equal(t, first, c.positions(), "repeated positions must reuse the decoded block")
 
