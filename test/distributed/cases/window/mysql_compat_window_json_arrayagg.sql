@@ -86,6 +86,7 @@ select id,
        json_objectagg(id, varbinary_value) over (partition by customer_id order by id) varbinary_object,
        json_objectagg(id, blob_value) over (partition by customer_id order by id) blob_object
 from opaque_orders order by id;
+select id, json_arrayagg(bit_value) over w bit_array, json_objectagg(id, varbinary_value) over w varbinary_object from opaque_orders window w as (partition by customer_id order by id rows between 1 preceding and current row) order by id;
 drop table opaque_orders;
 
 -- TIMESTAMP JSON window aggregates follow the session time zone (#28890).

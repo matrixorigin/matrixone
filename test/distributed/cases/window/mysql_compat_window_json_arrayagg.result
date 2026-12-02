@@ -122,6 +122,11 @@ from opaque_orders order by id;
 1  ¦  {"1": "base64:type16:qg=="}  ¦  {"1": "base64:type254:AP9B"}  ¦  {"1": "base64:type15:AP9B"}  ¦  {"1": "base64:type252:AA=="}  𝄀
 2  ¦  {"1": "base64:type16:qg==", "2": null}  ¦  {"1": "base64:type254:AP9B", "2": null}  ¦  {"1": "base64:type15:AP9B", "2": "base64:type15:"}  ¦  {"1": "base64:type252:AA==", "2": null}  𝄀
 3  ¦  {"1": "base64:type16:qg==", "2": null, "3": "base64:type16:Bw=="}  ¦  {"1": "base64:type254:AP9B", "2": null, "3": "base64:type254:AAEC"}  ¦  {"1": "base64:type15:AP9B", "2": "base64:type15:", "3": "base64:type15:AAEC"}  ¦  {"1": "base64:type252:AA==", "2": null, "3": "base64:type252:gA=="}
+select id, json_arrayagg(bit_value) over w bit_array, json_objectagg(id, varbinary_value) over w varbinary_object from opaque_orders window w as (partition by customer_id order by id rows between 1 preceding and current row) order by id;
+➤ id[4,32,0]  ¦  bit_array[-1,2147483647,0]  ¦  varbinary_object[-1,2147483647,0]  𝄀
+1  ¦  ["base64:type16:qg=="]  ¦  {"1": "base64:type15:AP9B"}  𝄀
+2  ¦  ["base64:type16:qg==", null]  ¦  {"1": "base64:type15:AP9B", "2": "base64:type15:"}  𝄀
+3  ¦  [null, "base64:type16:Bw=="]  ¦  {"2": "base64:type15:", "3": "base64:type15:AAEC"}
 drop table opaque_orders;
 set @json_window_saved_time_zone = @@session.time_zone;
 set time_zone = '+00:00';

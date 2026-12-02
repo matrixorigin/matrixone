@@ -736,6 +736,11 @@ func (ctr *container) processAggregateFuncRange(
 		return ctr.processSlidingAggregateFuncRange(idx, ap, proc, outputStart, outputEnd, frame, false)
 	}
 
+	fill, err := aggexec.BindWindowFill(ctr.batAggs[idx], ctr.aggVecs[idx].Vec)
+	if err != nil {
+		return nil, err
+	}
+
 	n := ctr.bat.RowCount()
 	for j := outputStart; j < outputEnd; j++ {
 		if err := checkCanceled(proc, j-outputStart); err != nil {
@@ -764,7 +769,7 @@ func (ctr *container) processAggregateFuncRange(
 				if err = checkCanceled(proc, k-left); err != nil {
 					return nil, err
 				}
-				if err = ctr.batAggs[idx].Fill(group, k, ctr.aggVecs[idx].Vec); err != nil {
+				if err = fill(group, k); err != nil {
 					return nil, err
 				}
 			}
@@ -776,7 +781,7 @@ func (ctr *container) processAggregateFuncRange(
 						return nil, err
 					}
 					iteration++
-					if err = ctr.batAggs[idx].Fill(group, frameRow, ctr.aggVecs[idx].Vec); err != nil {
+					if err = fill(group, frameRow); err != nil {
 						return nil, err
 					}
 				}
