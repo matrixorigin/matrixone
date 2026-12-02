@@ -2756,11 +2756,14 @@ func matchReleasedNumericTableDumpSchema(
 			continue
 		}
 		if !col.Hidden && col.Typ.Enumvalues == "" {
-			// These physical v1 domains have native scalar and key encodings.
-			// Keep the release whitelist explicit as new types are added.
+			// Admit the native column encodings written by the supported v1
+			// releases. The expression walk below still checks any use of
+			// JSON or vectors in persisted expressions.
+			// typeswitch:partial Released v1 writers used only VECF32 and VECF64.
 			switch oid {
 			case types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
-				types.T_bool, types.T_uuid, types.T_binary, types.T_varbinary:
+				types.T_bool, types.T_uuid, types.T_binary, types.T_varbinary,
+				types.T_json, types.T_array_float32, types.T_array_float64:
 				hasAdditionalNativeColumn = true
 				continue
 			}
@@ -3019,7 +3022,8 @@ func tableDumpUsesLegacyIndexVisibility(stored, reconciled *plan.TableDef) bool 
 func isVerifiedTableDumpRelease(release string) bool {
 	switch release {
 	case "v4.2.0", "v4.2.1", "v4.2.2", "v4.2.3", "v4.2.4",
-		"v4.2.5", "v4.2.6", "v4.2.7", "v4.2.8", "v4.2.9":
+		"v4.2.5", "v4.2.6", "v4.2.7", "v4.2.8", "v4.2.9",
+		"v4.2.8-hotfix-20261114":
 		return true
 	default:
 		return false
@@ -3032,7 +3036,7 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	if verifiedRelease {
 		checksum = stmt.Source.Checksum
 		if !isVerifiedTableDumpRelease(stmt.Source.Release) || !validTableDumpSHA256(checksum) {
-			return moerr.NewInvalidInputNoCtx("LOAD TABLE requires a supported v4.2 GA release and a SHA-256 manifest checksum")
+			return moerr.NewInvalidInputNoCtx("LOAD TABLE requires a supported v4.2 GA release or verified hotfix, with a SHA-256 manifest checksum")
 		}
 	}
 	dbName, tableName, rel, err := getTableForDump(ctx, ses, stmt.Table)

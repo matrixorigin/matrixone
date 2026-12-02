@@ -348,6 +348,61 @@ func TestLoadReleasedBitCountNativeAndSignedArchives(t *testing.T) {
 	})
 }
 
+func TestLoadReleasedBitCountJSONAndVectorArchives(t *testing.T) {
+	const (
+		release            = "v4.2.8-hotfix-20261114"
+		nativeChecksum     = "a3da8e99251fa7da6a49838e78cfb4899cee740ce5f7635c439039c6387ec6d9"
+		expressionChecksum = "c66771e2ab8db06a23f044ed933c2e39fe81fac67e41406320322e0114498e99"
+	)
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_native"))
+	require.NoError(t, err)
+	native := filepath.Join(fixtures, "hotfix_json_vectors")
+	expression := filepath.Join(fixtures, "json_collation_expression")
+	nativeManifest := readBitCountArchive(t, native, nativeChecksum)
+	expressionManifest := readBitCountArchive(t, expression, expressionChecksum)
+
+	withBitCountDumpSession(t, "bit_count_release_json_vectors", func(s bitCountDumpSession) {
+		const table = "native_doc_vec"
+		load := "load table " + table + " from '" + native + "'"
+		source := " with release '" + release + "' checksum '" + nativeChecksum + "'"
+		s.exec(nativeManifest.CreateSQL)
+		_, err := s.conn.ExecContext(s.ctx, load+" with release 'v4.2.8-hotfix-20261115' checksum '"+nativeChecksum+"'")
+		require.ErrorContains(t, err, "requires a supported v4.2 GA release")
+		s.scalar("select count(*) from native_doc_vec", "0")
+
+		wrongWidth := strings.Replace(nativeManifest.CreateSQL, "CREATE TABLE "+table, "CREATE TABLE wrong_width", 1)
+		wrongWidth = strings.Replace(wrongWidth, "VECF32(3)", "VECF32(2)", 1)
+		s.exec(wrongWidth)
+		_, err = s.conn.ExecContext(s.ctx, "load table wrong_width from '"+native+"'"+source)
+		require.ErrorContains(t, err, "target table schema does not match table dump")
+		s.scalar("select count(*) from wrong_width", "0")
+
+		s.exec("insert into native_doc_vec(id,k,d) values (8,18,3.9)")
+		s.scalar("select b from native_doc_vec where id=8", "2")
+		s.exec("drop table " + table)
+		s.exec(load + source)
+		s.scalar("select b from native_doc_vec force index(by_k) where k=11", "1")
+		s.scalar("select v4 from native_doc_vec where id=1", "[1.25, -2.5, 3]")
+		var v8 string
+		err = s.conn.QueryRowContext(s.ctx, "select v8 from native_doc_vec where id=1").Scan(&v8)
+		require.NoError(t, err)
+		var vector []float64
+		require.NoError(t, json.Unmarshal([]byte(v8), &vector))
+		require.Equal(t, []float64{1e-100, 2.25}, vector)
+		s.scalar("select count(*) from native_doc_vec where id=2 and doc is not null and v4 is null", "1")
+		s.scalar("select count(*) from native_doc_vec where id=3 and doc is null and v8 is null and b is null", "1")
+		s.exec("insert into native_doc_vec(id,k,d,doc,v4,v8) values (8,18,3.9,'{\"kind\":\"new\"}','[1,2,3]','[0.5,2.25]')")
+		s.scalar("select b from native_doc_vec force index(by_k) where k=18", "1")
+		s.scalar("select v8 from native_doc_vec where id=8", "[0.5, 2.25]")
+
+		s.exec(expressionManifest.CreateSQL)
+		_, err = s.conn.ExecContext(s.ctx, "load table native_expression from '"+expression+
+			"' with release 'v4.2.8' checksum '"+expressionChecksum+"'")
+		require.ErrorContains(t, err, "requires a collation-independent schema")
+		s.scalar("select count(*) from native_expression", "0")
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))

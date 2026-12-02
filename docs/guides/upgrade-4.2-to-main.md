@@ -88,43 +88,52 @@ materializes a derived table. Explicit materialization boundaries such as
 `LIMIT` also expose a field. The no-op `OFFSET 0` is normalized away and does
 not create a materialization boundary.
 
-## Restore a verified v4.2.8 or v4.2.9 physical table dump
+## Restore a verified v4.2 physical table dump
 
 A physical v1 table dump records schema and object checksums. It omits the
-source build and executable expression bindings. Establish from your source
-records that the archive and the relevant generated columns and CHECK
-constraints were authored by v4.2.8 or v4.2.9. Obtain the SHA-256 of the original `manifest.json`
-from your verified backup records. The checksum identifies the archived bytes.
-The source records establish their provenance.
+source build and executable expression bindings. Use your source records to
+establish that the archive and affected expressions were authored by a GA
+release from `v4.2.0` through `v4.2.9` or by `v4.2.8-hotfix-20261114`. Obtain
+the SHA-256 of the original `manifest.json` from your verified backup records.
+The checksum identifies the archived bytes. The source records establish
+their provenance.
 
-Create an empty target from the source DDL, then run as a restore administrator.
-Replace the path, release and manifest checksum with your verified values.
+Run as a restore administrator with the exact source release label. The
+target must be empty if it exists. With a verified manifest, LOAD can also
+recreate the target from the source definition.
 
 ```sql
 LOAD TABLE restored FROM '/archive/table'
   WITH RELEASE 'v4.2.8' CHECKSUM '<manifest-sha256>';
 ```
 
-This option checks the released numeric schema fingerprint and each object
-checksum. It recovers `BIT_COUNT` on a FLOAT or DOUBLE column or a direct
-floating cast of a numeric column. In generated columns and CHECK comparison
-operands, addition, subtraction and multiplication of these counts and
-nonnegative integer literals are supported when every intermediate result is
-nonnegative and exactly representable in DOUBLE. CHECK predicates can combine
-verified comparisons, BETWEEN predicates and boolean constants using AND, OR,
-XOR and NOT. An anonymous
-CHECK uses its released name only for matching the archive fingerprint.
+This option verifies the released schema fingerprint and each object
+checksum. It can recover `BIT_COUNT` on a FLOAT or DOUBLE column, including
+unary plus and minus on floating operands, or on explicit FLOAT and DOUBLE
+casts of supported numeric operands. In generated columns and CHECK
+comparison operands, addition, subtraction and multiplication of verified
+counts and nonnegative integer literals are supported when every intermediate
+result is nonnegative and exactly representable in DOUBLE. CHECK predicates
+can combine verified comparisons, BETWEEN predicates and boolean constants
+using AND, OR, XOR and NOT. An anonymous CHECK uses its released name only
+for matching the archive fingerprint. A supported folded numeric DEFAULT
+retains the value produced by the released binding.
 
-The target must have numeric columns and use the default table collation or
-have a collation-independent layout carried forward from the release. Numeric
-composite primary keys must reproduce the released key order and schema
-fingerprint. Compatible numeric secondary indexes also require matching index
-relation fingerprints and object checksums. Differences in historical schema
-rendering can still prevent a match, for example when a MEDIUMINT column
-rendered as INT in the release hash. Ambiguity in other expressions or the
-column binding scope causes the restore to fail. For an archive with uncertain
-provenance, recover an authoritative source copy. Upgrade that copy to a
-version that writes bound dumps, then export a new archive.
+A matching target can contain numeric columns and supported native types,
+including BOOLEAN, DATE, TIME, DATETIME, TIMESTAMP, YEAR, UUID, BINARY,
+VARBINARY, JSON, VECF32 and VECF64. Schemas with these additional native
+types must be collation-independent. JSON and vector columns can carry data
+and have a NULL default. Persisted expressions that depend on their
+conversion or comparison are outside the verified scope. Composite primary
+keys must reproduce the released key order and schema fingerprint.
+Secondary indexes also require matching relation fingerprints and object
+checksums. Differences in historical schema rendering can prevent a match,
+for example when a MEDIUMINT column rendered as INT in the release hash.
+Ambiguous expression bindings or column scope cause the restore to fail.
+
+For an archive with uncertain provenance, recover an authoritative source
+copy. Upgrade that copy to a version that writes bound dumps, then export a
+new archive.
 
 ## Ambiguous snapshot ownership
 
