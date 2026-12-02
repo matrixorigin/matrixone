@@ -2147,3 +2147,63 @@ func TestCoveredIvfL2Domain(t *testing.T) {
 		})
 	}
 }
+
+func TestWorthIvfL2Backfill(t *testing.T) {
+	// Estimates are for keys from a selected secondary-index join, before L2.
+	for _, tc := range []struct {
+		name        string
+		total, keys float64
+		dimensions  int32
+		want        bool
+	}{
+		{"small backfill", 65536, 512, 64, false},
+		{"large backfill", 65536, 16000, 64, true},
+		{"small table", 120, 1, 768, false},
+		{"wide block with a skewed equality", 10000000, 1, 768, true},
+		{"unknown cardinality", 0, 0, 768, false},
+		{"inconsistent cardinality", 100, 101, 768, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := &plan.Stats{TableCnt: tc.total, Outcnt: tc.keys}
+			require.Equal(t, tc.want, worthIvfL2Backfill(stats, tc.dimensions, types.T_int64))
+		})
+	}
+}
+
+func TestCoveredIvfL2ProducerRetainsExactScalar(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+	bigint := plan.Type{Id: int32(types.T_int64)}
+	text := plan.Type{Id: int32(types.T_varchar), Width: 32}
+	def := &plan.IndexDef{IndexTableName: "ig", Parts: []string{"g", "id"}}
+	source := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, NodeId: 0, BindingTags: []int32{3},
+		TableDef: &plan.TableDef{
+			Cols:          []*plan.ColDef{{Name: "id", Typ: bigint}, {Name: "g", Typ: text}},
+			Name2ColIndex: map[string]int32{"id": 0, "g": 1},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			Indexes:       []*plan.IndexDef{def},
+		},
+	}
+	index := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, NodeId: 1, BindingTags: []int32{4},
+		TableDef:      &plan.TableDef{Cols: []*plan.ColDef{{Name: catalog.IndexTableIndexColName, Typ: text}, {Name: catalog.IndexTablePrimaryColName, Typ: bigint}}},
+		IndexScanInfo: plan.IndexScanInfo{IsIndexScan: true, IndexTableName: "ig"},
+		Stats:         &plan.Stats{TableCnt: 65536, Outcnt: 1000},
+	}
+	join := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INDEX, Children: []int32{0, 1}}
+	builder.qry.Nodes = []*plan.Node{source, index, join}
+	ivf := &ivfIndexContext{vecCtx: &vectorSortContext{scanNode: &plan.Node{BindingTags: []int32{2}}}, partType: plan.Type{Id: int32(types.T_array_float32), Width: 768}, pkType: bigint}
+	predicate := makeStringEqFilterExpr(2, 1, "a")
+
+	require.EqualValues(t, -1, builder.coveredIvfL2Producer(0, source, predicate, ivf))
+	def.IndexAlgoParams = `{"prefix_lengths":"g:1"}`
+	require.EqualValues(t, -1, builder.coveredIvfL2Producer(2, source, predicate, ivf))
+	require.Empty(t, index.FilterList)
+	def.IndexAlgoParams = ""
+	require.EqualValues(t, 1, builder.coveredIvfL2Producer(2, source, predicate, ivf))
+	require.Len(t, index.FilterList, 1)
+	recheck := index.FilterList[0].GetF()
+	require.Equal(t, "=", recheck.Func.ObjName)
+	require.Equal(t, "serial_extract", wrappedSerialFuncName(t, recheck.Args[0]))
+	require.EqualValues(t, 2, predicate.GetF().Args[0].GetCol().RelPos)
+}

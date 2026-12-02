@@ -24,11 +24,13 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -1355,6 +1357,63 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// coveredIvfL2Producer can eliminate a vector backfill from a regular-index
+// access selected for the complete source predicate. A single source scan
+// already qualifies its rows without constructing a separate scalar PK set.
+func (builder *QueryBuilder) coveredIvfL2Producer(accessID int32, source *plan.Node, scalar *plan.Expr, ivf *ivfIndexContext) int32 {
+	join := builder.qry.Nodes[accessID]
+	if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_INDEX ||
+		len(join.Children) != 2 || join.Children[0] != source.NodeId {
+		return -1
+	}
+	index := builder.qry.Nodes[join.Children[1]]
+	if index.NodeType != plan.Node_TABLE_SCAN || !index.IndexScanInfo.IsIndexScan ||
+		!worthIvfL2Backfill(index.Stats, ivf.partType.Width, types.T(ivf.pkType.Id)) {
+		return -1
+	}
+	column := source.TableDef.Cols[scalar.GetF().Args[0].GetCol().ColPos].Name
+	for _, def := range source.TableDef.Indexes {
+		if def.IndexTableName != index.IndexScanInfo.IndexTableName || len(def.Parts) == 0 ||
+			catalog.ResolveAlias(def.Parts[0]) != column || (def.Unique && len(def.Parts) == 1) {
+			continue
+		}
+		// The index access may return a superset (e.g. encoded prefix
+		// comparisons). Only a complete mapped scalar can qualify its PK.
+		predicate := DeepCopyExpr(scalar)
+		replaceColRefTag(predicate, ivf.vecCtx.scanNode.BindingTags[0], source.BindingTags[0])
+		columns, err := builder.regularIndexColumnMap(def, source, index.BindingTags[0], index.TableDef)
+		if err != nil || !exprUsesOnlyMappedCols(predicate, columns) {
+			return -1
+		}
+		if needsIndexOnlyResidualLeadingFilters(def, []*plan.Expr{predicate}, []int32{0}) {
+			residual := replaceColumnsForExpr(predicate, columns)
+			residual.Selectivity = 1
+			index.FilterList = append(index.FilterList, residual)
+		}
+		return index.NodeId
+	}
+	return -1
+}
+
+func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
+	if !hasKnownScanCardinality(index) || index.TableCnt <= keycodec.SmallMembershipKeyRows ||
+		dimensions <= 0 || !(index.Outcnt > 0 && index.Outcnt <= index.TableCnt) {
+		return false
+	}
+	// Average equality estimates miss hot keys. A selected backfill can
+	// decode a whole vector block even for a point estimate. Prefer covering
+	// if that block alone can exceed the existing PRE frame budget.
+	vectorBytes := float64(dimensions) * float64(types.T_float32.FixedLength())
+	if min(index.TableCnt, objectio.BlockMaxRows)*vectorBytes > keycodec.MembershipKeyChunkBytes {
+		return true
+	}
+	// At narrower widths, budget one global witness pass over the entries'
+	// fixed key and vector slots before replacing the estimated backfill.
+	backfillBytes := index.Outcnt * vectorBytes
+	witnessSlots := index.TableCnt * float64(pk.FixedLength()+types.VarlenaSize)
+	return backfillBytes > witnessSlots
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1435,9 +1494,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	// Covered L2 takes scalar keys from the producer. A filter already
 	// serialized for entries (e.g. a PK equality) uses the regular PRE path.
-	var coveredDomain []*plan.Expr
+	var coveredBounds *plan.DistRange
 	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
-		coveredDomain = filtersWithoutRange
+		coveredBounds = distRange
+		// The source or the covered entries search evaluates the original L2.
+		// A squared storage bound can reject a qualifying float32 distance.
+		distRange = nil
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
 	// observed every filter. Keep residual predicates on the exact membership
@@ -1489,19 +1551,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		IncludeColumns:     includeColumns,
 		IncludeColumnTypes: includeColumnTypes,
 	}
-	if coveredDomain != nil {
-		tblCfg.UpperBoundType = int8(distRange.UpperBoundType)
-		tblCfg.UpperBound, _ = plan.GetLiteralFloat64(distRange.UpperBound)
-		// The entries SQL applies the original distance at its source precision.
-		// A squared storage bound can disagree at a float32 rounding boundary.
-		distRange = nil
-	}
-	tblCfgBytes, err := json.Marshal(tblCfg)
-	if err != nil {
-		return nodeID, err
-	}
-	tblCfgStr := string(tblCfgBytes)
-
 	// vectorSortContext.limit already contains the outer LIMIT+OFFSET window.
 	// Filter pressure adds over-fetch on top of that candidate budget below.
 	outerResultNeedExpr := DeepCopyExpr(limit)
@@ -1555,9 +1604,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			},
 			Cols: buildIvfSearchColDefs(tableFuncIncludeColumns, scanNode.TableDef),
 		},
-		BindingTags:     []int32{tableFuncTag},
-		Children:        vectorSearchProviderChildren(vecCtx),
-		TblFuncExprList: buildIvfTableFuncArgs(tblCfgStr, ivfCtx.vecLitArg, pushdownFilterSQL, firstRoundLimit, bucketExpandStep),
+		BindingTags: []int32{tableFuncTag},
+		Children:    vectorSearchProviderChildren(vecCtx),
 	}
 	tableFuncNodeID := builder.appendNode(tableFuncNode, ctx)
 
@@ -1637,11 +1685,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = tableFuncNodeID
 	} else if pushdownEnabled {
 		// secondScanNode: copy original scanNode for JOIN(ivf, table)
-		producerFilters := remainingFilters
-		if coveredDomain != nil {
-			producerFilters = coveredDomain
-		}
-		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, producerFilters)
+		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, remainingFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
 		oldTag := scanNode.BindingTags[0]
 		newTag := secondScanNode.BindingTags[0]
@@ -1694,6 +1738,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			optimizedSecondScanID := builder.applyIndicesForFilters(
 				secondScanNodeID, secondScanNode, secondColRefCnt, secondIdxColMap)
 			secondScanNodeID = optimizedSecondScanID
+			if coveredBounds != nil {
+				if id := builder.coveredIvfL2Producer(optimizedSecondScanID, secondScanNode, filtersWithoutRange[0], ivfCtx); id >= 0 {
+					secondScanNodeID = id
+					tblCfg.UpperBoundType = int8(coveredBounds.UpperBoundType)
+					tblCfg.UpperBound, _ = plan.GetLiteralFloat64(coveredBounds.UpperBound)
+				}
+			}
 		}
 
 		// Otherwise the runtime filter will only see the truncated primary key set, causing data loss.
@@ -1923,6 +1974,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// In non-nested mode, outer join also doesn't add extra project, let optimizer handle column pruning
 		joinRootID = joinNodeID
 	}
+
+	tblCfgBytes, err := json.Marshal(tblCfg)
+	if err != nil {
+		return nodeID, err
+	}
+	tableFuncNode.TblFuncExprList = buildIvfTableFuncArgs(string(tblCfgBytes), ivfCtx.vecLitArg, pushdownFilterSQL, firstRoundLimit, bucketExpandStep)
 
 	if !canIndexOnly {
 		scanNode.Limit = nil
