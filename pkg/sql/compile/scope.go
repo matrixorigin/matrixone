@@ -897,6 +897,14 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 				reportParallelScopeBuildCancellation(s, rawErr, err, normalized, queryCtx)
 			}
 			err = cleanupScopePipeline(pipeline.NewMerge(s.RootOp), s.Proc, c.isPrepare, err)
+			if edge := s.remoteWriteBackEdge; err == nil && edge != nil {
+				// The template Connector retired one sender. Reader construction
+				// was stopped before any copies could run, but the write-back
+				// Merge was already started with the full parallel sender count.
+				for i := 1; i < edge.NilBatchCnt; i++ {
+					edge.SendEnd()
+				}
+			}
 		}
 	}()
 
@@ -1013,7 +1021,16 @@ func buildScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
 }
 
 func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
-	rel, db, ctx, err := c.handleDbRelContext(s.DataSource.node, s.IsRemote)
+	var rel engine.Relation
+	var db engine.Database
+	var ctx context.Context
+	var err error
+	checked := checkedPublishedScan(s.DataSource.node)
+	if checked {
+		rel, db, ctx, err = s.checkedPublishedRangesSource(c)
+	} else {
+		rel, db, ctx, err = c.handleDbRelContext(s.DataSource.node, s.IsRemote)
+	}
 	if err != nil {
 		return err
 	}
@@ -1025,7 +1042,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 			CNIDX: s.NodeInfo.CNIDX,
 			Init:  false,
 		}
-		s.NodeInfo.Data, err = c.expandRanges(
+		ranges, err := c.expandRanges(
 			s.DataSource.node,
 			rel,
 			db,
@@ -1036,9 +1053,25 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := s.NodeInfo.Data.(*disttae.CombinedRelData); !ok {
-			err = s.aggOptimize(c, rel, ctx)
-			if err != nil {
+		_, combined := ranges.(*disttae.CombinedRelData)
+		canOptimizeAgg := !combined
+		if checked && !combined && s.IsRemote && s.NodeInfo.Data != nil {
+			// The worker's snapshot does not carry the coordinator's workspace
+			// deletes. Keep the shipped tombstones even when this worker owns
+			// the complete scan and builds a reader from the local handle.
+			if tombstones := s.NodeInfo.Data.GetTombstones(); tombstones != nil &&
+				(tombstones.HasAnyInMemoryTombstone() || tombstones.HasAnyTombstoneFile()) {
+				if err := ranges.AttachTombstones(tombstones); err != nil {
+					return err
+				}
+				// The aggregate shortcuts inspect the worker relation, not
+				// the coordinator's deletes attached to the reader input.
+				canOptimizeAgg = false
+			}
+		}
+		s.NodeInfo.Data = ranges
+		if canOptimizeAgg {
+			if err := s.aggOptimize(c, rel, ctx); err != nil {
 				return err
 			}
 		}
@@ -1046,7 +1079,11 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		// relation and owns the entire singleton scan, including the memory
 		// sentinel from Policy_CollectAllData.
 		if s.IsRemote {
-			s.DataSource.Rel = engine.NewRelationHandle(rel)
+			if checked {
+				s.DataSource.Rel = rel
+			} else {
+				s.DataSource.Rel = engine.NewRelationHandle(rel)
+			}
 		}
 		return nil
 	}
@@ -1071,8 +1108,7 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 	}
 
 	// remote
-	var commited engine.RelData
-	commited, err = c.expandRanges(
+	committed, err := c.expandRanges(
 		s.DataSource.node,
 		rel,
 		db,
@@ -1082,13 +1118,16 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 		rsp,
 	)
 
-	if err == nil {
-		tombstones := s.NodeInfo.Data.GetTombstones()
-		commited.AttachTombstones(tombstones)
-		s.NodeInfo.Data = commited
+	if err != nil {
+		return err
 	}
-
-	return err
+	// Do not publish ranges to the block reader until the coordinator's
+	// tombstones have been attached successfully.
+	if err := committed.AttachTombstones(s.NodeInfo.Data.GetTombstones()); err != nil {
+		return err
+	}
+	s.NodeInfo.Data = committed
+	return nil
 }
 
 func (s *Scope) rangesShuffleParam() *engine.RangesShuffleParam {
@@ -1728,7 +1767,7 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				return err
 			}
 
-			tombstones, err := collectTombstones(c, node, rel, engine.Policy_CollectAllTombstones)
+			tombstones, err := collectTombstones(c, node, rel, ctx, engine.Policy_CollectAllTombstones)
 			if err != nil {
 				return err
 			}
@@ -1863,6 +1902,13 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		}
 	}
 
+	if emptyScan && checkedPublishedScan(s.DataSource.node) {
+		readers = make([]engine.Reader, s.NodeInfo.Mcpu)
+		for i := range readers {
+			readers[i] = new(readutil.EmptyReader)
+		}
+		return readers, nil
+	}
 	readerCount := s.NodeInfo.Mcpu
 	if !emptyScan {
 		readerCount = s.scanReaderCount(c)
@@ -1878,8 +1924,8 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 		}
-		if s.DataSource.AccountId != nil {
-			ctx = defines.AttachAccountId(ctx, uint32(s.DataSource.AccountId.GetTenantId()))
+		if account := s.DataSource.readerPublication(); account != nil {
+			ctx = defines.AttachAccountId(ctx, uint32(account.GetTenantId()))
 		}
 		hint := engine.FilterHint{}
 		if tableDef := s.DataSource.TableDef; tableDef != nil {
@@ -1914,15 +1960,11 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 	// Reader can be generated from the relation on the executing CN.
 	case s.DataSource.Rel != nil:
 		ctx := s.readerContext(c)
-		if s.IsRemote {
+		if s.IsRemote || checkedPublishedScan(s.DataSource.node) {
 			if util.TableIsClusterTable(s.DataSource.TableDef.GetTableType()) {
 				ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 			}
-			account := s.DataSource.AccountId
-			if account == nil && s.DataSource.node != nil && s.DataSource.node.ObjRef != nil {
-				account = s.DataSource.node.ObjRef.PubInfo
-			}
-			if account != nil {
+			if account := s.DataSource.readerPublication(); account != nil {
 				ctx = defines.AttachAccountId(ctx, uint32(account.GetTenantId()))
 			}
 		}

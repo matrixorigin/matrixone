@@ -115,15 +115,36 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		preparePlan.IsPrepare = true
 	}
 
+	return finishPreparePlan(ctx, stmtName, preparedStmt, preparePlan, transientQuery, nil)
+}
+
+// FinishPublishedViewPrepare builds metadata without publicly resolving any
+// protected view. The caller owns the binding pair and must rebuild at EXECUTE.
+func FinishPublishedViewPrepare(ctx CompilerContext, stmt *tree.PrepareStmt, bound *PublishedViewBindingPlan) (*Plan, error) {
+	bound.Plan.IsPrepare = true
+	return finishPreparePlan(ctx, string(stmt.Name), stmt.Stmt, bound.Plan, nil, bound.Requirements)
+}
+
+func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement) (*Plan, error) {
 	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery)
 	if err != nil {
 		return nil, err
 	}
-	viewSchemas, err := collectPrepareViewSchemas(ctx)
-	if err != nil {
-		return nil, err
+	if len(requirements) == 0 {
+		viewSchemas, err := collectPrepareViewSchemas(ctx)
+		if err != nil {
+			return nil, err
+		}
+		schemas = appendPrepareSchemas(schemas, viewSchemas...)
+	} else {
+		for _, r := range requirements {
+			schemas = appendPrepareSchemas(schemas, &plan.ObjectRef{
+				Db: int64(r.DatabaseID), Schema: int64(r.DatabaseID), Obj: int64(r.TableID), Server: int64(r.Version),
+				SchemaName: r.Database, ObjName: r.Name, SubscriptionName: r.Alias,
+				PubInfo: &plan.PubInfo{TenantId: int32(r.Publisher)},
+			})
+		}
 	}
-	schemas = appendPrepareSchemas(schemas, viewSchemas...)
 	ddlSchemas, err := collectPrepareDdlSchemas(ctx, preparedStmt, preparePlan)
 	if err != nil {
 		return nil, err

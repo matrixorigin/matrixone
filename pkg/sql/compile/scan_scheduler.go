@@ -15,6 +15,8 @@
 package compile
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -67,10 +69,10 @@ func (c *Compile) generateNodes(node *plan.Node) (engine.Nodes, error) {
 		return engine.Nodes{engNode}, nil
 	}
 	if scanPlacement.LocalOnly {
-		return c.localScanNodes(scanPlacement.Workers, stats, forceSingle, node, rel)
+		return c.localScanNodes(ctx, scanPlacement.Workers, stats, forceSingle, node, rel)
 	}
 
-	return c.materializeScanNodes(scanPlacement.Workers, stats, node, rel)
+	return c.materializeScanNodes(ctx, scanPlacement.Workers, stats, node, rel)
 }
 
 func (c *Compile) partitionedIvfScanNodes(node *plan.Node) engine.Nodes {
@@ -115,6 +117,7 @@ func forceSingleScan(node *plan.Node) bool {
 }
 
 func (c *Compile) localScanNodes(
+	ctx context.Context,
 	workers schedule.Workers,
 	stats *schedule.ScanStats,
 	forceSingle bool,
@@ -141,11 +144,7 @@ func (c *Compile) localScanNodes(
 	engNode.CNCNT = 1
 	engNode.CNIDX = 0
 	if engNode.Addr != "" && engNode.Addr != c.addr {
-		remoteTombstones := remoteScanTombstoneAttacher{
-			c:    c,
-			node: node,
-			rel:  rel,
-		}
+		remoteTombstones := remoteScanTombstoneAttacher{c: c, node: node, rel: rel, relationCtx: ctx}
 		if err := remoteTombstones.attach(&engNode); err != nil {
 			return nil, err
 		}
@@ -154,16 +153,13 @@ func (c *Compile) localScanNodes(
 }
 
 func (c *Compile) materializeScanNodes(
+	ctx context.Context,
 	workers schedule.Workers,
 	stats *schedule.ScanStats,
 	node *plan.Node,
 	rel engine.Relation,
 ) (engine.Nodes, error) {
-	remoteTombstones := remoteScanTombstoneAttacher{
-		c:    c,
-		node: node,
-		rel:  rel,
-	}
+	remoteTombstones := remoteScanTombstoneAttacher{c: c, node: node, rel: rel, relationCtx: ctx}
 	nodes := make(engine.Nodes, 0, len(workers))
 	for i := range workers {
 		mcpu := normalizeMcpu(workers[i].Mcpu)
@@ -185,16 +181,17 @@ func (c *Compile) materializeScanNodes(
 }
 
 type remoteScanTombstoneAttacher struct {
-	c          *Compile
-	node       *plan.Node
-	rel        engine.Relation
-	collected  bool
-	tombstones engine.Tombstoner
+	c           *Compile
+	node        *plan.Node
+	rel         engine.Relation
+	relationCtx context.Context
+	collected   bool
+	tombstones  engine.Tombstoner
 }
 
 func (a *remoteScanTombstoneAttacher) attach(node *engine.Node) error {
 	if !a.collected {
-		tombstones, err := collectTombstones(a.c, a.node, a.rel, engine.Policy_CollectAllTombstones)
+		tombstones, err := collectTombstones(a.c, a.node, a.rel, a.relationCtx, engine.Policy_CollectAllTombstones)
 		if err != nil {
 			return err
 		}

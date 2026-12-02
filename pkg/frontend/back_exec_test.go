@@ -369,6 +369,7 @@ func TestCreateCompileFromBackSessionUsesInheritedIvfScheduling(t *testing.T) {
 				nil,
 				false,
 				nil,
+				nil,
 			)
 			if tc.wantErr {
 				require.Error(t, err)

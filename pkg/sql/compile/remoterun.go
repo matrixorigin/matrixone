@@ -180,9 +180,15 @@ func encodeProcessInfo(
 	sql string,
 	remoteFragmentCounts map[string]uint32,
 	remoteExecutionID uuid.UUID,
+	generation *publishedViewExecution,
 ) ([]byte, error) {
 	v, err := proc.BuildProcessInfo(sql)
 	if err != nil {
+		return nil, err
+	}
+	// Check the exact snapshot recovered by NewWithSnapshot on the worker,
+	// not another read of the live transaction before or after encoding.
+	if err := generation.checkTxnMeta(proc.Ctx, v.Snapshot.Txn); err != nil {
 		return nil, err
 	}
 	v.RemoteFragmentCounts = maps.Clone(remoteFragmentCounts)
@@ -194,6 +200,9 @@ func encodeProcessInfo(
 
 func appendWriteBackOperator(c *Compile, s *Scope) *Scope {
 	rs := c.newMergeScope([]*Scope{s})
+	if conn, ok := s.RootOp.(*connector.Connector); ok && conn.Reg == rs.Proc.Reg.MergeReceivers[0] && conn.Reg.NilBatchCnt > 1 {
+		s.remoteWriteBackEdge = conn.Reg
+	}
 	op := output.NewArgument().
 		WithFunc(c.fill)
 	op.SetIdx(-1)
@@ -419,13 +428,16 @@ func generateScope(proc *process.Process, p *pipeline.Pipeline, ctx *scopeContex
 			FilterExpr:            dsc.Expr,
 			TableDef:              dsc.TableDef,
 			node:                  dsc.Node,
-			Timestamp:             *dsc.Timestamp,
 			RuntimeFilterSpecs:    dsc.RuntimeFilterProbeList,
 			isConst:               dsc.IsConst,
 			RecvMsgList:           dsc.RecvMsgList,
 			MembershipFilterBytes: dsc.MembershipFilter,
 		}
+		if dsc.Timestamp != nil {
+			s.DataSource.Timestamp = *dsc.Timestamp
+		}
 		if dsc.Node != nil {
+			s.DataSource.AccountId = dsc.Node.GetObjRef().GetPubInfo()
 			if isRemote {
 				s.DataSource.BlockFilterList = plan2.DeepCopyExprList(dsc.Node.BlockFilterList)
 			}

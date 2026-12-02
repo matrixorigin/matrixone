@@ -3343,9 +3343,12 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			builder.countColRefs(rootID, colRefCnt)
 		}
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
-		if err == nil {
-			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
+		protected := builder.qry.Nodes[rootID].ExtraOptions == PublishedViewStreamOption
+		if !protected {
+			rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
+			if err == nil {
+				rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
+			}
 		}
 		builder.resetSpecialIndexGuards()
 		if err != nil {
@@ -3381,7 +3384,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 		builder.handleMessages(rootID)
 
-		builder.rewriteStarApproxCount(rootID)
+		if !protected {
+			builder.rewriteStarApproxCount(rootID)
+		}
 
 		if builder.qry.StmtType != plan.Query_SELECT {
 			builder.updateLocksOnDemand(rootID)
@@ -3448,6 +3453,11 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	builder.hintQueryType()
 	if err := builder.finalizeZeroScalarAuthorizationSources(); err != nil {
 		return nil, err
+	}
+	if builder.publishedViews != nil {
+		if _, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements); err != nil {
+			return nil, err
+		}
 	}
 	return builder.qry, nil
 }
@@ -4578,13 +4588,25 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 }
 
 func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool) (nodeID int32, err error) {
+	if scope := builder.showMetadata; scope != nil && stmt == scope.base {
+		first := len(builder.qry.Nodes)
+		defer func() {
+			for _, n := range builder.qry.Nodes[first:] {
+				if n.NodeType == plan.Node_TABLE_SCAN {
+					n.ExtraOptions = showMetadataScanOption
+				}
+			}
+		}()
+	}
 	if stmt.RewriteOption != nil {
 		ctx.remapOption = stmt.RewriteOption
 	}
-	registerNumericCteDefinitions(stmt, ctx)
-	seedPreparedNumericAggregateTableProjectionTypes(builder, stmt, ctx)
-	seedNumericTableProjectionTypes(builder, stmt, ctx)
-	seedNumericCteProjectionTypes(builder, ctx)
+	if ctx.publishedView == nil {
+		registerNumericCteDefinitions(stmt, ctx)
+		seedPreparedNumericAggregateTableProjectionTypes(builder, stmt, ctx)
+		seedNumericTableProjectionTypes(builder, stmt, ctx)
+		seedNumericCteProjectionTypes(builder, ctx)
+	}
 
 	// preprocess CTEs
 	if err = builder.preprocessCte(stmt, ctx); err != nil {
@@ -8777,7 +8799,7 @@ func (builder *QueryBuilder) appendDMLRowFilter(bindCtx *BindContext, input int3
 
 func (builder *QueryBuilder) appendNode(node *plan.Node, ctx *BindContext) int32 {
 	nodeID := int32(len(builder.qry.Nodes))
-	if ctx != nil && len(ctx.viewChain) > 0 {
+	if ctx != nil && ctx.publishedView == nil && len(ctx.viewChain) > 0 {
 		if len(node.OriginViews) == 0 {
 			node.OriginViews = append([]string{}, ctx.viewChain...)
 		}
@@ -8978,7 +9000,11 @@ func (builder *QueryBuilder) bindView(
 	obj *ObjectRef,
 	schema, table string,
 ) (nodeID int32, err error) {
-	viewDefString := tableDef.ViewSql.View
+	return builder.bindViewDefinition(ctx, tableDef, snapshot, obj, schema, table, nil)
+}
+
+func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *TableDef, snapshot *Snapshot, obj *ObjectRef, schema, table string, scope *publishedViewScope) (nodeID int32, err error) {
+	viewDefString := tableDef.GetViewSql().GetView()
 	if viewDefString == "" {
 		return 0, nil
 	}
@@ -8989,6 +9015,14 @@ func (builder *QueryBuilder) bindView(
 	}
 	viewCtx.snapshot = snapshot
 	viewCtx.lower = ctx.lower
+	viewCtx.publishedView = scope
+	if scope != nil {
+		// ViewData has no creation-time table-name mode. Parse exactly and
+		// admit only names with the same binding under the supported modes.
+		viewCtx.lower = 0
+		// Contexts survive through optimization; the lexical resolver does not.
+		defer func() { scope.access = PublishedViewBindingAccess{} }()
+	}
 
 	viewData := ViewData{}
 	err = json.Unmarshal([]byte(viewDefString), &viewData)
@@ -9000,7 +9034,7 @@ func (builder *QueryBuilder) bindView(
 	if viewData.SQLMode != nil {
 		parserSQLMode = *viewData.SQLMode
 	}
-	originStmts, err := mysql.ParseWithSQLMode(builder.GetContext(), viewData.Stmt, ctx.lower, parserSQLMode)
+	originStmts, err := mysql.ParseWithSQLMode(builder.GetContext(), viewData.Stmt, viewCtx.lower, parserSQLMode)
 	defer func() {
 		for _, s := range originStmts {
 			s.Free()
@@ -9008,6 +9042,9 @@ func (builder *QueryBuilder) bindView(
 	}()
 	if err != nil {
 		return 0, err
+	}
+	if len(originStmts) == 0 || scope != nil && len(originStmts) != 1 {
+		return 0, moerr.NewParseError(builder.GetContext(), "can not get a unique view statement")
 	}
 	viewStmt, ok := originStmts[0].(*tree.CreateView)
 
@@ -9024,7 +9061,14 @@ func (builder *QueryBuilder) bindView(
 	}
 
 	defaultDatabase := viewData.DefaultDatabase
-	if obj.PubInfo != nil {
+	if scope != nil {
+		name := viewStmt.Name
+		if name == nil || string(name.Name()) != table ||
+			(name.ExplicitSchema && string(name.Schema()) != obj.SchemaName) ||
+			!publishedViewTableAllowed(name) || !publishedViewSelectAllowed(viewStmt.AsSource) {
+			return 0, publishedViewBindingUnsupported(builder.GetContext())
+		}
+	} else if obj.PubInfo != nil {
 		defaultDatabase = obj.SubscriptionName
 	}
 	viewCtx.defaultDatabase = defaultDatabase
@@ -9090,7 +9134,31 @@ func (builder *QueryBuilder) bindView(
 			viewCtx.headings[i] = string(colName)
 		}
 	}
-	ctx.recordViews([]string{viewDependencyKey})
+	if scope != nil {
+		visible := make([]*ColDef, 0, len(tableDef.Cols))
+		for _, col := range tableDef.Cols {
+			if !col.Hidden {
+				visible = append(visible, col)
+			}
+		}
+		step := int32(len(builder.qry.Steps))
+		nodeID, err = builder.finishPublishedViewOutput(nodeID, viewCtx, visible)
+		if err != nil {
+			return 0, err
+		}
+		req := &builder.publishedViews.requirements[scope.occurrence]
+		req.Step, req.Consumer = step, builder.qry.Nodes[nodeID].Children[0]
+		builder.qry.Nodes[builder.qry.Steps[step]].ExtraOptions = PublishedViewStreamOption
+		builder.qry.Nodes[req.Consumer].ExtraOptions = PublishedViewStreamOption
+		for _, slot := range builder.qry.Nodes[req.Consumer].ProjectList {
+			req.Output = append(req.Output, slot.Typ)
+		}
+		if req.Parent < 0 || req.Named {
+			ctx.recordViews([]string{viewDependencyKey})
+		}
+	} else {
+		ctx.recordViews([]string{viewDependencyKey})
+	}
 	ctx.recordViews(viewCtx.views)
 	return
 }
@@ -9358,6 +9426,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				break
 			}
 			schema = ctx.defaultDatabase
+		}
+
+		if ctx.publishedView != nil {
+			return builder.bindPublishedViewRelation(ctx, schema, table)
 		}
 
 		if ctx.remapOption != nil {
@@ -9727,6 +9799,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				}
 			}
 
+			// An Iceberg-qualified reference cannot use the current-read private
+			// path. Leave the legacy public view binding unchanged.
+			if tbl.IcebergRef == nil {
+				if bound, handled, bindErr := builder.bindPublishedViewEntry(ctx, subMeta, schema, table, obj, tableDef); handled || bindErr != nil {
+					return bound, bindErr
+				}
+			}
 			nodeID, err = builder.bindView(ctx, tableDef, snapshot, obj, schema, table)
 			if err != nil {
 				return 0, err
@@ -9842,9 +9921,15 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err != nil {
 				return 0, err
 			}
-			if sub := builder.compCtx.GetQueryingSubscription(); sub != nil {
+			if scope := builder.showMetadata; scope != nil && tbl == scope.source {
+				if dbName != catalog.MO_CATALOG || tableName != catalog.MO_TABLES {
+					return 0, moerr.NewInternalError(builder.GetContext(), "unexpected SHOW metadata source")
+				}
+				currentAccountID = uint32(scope.sub.AccountId)
+				midNode.NotCacheable = true
+			} else if sub := builder.compCtx.GetQueryingSubscription(); sub != nil {
 				currentAccountID = uint32(sub.AccountId)
-				builder.qry.Nodes[nodeID].NotCacheable = true
+				midNode.NotCacheable = true
 			}
 			if currentAccountID != catalog.System_Account {
 				// add account filter for system table scan

@@ -319,6 +319,8 @@ type PrepareStmt struct {
 	// preparedMetadataCheckTS stores the catalog metadata high-watermark
 	// observed by the last successful dependency validation.
 	preparedMetadataCheckTS timestamp.Timestamp
+	// Protected SELECTs must rebind on every EXECUTE; no grant is retained.
+	rebindPublishedView bool
 	// cloneSQL is an immutable, fully qualified SQL representation captured
 	// before clone planning can mutate the parsed AST.
 	cloneSQL string
@@ -945,6 +947,10 @@ type ExecCtx struct {
 	input           *UserInput
 	//In the session migration, skip the response to the client
 	inMigration bool
+	// Set only by the MySQL protocol dispatcher, not by internal SQL callers.
+	clientSQLRequest bool
+	// analyzeDerived marks a nested query executed by ANALYZE rather than a client SELECT.
+	analyzeDerived bool
 	//In the session migration, executeParamTypes for the EXECUTE stmt should be migrated
 	//from the old session to the new session.
 	executeParamTypes []byte

@@ -84,8 +84,7 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err != nil {
 			return
 		}
-		_, err = authenticatePreparedStatement(execCtx.reqCtx, ses, execCtx.prepareStmt.PrepareStmt, execCtx.prepareStmt.PreparePlan.GetDcl().GetPrepare().GetPlan(), execCtx.prepareStmt)
-		if err != nil {
+		if err = authenticateNewPreparedStatement(execCtx.reqCtx, ses, execCtx.prepareStmt); err != nil {
 			ses.RemovePrepareStmt(execCtx.prepareStmt.Name)
 			return
 		}
@@ -101,8 +100,7 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err != nil {
 			return
 		}
-		_, err = authenticatePreparedStatement(execCtx.reqCtx, ses, execCtx.prepareStmt.PrepareStmt, execCtx.prepareStmt.PreparePlan.GetDcl().GetPrepare().GetPlan(), execCtx.prepareStmt)
-		if err != nil {
+		if err = authenticateNewPreparedStatement(execCtx.reqCtx, ses, execCtx.prepareStmt); err != nil {
 			ses.RemovePrepareStmt(execCtx.prepareStmt.Name)
 			return
 		}

@@ -345,7 +345,8 @@ func (rt *Routine) handleRequest(req *Request) error {
 	ses := rt.getSession()
 
 	execCtx := ExecCtx{
-		ses: ses,
+		ses:              ses,
+		clientSQLRequest: req.cmd == COM_QUERY || req.cmd == COM_STMT_PREPARE || req.cmd == COM_STMT_EXECUTE,
 	}
 	defer execCtx.Close()
 	v2.StartHandleRequestCounter.Inc()

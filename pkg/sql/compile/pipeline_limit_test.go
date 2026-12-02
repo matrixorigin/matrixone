@@ -16,13 +16,17 @@ package compile
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
@@ -53,8 +57,10 @@ func (s *limitPipelineSource) Call(proc *process.Process) (vm.CallResult, error)
 
 type limitPipelineSink struct {
 	*colexec.MockOperator
-	edge   *process.WaitRegister
-	values []int64
+	edge        *process.WaitRegister
+	onFull      func() error
+	reachedFull bool
+	values      []int64
 }
 
 func (s *limitPipelineSink) Call(proc *process.Process) (vm.CallResult, error) {
@@ -68,6 +74,10 @@ func (s *limitPipelineSink) Call(proc *process.Process) (vm.CallResult, error) {
 			runtime.Gosched()
 		}
 	}
+	s.reachedFull = true
+	if s.onFull != nil {
+		return vm.CancelResult, s.onFull()
+	}
 	r, err := s.GetChildren(0).Call(proc)
 	if err == nil && r.Batch != nil {
 		s.values = append(s.values, vector.MustFixedColNoTypeCheck[int64](r.Batch.Vecs[0])[:r.Batch.RowCount()]...)
@@ -76,9 +86,25 @@ func (s *limitPipelineSink) Call(proc *process.Process) (vm.CallResult, error) {
 }
 
 func TestRealLimitStopsBackpressuredProducerAndRetiresAttempt(t *testing.T) {
+	testBackpressuredPublishedView(t, nil, false)
+}
+
+func TestPublishedViewStopsBackpressuredProducerOnFailure(t *testing.T) {
+	t.Run("consumer error", func(t *testing.T) {
+		testBackpressuredPublishedView(t, errors.New("consumer expression failure"), false)
+	})
+	t.Run("query cancelled", func(t *testing.T) {
+		testBackpressuredPublishedView(t, context.Canceled, true)
+	})
+}
+
+func testBackpressuredPublishedView(t *testing.T, wantErr error, cancelQuery bool) {
+	t.Helper()
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	query := proc.Base.GetContextBase().BuildQueryCtx(context.Background())
+	request, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	query := proc.Base.GetContextBase().BuildQueryCtx(request)
 	proc.BuildPipelineContext(query)
 	defer proc.Cancel(nil)
 	source := batch.NewWithSize(1)
@@ -87,41 +113,81 @@ func TestRealLimitStopsBackpressuredProducerAndRetiresAttempt(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(source.Vecs[0], []int64{11, 12}, nil, proc.Mp()))
 	source.SetRowCount(2)
 	baseline := proc.Mp().AllocatedBytes()
-	edge := process.NewPipelineEdge(1, 1)
 	producer := &limitPipelineSource{MockOperator: colexec.NewMockOperator(), data: source}
-	send := connector.NewArgument().WithReg(edge)
-	defer send.Release()
-	send.AppendChild(producer)
-	childProc := proc.NewContextChildProc(0)
-	receive := merge.NewArgument()
-	defer receive.Release()
+	// Compile the protected stream through the same SINK_SCAN branch as a
+	// query. Replace only the source with a deterministic unbounded fixture.
+	typ := plan.Type{Id: int32(types.T_int64)}
+	slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{2, 3}, Nodes: []*plan.Node{
+		{NodeType: plan.Node_VALUE_SCAN},
+		{NodeType: plan.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan.Expr{slot}},
+		{NodeType: plan.Node_SINK, Children: []int32{1}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption},
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ExtraOptions: plan2.PublishedViewStreamOption},
+	}}
+	wire, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, []plan2.PublishedViewBindingRequirement{
+		{Parent: -1, Node: -1, Step: 0, Consumer: 3, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}},
+	})
+	require.NoError(t, err)
+	c := &Compile{proc: proc, counterSet: new(perfcounter.CounterSet), publishedView: &publishedViewExecution{streams: wire}}
+	c.initAnalyzeModule(q)
+	defer c.anal.release()
+	scopes, err := c.compilePlanScope(1, 3, q.Nodes)
+	require.NoError(t, err)
+	defer ReleaseScopes(scopes)
+	require.Len(t, scopes, 1)
+	parent := scopes[0]
+	require.Len(t, parent.PreScopes, 1)
+	receive := parent.RootOp.(*merge.Merge)
+	send := parent.PreScopes[0].RootOp.(*connector.Connector)
+	send.GetChildren(0).Release()
+	send.SetChild(producer, 0)
+	edge := parent.Proc.Reg.MergeReceivers[0]
 	one := limit.NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1))
-	defer one.Release()
 	one.AppendChild(receive)
 	sink := &limitPipelineSink{MockOperator: colexec.NewMockOperator(), edge: edge}
+	if wantErr != nil {
+		sink.onFull = func() error {
+			if cancelQuery {
+				cancel()
+			}
+			return wantErr
+		}
+	}
 	sink.AppendChild(one)
-	proc.Reg.MergeReceivers = []*process.WaitRegister{edge}
-	parent := &Scope{Magic: Merge, Proc: proc, RootOp: sink, PreScopes: []*Scope{{Magic: Normal, Proc: childProc, RootOp: send}}}
-	c := &Compile{proc: proc, hasMergeOp: true, scopes: []*Scope{parent}}
+	parent.RootOp = sink
+	c.scopes = scopes
+	c.InitPipelineContextToExecuteQuery()
 	defer c.closePipelineSpoolsAfterReadersStopped()
 	done := make(chan error, 1)
 	go func() { done <- parent.MergeRun(c) }()
 	select {
 	case err := <-done:
-		require.NoError(t, err)
+		if wantErr == nil {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, wantErr)
+		}
 	case <-time.After(2 * time.Second):
-		proc.Cancel(context.Canceled)
+		parent.Proc.Cancel(context.Canceled)
 		select {
 		case <-done:
 		case <-time.After(time.Second):
 			t.Fatal("LIMIT graph did not join after fixture cancellation")
 		}
-		t.Fatal("real LIMIT required external cancellation")
+		t.Fatal("stream required extra cancellation to join")
 	}
-	require.Equal(t, []int64{11}, sink.values)
+	require.True(t, sink.reachedFull)
 	require.GreaterOrEqual(t, producer.calls, 1)
-	require.NoError(t, query.Err(), "successful LIMIT only stops the pipeline")
-	require.NoError(t, edge.Err())
+	if wantErr == nil {
+		require.Equal(t, []int64{11}, sink.values)
+		require.NoError(t, query.Err(), "successful LIMIT only stops the pipeline")
+		require.NoError(t, edge.Err())
+	} else {
+		require.Empty(t, sink.values)
+		if cancelQuery {
+			require.ErrorIs(t, query.Err(), context.Canceled)
+		}
+	}
 	c.closePipelineSpoolsAfterReadersStopped()
 	require.Empty(t, edge.Ch2)
 	require.Equal(t, baseline, proc.Mp().AllocatedBytes())
