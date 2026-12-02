@@ -1872,8 +1872,11 @@ func checkExprForVolatileFuncWithDisplayConversions(ctx context.Context, expr *p
 		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(allowInjectedDisplay && injected) {
 			ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
 			if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
-				return moerr.NewInvalidInputf(ctx,
-					"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				id, _ := function.DecodeOverloadID(e.F.Func.Obj)
+				if id != function.RANDOM_BYTES || ctx.Value(tableDumpLegacyRandomBytesKey{}) == nil {
+					return moerr.NewInvalidInputf(ctx,
+						"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				}
 			}
 		}
 		for _, arg := range e.F.Args {

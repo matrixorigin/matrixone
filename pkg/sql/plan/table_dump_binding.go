@@ -267,6 +267,7 @@ const (
 // and the context key below carries the era into the persisted-expression
 // binders, mirroring the other legacy-era flags.
 type tableDumpEnumSetOrdinalBindingKey struct{}
+type tableDumpLegacyRandomBytesKey struct{}
 
 func withTableDumpEnumSetOrdinalBinding(ctx context.Context) context.Context {
 	return context.WithValue(ctx, tableDumpEnumSetOrdinalBindingKey{}, true)
@@ -481,6 +482,11 @@ func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
 
 func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tableDumpExpression, ast tree.Expr, increment int64, mode tableDumpBindingMode, session *tableDumpDefaultSession) (*planpb.Expr, error) {
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
+	if item.kind == "generated" || item.kind == "check" {
+		// Rebind historical declarations that admitted RANDOM_BYTES before it
+		// became volatile. The dump verifier still requires a matching bound tree.
+		bindCtx = context.WithValue(bindCtx, tableDumpLegacyRandomBytesKey{}, true)
+	}
 	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
