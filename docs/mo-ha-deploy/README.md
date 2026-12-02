@@ -52,9 +52,9 @@ sudo ./mo-ha-deploy.sh --config node1.env --stages check --yes
 
 `Failed Actions`、`Failed Resource Actions` 和 `Failed Fencing Actions` 都是历史失败记录。即使资源或 fencing 设备当前已经 Started，有历史失败记录时检查仍会 FAIL。在线 `pcs status` 输出须包含资源列表或明确的空列表，并读到后续的 `Daemon Status:` 段才能确认没有历史失败。查询失败、输出截断或无法识别时，检查返回非零退出码。
 
-check 逐个节点查询 Pacemaker 可用的 fencing 设备，并确认该节点至少有一台候选设备处于 Started。SBD 可通过 Pacemaker 的动态发现覆盖两个节点。资源就绪以同一份 PCS 状态为准。`p_drbd-clone` 必须恰好在配置的两个节点之一 Promoted，`p_fs` 和启用的 `p_mo`、`p_vip` 必须在同一节点 Started。集群维护模式或所查资源脱离 Pacemaker 管理时，检查记为 FAIL。
+check 逐个节点查询 Pacemaker 可用的 fencing 设备，并确认该节点至少有一台候选设备处于 Started。SBD 可通过 Pacemaker 的动态发现覆盖两个节点。资源就绪以同一份 PCS 状态为准。这份输出必须和 Failed Actions 检查一样能识别出资源段：包含资源列表或明确的空列表，并读到其后的 `Daemon Status:`。只有集群名和 Daemon Status 标题时记为 FAIL。配置的两个节点必须同时 Online。`p_drbd-clone` 必须恰好在其中一个节点 Promoted，另一配置节点必须是受管备端（Unpromoted，旧版 pcs 为 Slave）。`p_fs` 和启用的 `p_mo`、`p_vip` 必须与 Promoted 节点同侧 Started。集群维护模式，或这些资源脱离 Pacemaker 管理时，检查立即记为 FAIL。
 
-check 使用系统 coreutils 的 `timeout` 限制单次状态查询，默认 10 秒，可通过 `CHECK_QUERY_TIMEOUT` 调整。资源就绪的轮询窗口至少为 180 秒，启用 MatrixOne 时可用更大的 `CHECK_MO_WAIT` 延长。
+check 使用系统 coreutils 的 `timeout` 限制单次状态查询，默认 10 秒，可通过 `CHECK_QUERY_TIMEOUT` 调整。资源就绪轮询中，单次 `pcs status` 超时会在窗口内重试；窗口结束仍超时则记为 FAIL。资源就绪的轮询窗口至少为 180 秒，启用 MatrixOne 时可用更大的 `CHECK_MO_WAIT` 延长。
 
 `pkg` 阶段在两台节点安装随包提供的 MatrixOne 资源代理和 Python 3。已有集群如果已具备 Python 3 和支持 `config --format json` 的 Docker Compose 插件，可以在两台节点的部署目录单独安装代理。
 

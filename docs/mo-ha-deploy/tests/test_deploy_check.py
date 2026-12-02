@@ -17,6 +17,7 @@ Node List:
 Full List of Resources:
   * Clone Set: p_drbd-clone [p_drbd] (promotable):
     * Promoted: [ node2 ]
+    * Unpromoted: [ node1 ]
   * p_fs (ocf:heartbeat:Filesystem): Started node2
 Daemon Status:
   pacemaker: active/enabled
@@ -38,11 +39,22 @@ PCS = """#!/bin/sh
 case "$*" in
     'status xml') cat pcs.xml ;;
     status)
+        count=0
+        if [ -f pcs-status-count ]; then read -r count < pcs-status-count; fi
+        count=$((count + 1))
+        printf '%s\n' "$count" > pcs-status-count
         if [ ! -f pcs-text-queried ]; then
             touch pcs-text-queried
             printf '%s' "$PCS_TEXT"
             printf '%s' "$PCS_STDERR" >&2
             exit "$PCS_EXIT"
+        fi
+        if [ -n "$PCS_STATUS_TIMEOUTS" ]; then
+            n=0
+            if [ -f pcs-timeouts ]; then read -r n < pcs-timeouts; fi
+            n=$((n + 1))
+            printf '%s\n' "$n" > pcs-timeouts
+            if [ "$n" -le "$PCS_STATUS_TIMEOUTS" ]; then exit 124; fi
         fi
         if [ "$HANG_QUERY" = pcs ] && [ ! -f pcs-hung ]; then
             touch pcs-hung
@@ -74,6 +86,7 @@ class DeployCheckTest(unittest.TestCase):
         drbd_status=HEALTHY_DRBD, first_drbd_status="",
         check_mo=False, vip="", drbd_samples=(), hang_query="", stall_timeout="1",
         alternate_status="", crm_exit=0, mo_bind_ip="", tcp_timeout_once=False,
+        pcs_timeouts=0,
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -160,7 +173,7 @@ except subprocess.TimeoutExpired:
                 path = root / name
                 path.write_text(script)
                 path.chmod(0o700)
-            return subprocess.run(
+            completed = subprocess.run(
                 [TEST_BASH, str(DEPLOY_SCRIPT), "--self", "node2", "--peer", "node1",
                  "--stages", "check", "--no-open-ports", "--yes",
                  *([] if check_mo else ["--no-mo"])],
@@ -189,11 +202,15 @@ except subprocess.TimeoutExpired:
                     "CHECK_MO_WAIT": "0",
                     "CHECK_SETTLE_SEC": "0",
                     "VIP": vip,
+                    "PCS_STATUS_TIMEOUTS": str(pcs_timeouts) if pcs_timeouts else "",
                 },
                 capture_output=True,
                 encoding="utf-8",
                 timeout=10,
             )
+            count_path = root / "pcs-status-count"
+            completed.pcs_status_calls = int(count_path.read_text()) if count_path.exists() else 0
+            return completed
 
     def assert_failed(self, result, reason):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -319,7 +336,8 @@ except subprocess.TimeoutExpired:
                 result = self.run_check(status, resource_status=status)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("[FAIL] DRBD 未确认唯一 Promoted 节点", result.stdout)
-        legacy = HEALTHY_STATUS.replace("Promoted:", "Masters:").replace("  * ", "  ")
+        legacy = HEALTHY_STATUS.replace("Promoted:", "Masters:").replace("Unpromoted:", "Slaves:")
+        legacy = legacy.replace("  * ", "  ")
         result = self.run_check(legacy, resource_status=legacy)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -375,6 +393,7 @@ except subprocess.TimeoutExpired:
                 self.assertNotIn("部署检查通过", result.stdout)
 
         standby = HEALTHY_STATUS.replace("Promoted: [ node2 ]", "Promoted: [ node1 ]")
+        standby = standby.replace("Unpromoted: [ node1 ]", "Unpromoted: [ node2 ]")
         standby = standby.replace("Started node2", "Started node1")
         result = self.run_check(standby, resource_status=standby)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -429,8 +448,73 @@ except subprocess.TimeoutExpired:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("[PASS] DRBD 两侧数据已一致", result.stdout)
 
+    def test_offline_peer_is_not_ha_ready(self):
+        offline = HEALTHY_STATUS.replace(
+            "  * Online: [ node1 node2 ]",
+            "  * Online: [ node2 ]\n  * OFFLINE: [ node1 ]",
+        ).replace("    * Unpromoted: [ node1 ]", "    * Stopped: [ node1 ]")
+        listed = HEALTHY_STATUS.replace(
+            "  * Online: [ node1 node2 ]",
+            "  * Online: [ node2 ]\n  * OFFLINE: [ node1 ]",
+        )
+        for status in (offline, listed):
+            with self.subTest(status=status):
+                result = self.run_check(status, resource_status=status)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[PASS] DRBD 两侧数据已一致", result.stdout)
+                self.assertIn("配置节点 node2 与 node1 必须同时 Online", result.stdout)
+                self.assertNotIn("部署检查通过", result.stdout)
+
+    def test_online_nodes_without_managed_standby_are_not_ha_ready(self):
+        status = HEALTHY_STATUS.replace("    * Unpromoted: [ node1 ]", "    * Stopped: [ node1 ]")
+        result = self.run_check(status, resource_status=status)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL] DRBD 备端未处于受管的 Unpromoted/Slave 状态", result.stdout)
+        self.assertNotIn("必须同时 Online", result.stdout)
+        self.assertNotIn("部署检查通过", result.stdout)
+
+    def test_unrecognized_readiness_snapshot_fails_closed(self):
+        malformed = """Cluster name: mo
+Node List:
+  * Online: [ node1 node2 ]
+Clone Set: p_drbd-clone [p_drbd] (promotable):
+  * Promoted: [ node2 ]
+  * Unpromoted: [ node1 ]
+  * p_fs (ocf:heartbeat:Filesystem): Started node2
+Daemon Status:
+  pacemaker: active/enabled
+"""
+        self.assert_failed(self.run_check(malformed), UNKNOWN_STATUS)
+        result = self.run_check(HEALTHY_STATUS, resource_status=malformed)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(NO_FAILURES, result.stdout)
+        self.assertIn("[FAIL] 不能确认 PCS 资源状态", result.stdout)
+        self.assertNotIn("部署检查通过", result.stdout)
+
+    def test_readiness_query_timeout_is_retried(self):
+        result = self.run_check(HEALTHY_STATUS, hang_query="pcs")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("部署检查通过", result.stdout)
+        self.assertNotIn("PCS 资源状态查询超时", result.stdout)
+        self.assertGreaterEqual(result.pcs_status_calls, 3)
+
+    def test_repeated_readiness_timeout_stops_at_deadline(self):
+        result = self.run_check(HEALTHY_STATUS, pcs_timeouts=1000)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL] PCS 资源状态查询超时", result.stdout)
+        self.assertNotIn("部署检查通过", result.stdout)
+        self.assertGreaterEqual(result.pcs_status_calls, 5)
+
+    def test_unmanaged_filesystem_fails_without_waiting(self):
+        status = HEALTHY_STATUS.replace("Started node2", "Started node2 (unmanaged)")
+        result = self.run_check(status, resource_status=status)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL] p_fs 未受 Pacemaker 管理", result.stdout)
+        self.assertNotIn("部署检查通过", result.stdout)
+        self.assertLessEqual(result.pcs_status_calls, 3)
+
     def test_hung_status_queries_fail_with_summary(self):
-        for query in ("pcs", "drbd", "crm"):
+        for query in ("drbd", "crm"):
             with self.subTest(query=query):
                 result = self.run_check(HEALTHY_STATUS, hang_query=query)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

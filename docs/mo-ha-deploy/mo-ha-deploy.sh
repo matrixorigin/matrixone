@@ -1220,6 +1220,22 @@ get_crm_prop(){
   sed -n 's/.*value=\(.*\)/\1/p' <<< "$value" | tail -1
 }
 
+# 在线 pcs status 在资源和历史失败记录之后才出现 Daemon Status。
+# 只有集群名和该标题并不能确认资源段完整：必须看到资源列表中的资源行，或明确的空列表。
+# Failed Actions 与资源就绪共用这一规则，避免后一次查询放进无法识别的快照。
+pcs_status_is_recognized(){
+  awk '
+    { line = tolower($0) }
+    line ~ /^cluster name:[[:space:]]*[^[:space:]]/ { named = 1; next }
+    named && line ~ /^full list of resources:[[:space:]]*$/ { in_list = 1; next }
+    named && line ~ /^[[:space:]]*([*][[:space:]]+)?no resources[[:space:]]*$/ { has_resources_section = 1; next }
+    in_list && (line ~ /^[[:space:]]+[^[:space:]]/ || line ~ /\([^()]+\)[[:space:]]*:/) { has_resources_section = 1 }
+    line ~ /^[^[:space:]]/ { in_list = 0 }
+    has_resources_section && line ~ /^daemon status:[[:space:]]*$/ { complete = 1 }
+    END { exit !complete }
+  '
+}
+
 # 历史失败记录和“资源当前已停止”是两件事。pcs 2.1 的标题可能是
 # “Failed Resource Actions”或“Failed Fencing Actions”，旧版是 “Failed Actions”。
 # 只匹配最后一种时，前两种都会被写成没有失败。读不到状态同样不能记成通过。
@@ -1250,18 +1266,8 @@ check_failed_resource_actions(){
     bad "存在 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
     return
   fi
-  # 在线 pcs status 在 crm_mon 的资源和历史失败记录之后追加 Daemon Status。
   # 读到资源列表的中途也可能发生截断，此时不能确认后续没有历史失败。
-  if ! awk '
-    { line = tolower($0) }
-    line ~ /^cluster name:[[:space:]]*[^[:space:]]/ { named = 1; next }
-    named && line ~ /^full list of resources:[[:space:]]*$/ { in_list = 1; next }
-    named && line ~ /^[[:space:]]*([*][[:space:]]+)?no resources[[:space:]]*$/ { has_resources_section = 1; next }
-    in_list && (line ~ /^[[:space:]]+[^[:space:]]/ || line ~ /\([^()]+\)[[:space:]]*:/) { has_resources_section = 1 }
-    line ~ /^[^[:space:]]/ { in_list = 0 }
-    has_resources_section && line ~ /^daemon status:[[:space:]]*$/ { complete = 1 }
-    END { exit !complete }
-  ' <<< "$text"; then
+  if ! pcs_status_is_recognized <<< "$text"; then
     bad "不能确认 Failed Actions：pcs status 输出为空、不完整或无法识别"
     return
   fi
@@ -1384,15 +1390,21 @@ pcs_resources_ready(){
   local status rc=0
   status="$(check_query pcs status 2>/dev/null)" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    pcs_readiness="timeout - - - -"
-    return 2
+    # 单次查询超时仍可能在就绪窗口内恢复，总截止时间由 wait_for 保持。
+    pcs_readiness="timeout - - - - - -"
+    return 1
   fi
   if [ "$rc" != 0 ]; then
-    pcs_readiness="unknown - - - -"
+    pcs_readiness="unknown - - - - - -"
+    return 1
+  fi
+  # 无法识别的资源段与 Failed Actions 一样失败关闭，不能因为其中有相似的资源行就通过。
+  if ! pcs_status_is_recognized <<< "$status"; then
+    pcs_readiness="unknown - - - - - -"
     return 1
   fi
   pcs_readiness="$(awk -v self="$SELF" -v peer="$PEER" -v no_mo="$NO_MO" -v vip="$VIP" '
-    BEGIN { wanted["p_fs"] = wanted["p_mo"] = wanted["p_vip"] = 1 }
+    BEGIN { wanted["p_fs"] = wanted["p_mo"] = wanted["p_vip"] = 1; standby_node = "" }
     function state(resource) {
       if (unmanaged[resource]) return "unmanaged"
       if (started[resource] != 1) return "stopped"
@@ -1409,6 +1421,14 @@ pcs_resources_ready(){
       match($0, /^[[:space:]]*/)
       indent = RLENGTH
       sub(/^[[:space:]]*[*]?[[:space:]]*/, "")
+      lower_item = tolower($0)
+      if (lower_item ~ /^online:[[:space:]]*\[/ && $0 ~ /\[[^]]*\]/) {
+        list = $0
+        sub(/^[^[]*\[[[:space:]]*/, "", list)
+        sub(/[[:space:]]*\].*$/, "", list)
+        count = split(list, listed, /[[:space:]]+/)
+        for (i = 1; i <= count; i++) if (listed[i] != "") online[listed[i]] = 1
+      }
       if (($1 in wanted) && $2 ~ /^\([^()]+\):$/) {
         if (unmanaged_line) unmanaged[$1] = 1
         if ($3 == "Started" && NF >= 4) {
@@ -1428,21 +1448,41 @@ pcs_resources_ready(){
           sub(/[[:space:]]*\][[:space:]]*$/, "")
           promoted += NF
           promoted_node = $1
+        } else if (($1 == "Unpromoted:" || $1 == "Slaves:") && $0 ~ /\[[^]]*\][[:space:]]*$/) {
+          list = $0
+          sub(/^[^[]*\[[[:space:]]*/, "", list)
+          sub(/[[:space:]]*\][[:space:]]*$/, "", list)
+          count = split(list, listed, /[[:space:]]+/)
+          standby_count += count
+          standby_node = (count == 1 ? listed[1] : "-")
         }
       }
     }
     END {
-      if (!named || !complete) { print "unknown - - - -"; exit 1 }
-      if (maintenance) { print "maintenance - - - -"; exit 2 }
-      if (failures) { print "failures - - - -"; exit 2 }
+      if (!named || !complete) { print "unknown - - - - - -"; exit 1 }
+      if (maintenance) { print "maintenance - - - - - -"; exit 2 }
+      if (failures) { print "failures - - - - - -"; exit 2 }
       active = (promoted == 1 && (promoted_node == self || promoted_node == peer)) ? promoted_node : "-"
-      if (clone_unmanaged) { print "unmanaged - - - -"; exit 2 }
-      # 检查整个资源组来自同一份状态，避免把切换前后的结果拼成通过。
+      if (clone_unmanaged) { print "unmanaged - - - - - -"; exit 2 }
+      # 同一份快照里核对成员、备端和同侧资源，避免把切换前后的结果拼成通过。
       fs = state("p_fs")
       mo = (no_mo == 1) ? "skip" : state("p_mo")
       addr = (vip == "") ? "skip" : state("p_vip")
-      print "valid", active, fs, mo, addr
-      exit !(active != "-" && fs == "ready" &&
+      # 明确脱离管理不会随等待恢复。Stopped 等状态仍可在就绪窗口内重试。
+      if (fs == "unmanaged" || mo == "unmanaged" || addr == "unmanaged") {
+        print "valid", active, fs, mo, addr, "skip", "skip"
+        exit 2
+      }
+      nodes_state = (online[self] && online[peer]) ? "online" : "offline"
+      other = "-"
+      if (active == self) other = peer
+      else if (active == peer) other = self
+      # 没有唯一 Promoted 节点时，备端角色还无法对照；节点是否 Online 单独判断。
+      if (active == "-") standby_state = "skip"
+      else if (standby_count == 1 && standby_node == other) standby_state = "ready"
+      else standby_state = "down"
+      print "valid", active, fs, mo, addr, nodes_state, standby_state
+      exit !(nodes_state == "online" && standby_state == "ready" && active != "-" && fs == "ready" &&
              (mo == "skip" || mo == "ready") && (addr == "skip" || addr == "ready"))
     }
   ' <<< "$status")"
@@ -1466,7 +1506,7 @@ stage_check(){
   # dry-run 只做预览：不执行 pcs/corosync 查询，也不等待资源稳态
   if [ "$DRY_RUN" = 1 ]; then
     info "(dry-run) 检查阶段：不执行集群查询、不等待资源稳态"
-    info "  正式执行时检查：quorum / stonith-enabled / no-quorum-policy / fencing 节点覆盖 / Failed Resource Actions / DRBD Promoted / 双端 UpToDate / p_fs / p_mo"
+    info "  正式执行时检查：quorum / stonith-enabled / no-quorum-policy / fencing 节点覆盖 / Failed Resource Actions / 两节点 Online / DRBD Promoted 与受管备端 / 双端 UpToDate / p_fs / p_mo"
     return 0
   fi
   type -P pcs >/dev/null 2>&1 || die "无 pcs，无法执行 check 阶段"
@@ -1518,14 +1558,14 @@ stage_check(){
     bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
   fi
 
-  local pcs_readiness="unknown - - - -" readiness_wait=180
-  local snapshot active_node fs_state mo_state vip_state
+  local pcs_readiness="unknown - - - - - -" readiness_wait=180
+  local snapshot active_node fs_state mo_state vip_state nodes_state standby_state
   if [ "$NO_MO" != 1 ] && [[ "$CHECK_MO_WAIT" =~ ^[0-9]{1,9}$ ]] &&
      [ "$((10#$CHECK_MO_WAIT))" -gt "$readiness_wait" ]; then
     readiness_wait=$CHECK_MO_WAIT
   fi
   wait_for "$readiness_wait" pcs_resources_ready || true
-  read -r snapshot active_node fs_state mo_state vip_state <<< "$pcs_readiness"
+  read -r snapshot active_node fs_state mo_state vip_state nodes_state standby_state <<< "$pcs_readiness"
   case "$snapshot" in
     timeout) bad "PCS 资源状态查询超时" ;;
     maintenance) bad "PCS 集群处于维护模式，资源管理已禁用" ;;
@@ -1536,6 +1576,12 @@ stage_check(){
         bad "DRBD 未确认唯一 Promoted 节点，节点必须为 $SELF 或 $PEER"
       else
         ok "DRBD 已提升为 Primary(Promoted)（$active_node）"
+      fi
+      if [ "$nodes_state" = offline ]; then
+        bad "配置节点 $SELF 与 $PEER 必须同时 Online"
+      fi
+      if [ "$standby_state" = down ]; then
+        bad "DRBD 备端未处于受管的 Unpromoted/Slave 状态"
       fi
       report_pcs_resource p_fs "$fs_state" "$active_node"
       report_pcs_resource p_mo "$mo_state" "$active_node"
