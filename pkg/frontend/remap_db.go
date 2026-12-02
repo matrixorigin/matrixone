@@ -34,6 +34,7 @@ type remapDbContext struct {
 	matchCatalogDatabase bool
 	cloneSourceDatabase  string
 	cloneColumnBindings  *cloneColumnBindingScope
+	defaultDatabaseKnown bool
 	remapUseDatabase     bool
 	unsupported          *bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
@@ -64,6 +65,7 @@ type remapDbContext struct {
 	// bodies, order and limit). Publication scope validation uses it to find
 	// calls the catalog dependency capture cannot represent.
 	visitExpr func(tree.Expr)
+	visitStmt func(tree.Statement)
 	// err, when non-nil, receives the first fail-closed remapping error (for
 	// example a rewrite-key collision under remapdb). Walkers keep going so
 	// later statements stay consistent, and applyRemapDb* returns the error
@@ -96,7 +98,11 @@ func (remap remapDbContext) withCloneColumnBindings(groups ...tree.TableExprs) r
 				alias = table.ObjectName
 			}
 			key := tree.NewCStr(string(alias), 2).Compare()
-			dbs[key] = append(dbs[key], string(table.SchemaName))
+			database := string(table.SchemaName)
+			if !table.ExplicitSchema && remap.defaultDatabaseKnown && !remap.isVisibleCTE(string(table.ObjectName)) {
+				database = remap.cloneSourceDatabase
+			}
+			dbs[key] = append(dbs[key], database)
 		case *tree.AliasedTableExpr:
 			collect(table.Expr, table.As.Alias)
 		case *tree.ParenTableExpr:
@@ -151,6 +157,25 @@ func cloneCatalogDatabaseKey(database string, lowerCaseTableNames int64) string 
 		return tree.NewCStr(database, 1).Compare()
 	}
 	return database
+}
+
+// Every path starts in the routine's database. A USE of the same database
+// follows the clone, while another USE or an opaque EXECUTE makes the default
+// database path-dependent. Inspect all branches before rewriting any of them.
+func cloneRoutineKeepsDefaultDatabase(stmts []tree.Statement, sourceDatabase string, lowerCaseTableNames int64) bool {
+	sourceKey := cloneCatalogDatabaseKey(sourceDatabase, lowerCaseTableNames)
+	stable := true
+	remapDbInStatements(stmts, remapDbContext{visitStmt: func(stmt tree.Statement) {
+		switch s := stmt.(type) {
+		case *tree.Use:
+			if !s.IsUseRole() && (s.Name == nil || cloneCatalogDatabaseKey(s.Name.Origin(), lowerCaseTableNames) != sourceKey) {
+				stable = false
+			}
+		case *tree.Execute:
+			stable = false
+		}
+	}})
+	return stable
 }
 
 func (remap remapDbContext) databaseTarget(database string) (string, bool) {
@@ -258,6 +283,7 @@ func remapCloneRoutineStatements(
 	sourceDatabase, targetDatabase string,
 	lowerCaseTableNames int64,
 	starlarkSQL bool,
+	defaultDatabaseKnown bool,
 ) (bool, error) {
 	// CLONE supplies database object names, which can contain quoted or
 	// non-ASCII identifier characters. The remapdb hint's ASCII syntax
@@ -275,7 +301,7 @@ func remapCloneRoutineStatements(
 	walk := remapDbContext{
 		ctx: ctx, databases: map[string]string{sourceKey: targetKey}, lowerCaseTableNames: lowerCaseTableNames,
 		matchCatalogDatabase: true, cloneSourceDatabase: sourceKey, remapUseDatabase: true,
-		unsupported: &unsupported, err: &walkErr,
+		defaultDatabaseKnown: defaultDatabaseKnown, unsupported: &unsupported, err: &walkErr,
 	}
 	if starlarkSQL {
 		walk.starlark = new(cloneStarlarkRemap)
@@ -314,6 +340,9 @@ func (remap remapDbContext) markUnsupported() {
 func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	if stmt == nil {
 		return true
+	}
+	if remap.visitStmt != nil {
+		remap.visitStmt(stmt)
 	}
 	remappable := true
 	switch s := stmt.(type) {
@@ -1001,7 +1030,8 @@ func remapDbInShowTablesWhere(stmt *tree.ShowTables, originalDatabase string, re
 		remapDbInWhere(stmt.Where, remap)
 		return
 	}
-	if originalDatabase == "" {
+	implicitDatabase := originalDatabase == ""
+	if implicitDatabase {
 		originalDatabase = remap.cloneSourceDatabase
 	}
 	// An omitted FROM follows the invocation database. Only mark the
@@ -1031,6 +1061,10 @@ func remapDbInShowTablesWhere(stmt *tree.ShowTables, originalDatabase string, re
 	}
 	remapDbInWhere(stmt.Where, scoped)
 	if len(references) == 0 {
+		return
+	}
+	if implicitDatabase && !remap.defaultDatabaseKnown {
+		remap.fail(moerr.NewNotSupported(remap.ctx, "specify an explicit FROM for a SHOW TABLES filter when the routine can change databases"))
 		return
 	}
 	if hasSubquery {

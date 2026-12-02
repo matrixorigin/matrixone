@@ -619,15 +619,16 @@ create table clone_case_src.t(n int);
 insert into clone_case_src.t values (7);
 create database CLONE_CASE_SRC;
 create table CLONE_CASE_SRC.t(n int);
+create table CLONE_CASE_SRC.other_only(n int);
 insert into CLONE_CASE_SRC.t values (99);
-create procedure clone_case_src.p_case_sql() 'begin use clone_case_src; select n as case_value from t; end';
+create procedure clone_case_src.p_case_sql() 'begin use clone_case_src; select clone_case_src.t.n as case_value from t; end';
 create procedure clone_case_src.p_case_starlark(out seen int) language 'starlark'
 $$
 unused, use_err = mo.sql("use clone_case_src")
 rows, err = mo.sql("select n from t")
 out_seen = -1 if use_err != None or err != None else int(rows[0][0])
 $$;
-create procedure clone_case_src.p_case_pair_sql() 'begin select concat((select clone_case_src.t.n from clone_case_src.t), '':'', (select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t)) as case_pair; end';
+create procedure clone_case_src.p_case_pair_sql() 'begin select concat((select clone_case_src.t.n from t), '':'', (select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t)) as case_pair; end';
 create procedure clone_case_src.p_case_pair(out seen varchar(20)) language 'starlark'
 $$
 local_rows, local_err = mo.sql("select CLONE_CASE_SRC.t.n from clone_case_src.t")
@@ -638,6 +639,12 @@ create procedure clone_case_src.p_case_other_write(out ok int) language 'starlar
 $$
 unused, err = mo.sql("update CLONE_CASE_SRC.t set n = n + 1 where clone_case_src.t.n = 99")
 out_ok = 1 if err == None else 0
+$$;
+create procedure clone_case_src.p_explicit_show(out seen varchar(32)) language 'starlark'
+$$
+unused, use_err = mo.sql("use CLONE_CASE_SRC")
+rows, err = mo.sql("show tables from CLONE_CASE_SRC where Tables_in_CLONE_CASE_SRC = 'other_only'")
+out_seen = "error" if use_err != None or err != None else rows[0][0]
 $$;
 create database CloneCaseCopy clone clone_case_src;
 update CloneCaseCopy.t set n = 9;
@@ -652,13 +659,27 @@ call CloneCaseCopy.p_case_pair_sql();
 call clone_case_src.p_case_pair(@case_pair_source);
 call CloneCaseCopy.p_case_pair(@case_pair_copy);
 select @case_pair_source, @case_pair_copy;
+call clone_case_src.p_explicit_show(@show_source);
+call CloneCaseCopy.p_explicit_show(@show_copy);
+select @show_source, @show_copy;
 call CloneCaseCopy.p_case_other_write(@case_write_ok);
 select @case_write_ok;
 select (select n from clone_case_src.t) as source_n, (select n from CLONE_CASE_SRC.t) as other_n, (select n from CloneCaseCopy.t) as clone_n;
+create procedure clone_case_src.p_implicit_show(out seen varchar(32)) language 'starlark'
+$$
+unused, use_err = mo.sql("use CLONE_CASE_SRC")
+rows, err = mo.sql("show tables where Tables_in_CLONE_CASE_SRC = 'other_only'")
+out_seen = "error" if use_err != None or err != None else rows[0][0]
+$$;
+call clone_case_src.p_implicit_show(@source_implicit_show);
+select @source_implicit_show;
+create database RejectedCaseCopy clone clone_case_src;
+select (select count(*) from mo_catalog.mo_database where datname = 'RejectedCaseCopy') as db_count, (select count(*) from mo_catalog.mo_tables where reldatabase = 'RejectedCaseCopy') as table_count, (select count(*) from mo_catalog.mo_stored_procedure where db = 'RejectedCaseCopy') as procedure_count;
 -- @session
 set global lower_case_table_names = 0;
 -- @session:id=7&user=sys:dump&password=111
 drop database if exists CloneCaseCopy;
+drop database if exists RejectedCaseCopy;
 drop database if exists CLONE_CASE_SRC;
 drop database if exists clone_case_src;
 -- @session

@@ -1030,6 +1030,27 @@ func rewriteCloneSQLRoutineBody(
 		return "", err
 	}
 	defer freeStatements(stmts)
+	defaultDatabaseKnown := (kind != cloneStarlarkSQLLiteral && lowerCaseTableNames != 2) ||
+		cloneRoutineKeepsDefaultDatabase(stmts, srcDBName, lowerCaseTableNames)
+	rewritten, err := rewriteParsedCloneSQLRoutineBody(ctx, stmts, body, sqlMode, srcDBName, dstDBName,
+		lowerCaseTableNames, kind, defaultDatabaseKnown)
+	if err != nil {
+		return "", err
+	}
+	if parseAsExpression && rewritten != body {
+		rewritten = strings.TrimPrefix(rewritten, "select ")
+	}
+	return rewritten, nil
+}
+
+func rewriteParsedCloneSQLRoutineBody(
+	ctx context.Context,
+	stmts []tree.Statement,
+	body, sqlMode, srcDBName, dstDBName string,
+	lowerCaseTableNames int64,
+	kind cloneSQLBodyKind,
+	defaultDatabaseKnown bool,
+) (string, error) {
 	starlarkSQL := kind == cloneStarlarkSQLLiteral
 	if starlarkSQL && len(stmts) != 1 {
 		return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
@@ -1045,7 +1066,7 @@ func rewriteCloneSQLRoutineBody(
 	}
 	original := formatCloneRoutineStatements(stmts, options...)
 	remapped, err := remapCloneRoutineStatements(
-		ctx, stmts, srcDBName, dstDBName, lowerCaseTableNames, starlarkSQL,
+		ctx, stmts, srcDBName, dstDBName, lowerCaseTableNames, starlarkSQL, defaultDatabaseKnown,
 	)
 	if err != nil {
 		return "", err
@@ -1071,9 +1092,6 @@ func rewriteCloneSQLRoutineBody(
 		if len(formatted) != 1 {
 			return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
 		}
-	}
-	if parseAsExpression {
-		rewritten = strings.TrimPrefix(rewritten, "select ")
 	}
 	return rewritten, nil
 }

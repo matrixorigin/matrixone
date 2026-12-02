@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"go.starlark.net/resolve"
 	"go.starlark.net/syntax"
 )
@@ -31,12 +32,19 @@ type cloneStarlarkEdit struct {
 	replacement string
 }
 
+type cloneStarlarkSQLCall struct {
+	literal    *syntax.Literal
+	query      string
+	statements []tree.Statement
+}
+
 type cloneStarlarkBodyRewriter struct {
 	ctx                 context.Context
 	body                string
 	srcDBName           string
 	dstDBName           string
 	lowerCaseTableNames int64
+	calls               []cloneStarlarkSQLCall
 	edits               []cloneStarlarkEdit
 }
 
@@ -70,8 +78,25 @@ func rewriteCloneStarlarkProcedureBody(
 		dstDBName:           dstDBName,
 		lowerCaseTableNames: lowerCaseTableNames,
 	}
+	defer func() {
+		for _, call := range rewriter.calls {
+			freeStatements(call.statements)
+		}
+	}()
 	if err = rewriter.walkStmts(file.Stmts); err != nil {
 		return "", err
+	}
+	defaultDatabaseKnown := true
+	for _, call := range rewriter.calls {
+		if !cloneRoutineKeepsDefaultDatabase(call.statements, srcDBName, lowerCaseTableNames) {
+			defaultDatabaseKnown = false
+			break
+		}
+	}
+	for _, call := range rewriter.calls {
+		if err := rewriter.rewriteMoSQLCall(call, defaultDatabaseKnown); err != nil {
+			return "", err
+		}
 	}
 	if len(rewriter.edits) == 0 {
 		return body, nil
@@ -237,7 +262,7 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 		return r.walkExpr(expr.X, nil)
 	case *syntax.CallExpr:
 		if isStarlarkMoSQLCall(expr) {
-			if err := r.rewriteMoSQLCall(expr); err != nil {
+			if err := r.collectMoSQLCall(expr); err != nil {
 				return err
 			}
 		}
@@ -291,7 +316,7 @@ func (r *cloneStarlarkBodyRewriter) walkExprs(exprs []syntax.Expr) error {
 	return nil
 }
 
-func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) error {
+func (r *cloneStarlarkBodyRewriter) collectMoSQLCall(call *syntax.CallExpr) error {
 	if len(call.Args) != 1 {
 		return r.unsupportedMoSQL(call, "requires exactly one argument")
 	}
@@ -313,24 +338,35 @@ func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) erro
 	}
 	// mo.sql calls BackgroundExec.Exec, which parses with the default
 	// SQL mode and permits a single statement.
-	rewritten, err := rewriteCloneSQLRoutineBody(
+	statements, _, err := parseCloneRoutineBody(r.ctx, query, "", r.lowerCaseTableNames, false)
+	if err != nil {
+		return r.sqlRewriteError(literal, err)
+	}
+	if len(statements) != 1 {
+		freeStatements(statements)
+		return r.sqlRewriteError(literal, moerr.NewNotSupported(r.ctx, "mo.sql requires a single SQL statement"))
+	}
+	r.calls = append(r.calls, cloneStarlarkSQLCall{literal: literal, query: query, statements: statements})
+	return nil
+}
+
+func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call cloneStarlarkSQLCall, defaultDatabaseKnown bool) error {
+	literal := call.literal
+	rewritten, err := rewriteParsedCloneSQLRoutineBody(
 		r.ctx,
-		query,
+		call.statements,
+		call.query,
 		"",
 		r.srcDBName,
 		r.dstDBName,
 		r.lowerCaseTableNames,
 		cloneStarlarkSQLLiteral,
+		defaultDatabaseKnown,
 	)
 	if err != nil {
-		return moerr.NewNotSupportedf(
-			r.ctx,
-			"cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line %d: %v",
-			syntax.Start(literal).Line,
-			err,
-		)
+		return r.sqlRewriteError(literal, err)
 	}
-	if rewritten == query {
+	if rewritten == call.query {
 		return nil
 	}
 	// Starlark strings cannot quote invalid UTF-8 bytes. Reject SQL that
@@ -352,6 +388,12 @@ func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) erro
 		replacement: syntax.Quote(rewritten, false),
 	})
 	return nil
+}
+
+func (r *cloneStarlarkBodyRewriter) sqlRewriteError(literal *syntax.Literal, err error) error {
+	return moerr.NewNotSupportedf(r.ctx,
+		"cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line %d: %v",
+		syntax.Start(literal).Line, err)
 }
 
 func (r *cloneStarlarkBodyRewriter) unsupportedMoSQL(node syntax.Node, detail string) error {
