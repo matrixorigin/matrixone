@@ -91,8 +91,6 @@ func releasePhraseCursors(cursors []*phraseCursor) {
 		}
 		phraseBufPool.Put(c.buf)
 		c.buf = nil
-		c.bDocs = nil
-		c.bPos = nil
 	}
 }
 

@@ -7110,22 +7110,22 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 			}
 			return false
 		}
-		require.Len(t, query.Nodes[assertNodeID].Children, 1)
-		require.Equal(t, plan.Node_JOIN, query.Nodes[query.Nodes[assertNodeID].Children[0]].NodeType,
-			"ODKU CHECK must consume the per-action DEDUP UPDATE stream")
-		hasDedupUpdateBelowAssert := false
-		for nodeID, node := range query.Nodes {
+		foundDedupUpdate := false
+		for _, node := range query.Nodes {
 			if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-				node.OnDuplicateAction == plan.Node_UPDATE &&
-				containsNode(query.Nodes[assertNodeID].Children[0], int32(nodeID)) {
+				node.OnDuplicateAction == plan.Node_UPDATE {
+				require.Len(t, node.Children, 2)
+				require.True(t, containsNode(node.Children[1], assertNodeID),
+					"the offered CHECK must run before DEDUP consumes the input")
 				require.NotNil(t, node.DedupJoinCtx)
-				require.True(t, node.DedupJoinCtx.EmitActionRows)
-				hasDedupUpdateBelowAssert = true
+				require.Len(t, node.DedupJoinCtx.UpdateRowChecks, 1)
+				require.True(t, exprContainsFunction(node.DedupJoinCtx.UpdateRowChecks[0], "_check_constraint_assert"))
+				require.True(t, node.DedupJoinCtx.EmitActionRows, "the changed FK still requires action rows")
+				foundDedupUpdate = true
 				break
 			}
 		}
-		require.True(t, hasDedupUpdateBelowAssert,
-			"CHECK assertion must remain above every ordered DEDUP UPDATE action")
+		require.True(t, foundDedupUpdate)
 	})
 }
 

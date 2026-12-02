@@ -427,8 +427,10 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			if err = ctr.evalAggVector(ctr.bat, proc); err != nil {
 				return result, err
 			}
-			if err = ctr.validateLagLeadOffsets(0, window, proc); err != nil {
-				return result, err
+			for i := range window.WinSpecList {
+				if err = ctr.validateLagLeadOffsets(i, window, proc); err != nil {
+					return result, err
+				}
 			}
 			if err = ctr.validateIndicatorPeriods(0, window, proc); err != nil {
 				return result, err
