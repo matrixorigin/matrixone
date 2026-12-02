@@ -1646,16 +1646,16 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	return nil
 }
 
-// jsonSearchModeNeedsDocumentCheck identifies mode expressions whose evaluation
+// jsonSearchArgumentNeedsPrefixCheck identifies arguments whose evaluation
 // can fail or emit diagnostics. Reading a column or a literal is safe.
-func jsonSearchModeNeedsDocumentCheck(executor ExpressionExecutor) bool {
+func jsonSearchArgumentNeedsPrefixCheck(executor ExpressionExecutor) bool {
 	switch source := executor.(type) {
 	case *ColumnExpressionExecutor, *FixedVectorExpressionExecutor:
 		return false
 	case *memoExpressionExecutor:
-		return jsonSearchModeNeedsDocumentCheck(source.state.executor)
+		return jsonSearchArgumentNeedsPrefixCheck(source.state.executor)
 	case *memoRootExpressionExecutor:
-		return jsonSearchModeNeedsDocumentCheck(source.executor)
+		return jsonSearchArgumentNeedsPrefixCheck(source.executor)
 	default:
 		return true
 	}
@@ -1689,24 +1689,79 @@ func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
 	if rowCount == 0 {
 		return selected, nil
 	}
-	hasDocumentRows := !noRowsSelected(selected, rowCount)
-	if hasDocumentRows && jsonSearchModeNeedsDocumentCheck(expr.parameterExecutor[1]) {
+	// The escape remains row-independent and its diagnostics belong to the
+	// enclosing expression, including calls with a NULL document.
+	evalEscape := func() error {
+		if len(expr.parameterExecutor) <= 3 {
+			return nil
+		}
+		value, err := expr.parameterExecutor[3].Eval(proc, batches, outerSelection)
+		expr.parameterResults[3] = value
+		return err
+	}
+	if noRowsSelected(selected, rowCount) {
+		return selected, evalEscape()
+	}
+
+	// Use MySQL's document, mode, paths, then pattern evaluation order.
+	// Values that are read without executing an expression need no prefix
+	// check: the kernel validates their contents in the same order.
+	lastComputed := -1
+	if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[2]) {
+		lastComputed = len(expr.parameterExecutor)
+	} else {
+		for i := 4; i < len(expr.parameterExecutor); i++ {
+			if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[i]) {
+				lastComputed = i
+			}
+		}
+		if lastComputed < 0 && jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[1]) {
+			lastComputed = 1
+		}
+	}
+	if lastComputed >= 0 {
 		isBin := isBinaryLiteralResult(expr.parameterExecutor[0], document)
 		if err := function.ValidateJSONSearchDocuments(proc, document, isBin, rowCount, selected); err != nil {
 			return nil, err
 		}
 	}
-	for i := 1; i < len(expr.parameterExecutor); i++ {
-		argumentSelection := selected
-		if i == 3 {
-			// The constant escape owns diagnostics for every row on which
-			// the enclosing expression invoked JSON_SEARCH.
-			argumentSelection = outerSelection
-		} else if !hasDocumentRows {
-			continue
+	if lastComputed > 1 && selected != &expr.branchRows {
+		if err := expr.initSelected(&expr.branchRows, selected, rowCount); err != nil {
+			return nil, err
 		}
-		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, argumentSelection)
+		selected = &expr.branchRows
+	}
+
+	eval := func(i int) error {
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selected)
 		if err != nil {
+			return err
+		}
+		if i == 1 {
+			if err := evalEscape(); err != nil {
+				return err
+			}
+		}
+		if i != 2 && i < lastComputed {
+			value := expr.parameterResults[i]
+			isBin := isBinaryLiteralResult(expr.parameterExecutor[i], value)
+			return function.AdvanceJSONSearchRows(proc, value, isBin, rowCount, selected, i)
+		}
+		return nil
+	}
+	if err := eval(1); err != nil {
+		return nil, err
+	}
+	for i := 4; i < len(expr.parameterExecutor); i++ {
+		if noRowsSelected(selected, rowCount) {
+			return selected, nil
+		}
+		if err := eval(i); err != nil {
+			return nil, err
+		}
+	}
+	if !noRowsSelected(selected, rowCount) {
+		if err := eval(2); err != nil {
 			return nil, err
 		}
 	}

@@ -393,3 +393,25 @@ func TestJSONSearchPreservesDocumentDepthError(t *testing.T) {
 	err := fc.fn(fc.parameters, fc.result, proc, 1)
 	require.ErrorContains(t, err, "nesting depth exceeds 100")
 }
+
+func TestJSONSearchBitPatternUsesDeclaredWidth(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	bit := types.T_bit.ToType()
+	bit.Width = 16
+	testCase := NewFunctionTestCase(
+		proc,
+		[]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`["x","\u0000x","\u0000X"]`}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
+			NewFunctionTestInput(bit, []uint64{0x78, 0x58}, nil),
+		},
+		NewFunctionTestResult(types.T_json.ToType(), false, nil, nil),
+		JSONSearch,
+	)
+	defer testCase.Free()
+	require.NoError(t, testCase.result.PreExtendAndReset(2))
+	require.NoError(t, testCase.fn(testCase.parameters, testCase.result, proc, 2))
+	out := testCase.result.GetResultVector()
+	require.Equal(t, `"$[1]"`, jsonVectorRowString(t, out, 0))
+	require.Equal(t, `"$[2]"`, jsonVectorRowString(t, out, 1))
+}

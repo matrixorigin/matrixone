@@ -441,6 +441,16 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 
 func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, error) {
 	patternExpr := args[2]
+	if types.T(patternExpr.Typ.Id) == types.T_bit {
+		target := function.JSONSearchBitPatternType().PlanType()
+		var err error
+		patternExpr, err = appendExplicitCastBeforeExpr(ctx, patternExpr, target)
+		if err != nil {
+			return nil, err
+		}
+		args = append([]*Expr(nil), args...)
+		args[2] = patternExpr
+	}
 	pattern, hasPatternCollation := collationForExpression(patternExpr)
 	patternType := makeTypeByPlan2Expr(patternExpr)
 	jsonSource := patternExpr

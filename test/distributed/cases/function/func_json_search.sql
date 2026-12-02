@@ -118,7 +118,14 @@ SELECT JSON_SEARCH(doc, 'all', term_ci) AS ci_loc FROM t_json_search ORDER BY id
 SELECT JSON_SEARCH(doc, 'one', term_unicode, CAST('!' AS BINARY)) AS binary_tie FROM t_json_search WHERE id = 2;
 SELECT JSON_SEARCH(doc, 'one', term_unicode COLLATE utf8mb4_unicode_ci, CAST('!' AS BINARY)) AS explicit_over_binary FROM t_json_search WHERE id = 2;
 SELECT JSON_SEARCH(IF(id = 2, NULL, doc), IF(JSON_DEPTH(IF(id = 2, 'not-json', '[]')) = 1, 'one', 'all'), 'x') AS masked_mode FROM t_json_search WHERE id IN (1, 2) ORDER BY id;
+SELECT JSON_SEARCH(doc, IF(id = 2, NULL, 'one'), 'x', NULL, CONCAT('$.a[', JSON_DEPTH(IF(id = 2, 'not-json', '[]')) - 1, ']')) AS masked_null_mode FROM t_json_search WHERE id IN (1, 2) ORDER BY id;
+SELECT JSON_SEARCH(doc, 'one', 'x', NULL, IF(id = 2, NULL, '$.a'), CONCAT('$.a[', JSON_DEPTH(IF(id = 2, 'not-json', '[]')) - 1, ']')) AS masked_null_path FROM t_json_search WHERE id IN (1, 2) ORDER BY id;
+SELECT JSON_SEARCH(doc, 'one', 'x', NULL, 'bad', JSON_DEPTH(IF(id = 2, 'not-json', '[]'))) AS invalid_first_path FROM t_json_search WHERE id = 2;
 DROP TABLE t_json_search;
+CREATE TABLE t_json_search_bit (id INT PRIMARY KEY, pattern BIT(16));
+INSERT INTO t_json_search_bit VALUES (1, b'01111000');
+SELECT JSON_SEARCH('["x","\\u0000x","\\u0000X"]', 'one', pattern) AS bit_pattern FROM t_json_search_bit;
+DROP TABLE t_json_search_bit;
 
 -- Views support JSON_SEARCH; generated columns and HASH partition definitions reject it.
 DROP VIEW IF EXISTS v_json_search;

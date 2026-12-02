@@ -17,6 +17,7 @@ package bytejson
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -36,6 +37,14 @@ func exactSearchMatcher(want string) func([]byte) (bool, error) {
 	}
 }
 
+func (doc ByteJson) testSearchStringPaths(ctx context.Context, paths []*Path, match func([]byte) (bool, error), stop bool, maxBytes int) ([]string, error) {
+	locations, _, release, err := doc.searchStringPaths(ctx, paths, match, stop, maxBytes, nil)
+	if release != nil {
+		release()
+	}
+	return locations, err
+}
+
 func TestSearchStringPathsReportsCompleteLocations(t *testing.T) {
 	document, err := ParseFromByteSlice([]byte(
 		`{"a":["x","x"],"one potato":{"x":"x"},"n":1,"bool":true,"null":null,"nested":[{"x":"x"}]}`,
@@ -47,8 +56,8 @@ func TestSearchStringPathsReportsCompleteLocations(t *testing.T) {
 		mustSearchPath(t, `$."one potato".x`),
 		mustSearchPath(t, `$**.x`),
 	}
-	got, err := document.SearchStringPaths(
-		context.Background(), paths, exactSearchMatcher("x"), false, 100, 4096)
+	got, err := document.testSearchStringPaths(
+		context.Background(), paths, exactSearchMatcher("x"), false, 4096)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"$.a[0]",
@@ -57,8 +66,8 @@ func TestSearchStringPathsReportsCompleteLocations(t *testing.T) {
 		"$.nested[0].x",
 	}, got)
 
-	got, err = document.SearchStringPaths(
-		context.Background(), paths, exactSearchMatcher("x"), true, 100, 4096)
+	got, err = document.testSearchStringPaths(
+		context.Background(), paths, exactSearchMatcher("x"), true, 4096)
 	require.NoError(t, err)
 	require.Equal(t, []string{"$.a[0]"}, got)
 }
@@ -69,12 +78,11 @@ func TestSearchStringPathsIgnoresNonStringLeavesAndKeys(t *testing.T) {
 	))
 	require.NoError(t, err)
 
-	got, err := document.SearchStringPaths(
+	got, err := document.testSearchStringPaths(
 		context.Background(),
 		[]*Path{NewRecursiveSearchPath()},
 		exactSearchMatcher("1"),
 		false,
-		100,
 		4096,
 	)
 	require.NoError(t, err)
@@ -86,18 +94,14 @@ func TestSearchStringPathsBoundsAndCancellation(t *testing.T) {
 	require.NoError(t, err)
 	path := mustSearchPath(t, "$[*]")
 
-	_, err = document.SearchStringPaths(
-		context.Background(), []*Path{path}, exactSearchMatcher("x"), false, 2, 4096)
-	require.ErrorContains(t, err, "path-count limit")
-
-	_, err = document.SearchStringPaths(
-		context.Background(), []*Path{path}, exactSearchMatcher("x"), false, 100, len("$[0]")-1)
+	_, err = document.testSearchStringPaths(
+		context.Background(), []*Path{path}, exactSearchMatcher("x"), false, len("$[0]")-1)
 	require.ErrorContains(t, err, "byte limit")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = document.SearchStringPaths(
-		ctx, []*Path{path}, exactSearchMatcher("x"), false, 100, 4096)
+	_, err = document.testSearchStringPaths(
+		ctx, []*Path{path}, exactSearchMatcher("x"), false, 4096)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -120,7 +124,7 @@ func TestSearchStringPathsSearchesSelectedSubtrees(t *testing.T) {
 			for _, path := range tc.paths {
 				paths = append(paths, mustSearchPath(t, path))
 			}
-			got, err := document.SearchStringPaths(context.Background(), paths, exactSearchMatcher("x"), false, 100, 4096)
+			got, err := document.testSearchStringPaths(context.Background(), paths, exactSearchMatcher("x"), false, 4096)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.want, got)
 		})
@@ -139,7 +143,7 @@ func TestSearchStringPathsOnlyIndexesActualArrays(t *testing.T) {
 		doc, err := ParseFromByteSlice([]byte(tc.document))
 		require.NoError(t, err)
 		for _, filter := range []string{"$[0]", "$[last]", "$[0 to 1]", "$[*]"} {
-			found, err := doc.SearchStringPaths(t.Context(), []*Path{mustSearchPath(t, filter)}, exactSearchMatcher("x"), false, 100, 4096)
+			found, err := doc.testSearchStringPaths(t.Context(), []*Path{mustSearchPath(t, filter)}, exactSearchMatcher("x"), false, 4096)
 			require.NoError(t, err)
 			require.ElementsMatch(t, tc.want, found, "%s on %s", filter, tc.document)
 		}
@@ -161,7 +165,7 @@ func TestSearchStringPathsRoundTripsKeys(t *testing.T) {
 	} {
 		doc, err := ParseFromByteSlice([]byte(tc.document))
 		require.NoError(t, err)
-		found, err := doc.SearchStringPaths(t.Context(), []*Path{NewRecursiveSearchPath()}, exactSearchMatcher("x"), false, 100, 4096)
+		found, err := doc.testSearchStringPaths(t.Context(), []*Path{NewRecursiveSearchPath()}, exactSearchMatcher("x"), false, 4096)
 		require.NoError(t, err)
 		require.Equal(t, []string{tc.wantPath}, found)
 		value, exists := doc.QuerySimpleNoWrap(mustSearchPath(t, found[0]))
@@ -175,10 +179,10 @@ func TestSearchStringPathsVisitsRepeatedRecursiveStateOnce(t *testing.T) {
 	require.NoError(t, err)
 	filter := mustSearchPath(t, "$"+strings.Repeat("**.a", 6))
 	calls := 0
-	found, err := doc.SearchStringPaths(t.Context(), []*Path{filter}, func([]byte) (bool, error) {
+	found, err := doc.testSearchStringPaths(t.Context(), []*Path{filter}, func([]byte) (bool, error) {
 		calls++
 		return false, nil
-	}, false, 100, 4096)
+	}, false, 4096)
 	require.NoError(t, err)
 	require.Empty(t, found)
 	require.Equal(t, 1, calls)
@@ -196,7 +200,7 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 	} {
 		path, err := ParseSearchPath(tc.filter)
 		require.NoError(t, err)
-		found, err := doc.SearchStringPaths(t.Context(), []*Path{&path}, exactSearchMatcher("x"), false, 100, 4096)
+		found, err := doc.testSearchStringPaths(t.Context(), []*Path{&path}, exactSearchMatcher("x"), false, 4096)
 		require.NoError(t, err)
 		require.Equal(t, []string{tc.want}, found)
 		value, exists := doc.QuerySimpleNoWrap(mustSearchPath(t, found[0]))
@@ -224,4 +228,76 @@ func TestJSONPathPreservesTrailingUnicodeSpaceInLegacyKey(t *testing.T) {
 
 	_, err = ParseSearchPath("$.a\u2003")
 	require.ErrorContains(t, err, "invalid json path")
+}
+
+func TestSearchStringPathsEncodedLimit(t *testing.T) {
+	doc, err := ParseFromByteSlice([]byte(`["x","x"]`))
+	require.NoError(t, err)
+	paths := []*Path{NewRecursiveSearchPath()}
+	match := exactSearchMatcher("x")
+	exactSize := 1 + headerSize + 2*(valEntrySize+1+len("$[0]"))
+	locations, err := doc.testSearchStringPaths(t.Context(), paths, match, false, exactSize)
+	require.NoError(t, err)
+	var encoded []byte
+	found, err := doc.WriteSearchStringPaths(t.Context(), paths, match, false, exactSize, nil, func(size int, write func([]byte) error) error {
+		encoded = make([]byte, size)
+		return write(encoded)
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	want, err := CreateByteJSON([]any{"$[0]", "$[1]"})
+	require.NoError(t, err)
+	wantBytes, err := want.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, encoded)
+	require.Len(t, encoded, exactSize)
+	require.Equal(t, []string{"$[0]", "$[1]"}, locations)
+
+	_, err = doc.testSearchStringPaths(t.Context(), paths, match, false, exactSize-1)
+	require.ErrorContains(t, err, "byte limit")
+	locations, err = doc.testSearchStringPaths(t.Context(), paths, match, true, 1+1+len("$[0]"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"$[0]"}, locations)
+}
+
+func TestSearchStringPathsLargeValidResult(t *testing.T) {
+	const count = (1 << 20) + 1
+	doc, err := ParseFromByteSlice([]byte("[" + strings.Repeat(`"x",`, count-1) + `"x"]`))
+	require.NoError(t, err)
+	var encoded []byte
+	found, err := doc.WriteSearchStringPaths(t.Context(), []*Path{NewRecursiveSearchPath()}, exactSearchMatcher("x"), false, 32<<20, nil, func(size int, write func([]byte) error) error {
+		encoded = make([]byte, size)
+		return write(encoded)
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	var decoded ByteJson
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.Equal(t, count, decoded.GetElemCnt())
+	require.Equal(t, "$[1048576]", string(decoded.GetArrayElem(count-1).GetString()))
+}
+
+func TestSearchStringPathsReleasesReservedCapacity(t *testing.T) {
+	doc, err := ParseFromByteSlice([]byte(`["x","x"]`))
+	require.NoError(t, err)
+	paths := []*Path{NewRecursiveSearchPath()}
+	var reserved uint64
+	reserve := func(size uint64) (func(), error) {
+		reserved += size
+		return func() { reserved -= size }, nil
+	}
+	writeErr := errors.New("writer failed")
+	write := func(int, func([]byte) error) error {
+		require.Positive(t, reserved)
+		return writeErr
+	}
+	found, err := doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), false, 4096, reserve, write)
+	require.ErrorIs(t, err, writeErr)
+	require.False(t, found)
+	require.Zero(t, reserved)
+
+	found, err = doc.WriteSearchStringPaths(t.Context(), paths, exactSearchMatcher("x"), false, 10, reserve, write)
+	require.ErrorContains(t, err, "byte limit")
+	require.False(t, found)
+	require.Zero(t, reserved)
 }
