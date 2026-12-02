@@ -850,7 +850,8 @@ create procedure clone_case_src.p_explicit_show(out seen varchar(32)) language '
 $$
 unused, use_err = mo.sql("use CLONE_CASE_SRC")
 rows, err = mo.sql("show tables from CLONE_CASE_SRC where Tables_in_CLONE_CASE_SRC = 'other_only'")
-out_seen = "error" if use_err != None or err != None else rows[0][0]
+local_rows, local_err = mo.sql("show tables from clone_case_src where Tables_in_clone_case_src = 't'")
+out_seen = "error" if use_err != None or err != None or local_err != None or len(rows) != 1 or len(local_rows) != 1 else rows[0][0] + ":" + local_rows[0][0]
 $$;
 create database CloneCaseCopy clone clone_case_src;
 update CloneCaseCopy.t set n = 9;
@@ -883,7 +884,7 @@ call clone_case_src.p_explicit_show(@show_source);
 call CloneCaseCopy.p_explicit_show(@show_copy);
 select @show_source, @show_copy;
 @show_source    @show_copy
-other_only    other_only
+other_only:t    other_only:t
 call CloneCaseCopy.p_case_other_write(@case_write_ok);
 select @case_write_ok;
 @case_write_ok

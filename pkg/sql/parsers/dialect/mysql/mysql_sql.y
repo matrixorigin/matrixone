@@ -5958,7 +5958,7 @@ database_name_opt:
     }
 |   from_or_in ident
     {
-        $$ = $2.Compare()
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
     }
 
 table_column_name:

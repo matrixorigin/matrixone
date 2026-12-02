@@ -22838,7 +22838,7 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line mysql_sql.y:5960
 		{
-			yyVAL.str = yyDollar[2].cstrUnion().Compare()
+			yyVAL.str = yylex.(*Lexer).GetDbOrTblName(yyDollar[2].cstrUnion().Origin())
 		}
 	case 825:
 		yyDollar = yyS[yypt-2 : yypt+1]
