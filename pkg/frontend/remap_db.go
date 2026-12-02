@@ -29,8 +29,11 @@ type remapDbContext struct {
 	ctx                 context.Context
 	databases           map[string]string
 	lowerCaseTableNames int64
-	remapUseDatabase    bool
-	unsupported         *bool
+	// Cloned routines use catalog identities. Hint rules keep their existing
+	// case-insensitive matching in mode 2.
+	matchCatalogDatabase bool
+	remapUseDatabase     bool
+	unsupported          *bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
 	// bodies that execute USE. The default database is then path-dependent for
 	// control-flow branches, and assigning one database to every unqualified
@@ -77,8 +80,23 @@ func lookupRemappedDatabase(databases map[string]string, database string, lowerC
 	return target, ok
 }
 
+func cloneCatalogDatabaseKey(database string, lowerCaseTableNames int64) string {
+	if lowerCaseTableNames == 1 {
+		return tree.NewCStr(database, 1).Compare()
+	}
+	return database
+}
+
+func (remap remapDbContext) databaseTarget(database string) (string, bool) {
+	if remap.matchCatalogDatabase {
+		target, ok := remap.databases[cloneCatalogDatabaseKey(database, remap.lowerCaseTableNames)]
+		return target, ok
+	}
+	return lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
+}
+
 func (remap remapDbContext) lookup(database string) (string, bool) {
-	target, ok := lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
+	target, ok := remap.databaseTarget(database)
 	if remap.starlark != nil && ok {
 		remap.starlark.remapped = true
 	}
@@ -181,19 +199,16 @@ func remapCloneRoutineStatements(
 	if parsers.IsSystemDatabase(sourceDatabase) || parsers.IsSystemDatabase(targetDatabase) {
 		return false, moerr.NewParseErrorf(ctx, "remapdb must not remap a system database, got %q -> %q", sourceDatabase, targetDatabase)
 	}
-	sourceKey := tree.NewCStr(sourceDatabase, lowerCaseTableNames).Compare()
-	targetKey := tree.NewCStr(targetDatabase, lowerCaseTableNames).Compare()
+	sourceKey := cloneCatalogDatabaseKey(sourceDatabase, lowerCaseTableNames)
+	targetKey := cloneCatalogDatabaseKey(targetDatabase, lowerCaseTableNames)
 	if sourceKey == targetKey {
 		return false, moerr.NewParseErrorf(ctx, "remapdb: database %q must not be both a source and a destination (chaining is not allowed)", sourceKey)
-	}
-	if lowerCaseTableNames == 1 {
-		targetDatabase = targetKey
 	}
 	unsupported := false
 	var walkErr error
 	walk := remapDbContext{
-		ctx: ctx, databases: map[string]string{sourceKey: targetDatabase}, lowerCaseTableNames: lowerCaseTableNames,
-		remapUseDatabase: true, unsupported: &unsupported,
+		ctx: ctx, databases: map[string]string{sourceKey: targetKey}, lowerCaseTableNames: lowerCaseTableNames,
+		matchCatalogDatabase: true, remapUseDatabase: true, unsupported: &unsupported,
 	}
 	if starlarkSQL {
 		walk.starlark = &cloneStarlarkRemap{sourceDatabase: sourceDatabase}
@@ -907,7 +922,7 @@ func remapDbInShowTablesWhere(stmt *tree.ShowTables, originalDatabase string, re
 	}
 	// An omitted FROM follows the invocation database. Only mark the
 	// literal as changed if its predicate actually names the SHOW column.
-	target, mapped := lookupRemappedDatabase(remap.databases, originalDatabase, remap.lowerCaseTableNames)
+	target, mapped := remap.databaseTarget(originalDatabase)
 	if !mapped {
 		remapDbInWhere(stmt.Where, remap)
 		return
@@ -1369,7 +1384,7 @@ func remapColumnName(name *tree.UnresolvedName, remap remapDbContext) {
 	if name.NumParts <= databasePart {
 		return
 	}
-	if target, ok := remap.lookup(name.CStrParts[databasePart].Compare()); ok {
+	if target, ok := remap.lookup(name.CStrParts[databasePart].Origin()); ok {
 		name.CStrParts[databasePart] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }
@@ -1383,12 +1398,10 @@ func remapFunctionName(name *tree.UnresolvedName, remap remapDbContext) {
 		return
 	}
 	part := 1
-	database := name.TblName()
 	if name.NumParts >= 3 {
 		part = 2
-		database = name.DbName()
 	}
-	if target, ok := remap.lookup(database); ok {
+	if target, ok := remap.lookup(name.CStrParts[part].Origin()); ok {
 		name.CStrParts[part] = tree.NewCStr(target, remap.lowerCaseTableNames)
 	}
 }

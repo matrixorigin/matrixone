@@ -609,7 +609,7 @@ drop database if exists db1;
 drop publication if exists sys_pub;
 drop database if exists db2;
 
--- Mode 2 keeps the catalog spelling even when clone matching folds case.
+-- Mode 2 preserves the identity of distinct databases with case-variant names.
 set @clone_saved_case_mode = @@global.lower_case_table_names;
 set global lower_case_table_names = 2;
 -- @session:id=6&user=sys:dump&password=111
@@ -617,12 +617,27 @@ select @@lower_case_table_names as active_case_mode;
 create database clone_case_src;
 create table clone_case_src.t(n int);
 insert into clone_case_src.t values (7);
+create database CLONE_CASE_SRC;
+create table CLONE_CASE_SRC.t(n int);
+insert into CLONE_CASE_SRC.t values (99);
 create procedure clone_case_src.p_case_sql() 'begin use clone_case_src; select n as case_value from t; end';
 create procedure clone_case_src.p_case_starlark(out seen int) language 'starlark'
 $$
 unused, use_err = mo.sql("use clone_case_src")
 rows, err = mo.sql("select n from t")
 out_seen = -1 if use_err != None or err != None else int(rows[0][0])
+$$;
+create procedure clone_case_src.p_case_pair_sql() 'begin select concat((select clone_case_src.t.n from clone_case_src.t), '':'', (select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t)) as case_pair; end';
+create procedure clone_case_src.p_case_pair(out seen varchar(20)) language 'starlark'
+$$
+local_rows, local_err = mo.sql("select clone_case_src.t.n from clone_case_src.t")
+other_rows, other_err = mo.sql("select CLONE_CASE_SRC.t.n from CLONE_CASE_SRC.t")
+out_seen = "error" if local_err != None or other_err != None else str(local_rows[0][0]) + ":" + str(other_rows[0][0])
+$$;
+create procedure clone_case_src.p_case_other_write(out ok int) language 'starlark'
+$$
+unused, err = mo.sql("update CLONE_CASE_SRC.t set n = n + 1")
+out_ok = 1 if err == None else 0
 $$;
 create database CloneCaseCopy clone clone_case_src;
 update CloneCaseCopy.t set n = 9;
@@ -632,10 +647,19 @@ call CloneCaseCopy.p_case_sql();
 call clone_case_src.p_case_starlark(@case_source);
 call CloneCaseCopy.p_case_starlark(@case_copy);
 select @case_source, @case_copy;
+call clone_case_src.p_case_pair_sql();
+call CloneCaseCopy.p_case_pair_sql();
+call clone_case_src.p_case_pair(@case_pair_source);
+call CloneCaseCopy.p_case_pair(@case_pair_copy);
+select @case_pair_source, @case_pair_copy;
+call CloneCaseCopy.p_case_other_write(@case_write_ok);
+select @case_write_ok;
+select (select n from clone_case_src.t) as source_n, (select n from CLONE_CASE_SRC.t) as other_n, (select n from CloneCaseCopy.t) as clone_n;
 -- @session
 set global lower_case_table_names = 0;
 -- @session:id=7&user=sys:dump&password=111
 drop database if exists CloneCaseCopy;
+drop database if exists CLONE_CASE_SRC;
 drop database if exists clone_case_src;
 -- @session
 set global lower_case_table_names = @clone_saved_case_mode;
