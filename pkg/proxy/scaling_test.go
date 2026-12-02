@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/lni/goutils/leaktest"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -108,5 +110,54 @@ func TestDoScalingIn(t *testing.T) {
 			}
 			tp.re.connManager.Unlock()
 		}
+	}
+}
+
+func TestScalingRetainsUnqueuedDrain(t *testing.T) {
+	for _, reason := range []string{"busy", "full"} {
+		t.Run(reason, func(t *testing.T) {
+			logger := runtime.DefaultRuntime().Logger()
+			hc := &mockHAKeeperClient{}
+			hc.updateCN("draining", "draining-addr", nil)
+			require.NoError(t, hc.updateCNWorkState(t.Context(), logpb.CNWorkState{
+				UUID: "draining", State: metadata.WorkState_Draining,
+			}))
+			mc := clusterservice.NewMOCluster("", hc, time.Hour)
+			defer mc.Close()
+			mc.ForceRefresh(true)
+			queue := make(chan *tunnel, 1)
+			manager := newConnManager()
+			s := newScaling(manager, newTunnelDeliver(queue, logger), mc, logger, false)
+			tun := newTunnel(t.Context(), logger, nil, withRebalancePolicy(RebalancePolicyPassive))
+			defer func() { require.NoError(t, tun.Close()) }()
+			tun.cc = &clientConn{}
+			tun.mu.started = true
+			manager.connect(&CNServer{uuid: "draining"}, tun)
+			if reason == "busy" {
+				func() {
+					tun.mu.Lock()
+					defer tun.mu.Unlock()
+					done := make(chan struct{})
+					go func() {
+						s.doScaling()
+						close(done)
+					}()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("scaling waited on a busy tunnel")
+					}
+				}()
+			} else {
+				queue <- nil
+				s.doScaling()
+				require.Nil(t, <-queue)
+			}
+			require.False(t, tun.mu.inTransfer)
+			require.Empty(t, queue)
+			require.True(t, tun.transferIntent.Load(), "the draining CN can disappear before the next scan")
+			require.NoError(t, tun.Close())
+			require.False(t, tun.transferIntent.Load(), "closing the tunnel releases the pending intent")
+		})
 	}
 }

@@ -28,9 +28,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pluginpb "github.com/matrixorigin/matrixone/pkg/pb/plugin"
 )
@@ -62,8 +64,12 @@ func (c *gatedDiscoveryCluster) pause() {
 }
 
 func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
-	pass := r.startRebalancePass()
-	return r.collectTunnelsContext(context.Background(), hash, pass)
+	candidates := r.collectRebalanceCandidates(context.Background(), hash, r.startRebalancePass())
+	tunnels := make([]*tunnel, 0, len(candidates))
+	for _, candidate := range candidates {
+		tunnels = append(tunnels, candidate.tunnel)
+	}
+	return tunnels
 }
 
 type failedRefreshCluster struct{ clusterservice.MOCluster }
@@ -421,6 +427,102 @@ func TestCollectTunnelsSourceOutsideCurrentRoute(t *testing.T) {
 	}
 }
 
+func TestRebalanceRejectsSupersededRegistration(t *testing.T) {
+	logger := runtime.DefaultRuntime().Logger()
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	label := newLabelInfo("t1", nil)
+	hash := LabelHash("registration")
+	source := &CNServer{uuid: "source", addr: "source-addr", hash: hash, reqLabel: label}
+	target := &CNServer{uuid: "target", addr: "target-addr", hash: hash, reqLabel: label}
+	hc.updateCN(target.uuid, target.addr, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	for _, tc := range []struct {
+		name   string
+		next   *CNServer
+		queued bool
+	}{
+		{name: "unchanged", queued: true},
+		{name: "moved to eligible CN", next: target},
+		{name: "reconnected to same CN", next: source},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queue := make(chan *tunnel, 1)
+			re := &rebalancer{mc: mc, connManager: newConnManager(), tunnelDeliver: newTunnelDeliver(queue, logger)}
+			tun := newTunnel(t.Context(), logger, nil)
+			t.Cleanup(func() { require.NoError(t, tun.Close()) })
+			tun.cc = &clientConn{}
+			tun.mu.started = true
+			re.connManager.connect(source, tun)
+			candidates := re.collectRebalanceCandidates(t.Context(), hash, re.startRebalancePass())
+			require.Len(t, candidates, 1)
+			last := source
+			if tc.next != nil {
+				// A competing migration finishes between selection and queue admission.
+				re.connManager.disconnect(source, tun)
+				re.connManager.connect(tc.next, tun)
+				last = tc.next
+			}
+			defer re.connManager.disconnect(last, tun)
+			re.deliverRebalanceCandidate(hash, candidates[0])
+			require.Equal(t, tc.queued, tun.mu.inTransfer)
+			if tc.queued {
+				require.Len(t, queue, 1)
+				require.Same(t, tun, <-queue)
+			} else {
+				require.Empty(t, queue)
+			}
+		})
+	}
+}
+
+func TestTransferRouteKeepsCurrentTenantTier(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	tenant := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
+	hc.updateCN("current", "current-addr", tenant)
+	hc.updateCN("peer", "peer-addr", tenant)
+	hc.updateCN("shared", "shared-addr", nil)
+	mc.ForceRefresh(true)
+	mgr := newConnManager()
+	r := newRouter(mc, &rebalancer{connManager: mgr}, mgr, false).(*router)
+	ci := clientInfo{labelInfo: newLabelInfo("t1", nil)}
+	excludeCurrent := func(addr string) bool { return addr == "current-addr" }
+
+	cn, err := r.RouteForTransfer(t.Context(), "", ci, excludeCurrent)
+	require.NoError(t, err)
+	require.Equal(t, "peer", cn.uuid)
+	_, err = r.RouteForTransfer(t.Context(), "", ci, func(addr string) bool {
+		return addr != "shared-addr"
+	})
+	require.ErrorIs(t, err, noCNServerErr, "retry exclusions cannot change the route tier")
+
+	// The peer leaves after the move was planned. The current CN is still
+	// eligible, so filtering its address must not make shared the best tier.
+	require.NoError(t, hc.updateCNWorkState(t.Context(), logpb.CNWorkState{
+		UUID: "peer", State: metadata.WorkState_Draining,
+	}))
+	mc.ForceRefresh(true)
+	_, err = r.RouteForTransfer(t.Context(), "", ci, excludeCurrent)
+	require.ErrorIs(t, err, noCNServerErr)
+
+	// Once the current CN is draining too, shared really is the best tier.
+	require.NoError(t, hc.updateCNWorkState(t.Context(), logpb.CNWorkState{
+		UUID: "current", State: metadata.WorkState_Draining,
+	}))
+	mc.ForceRefresh(true)
+	cn, err = r.RouteForTransfer(t.Context(), "", ci, excludeCurrent)
+	require.NoError(t, err)
+	require.Equal(t, "shared", cn.uuid)
+}
+
 func TestCollectTunnelsDoesNotSelectLateBuiltinRegistration(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)
@@ -611,6 +713,12 @@ func TestCollectTunnelsPluginSessionsDoNotMaskBuiltinImbalance(t *testing.T) {
 	for _, tun := range got {
 		require.True(t, builtin[tun], "plugin-selected tunnel was rebalanced")
 	}
+	for tun := range builtin {
+		if tun != got[0] && tun != got[1] {
+			tun.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
+		}
+	}
+	require.ElementsMatch(t, got[:2], re.collectTunnels(hash))
 }
 
 func TestCollectTunnelsPluginSourceNeedsFreshSnapshot(t *testing.T) {
@@ -721,8 +829,12 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 		}
 	}()
 
-	// The plugin may block on a control-plane call. The manager must remain
-	// usable, and a registration removed during the call must not be queued.
+	// Test admission as well as selection for a registration removed while
+	// the collector is waiting on the plugin.
+	queue := make(chan *tunnel, 1)
+	re.tunnelDeliver = newTunnelDeliver(queue, rt.Logger())
+	tun.mu.started = true
+	blocked.mu.started = true
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	pr.plugin = &mockPlugin{mockRecommendCNFn: func(ctx context.Context, _ clientInfo) (*pluginpb.Recommendation, error) {
@@ -737,8 +849,11 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 			return nil, ctx.Err()
 		}
 	}}
-	result := make(chan []*tunnel, 1)
-	go func() { result <- re.collectTunnels(hash) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		re.doRebalanceContext(ctx)
+	}()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -757,8 +872,8 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 	}
 	close(release)
 	select {
-	case got := <-result:
-		require.Empty(t, got, "a removed registration was queued")
+	case <-done:
+		require.Empty(t, queue, "a removed registration was queued")
 	case <-time.After(3 * time.Second):
 		t.Fatal("plugin probe did not finish")
 	}
@@ -779,7 +894,9 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 		return &pluginpb.Recommendation{Action: pluginpb.Select, CN: recommended}, nil
 	}}
 	pass := re.startRebalancePass()
-	require.Equal(t, []*tunnel{tun}, re.collectTunnelsContext(probeCtx, hash, pass))
+	candidates := re.collectRebalanceCandidates(probeCtx, hash, pass)
+	require.Len(t, candidates, 1)
+	require.Same(t, tun, candidates[0].tunnel)
 }
 
 func TestRebalanceSharesFailedRefreshAcrossLabels(t *testing.T) {
@@ -859,10 +976,10 @@ func TestCollectTunnelsRefreshHonorsCancellation(t *testing.T) {
 	gate := blockingRefreshCluster{MOCluster: mc, entered: make(chan struct{})}
 	re := &rebalancer{mc: gate, connManager: manager}
 	ctx, cancel := context.WithCancel(context.Background())
-	result := make(chan []*tunnel, 1)
+	result := make(chan []rebalanceCandidate, 1)
 	go func() {
 		pass := re.startRebalancePass()
-		result <- re.collectTunnelsContext(ctx, hash, pass)
+		result <- re.collectRebalanceCandidates(ctx, hash, pass)
 	}()
 	select {
 	case <-gate.entered:

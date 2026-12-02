@@ -884,8 +884,8 @@ func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 
 	queue := make(chan *tunnel, 1)
 	deliver := newTunnelDeliver(queue, logger)
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	deliver.deliver(tun, transferByScaling, nil)
+	require.Equal(t, 1, len(queue))
 
 	queued := <-queue
 	require.Same(t, tun, queued)
@@ -897,8 +897,8 @@ func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	require.False(t, tun.mu.inTransfer)
 	tun.mu.Unlock()
 
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	deliver.deliver(tun, transferByScaling, nil)
+	require.Equal(t, 1, len(queue))
 }
 
 func TestTransferSyncInTransferLatch(t *testing.T) {

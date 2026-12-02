@@ -50,7 +50,7 @@ type rebalancer struct {
 	// queue takes the tunnels which need to do migration.
 	queue chan *tunnel
 	// tunnelDeliver is used to deliver tunnels to the queue.
-	tunnelDeliver TunnelDeliver
+	tunnelDeliver *tunnelDeliver
 	// If disabled is true, rebalance does nothing.
 	disabled bool
 	// interval indicates that how often the rebalance is act.
@@ -155,15 +155,21 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		tuns := r.collectTunnelsContext(ctx, hash, pass)
-		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(tuns)))
-		for _, tun := range tuns {
+		candidates := r.collectRebalanceCandidates(ctx, hash, pass)
+		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(candidates)))
+		for _, candidate := range candidates {
 			if ctx.Err() != nil {
 				return
 			}
-			r.tunnelDeliver.Deliver(tun, transferByRebalance)
+			r.deliverRebalanceCandidate(hash, candidate)
 		}
 	}
+}
+
+func (r *rebalancer) deliverRebalanceCandidate(hash LabelHash, c rebalanceCandidate) {
+	r.tunnelDeliver.deliver(c.tunnel, transferByRebalance, func() bool {
+		return r.connManager.hasRegistration(hash, c.source, c.tunnel, c.sequence)
+	})
 }
 
 type rebalancePass struct {
@@ -224,12 +230,12 @@ func (r *rebalancer) hasMissingPluginSource(hash LabelHash, pass *rebalancePass)
 }
 
 type rebalanceCandidate struct {
-	source string
-	tunnel *tunnel
-	reg    tunnelRegistration
+	source   string
+	tunnel   *tunnel
+	sequence uint64
 }
 
-func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, pass *rebalancePass) []*tunnel {
+func (r *rebalancer) collectRebalanceCandidates(ctx context.Context, hash LabelHash, pass *rebalancePass) []rebalanceCandidate {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -271,16 +277,8 @@ func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, 
 		if ctx.Err() != nil {
 			return nil
 		}
-		if !pass.hasTarget(ctx, candidate, label.isSuperTenant()) {
-			continue
-		}
-		// A plugin RPC can overlap disconnect or a new backend registration.
-		r.connManager.Lock()
-		ci := r.connManager.conns[hash]
-		current := ci != nil && ci.cnTunnels[candidate.source][candidate.tunnel] == candidate.reg
-		r.connManager.Unlock()
-		if current {
-			result = append(result, candidate.tunnel)
+		if pass.hasTarget(ctx, candidate, label.isSuperTenant()) {
+			result = append(result, candidate)
 		}
 	}
 	return result
@@ -288,7 +286,7 @@ func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, 
 
 func (r *rebalancer) selectRebalanceTunnels(
 	hash LabelHash, pass *rebalancePass, selected map[string]struct{},
-) ([]*tunnel, []rebalanceCandidate) {
+) ([]rebalanceCandidate, []rebalanceCandidate) {
 	r.connManager.Lock()
 	defer r.connManager.Unlock()
 	ci := r.connManager.conns[hash]
@@ -318,13 +316,13 @@ func (r *rebalancer) selectRebalanceTunnels(
 		upperLimit, pluginUpperLimit = limit(routeCount), limit(total)
 	}
 
-	var result []*tunnel
+	var result []rebalanceCandidate
 	var needsTarget []rebalanceCandidate
 	now := time.Now()
 	for source, tuns := range ci.cnTunnels {
 		if _, inRoute := selected[source]; inRoute {
 			excess := tuns.countWithoutIntent(pass.cutoff, false) - upperLimit
-			result = append(result, pickTunnels(tuns, excess, pass.cutoff, false)...)
+			result = appendBalanceCandidates(result, source, tuns, excess, pass.cutoff, now, false)
 			continue
 		}
 
@@ -337,20 +335,45 @@ func (r *rebalancer) selectRebalanceTunnels(
 			if reg.origin == routeOriginPlugin && (serving || !present && !pass.refreshed) {
 				continue
 			}
+			candidate := rebalanceCandidate{source, tun, reg.sequence}
 			if len(selected) > 0 {
-				result = append(result, tun)
+				result = append(result, candidate)
 			} else if len(pass.candidates) > 0 {
-				needsTarget = append(needsTarget, rebalanceCandidate{source, tun, reg})
+				needsTarget = append(needsTarget, candidate)
 			}
 		}
 		if serving && len(selected) > 0 {
 			// Preserve load balancing on live plugin-selected sources without
 			// treating a label mismatch as a reason to evacuate them.
 			excess := tuns.countWithoutIntent(pass.cutoff, true) - pluginUpperLimit
-			result = append(result, pickTunnels(tuns, excess, pass.cutoff, true)...)
+			result = appendBalanceCandidates(result, source, tuns, excess, pass.cutoff, now, true)
 		}
 	}
 	return result, needsTarget
+}
+
+func appendBalanceCandidates(
+	dst []rebalanceCandidate, source string, tuns tunnelSet, excess int, cutoff uint64, now time.Time, pluginOnly bool,
+) []rebalanceCandidate {
+	if excess <= 0 {
+		return dst
+	}
+	for tun, reg := range tuns {
+		if reg.sequence == 0 || reg.sequence > cutoff || pluginOnly && reg.origin != routeOriginPlugin ||
+			tun.migrationDeferred(now) {
+			continue
+		}
+		dst = append(dst, rebalanceCandidate{source, tun, reg.sequence})
+		// Pending intent is already excluded from the excess count, but
+		// queueing those tunnels can migrate them without client activity.
+		if !tun.transferIntent.Load() {
+			excess--
+			if excess == 0 {
+				break
+			}
+		}
+	}
+	return dst
 }
 
 func (p *rebalancePass) hasTarget(ctx context.Context, candidate rebalanceCandidate, superTenant bool) bool {

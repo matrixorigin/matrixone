@@ -374,6 +374,13 @@ func (m *connManager) rebalanceCutoff() uint64 {
 	return m.registrationSequence
 }
 
+func (m *connManager) hasRegistration(hash LabelHash, cnID string, t *tunnel, sequence uint64) bool {
+	m.Lock()
+	defer m.Unlock()
+	ci := m.conns[hash]
+	return ci != nil && sequence != 0 && ci.cnTunnels[cnID][t].sequence == sequence
+}
+
 // count returns the total connection count.
 func (m *connManager) count() int {
 	m.Lock()

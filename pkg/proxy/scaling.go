@@ -39,11 +39,11 @@ type scaling struct {
 	// mc is MO-Cluster instance, which is used to get CN servers.
 	mc clusterservice.MOCluster
 	// tunnelDeliver is used to deliver tunnel to the queue.
-	tunnelDeliver TunnelDeliver
+	tunnelDeliver *tunnelDeliver
 }
 
 func newScaling(
-	cm *connManager, tunnelDeliver TunnelDeliver, mc clusterservice.MOCluster, logger *log.MOLogger, disabled bool,
+	cm *connManager, tunnelDeliver *tunnelDeliver, mc clusterservice.MOCluster, logger *log.MOLogger, disabled bool,
 ) *scaling {
 	return &scaling{
 		interval:      defaultScalingInterval,
@@ -92,7 +92,7 @@ func (s *scaling) doScaling() {
 			zap.String("CN ID", cn),
 		)
 		for _, t := range tuns {
-			s.tunnelDeliver.Deliver(t, transferByScaling)
+			s.tunnelDeliver.deliver(t, transferByScaling, nil)
 		}
 	}
 }

@@ -653,19 +653,21 @@ func (t *tunnel) setTransferIntent(i bool) {
 }
 
 func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
-	if i &&
-		t.rebalancePolicy == RebalancePolicyPassive &&
-		typ == transferByRebalance {
+	if i && (t.ctx != nil && t.ctx.Err() != nil ||
+		t.rebalancePolicy == RebalancePolicyPassive && typ == transferByRebalance) {
 		return
 	}
-	if t.transferIntent.Swap(i) == i {
-		return
+	if t.transferIntent.Swap(i) != i {
+		t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
+		if i {
+			v2.ProxyConnectionsTransferIntentGauge.Inc()
+		} else {
+			v2.ProxyConnectionsTransferIntentGauge.Dec()
+		}
 	}
-	t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
-	if i {
-		v2.ProxyConnectionsTransferIntentGauge.Inc()
-	} else {
-		v2.ProxyConnectionsTransferIntentGauge.Dec()
+	// A scaling caller can publish intent without the tunnel lock.
+	if i && t.ctx != nil && t.ctx.Err() != nil {
+		t.setTransferIntentForType(false, typ)
 	}
 }
 
@@ -869,6 +871,7 @@ func (t *tunnel) Close() error {
 		if t.ctxCancel != nil {
 			t.ctxCancel()
 		}
+		t.setTransferIntentForType(false, transferByScaling)
 		// Close the event channels.
 		close(t.reqC)
 		// close(t.respC)

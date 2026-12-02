@@ -37,12 +37,12 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 	deliver := newTunnelDeliver(queue, logger)
 
 	// a nil tunnel
-	deliver.Deliver(nil, transferByRebalance)
-	assert.Equal(t, 0, deliver.Count())
+	deliver.deliver(nil, transferByRebalance, nil)
+	assert.Equal(t, 0, len(queue))
 
 	tun1 := &tunnel{cc: &clientConn{connID: 12}}
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 0, deliver.Count())
+	deliver.deliver(tun1, transferByRebalance, nil)
+	assert.Equal(t, 0, len(queue))
 
 	startTunnel := func(tun *tunnel) {
 		tun.mu.Lock()
@@ -57,7 +57,7 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 		defer tun1.mu.Unlock()
 		returned := make(chan struct{})
 		go func() {
-			deliver.Deliver(tun1, transferByRebalance)
+			deliver.deliver(tun1, transferByRebalance, nil)
 			close(returned)
 		}()
 		select {
@@ -69,27 +69,27 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 	}()
 	tun1.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
 	for range 2 {
-		deliver.Deliver(tun1, transferByScaling)
-		assert.Equal(t, 0, deliver.Count())
+		deliver.deliver(tun1, transferByScaling, nil)
+		assert.Equal(t, 0, len(queue))
 		assert.False(t, tun1.tryStartTransferAttempt())
 		tun1.observeMigrationClientActivity(frontend.COM_PING)
 	}
 	tun1.observeMigrationClientActivity(frontend.COM_STMT_CLOSE)
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 1, deliver.Count())
+	deliver.deliver(tun1, transferByRebalance, nil)
+	assert.Equal(t, 1, len(queue))
 
 	// deliver again, but cannot deliver it.
-	deliver.Deliver(tun1, transferByRebalance)
-	assert.Equal(t, 1, deliver.Count())
+	deliver.deliver(tun1, transferByRebalance, nil)
+	assert.Equal(t, 1, len(queue))
 
 	for i := 0; i < 15; i++ {
 		tun := &tunnel{cc: &clientConn{connID: uint32(20 + i)}}
 		startTunnel(tun)
-		deliver.Deliver(tun, transferByRebalance)
+		deliver.deliver(tun, transferByRebalance, nil)
 		if i < 9 {
-			assert.Equal(t, i+2, deliver.Count())
+			assert.Equal(t, i+2, len(queue))
 		} else {
-			assert.Equal(t, 10, deliver.Count())
+			assert.Equal(t, 10, len(queue))
 		}
 	}
 }
@@ -152,7 +152,7 @@ func TestMigrationRefusalClearedAfterForwardedStmtClose(t *testing.T) {
 	// No command or server response follows the close.
 	require.Eventually(t, func() bool { return !tun.migrationDeferred(time.Now()) }, time.Second, time.Millisecond)
 	queue := make(chan *tunnel, 1)
-	newTunnelDeliver(queue, logger).Deliver(tun, transferByScaling)
+	newTunnelDeliver(queue, logger).deliver(tun, transferByScaling, nil)
 	require.Len(t, queue, 1)
 }
 
