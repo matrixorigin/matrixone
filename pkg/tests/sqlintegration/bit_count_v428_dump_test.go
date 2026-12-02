@@ -221,6 +221,83 @@ func TestLoadReleasedBitCountBoundedExpressions(t *testing.T) {
 	})
 }
 
+func TestLoadReleasedBitCountDateArchives(t *testing.T) {
+	const keyedChecksum = "e6d49398be85f7c66aa59d673a858f3a03a3a33e1a68f8bc33ec2f4ed68fab50"
+	const nullableChecksum = "091b847fdb3aa92f6c982161b3da2334ed1516ffbbe475701024591e57536e0a"
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_date_default"))
+	require.NoError(t, err)
+	keyed := filepath.Join(fixtures, "keyed_date_v428")
+	nullable := filepath.Join(fixtures, "nullable_date_v429")
+	keyedManifest := readBitCountArchive(t, keyed, keyedChecksum)
+	nullableManifest := readBitCountArchive(t, nullable, nullableChecksum)
+
+	withBitCountDumpSession(t, "bit_count_release_date", func(s bitCountDumpSession) {
+		s.exec(keyedManifest.CreateSQL)
+		s.exec(nullableManifest.CreateSQL)
+		keyedLoad := "load table dated_keyed from '" + keyed + "'"
+		_, err := s.conn.ExecContext(s.ctx, keyedLoad)
+		require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+		s.scalar("select count(*) from dated_keyed", "0")
+		s.exec(keyedLoad + " with release 'v4.2.8' checksum '" + keyedChecksum + "'")
+		s.scalar("select concat(id, ':', b) from dated_keyed force index(ix_stamp) where stamp='2024-02-29'", "1:1")
+		s.exec("insert into dated_keyed(id,d,stamp) values(1,3.9,'2024-04-01')")
+		_, err = s.conn.ExecContext(s.ctx, "insert into dated_keyed(id,d,stamp) values(1,3.9,'2024-04-01')")
+		require.ErrorContains(t, err, "Duplicate entry")
+		s.exec("update dated_keyed set stamp='2024-04-02',d=-0.6 where id=1 and stamp='2024-04-01'")
+		s.scalar("select count(*) from dated_keyed force index(ix_stamp) where stamp='2024-04-01'", "0")
+		s.scalar("select concat(id, ':', b) from dated_keyed force index(ix_stamp) where stamp='2024-04-02'", "1:64")
+
+		nullableSource := " from '" + nullable + "' with release 'v4.2.9' checksum '" + nullableChecksum + "'"
+		s.exec("create table wrong_date (id int primary key, d double, stamp int, b bigint as (bit_count(cast(d as double))) stored)")
+		_, err = s.conn.ExecContext(s.ctx, "load table wrong_date"+nullableSource)
+		require.ErrorContains(t, err, "target table schema does not match table dump")
+		s.scalar("select count(*) from wrong_date", "0")
+		s.exec("load table dated" + nullableSource)
+		s.scalar("select count(*) from dated where id=2 and stamp is null and b=64", "1")
+		s.exec("insert into dated(id,d,stamp) values(4,3.9,'2024-04-01')")
+		s.scalar("select concat(stamp, ':', b) from dated where id=4", "2024-04-01:1")
+	})
+}
+
+func TestLoadReleasedFoldedBitCountDefaults(t *testing.T) {
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_date_default"))
+	require.NoError(t, err)
+	withBitCountDumpSession(t, "bit_count_release_default", func(s bitCountDumpSession) {
+		for _, tc := range []struct {
+			release, fixture, table, checksum, current, released string
+		}{
+			{"v4.2.8", "double_default_v428", "folded_double", "3244447556f62e8833135f436167fc02d67f5a61769f5813729a2566137f4547", "2", "1"},
+			{"v4.2.9", "arithmetic_default_v429", "folded_arithmetic", "00051598abed6cfac84ee3dae97f333f07fec2cc33ca6cd4d3775581c02db67d", "62", "63"},
+			{"v4.2.8", "string_default_v428", "folded_string", "83debc0d7e2ec8d5fd9f22ee51232b9970dfc3fb0e328cedea3f5325523f356a", "", ""},
+		} {
+			archive := filepath.Join(fixtures, tc.fixture)
+			manifest := readBitCountArchive(t, archive, tc.checksum)
+			s.exec(manifest.CreateSQL)
+			load := "load table " + tc.table + " from '" + archive + "'"
+			_, err := s.conn.ExecContext(s.ctx, load)
+			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+			s.scalar("select count(*) from "+tc.table, "0")
+			qualified := load + " with release '" + tc.release + "' checksum '" + tc.checksum + "'"
+			if tc.released == "" {
+				_, err = s.conn.ExecContext(s.ctx, qualified)
+				require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+				s.scalar("select count(*) from "+tc.table, "0")
+				continue
+			}
+			s.exec("insert into " + tc.table + "(id) values(1)")
+			s.scalar("select b from "+tc.table+" where id=1", tc.current)
+			s.exec("truncate table " + tc.table)
+			s.exec(qualified)
+			s.scalar("select b from "+tc.table+" where id=1", tc.released)
+			s.exec("insert into " + tc.table + "(id) values(10)")
+			s.exec("insert into " + tc.table + "(id,b) values(11,8),(12,null)")
+			s.scalar("select b from "+tc.table+" where id=10", tc.released)
+			s.scalar("select b from "+tc.table+" where id=11", "8")
+			s.scalar("select count(*) from "+tc.table+" where id=12 and b is null", "1")
+		}
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))
