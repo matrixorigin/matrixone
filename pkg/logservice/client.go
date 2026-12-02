@@ -362,7 +362,10 @@ func (c *managedClient) readWithRetry(ctx context.Context, read func(*client, co
 		if ctx.Err() != nil || !(expired || morpc.IsConnectionError(err) || c.isRetryableError(err)) {
 			break
 		}
-		failed, err = c.reconnectForRead(ctx, append(failed, addr))
+		if !slices.Contains(failed, addr) {
+			failed = append(failed, addr)
+		}
+		failed, err = c.reconnectForRead(ctx, failed)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -389,13 +392,13 @@ func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) (
 	if len(untried) > 0 {
 		c.client, err = connectToLogServiceAddresses(ctx, c.sid, untried, c.cfg)
 		if err == nil || len(previous) == 0 || ctx.Err() != nil {
-			return previous, err
+			return failed, err
 		}
 	}
 	// All alternatives failed their read or handshake. The original peer
 	// may have recovered, including when it is the only advertised replica.
 	c.client, err = connectToLogServiceAddresses(ctx, c.sid, previous, c.cfg)
-	return nil, err
+	return failed, err
 }
 
 func (c *managedClient) GetTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {

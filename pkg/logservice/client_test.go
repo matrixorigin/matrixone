@@ -216,6 +216,48 @@ func TestReadRetryExhaustsPeersBeforeReusingOne(t *testing.T) {
 	}
 }
 
+func TestReadRetryRemembersFailuresAcrossChangingViews(t *testing.T) {
+	original := connectToLogServiceAddressFn
+	defer func() { connectToLogServiceAddressFn = original }()
+	var closeMu sync.Mutex
+	var closed int
+	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
+	var dialMu sync.Mutex
+	var dials []string
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+		dialMu.Lock()
+		dials = append(dials, addr)
+		dialMu.Unlock()
+		if addr == "C" {
+			return nil, errors.New("C temporarily unavailable")
+		}
+		return &client{addr: addr, client: conn}, nil
+	}
+	c := &managedClient{cfg: ClientConfig{ServiceAddresses: []string{"B", "C"}}}
+	defer func() { require.NoError(t, c.Close()) }()
+	failed, err := c.reconnectForRead(t.Context(), []string{"A"})
+	require.NoError(t, err)
+	require.Equal(t, "B", c.client.addr)
+	require.Equal(t, []string{"A"}, failed, "a temporarily absent peer remains failed for this read")
+	c.resetClient()
+
+	// The next view reintroduces A alongside C. C must be the sole untried
+	// address, regardless of the order returned for ServiceAddresses.
+	c.cfg.ServiceAddresses = []string{"A", "C"}
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+		dialMu.Lock()
+		dials = append(dials, addr)
+		dialMu.Unlock()
+		return &client{addr: addr, client: conn}, nil
+	}
+	dials = nil
+	failed, err = c.reconnectForRead(t.Context(), append(failed, "B"))
+	require.NoError(t, err)
+	require.Equal(t, "C", c.client.addr)
+	require.Equal(t, []string{"A", "B"}, failed)
+	require.Equal(t, []string{"C"}, dials)
+}
+
 func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var cfg Config
