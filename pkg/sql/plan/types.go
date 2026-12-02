@@ -1287,6 +1287,7 @@ type Binder interface {
 	BindWinFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
 	BindSubquery(*tree.Subquery, bool) (*plan.Expr, error)
 	BindTimeWindowFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error)
+	BindDefaultFunc(*tree.UnresolvedName, int32) (*plan.Expr, error)
 	GetContext() context.Context
 }
 
@@ -1340,6 +1341,7 @@ type DefaultBinder struct {
 	typ           Type
 	cols          []string // Name-only SHOW scope; mutually exclusive with columns.
 	columns       []*ColDef
+	tableDef      *plan.TableDef
 	allowSubquery bool
 }
 

@@ -1,0 +1,72 @@
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST('SELECT 1') = SHA2(STATEMENT_DIGEST_TEXT('SELECT 1'), 256);
+➤ STATEMENT_DIGEST(SELECT 1) = SHA2(STATEMENT_DIGEST_TEXT(SELECT 1), 256)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
+➤ STATEMENT_DIGEST_TEXT(select a, MyCol from myTbl where id = 123 and name = 'alice';)[-1,16383,0]  𝄀
+SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND `name` = ?
+SELECT STATEMENT_DIGEST('select a from t where id = 1') = STATEMENT_DIGEST('SELECT `a` FROM `t` WHERE `id` = 999');
+➤ STATEMENT_DIGEST(select a from t where id = 1) = STATEMENT_DIGEST(SELECT `a` FROM `t` WHERE `id` = 999)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
+SELECT NULL , TRUE , FALSE , ? , ? , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1, 2, 3, 4))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN ( ? /* , ... */ )
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN ( ? )
+SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
+➤ STATEMENT_DIGEST_TEXT(INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z'))[-1,16383,0]  𝄀
+INSERT INTO `t` ( `a` , `b` ) VALUES ( ? , ? ) /* , ... */
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
+FROM t # hash)[-1,16383,0]  𝄀
+SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*!50001 DISTINCT */ a FROM t)[-1,16383,0]  𝄀
+SELECT DISTINCT `a` FROM `t`
+SELECT STATEMENT_DIGEST(NULL), STATEMENT_DIGEST_TEXT(NULL);
+➤ STATEMENT_DIGEST(null)[12,64,0]  ¦  STATEMENT_DIGEST_TEXT(null)[-1,16383,0]  𝄀
+null  ¦  null
+DROP TABLE IF EXISTS t_digest_cases;
+CREATE TABLE t_digest_cases (id INT PRIMARY KEY, sql_text TEXT);
+INSERT INTO t_digest_cases VALUES
+(1, 'SELECT a FROM t WHERE id = 1'),
+(2, 'select a from t where id = 2'),
+(3, NULL),
+(4, 'INSERT INTO t VALUES (1, 2), (3, 4)');
+SELECT id, STATEMENT_DIGEST_TEXT(sql_text), STATEMENT_DIGEST(sql_text) FROM t_digest_cases ORDER BY id;
+➤ id[4,32,0]  ¦  STATEMENT_DIGEST_TEXT(sql_text)[-1,16383,0]  ¦  STATEMENT_DIGEST(sql_text)[12,64,0]  𝄀
+1  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  d25d0c428ee01c4c0b9ea7a91e61511c17aee144f91c3173ed921852e1e1bdf3  𝄀
+2  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  d25d0c428ee01c4c0b9ea7a91e61511c17aee144f91c3173ed921852e1e1bdf3  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  INSERT INTO `t` VALUES ( ? , ? ) /* , ... */  ¦  65dbb2f1e4ae9750c0b109b5ca417226c1c85dbe2cf89d80029f1d56b76d0fbf
+DROP TABLE t_digest_cases;
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT "ColA" FROM "TblB"');
+➤ STATEMENT_DIGEST_TEXT(SELECT "ColA" FROM "TblB")[-1,16383,0]  𝄀
+SELECT `ColA` FROM `TblB`
+SET sql_mode = @saved_sql_mode;
+SELECT @@GLOBAL.max_digest_length;
+➤ @@global.max_digest_length[-5,64,0]  𝄀
+1024
+SELECT IF(FALSE, STATEMENT_DIGEST('SELECT FROM'), 'ok');
+➤ IF(false, STATEMENT_DIGEST(SELECT FROM), ok)[12,64,0]  𝄀
+ok
+SELECT STATEMENT_DIGEST('');
+Could not parse argument to digest function: "SQL parser error: digest function requires a non-empty SQL statement".
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1; SELECT 2');
+Could not parse argument to digest function: "SQL parser error: digest function requires a single SQL statement".
+SELECT STATEMENT_DIGEST('SELECT FROM');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " FROM";".
+DROP TABLE IF EXISTS t_digest_bad;
+CREATE TABLE t_digest_bad (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_bad VALUES (1, 'SELECT FROM');
+SELECT STATEMENT_DIGEST(s) FROM t_digest_bad;
+Could not parse argument to digest function.
+DROP TABLE t_digest_bad;

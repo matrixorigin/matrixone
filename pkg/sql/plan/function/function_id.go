@@ -976,9 +976,11 @@ const (
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
 	FK_IGNORE_CHECK          = 637
+	STATEMENT_DIGEST         = 638
+	STATEMENT_DIGEST_TEXT    = 639
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 638
+	FUNCTION_END_NUMBER = 640
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1662,15 +1664,17 @@ var functionIdRegister = map[string]int32{
 	"date_trunc": DATE_TRUNC,
 
 	// technical-indicator window functions (issue #29949)
-	"sma":               SMA,
-	"wma":               WMA,
-	"trima":             TRIMA,
-	"ema":               EMA,
-	"wilder":            WILDER,
-	"kama":              KAMA,
-	"dema":              DEMA,
-	"tema":              TEMA,
-	"t3":                T3,
-	"mmaxdrawdown":      MMAXDRAWDOWN,
-	"cumpositivestreak": CUMPOSITIVESTREAK,
+	"sma":                   SMA,
+	"wma":                   WMA,
+	"trima":                 TRIMA,
+	"ema":                   EMA,
+	"wilder":                WILDER,
+	"kama":                  KAMA,
+	"dema":                  DEMA,
+	"tema":                  TEMA,
+	"t3":                    T3,
+	"mmaxdrawdown":          MMAXDRAWDOWN,
+	"cumpositivestreak":     CUMPOSITIVESTREAK,
+	"statement_digest":      STATEMENT_DIGEST,
+	"statement_digest_text": STATEMENT_DIGEST_TEXT,
 }
