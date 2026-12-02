@@ -146,15 +146,15 @@ func TestTableDumpBitCountBindingAcrossOwners(t *testing.T) {
 	}
 }
 
-func TestReconstructV428BitCountWithReleasedPower(t *testing.T) {
+func TestRecoverVerifiedBitCountWithReleasedPower(t *testing.T) {
 	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, `CREATE TABLE mixed (
 		id INT PRIMARY KEY, d DOUBLE,
 		b BIGINT GENERATED ALWAYS AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,
 		p DOUBLE GENERATED ALWAYS AS (POW(d, 2)) STORED)`))
-	restored, changed, err := ReconstructReleasedBitCountDumpBindings(compiler, target)
+	restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.True(t, releasedPower)
 	for _, tc := range []struct {
 		name         string
 		id, overload int32
@@ -172,7 +172,7 @@ func TestReconstructV428BitCountWithReleasedPower(t *testing.T) {
 	}
 }
 
-func TestReconstructReleasedBitCountRejectsUnprovedArithmetic(t *testing.T) {
+func TestRecoverVerifiedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 	for _, expr := range []string{
 		"bit_count(cast(d as double)) / 3",
 		"bit_count(cast(d as double)) - 2",
@@ -181,10 +181,33 @@ func TestReconstructReleasedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 		t.Run(expr, func(t *testing.T) {
 			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, "create table t(d double, g bigint as ("+expr+") stored)"))
-			restored, changed, err := ReconstructReleasedBitCountDumpBindings(compiler, target)
+			restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 			require.Nil(t, restored)
-			require.False(t, changed)
+			require.False(t, releasedPower)
 		})
 	}
+}
+
+func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	const ddl = "create table t(d double, g bigint as (bit_count(cast(d as double)) + 1) stored)"
+	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, ddl))
+	other := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler, strings.Replace(ddl, "+ 1", "+ 2", 1)))
+	FindColumn(target.Cols, "g").GeneratedCol.Expr = FindColumn(other.Cols, "g").GeneratedCol.Expr
+	restored, _, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	require.ErrorContains(t, err, "cannot verify bound generated expression")
+	require.Nil(t, restored)
+}
+
+func TestRecoverVerifiedBitCountRequiresUnambiguousSQLMode(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
+		"create table t(d double, g bigint as (bit_count(cast(d as double))) stored)"))
+	// The same origin denotes the column under ANSI_QUOTES and a string
+	// literal in the default mode. The v1 manifest omits the writer's mode.
+	FindColumn(target.Cols, "g").GeneratedCol.OriginString = `bit_count(cast("d" as double))`
+	restored, _, err := RecoverTableDumpV1Bindings(compiler, target, true)
+	require.ErrorContains(t, err, "cannot verify")
+	require.Nil(t, restored)
 }

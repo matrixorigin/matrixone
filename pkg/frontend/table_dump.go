@@ -2721,13 +2721,8 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	var releasedHash string
 	var releasedPower bool
 	var checkAliases map[string]string
-	if stmt.Source != nil {
-		restoredDef, restoreExpressions, err = sqlplan.ReconstructReleasedBitCountDumpBindings(ses.GetTxnCompileCtx(), targetDef)
-		if err != nil {
-			return err
-		}
-	} else if manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(targetDef) {
-		restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1Bindings(ses.GetTxnCompileCtx(), targetDef)
+	if manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(targetDef) {
+		restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1Bindings(ses.GetTxnCompileCtx(), targetDef, stmt.Source != nil)
 		if err != nil {
 			return err
 		}

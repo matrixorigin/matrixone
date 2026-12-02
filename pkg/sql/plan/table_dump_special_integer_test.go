@@ -187,14 +187,14 @@ func TestTableDumpReleasedPowerChecks(t *testing.T) {
 			_, err = AnalyzeTableDumpBindings(compiler, current, nil)
 			require.ErrorContains(t, err, "cannot verify bound check expression")
 
-			replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current)
+			replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
 			require.NoError(t, err)
 			require.True(t, containsPower)
 			require.NotNil(t, replacement)
 			require.Equal(t, current.OriginalName, replacement.OriginalName)
 			require.True(t, proto.Equal(released, replacement.Checks[0]), "restore the exact published CHECK")
 			require.False(t, proto.Equal(current.Checks[0], replacement.Checks[0]))
-			replacement, containsPower, err = RecoverTableDumpV1Bindings(compiler, legacy)
+			replacement, containsPower, err = RecoverTableDumpV1Bindings(compiler, legacy, false)
 			require.NoError(t, err)
 			require.True(t, containsPower)
 			require.Nil(t, replacement, "the original bound CHECK already matches")
@@ -267,7 +267,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 			require.Equal(t, released.IsStored, column.GeneratedCol.IsStored)
 			require.False(t, tableDumpHasPower(column.GeneratedCol.Expr, true))
 
-			replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current)
+			replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
 			require.NoError(t, err)
 			require.True(t, containsPower)
 			require.NotNil(t, replacement)
@@ -296,7 +296,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 		require.False(t, tableDumpHasPower(current.Cols[2].GeneratedCol.Expr, true))
 		require.False(t, tableDumpHasPower(current.Cols[3].GeneratedCol.Expr, true))
 
-		replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current)
+		replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
 		require.NoError(t, err)
 		require.True(t, containsPower)
 		require.NotNil(t, replacement)
@@ -311,7 +311,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 		sensitive, err := AnalyzeTableDumpBindings(compiler, current, replacement)
 		require.NoError(t, err, "the bound-payload verifier accepts the complete restored trees")
 		require.True(t, sensitive)
-		noChange, containsPower, err := RecoverTableDumpV1Bindings(compiler, replacement)
+		noChange, containsPower, err := RecoverTableDumpV1Bindings(compiler, replacement, false)
 		require.NoError(t, err)
 		require.True(t, containsPower)
 		require.Nil(t, noChange, "a table with the released bindings already installed needs no replacement")
@@ -334,7 +334,7 @@ func TestRecoverTableDumpV1GeneratedPower(t *testing.T) {
 		current := build(t, "t", "a decimal(10,2), b decimal(10,2), "+
 			"g double generated always as (power(a/b,0.5)) stored, "+
 			"constraint ck check (pow(a,b)>0)")
-		replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current)
+		replacement, containsPower, err := RecoverTableDumpV1Bindings(compiler, current, false)
 		require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 		require.False(t, containsPower)
 		require.Nil(t, replacement, "a matched CHECK cannot publish a partial replacement")
@@ -359,7 +359,7 @@ func TestRecoverTableDumpV1RejectsOtherSensitiveChecks(t *testing.T) {
 			built, err := BuildPlan(compiler, stmt, false, nil)
 			require.NoError(t, err)
 			def := built.GetDdl().GetCreateTable().GetTableDef()
-			replacement, _, err := RecoverTableDumpV1Bindings(compiler, def)
+			replacement, _, err := RecoverTableDumpV1Bindings(compiler, def, false)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 			require.Nil(t, replacement)
 		})
@@ -390,7 +390,7 @@ func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
 					catalog = tableDumpDDLCatalogAuthored(t, ctx, catalog, sql)
 				}
 				require.True(t, catalog.Cols[1].Typ.NotNullable)
-				restored, releasedPower, err := RecoverTableDumpV1Bindings(ctx, catalog)
+				restored, releasedPower, err := RecoverTableDumpV1Bindings(ctx, catalog, false)
 				require.NoError(t, err)
 				require.True(t, releasedPower)
 				require.NotNil(t, restored)
@@ -412,7 +412,7 @@ func TestRecoverTableDumpV1PowerNotNullInputs(t *testing.T) {
 		require.False(t, sameProjectedBoundExpression(declared.Checks[0].Check, catalog.Checks[0].Check, boundExpressionCatalogColumnScope),
 			"the catalog binding folds the out-of-scale comparison, while CREATE preserves it")
 		for _, target := range []*planpb.TableDef{declared, catalog} {
-			replacement, proved, err := RecoverTableDumpV1Bindings(ctx, target)
+			replacement, proved, err := RecoverTableDumpV1Bindings(ctx, target, false)
 			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
 			require.False(t, proved)
 			require.Nil(t, replacement)
@@ -452,7 +452,7 @@ func TestTableDumpReleasedPowerDefaults(t *testing.T) {
 			oldPower, err = ProveTableDumpReleasedPower(ctx, fresh, fresh)
 			require.NoError(t, err)
 			require.False(t, oldPower, "a current bound payload does not prove the released fingerprint")
-			restored, proved, err := RecoverTableDumpV1Bindings(ctx, fresh)
+			restored, proved, err := RecoverTableDumpV1Bindings(ctx, fresh, false)
 			require.NoError(t, err)
 			require.True(t, proved)
 			require.NotNil(t, restored)
@@ -468,7 +468,7 @@ func TestTableDumpReleasedPowerDefaults(t *testing.T) {
 				oldPower, err := ProveTableDumpReleasedPower(ctx, fresh, forged)
 				require.ErrorContains(t, err, "cannot verify bound default")
 				require.False(t, oldPower)
-				_, _, err = RecoverTableDumpV1Bindings(ctx, forged)
+				_, _, err = RecoverTableDumpV1Bindings(ctx, forged, false)
 				require.ErrorContains(t, err, "cannot verify bound default")
 			case "runtime":
 				require.Nil(t, got.Expr.GetLit(), "RAND must be evaluated separately for each row")
@@ -491,7 +491,7 @@ func TestTableDumpReleasedPowerDefaults(t *testing.T) {
 		sensitive, err := AnalyzeTableDumpBindings(ctx, def, def)
 		require.NoError(t, err)
 		require.True(t, sensitive)
-		_, _, err = RecoverTableDumpV1Bindings(ctx, def)
+		_, _, err = RecoverTableDumpV1Bindings(ctx, def, false)
 		require.ErrorContains(t, err, "cannot verify bound default")
 	})
 }

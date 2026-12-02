@@ -36,7 +36,7 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingPreDecimalPrecision,
 		tableDumpBindingPreTimeNullability,
 		tableDumpBindingLegacyBitCount,
-		tableDumpBindingV428FloatCasts,
+		tableDumpBindingReleasedFloatCasts,
 		tableDumpBindingLegacyFloat,
 		tableDumpBindingLegacyFloatFormatting,
 		tableDumpBindingFrozenFloatDefaults,

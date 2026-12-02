@@ -1020,7 +1020,7 @@ func TestAlterRetainedReleasedPowerCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newCheckAlterOptimizer(t, strings.Replace(ddl, ">0", ">0"+tc.extraCheck, 1))
 			source := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
-			released, proved, err := RecoverTableDumpV1Bindings(&mock.ctxt, source)
+			released, proved, err := RecoverTableDumpV1Bindings(&mock.ctxt, source, false)
 			require.NoError(t, err)
 			require.True(t, proved)
 			require.NotNil(t, released)
@@ -1077,7 +1077,7 @@ func TestAlterRetainedReleasedPowerGenerated(t *testing.T) {
 					col.ColId = uint64(i + 1)
 					before.Name2ColIndex[col.Name] = int32(i)
 				}
-				source, found, err := RecoverTableDumpV1Bindings(&mock.ctxt, before)
+				source, found, err := RecoverTableDumpV1Bindings(&mock.ctxt, before, false)
 				require.NoError(t, err)
 				require.True(t, found)
 				require.NotNil(t, source)
