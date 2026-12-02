@@ -1,0 +1,200 @@
+drop database if exists fk_issue_33500;
+create database fk_issue_33500;
+use fk_issue_33500;
+set foreign_key_checks = 1;
+create table p (id int primary key);
+create table a (id int primary key, pid int not null,
+foreign key (pid) references p(id) on delete cascade);
+create table b (id int primary key, pid int not null,
+foreign key (pid) references p(id) on delete cascade);
+create table g (id int primary key, aid int, bid int,
+foreign key (aid) references a(id) on delete set null,
+foreign key (bid) references b(id) on delete set null);
+create table g_indexed (id int primary key, aid int, bid int, payload bf16,
+key ia (aid), key iab (aid, bid), unique key ub (bid, id),
+foreign key (aid) references a(id) on delete set null,
+foreign key (bid) references b(id) on delete set null);
+create table g_one_path (id int primary key, aid int, key ia (aid),
+foreign key (aid) references a(id) on delete set null);
+insert into p values (1), (2);
+insert into a values (10, 1), (11, 2);
+insert into b values (20, 1), (21, 2);
+insert into g values (100, 10, 20), (101, 10, 21), (102, 11, 20), (103, 11, 21);
+insert into g_indexed select id, aid, bid, case id when 100 then 1.5 when 101 then -2.25 when 102 then null else 4 end from g;
+insert into g_one_path values (1, 10), (2, 11);
+delete from p where id = 1;
+select id, aid, bid from g order by id;
+➤ id[4,32,0]  ¦  aid[4,32,0]  ¦  bid[4,32,0]  𝄀
+100  ¦  null  ¦  null  𝄀
+101  ¦  null  ¦  21  𝄀
+102  ¦  11  ¦  null  𝄀
+103  ¦  11  ¦  21
+select id, aid, bid, cast(payload as double) as payload from g_indexed order by id;
+➤ id[4,32,0]  ¦  aid[4,32,0]  ¦  bid[4,32,0]  ¦  payload[8,53,31]  𝄀
+100  ¦  null  ¦  null  ¦  1.5  𝄀
+101  ¦  null  ¦  21  ¦  -2.25  𝄀
+102  ¦  11  ¦  null  ¦  null  𝄀
+103  ¦  11  ¦  21  ¦  4.0
+select count(*) as orphans
+from g left join a on a.id = g.aid left join b on b.id = g.bid
+where (g.aid is not null and a.id is null) or (g.bid is not null and b.id is null);
+➤ orphans[-5,64,0]  𝄀
+0
+select count(*) as orphans
+from g_indexed g left join a on a.id = g.aid left join b on b.id = g.bid
+where (g.aid is not null and a.id is null) or (g.bid is not null and b.id is null);
+➤ orphans[-5,64,0]  𝄀
+0
+select count(*) - count(distinct id) as duplicate_keys from g;
+➤ duplicate_keys[-5,64,0]  𝄀
+0
+select count(*) - count(distinct id) as duplicate_keys from g_indexed;
+➤ duplicate_keys[-5,64,0]  𝄀
+0
+select id from g_indexed force index (ia) where aid = 10;
+➤ id[4,32,0]
+select id from g_indexed force index (iab) where aid = 11 order by id;
+➤ id[4,32,0]  𝄀
+102  𝄀
+103
+select id from g_indexed force index (ub) where bid = 21 order by id;
+➤ id[4,32,0]  𝄀
+101  𝄀
+103
+select id from g_one_path force index (ia) where aid is null;
+➤ id[4,32,0]  𝄀
+1
+create table root_keys (k int primary key);
+create table mid_keys (id int primary key, x int, tag int, y int unique,
+unique key ux (x, tag),
+foreign key (x) references root_keys(k) on delete set null,
+foreign key (y) references root_keys(k) on delete set null);
+create table leaf_keys (id int primary key, x int, tag int, y int, z int,
+key ix (x, tag), unique key lid_x (id, x),
+foreign key (x, tag) references mid_keys(x, tag) on update cascade,
+foreign key (y) references mid_keys(y) on update cascade,
+foreign key (z) references root_keys(k) on delete set null,
+foreign key (x) references root_keys(k) on delete set null);
+create table tips (id int primary key, leaf_id int, x int,
+foreign key (leaf_id, x) references leaf_keys(id, x) on update set null);
+insert into root_keys values (100), (101), (200), (201);
+insert into mid_keys values (1, 100, 7, 200), (2, 101, 8, 201);
+insert into leaf_keys values (1, 100, 7, 200, 100), (2, 100, 7, 201, 101),
+(3, 101, 8, 200, 201), (4, 101, 8, 201, 201);
+insert into tips values (10, 1, 100), (20, 3, 101);
+delete from root_keys where k in (100, 200);
+select id, x, tag, y from mid_keys order by id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  tag[4,32,0]  ¦  y[4,32,0]  𝄀
+1  ¦  null  ¦  7  ¦  null  𝄀
+2  ¦  101  ¦  8  ¦  201
+select id, x, tag, y, z from leaf_keys order by id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  tag[4,32,0]  ¦  y[4,32,0]  ¦  z[4,32,0]  𝄀
+1  ¦  null  ¦  7  ¦  null  ¦  null  𝄀
+2  ¦  null  ¦  7  ¦  201  ¦  101  𝄀
+3  ¦  101  ¦  8  ¦  null  ¦  201  𝄀
+4  ¦  101  ¦  8  ¦  201  ¦  201
+select id, leaf_id, x from tips order by id;
+➤ id[4,32,0]  ¦  leaf_id[4,32,0]  ¦  x[4,32,0]  𝄀
+10  ¦  null  ¦  null  𝄀
+20  ¦  3  ¦  101
+select count(*) - count(distinct id) as duplicate_keys from leaf_keys;
+➤ duplicate_keys[-5,64,0]  𝄀
+0
+select id from leaf_keys force index (ix) where x = 101 and tag = 8 order by id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4
+create table self_keys (id int primary key, a int, tag int, b int, ref_a int, ref_tag int, kill_key int,
+unique key ua (a, tag), key iref (ref_a, ref_tag),
+foreign key (a) references root_keys(k) on delete set null,
+foreign key (b) references root_keys(k) on delete set null,
+foreign key (ref_a, ref_tag) references self_keys(a, tag) on update cascade,
+foreign key (kill_key) references root_keys(k) on delete cascade);
+insert into root_keys values (300), (301), (302);
+insert into self_keys values (1, 300, 7, 301, null, null, null), (3, 302, 9, 302, null, null, null);
+insert into self_keys values (2, null, 8, 300, 300, 7, null), (4, null, 10, 302, 302, 9, null),
+(5, null, 11, 300, 300, 7, 301);
+delete from root_keys where k in (300, 301);
+select row_count() as deleted_roots;
+➤ deleted_roots[-5,64,0]  𝄀
+2
+select id, a, tag, b, ref_a, ref_tag from self_keys order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  tag[4,32,0]  ¦  b[4,32,0]  ¦  ref_a[4,32,0]  ¦  ref_tag[4,32,0]  𝄀
+1  ¦  null  ¦  7  ¦  null  ¦  null  ¦  null  𝄀
+2  ¦  null  ¦  8  ¦  null  ¦  null  ¦  7  𝄀
+3  ¦  302  ¦  9  ¦  302  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  10  ¦  302  ¦  302  ¦  9
+select count(*) as orphans from self_keys c left join self_keys p on c.ref_a = p.a and c.ref_tag = p.tag
+where c.ref_a is not null and c.ref_tag is not null and p.id is null;
+➤ orphans[-5,64,0]  𝄀
+0
+select id from self_keys force index (iref) where ref_a = 300 and ref_tag = 7 order by id;
+➤ id[4,32,0]
+select id from self_keys force index (iref) where ref_a is null and ref_tag = 7 order by id;
+➤ id[4,32,0]  𝄀
+2
+create table self_chain (id int primary key, a int, b int, c int,
+d int, unique key uad (a, d), unique key ub (b),
+foreign key (a) references root_keys(k) on delete set null,
+foreign key (b, c) references self_chain(a, d) on update cascade,
+foreign key (d) references self_chain(b) on update cascade);
+insert into root_keys values (400), (401), (402);
+insert into self_chain values (0, null, 500, null, null);
+insert into self_chain values (1, 400, null, null, 500);
+insert into self_chain values (2, 401, 400, 500, null);
+insert into self_chain values (3, 402, null, null, 400);
+insert into self_chain values (4, null, 402, 400, null);
+delete from root_keys where k = 400;
+select * from self_chain order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  d[4,32,0]  𝄀
+0  ¦  null  ¦  500  ¦  null  ¦  null  𝄀
+1  ¦  null  ¦  null  ¦  null  ¦  500  𝄀
+2  ¦  401  ¦  null  ¦  500  ¦  null  𝄀
+3  ¦  402  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  402  ¦  null  ¦  null
+create table self_cycle (id int primary key, a int, b int, c int,
+d int, unique key uad (a, d), unique key ub (b),
+foreign key (a) references root_keys(k) on delete set null,
+foreign key (b, c) references self_cycle(a, d) on update set null,
+foreign key (d) references self_cycle(b) on update cascade);
+insert into root_keys values (413), (414);
+delete from root_keys where k = 999;
+select row_count() as deleted_roots;
+➤ deleted_roots[-5,64,0]  𝄀
+0
+delete from root_keys where k = 413;
+select row_count() as deleted_roots;
+➤ deleted_roots[-5,64,0]  𝄀
+1
+insert into self_cycle values (5, 414, null, null, null);
+delete from root_keys where k = 414;
+select a from self_cycle where id = 5;
+➤ a[4,32,0]  𝄀
+null
+delete from self_cycle where id = 5;
+insert into root_keys values (410), (411), (412);
+insert into self_cycle values (0, null, 500, null, null);
+insert into self_cycle values (1, 410, null, null, 500);
+insert into self_cycle values (2, 411, 410, 500, null);
+insert into self_cycle values (3, 412, null, null, 410);
+insert into self_cycle values (4, null, 412, 410, null);
+delete from root_keys where k = 410;
+unsupported DML: cyclic parent foreign key action graph
+select k from root_keys where k = 410;
+➤ k[4,32,0]  𝄀
+410
+select * from self_cycle order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  d[4,32,0]  𝄀
+0  ¦  null  ¦  500  ¦  null  ¦  null  𝄀
+1  ¦  410  ¦  null  ¦  null  ¦  500  𝄀
+2  ¦  411  ¦  410  ¦  500  ¦  null  𝄀
+3  ¦  412  ¦  null  ¦  null  ¦  410  𝄀
+4  ¦  null  ¦  412  ¦  410  ¦  null
+delete p, c from root_keys p join self_cycle c on c.id = 4 where p.k = 410;
+select * from self_cycle order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  d[4,32,0]  𝄀
+0  ¦  null  ¦  500  ¦  null  ¦  null  𝄀
+1  ¦  null  ¦  null  ¦  null  ¦  500  𝄀
+2  ¦  411  ¦  null  ¦  null  ¦  null  𝄀
+3  ¦  412  ¦  null  ¦  null  ¦  null
+drop database fk_issue_33500;

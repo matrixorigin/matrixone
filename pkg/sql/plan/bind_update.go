@@ -457,21 +457,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		return 0, err
 	}
 	targetAliases := make([]string, len(dmlCtx.tableDefs))
+	updatedTargetCount := 0
 	for i, updateCol2Expr := range dmlCtx.updateCol2Expr {
 		if len(updateCol2Expr) > 0 {
 			targetAliases[i] = dmlCtx.aliases[i]
+			updatedTargetCount++
 		}
 	}
 	if err = validateUpdateTargetSubqueries(
 		builder.compCtx, stmt, dmlCtx.objRefs, dmlCtx.tableDefs, targetAliases,
 	); err != nil {
 		return 0, err
-	}
-	updatedTargetCount := 0
-	for i := range dmlCtx.aliases {
-		if len(dmlCtx.updateCol2Expr[i]) > 0 {
-			updatedTargetCount++
-		}
 	}
 	if err = validateRepeatedPhysicalTargetPrimaryKeyUpdate(builder.GetContext(), dmlCtx); err != nil {
 		return 0, err
@@ -1377,23 +1373,40 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 	}
 
-	lastNodeID, selectNodeTag, selectNode, err = builder.appendUpdateForeignKeyChecks(
-		bindCtx,
-		dmlCtx,
-		lastNodeID,
-		selectNodeTag,
-		selectNode,
-		oldColName2Idx,
-		newColName2Idx,
-		targetRowNumberPos,
-		targetBranchActivePos,
-		physicalTargetActivePos,
-		deferRepeatedPhysicalTargetMerge,
-	)
+	foreignKeyChecksEnabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
 		return 0, err
 	}
+	// Each writable target has its own selected rows in the shared stream.
+	// Under IGNORE, use the rows that survive key admission for FK checks
+	// and actions as well as for the writer.
+	fkAfterDedup := stmt.Ignore && mayDependOnForeignKeys && foreignKeyChecksEnabled
+	appendForeignKeyChecks := func() error {
+		if !foreignKeyChecksEnabled {
+			return nil
+		}
+		var checkErr error
+		lastNodeID, selectNodeTag, selectNode, checkErr = builder.appendUpdateForeignKeyChecks(
+			bindCtx,
+			dmlCtx,
+			lastNodeID,
+			selectNodeTag,
+			selectNode,
+			oldColName2Idx,
+			newColName2Idx,
+			targetRowNumberPos,
+			targetBranchActivePos,
+			physicalTargetActivePos,
+			deferRepeatedPhysicalTargetMerge,
+		)
+		return checkErr
+	}
 
+	if !fkAfterDedup {
+		if err := appendForeignKeyChecks(); err != nil {
+			return 0, err
+		}
+	}
 	if stmt.HasReturning() {
 		tableDef := dmlCtx.tableDefs[0]
 		alias := dmlCtx.aliases[0]
@@ -1481,7 +1494,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			Children:    []int32{lastNodeID},
 			BindingTags: []int32{newProjTag},
 		}
-		lastNodeID = builder.appendNode(newProjNode, bindCtx)
+		dedupInputID := builder.appendNode(newProjNode, bindCtx)
+		lastNodeID = dedupInputID
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
@@ -1942,6 +1956,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 		selectNodeTag = newProjTag
 		selectNode = newProjNode
+		if fkAfterDedup && lastNodeID != dedupInputID {
+			// DEDUP preserves its input columns. Expose the layout at the
+			// final join for the FK planner, after all key columns are bound.
+			selectNode = builder.qry.Nodes[lastNodeID]
+			selectNode.ProjectList = getProjectionByLastNodeWithTag(builder, dedupInputID, newProjTag)
+		}
+	}
+	if fkAfterDedup {
+		if err := appendForeignKeyChecks(); err != nil {
+			return 0, err
+		}
 	}
 
 	if deferRepeatedPhysicalTargetMerge {
@@ -5495,7 +5520,7 @@ func lockTargetsCoverCompleteKeyspaces(lockTargets []*plan.LockTarget) bool {
 	return foundExclusive
 }
 
-func primaryKeyUpdated(tableDef *plan.TableDef, updateCols map[string]tree.Expr) bool {
+func primaryKeyUpdated[V any](tableDef *plan.TableDef, updateCols map[string]V) bool {
 	if tableDef == nil || tableDef.Pkey == nil || len(updateCols) == 0 {
 		return false
 	}
@@ -5669,12 +5694,9 @@ func (builder *QueryBuilder) appendUpdateFromDedupNode(
 ) (int32, *plan.Node, int32, error) {
 	// Dedup duplicate source matches by partitioning on the target row's
 	// physical identity (row_id), not on the whole old target row. Partitioning
-	// on every old column is unsafe: GEOMETRY32 (T_geometry32) has no comparator
-	// in pkg/compare so Node_PARTITION would build a nil comparator and crash,
-	// float columns compare NaN != NaN so duplicate matches against a target row
-	// holding NaN stop being recognized as duplicates, and two distinct rows
-	// whose columns happen to be equal would be wrongly merged into one. row_id
-	// is stable, unique, and always comparable. For multi-target UPDATE ... FROM
+	// on every old column is unsafe: two distinct rows whose columns happen to be
+	// equal would be wrongly merged into one. row_id is stable, unique, and
+	// always comparable. For multi-target UPDATE ... FROM
 	// the key is the combination of every updated target table's row_id.
 	partitionColPositions := make([]int32, 0)
 	for i, alias := range dmlCtx.aliases {

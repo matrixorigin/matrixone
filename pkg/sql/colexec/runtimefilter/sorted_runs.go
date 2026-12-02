@@ -23,7 +23,6 @@ import (
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -31,6 +30,7 @@ import (
 
 type mergeRun struct {
 	vec      *vector.Vector
+	col      vector.SQLColumn // of vec
 	row      int
 	key      []byte
 	areaBase uint32
@@ -165,12 +165,13 @@ func MarshalExactFilterRuns(ctx context.Context, runs []*vector.Vector, mp *mpoo
 		return bytes.Compare(heap[a].key, heap[b].key) < 0
 	}
 	if !typ.IsVarlen() {
-		comparator := compare.New(typ, false, false)
+		compare, err := vector.NewSQLCompare(typ, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
 		less = func(a, b int) bool {
 			left, right := &heap[a], &heap[b]
-			comparator.Set(0, left.vec)
-			comparator.Set(1, right.vec)
-			return comparator.Compare(0, 1, int64(left.row), int64(right.row)) < 0
+			return compare(left.col, int64(left.row), right.col, int64(right.row)) < 0
 		}
 	}
 	down := func(root int) {
@@ -192,7 +193,7 @@ func MarshalExactFilterRuns(ctx context.Context, runs []*vector.Vector, mp *mpoo
 	var areaBase uint32
 	for _, v := range runs {
 		if v.Length() != 0 {
-			run := mergeRun{vec: v, areaBase: areaBase}
+			run := mergeRun{vec: v, col: vector.NewSQLColumn(v), areaBase: areaBase}
 			if typ.IsVarlen() {
 				run.key = v.GetRawBytesAt(0)
 			}

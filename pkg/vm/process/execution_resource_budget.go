@@ -2339,6 +2339,27 @@ func (proc *Process) automaticSpillDiskAvailable() uint64 {
 	return available
 }
 
+// OpenIndependentMemoryGeneration opens an independently closed memory-only owner
+// on this process's CN ledger. It never samples the spill filesystem, so it also
+// works for a process whose file service has no LOCAL backend. The returned
+// generation has no spill capacity: every spill reservation against it is
+// refused.
+func (proc *Process) OpenIndependentMemoryGeneration() (*ExecutionResourceGeneration, error) {
+	parent, err := proc.getExecutionResourceBudget(false)
+	if err != nil {
+		return nil, err
+	}
+	generation, err := parent.OpenIndependentGeneration()
+	if err != nil {
+		return nil, err
+	}
+	// Not published yet, so the caps need no ledger lock.
+	generation.spillDiskCap = 0
+	generation.spillFDConfiguredCap = 0
+	generation.spillFDCap = 0
+	return generation, nil
+}
+
 // OpenIndependentGeneration opens an independently closed owner on the same CN ledger.
 func (g *ExecutionResourceGeneration) OpenIndependentGeneration() (*ExecutionResourceGeneration, error) {
 	if g == nil || g.budget == nil || g.Closed() {

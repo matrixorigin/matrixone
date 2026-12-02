@@ -273,6 +273,7 @@ func TestIvfRewriteEstimatesWorkWithoutLocalDOPHint(t *testing.T) {
 		require.NoError(t, err)
 		n := findIvfTableFunctionNode(builder, vc.projNode.Children[0])
 		require.NotNil(t, n)
+		require.False(t, testIvfScanOptions(t, n.IndexSearchScan).ExpandShortPage)
 		require.True(t, n.Stats.ForceOneCN)
 		require.True(t, n.RuntimeFilterProbeList[0].MustApply)
 		buildRequired := false

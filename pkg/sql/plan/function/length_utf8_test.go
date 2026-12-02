@@ -12,22 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package shuffle
+package function
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
-func FixedLengthShuffle[T types.FixedSizeT, S int32 | int64](vs, ws []T, sels []S) []T {
-	for i, sel := range sels {
-		ws[i] = vs[sel]
+func TestStrLengthUTF8(t *testing.T) {
+	cases := map[string]uint64{
+		"abc":   3,
+		"":      0,
+		"   ":   3,
+		"中国123": 5,
+		"abc😄":  4,
+		"中国中国中国中国中国中国中国中国中国中国1234":      24,
+		"中国中国中国中国中国中国中国中国中国中国1234😄ggg!": 29,
 	}
-	return ws[:len(sels)]
-}
 
-func TupleShuffle(vs, ws [][]interface{}, sels []int64) [][]interface{} {
-	for i, sel := range sels {
-		ws[i] = vs[sel]
+	for input, expected := range cases {
+		actual := strLengthUTF8([]byte(input))
+		require.Equal(t, expected, actual)
 	}
-	return ws[:len(sels)]
 }

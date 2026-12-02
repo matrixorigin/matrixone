@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package moarray
+package function
 
 import (
 	"testing"
@@ -40,7 +40,7 @@ func TestInnerProductFiniteProductCancellation29496(t *testing.T) {
 			cand[i] = -big
 		}
 	}
-	d, err := InnerProduct[float32](q, cand)
+	d, err := arrayInnerProduct[float32](q, cand)
 	require.NoError(t, err, "finite-product cancellation must not surface as an overflow error")
 	require.InDelta(t, 0.0, d, 1e-9, "inner product must recover the in-order 0, got %v", d)
 }

@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -73,7 +72,10 @@ func TestTopVerifiedBatchSuffix(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, false, mp))
 			}
 			bat.SetRowCount(len(tt.values))
-			ctr := container{limit: tt.k, poses: []int32{0}, cmps: []compare.Compare{compare.NewOrder(types.T_int64.ToType(), tt.desc, false)}}
+			compare, err := vector.NewSQLCompare(types.T_int64.ToType(), tt.desc, false)
+			require.NoError(t, err)
+			ctr := container{limit: tt.k, poses: []int32{0}, cmps: vector.SQLCompares{compare}}
+			ctr.setInputKeys(bat)
 			got, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got)
@@ -81,8 +83,8 @@ func TestTopVerifiedBatchSuffix(t *testing.T) {
 	}
 }
 
-func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
-	for _, kind := range []string{"constant", "array", "json"} {
+func TestTopBatchPruningUnsupportedKeysDoNotCompare(t *testing.T) {
+	for _, kind := range []string{"array", "json"} {
 		t.Run(kind, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
@@ -95,10 +97,6 @@ func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, mp))
 			}
 			switch kind {
-			case "constant":
-				var err error
-				bat.Vecs[1], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), 5, mp)
-				require.NoError(t, err)
 			case "array":
 				bat.Vecs[1] = vector.NewVec(types.T_array_float64.ToType(), mp)
 				for row := range 5 {
@@ -114,13 +112,40 @@ func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
 			}
 			bat.SetRowCount(5)
 			// Nil comparators prove that even the earlier eligible key is not
-			// bound before an unsupported key causes fallback.
-			ctr := container{limit: 1, poses: []int32{0, 1}, cmps: make([]compare.Compare, 2)}
+			// compared before an unsupported key causes fallback.
+			ctr := container{limit: 1, poses: []int32{0, 1}, cmps: make(vector.SQLCompares, 2)}
+			ctr.setInputKeys(bat)
 			start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Zero(t, start)
 		})
 	}
+}
+
+// A constant key orders nothing, and the verification reads it without
+// expanding it.
+func TestTopBatchPruningConstantKey(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	tc := newTestCase(t, mp, nil, 1, nil)
+	defer tc.proc.Free()
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	var err error
+	bat.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), 5, mp)
+	require.NoError(t, err)
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+	for row := range 5 {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(-row), false, mp))
+	}
+	bat.SetRowCount(5)
+	compare, err := vector.NewSQLCompare(types.T_int64.ToType(), false, false)
+	require.NoError(t, err)
+	ctr := container{limit: 1, poses: []int32{0, 1}, cmps: vector.SQLCompares{compare, compare}}
+	ctr.setInputKeys(bat)
+	start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
+	require.NoError(t, err)
+	require.Equal(t, 4, start)
 }
 
 func TestTopBatchPruningJSONNumericFallback(t *testing.T) {
