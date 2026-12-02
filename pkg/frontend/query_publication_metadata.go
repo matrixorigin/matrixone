@@ -48,8 +48,8 @@ func (ses *Session) OpenQueryPublicationMetadata(ctx context.Context) (pubsub.Qu
 	return openQueryPublicationMetadata(ctx, ses)
 }
 
-func (ses *backSession) OpenQueryPublicationMetadata(ctx context.Context) (pubsub.QueryPublicationMetadataCursor, error) {
-	return openQueryPublicationMetadata(ctx, ses)
+func (backSes *backSession) OpenQueryPublicationMetadata(ctx context.Context) (pubsub.QueryPublicationMetadataCursor, error) {
+	return openQueryPublicationMetadata(ctx, backSes)
 }
 
 func openQueryPublicationMetadata(ctx context.Context, ses FeSession) (pubsub.QueryPublicationMetadataCursor, error) {

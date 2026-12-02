@@ -322,6 +322,24 @@ func (e *queryPublicationMetadataTestExec) Exec(ctx context.Context, sql string)
 
 func (e *queryPublicationMetadataTestExec) Close() { e.closes++ }
 
+func TestBackSessionOpenQueryPublicationMetadata(t *testing.T) {
+	owner := &Session{}
+	owner.SetFromRealUser(true)
+	backSes := &backSession{}
+	backSes.upstream = owner
+
+	ctx := t.Context()
+	cursor, err := backSes.OpenQueryPublicationMetadata(ctx)
+	require.ErrorContains(t, err, "no account id in context")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "%v", err)
+	require.Nil(t, cursor)
+
+	internalCtx := context.WithValue(ctx, defines.InternalExecutorKey{}, true)
+	cursor, err = backSes.OpenQueryPublicationMetadata(internalCtx)
+	require.NoError(t, err)
+	require.Nil(t, cursor)
+}
+
 func TestQueryPublicationMetadataCursorSkipsInvisibleAndInvalidRows(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 4)
 	definition, err := json.Marshal(pubsub.QueryPublicationDefinition{
