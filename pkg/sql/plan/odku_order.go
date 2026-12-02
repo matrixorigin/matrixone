@@ -93,7 +93,7 @@ func (builder *QueryBuilder) odkuActionChecks(t *plan.TableDef, tag int32, affec
 		return nil, nil, err
 	}
 	// Input table CHECKs have already run before arbitration.
-	var inserts []*plan.Expr
+	inserts := make([]*plan.Expr, 0, len(t.Cols))
 	for i, c := range t.Cols {
 		if c.Name == catalog.Row_ID || c.Default == nil || c.Default.NullAbility || strings.HasPrefix(c.Name, catalog.PrefixCBColName) {
 			continue
