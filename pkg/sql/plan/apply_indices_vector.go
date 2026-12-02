@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -799,146 +800,67 @@ func (builder *QueryBuilder) resolveProjectedVectorSortTiebreak(projectNode *pla
 func (builder *QueryBuilder) getDistRangeFromFilters(
 	filters []*plan.Expr, partPos int32, origFuncName string, vecLitArg *plan.Expr,
 ) ([]*plan.Expr, *plan.DistRange) {
-	var distRange *plan.DistRange
-
-	currIdx := 0
-	for _, filter := range filters {
-		var (
-			vecLit string
-			fdist  *plan.Function
-		)
-
-		f := filter.GetF()
-		if f == nil || len(f.Args) != 2 {
-			goto NO_RANGE
-		}
-
-		fdist = f.Args[0].GetF()
-		if fdist == nil || len(fdist.Args) != 2 {
-			goto NO_RANGE
-		}
-
-		if partCol := fdist.Args[0].GetCol(); partCol == nil || partCol.ColPos != partPos {
-			goto NO_RANGE
-		}
-
-		if fdist.Func.ObjName != origFuncName {
-			goto NO_RANGE
-		}
-
-		vecLit = fdist.Args[1].GetLit().GetVecVal()
-		if vecLit == "" || vecLit != vecLitArg.GetLit().GetVecVal() {
-			goto NO_RANGE
-		}
-
-		// Fold every matching bound into the range, keeping the tightest bound per
-		// side so the index enforces the intersection of all predicates regardless
-		// of filter order (a looser same-side bound is redundant and dropped). If a
-		// bound is not a comparable literal, the predicate is kept as a residual
-		// filter instead. See issue #25639.
-		switch f.Func.ObjName {
-		case "<":
-			if distRange == nil {
-				distRange = &plan.DistRange{}
-			}
-			if !mergeUpperBound(distRange, f.Args[1], plan.BoundType_EXCLUSIVE) {
-				goto NO_RANGE
-			}
-
-		case "<=":
-			if distRange == nil {
-				distRange = &plan.DistRange{}
-			}
-			if !mergeUpperBound(distRange, f.Args[1], plan.BoundType_INCLUSIVE) {
-				goto NO_RANGE
-			}
-
-		case ">":
-			if distRange == nil {
-				distRange = &plan.DistRange{}
-			}
-			if !mergeLowerBound(distRange, f.Args[1], plan.BoundType_EXCLUSIVE) {
-				goto NO_RANGE
-			}
-
-		case ">=":
-			if distRange == nil {
-				distRange = &plan.DistRange{}
-			}
-			if !mergeLowerBound(distRange, f.Args[1], plan.BoundType_INCLUSIVE) {
-				goto NO_RANGE
-			}
-
-		default:
-			goto NO_RANGE
-		}
-
-		continue
-
-	NO_RANGE:
-		filters[currIdx] = filter
-		currIdx++
+	query := vecLitArg.GetLit().GetVecVal()
+	if query == "" {
+		return filters, nil
 	}
-
-	// If every matching predicate was non-literal (kept as a residual), the range
-	// was allocated but never bounded; return nil so callers don't stash an empty
-	// DistRange on the index reader.
-	if distRange != nil &&
-		distRange.LowerBoundType == plan.BoundType_UNBOUNDED &&
-		distRange.UpperBoundType == plan.BoundType_UNBOUNDED {
-		distRange = nil
+	var dr plan.DistRange
+	// Preserve the original WHERE for alternatives that decline the rewrite.
+	var remaining []*plan.Expr
+	for i, filter := range filters {
+		if mergeDistRangeFilter(&dr, filter, partPos, origFuncName, query) {
+			if remaining == nil {
+				remaining = make([]*plan.Expr, i, len(filters)-1)
+				copy(remaining, filters[:i])
+			}
+		} else if remaining != nil {
+			remaining = append(remaining, filter)
+		}
 	}
-
-	return filters[:currIdx], distRange
+	if remaining == nil {
+		return filters, nil
+	}
+	return remaining, &dr
 }
 
-// mergeUpperBound folds a new upper bound into dr, keeping the tighter (smaller,
-// or exclusive on an equal value) bound so the range is the intersection of all
-// upper bounds. The bound MUST be a numeric literal the index reader can
-// evaluate; otherwise the predicate would be peeled off the filter list but the
-// reader would later reject it and silently drop the constraint. It returns
-// false for a non-literal bound (including the first one) so the caller keeps
-// the predicate as a residual filter.
-func mergeUpperBound(dr *plan.DistRange, bound *plan.Expr, boundType plan.BoundType) bool {
-	newVal, ok := plan.GetLiteralFloat64(bound)
-	if !ok {
+// Merge one literal comparison, keeping the tightest bound on each side.
+// Unrecognized or non-finite bounds must stay in the SQL WHERE.
+func mergeDistRangeFilter(dr *plan.DistRange, filter *plan.Expr, partPos int32, origFuncName, query string) bool {
+	cmp := filter.GetF()
+	if len(cmp.GetArgs()) != 2 {
 		return false
 	}
-	if dr.UpperBoundType == plan.BoundType_UNBOUNDED {
-		dr.UpperBoundType = boundType
-		dr.UpperBound = bound
-		return true
-	}
-	curVal, ok := plan.GetLiteralFloat64(dr.UpperBound)
-	if !ok {
+	dist := cmp.Args[0].GetF()
+	if len(dist.GetArgs()) != 2 || dist.GetFunc().GetObjName() != origFuncName ||
+		dist.Args[1].GetLit().GetVecVal() != query {
 		return false
 	}
-	if newVal < curVal || (newVal == curVal && boundType == plan.BoundType_EXCLUSIVE) {
-		dr.UpperBoundType = boundType
-		dr.UpperBound = bound
-	}
-	return true
-}
-
-// mergeLowerBound folds a new lower bound into dr, keeping the tighter (larger,
-// or exclusive on an equal value) bound. See mergeUpperBound.
-func mergeLowerBound(dr *plan.DistRange, bound *plan.Expr, boundType plan.BoundType) bool {
-	newVal, ok := plan.GetLiteralFloat64(bound)
-	if !ok {
+	if col := dist.Args[0].GetCol(); col == nil || col.ColPos != partPos {
 		return false
 	}
-	if dr.LowerBoundType == plan.BoundType_UNBOUNDED {
-		dr.LowerBoundType = boundType
-		dr.LowerBound = bound
-		return true
-	}
-	curVal, ok := plan.GetLiteralFloat64(dr.LowerBound)
-	if !ok {
+	bound := cmp.Args[1]
+	value, ok := plan.GetLiteralFloat64(bound)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) {
 		return false
 	}
-	if newVal > curVal || (newVal == curVal && boundType == plan.BoundType_EXCLUSIVE) {
-		dr.LowerBoundType = boundType
-		dr.LowerBound = bound
+	op := cmp.GetFunc().GetObjName()
+	kind := plan.BoundType_EXCLUSIVE
+	if op == "<=" || op == ">=" {
+		kind = plan.BoundType_INCLUSIVE
+	}
+	switch op {
+	case "<", "<=":
+		current, set := plan.GetLiteralFloat64(dr.UpperBound)
+		if !set || value < current || (value == current && kind == plan.BoundType_EXCLUSIVE) {
+			dr.UpperBound, dr.UpperBoundType = bound, kind
+		}
+	case ">", ">=":
+		current, set := plan.GetLiteralFloat64(dr.LowerBound)
+		if !set || value > current || (value == current && kind == plan.BoundType_EXCLUSIVE) {
+			dr.LowerBound, dr.LowerBoundType = bound, kind
+		}
+	default:
+		return false
 	}
 	return true
 }
