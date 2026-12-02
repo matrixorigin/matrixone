@@ -445,6 +445,21 @@ EXECUTE div_warning USING @d;
 SHOW WARNINGS;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
 DEALLOCATE PREPARE div_warning;
+SET SESSION sql_mode = 'TRADITIONAL';
+DELETE FROM src WHERE n/d>=2 ORDER BY id;
+Data truncation: division by zero
+SELECT id FROM src ORDER BY id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+DELETE IGNORE FROM src WHERE n/d>=2 ORDER BY id;
+SHOW WARNINGS;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1365  ¦  Division by 0
+SELECT id FROM src ORDER BY id;
+➤ id[4,32,0]  𝄀
+2
 DROP DATABASE div_zero_traditional;
 SELECT COUNT(*) AS leftover_tables FROM information_schema.tables WHERE table_schema='div_zero_traditional';
 ➤ leftover_tables[-5,64,0]  𝄀

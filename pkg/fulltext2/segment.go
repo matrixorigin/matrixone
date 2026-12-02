@@ -171,8 +171,12 @@ func (p *termPostings) fillBlockDocs(b int, outDocs []int64) int {
 	if b > 0 {
 		prev = p.blockLastDoc[b-1]
 	}
+	return decodeBlockDocs(data, prev, outDocs[:blen])
+}
+
+func decodeBlockDocs(data []byte, prev int64, out []int64) int {
 	off := 0
-	for i := 0; i < blen; i++ {
+	for i := range out {
 		if off >= len(data) {
 			return i
 		}
@@ -182,9 +186,9 @@ func (p *termPostings) fillBlockDocs(b int, outDocs []int64) int {
 		}
 		off += n
 		prev += int64(g)
-		outDocs[i] = prev
+		out[i] = prev
 	}
-	return blen
+	return len(out)
 }
 
 // fillBlockPositions decodes block b's per-doc token positions into out[:blen],
@@ -211,8 +215,13 @@ func (p *termPostings) fillBlockPositions(b int, out [][]int32) int {
 		return blen
 	}
 	data := p.posRaw[p.blockPosOff[b]:p.blockPosOff[b+1]]
+	decodeBlockPositions(data, out[:blen])
+	return blen
+}
+
+func decodeBlockPositions(data []byte, out [][]int32) {
 	off := 0
-	for i := 0; i < blen; i++ {
+	for i := range out {
 		out[i] = out[i][:0] // reuse the pooled backing array; empty ≡ nil for the reader
 		if off >= len(data) {
 			continue
@@ -236,7 +245,6 @@ func (p *termPostings) fillBlockPositions(b int, out [][]int32) int {
 			out[i] = append(out[i], pp)
 		}
 	}
-	return blen
 }
 
 // materializeDocIDs returns this term's full ascending doc ords (df entries): the

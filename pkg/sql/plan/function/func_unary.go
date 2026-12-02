@@ -10138,7 +10138,10 @@ func uncompressedLengthResult[Tr types.FixedSizeTExceptStrType](parameters []*ve
 	return nil
 }
 
-const randomBytesMaxLength = 1024
+const (
+	randomBytesMaxLength = 1024
+	randomBytesBatchRows = 256
+)
 
 func randomBytesCheck(_ []overload, inputs []types.Type) checkResult {
 	if len(inputs) != 1 {
@@ -10543,41 +10546,73 @@ func randomBytesWithReader(
 		return err
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		lenVal, null, err := getLength(i)
-		if err != nil {
-			return err
+	// Read only the bytes needed by a bounded batch, then give each non-NULL
+	// row a disjoint slice. The result vector copies the bytes before reuse.
+	const maxBatchBytes = 32 * 1024
+	var sizes [randomBytesBatchRows]uint16
+	var randomBytes []byte
+	for row := 0; row < length; {
+		count, byteCount := 0, 0
+		var inputErr error
+		limit := min(len(sizes), length-row)
+		for count < limit && byteCount <= maxBatchBytes-randomBytesMaxLength {
+			size, null, err := getLength(uint64(row + count))
+			if err != nil {
+				inputErr = err
+				break
+			}
+			if null {
+				size = 0
+			} else if size < 1 || size > randomBytesMaxLength {
+				inputErr = randomBytesRangeError(proc)
+				break
+			}
+			sizes[count] = uint16(size)
+			byteCount += int(size)
+			count++
 		}
 
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
+		if byteCount > cap(randomBytes) {
+			randomBytes = make([]byte, 0, min(maxBatchBytes, max(byteCount, 2*cap(randomBytes))))
+		}
+		randomBytes = randomBytes[:byteCount]
+		if byteCount > 0 {
+			n, err := read(randomBytes)
+			if err == nil && n != byteCount {
+				err = io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				return moerr.NewInternalErrorf(proc.Ctx, "random_bytes failed to generate %d bytes: %v", byteCount, err)
+			}
+		}
+		if count == 1 {
+			if err := rs.AppendBytes(randomBytes, sizes[0] == 0); err != nil {
 				return err
 			}
-			continue
+		} else if count > 1 {
+			if err := appendRandomBytesBatch(rs, randomBytes, sizes[:count]); err != nil {
+				return err
+			}
 		}
-
-		// MySQL accepts only lengths in the inclusive range [1, 1024]. An
-		// invalid argument is an execution error, not a nullable function
-		// result; otherwise a query can silently return a wrong value or a
-		// partial result for a column containing an invalid length.
-		if lenVal < 1 || lenVal > randomBytesMaxLength {
-			return randomBytesRangeError(proc)
+		// Report an invalid row after processing its valid predecessors.
+		if inputErr != nil {
+			return inputErr
 		}
-
-		// Generate random bytes using crypto/rand
-		randomBytes := make([]byte, lenVal)
-		_, err = read(randomBytes)
-		if err != nil {
-			return moerr.NewInternalErrorf(proc.Ctx, "random_bytes failed to generate %d bytes: %v", lenVal, err)
-		}
-
-		if err := rs.AppendBytes(randomBytes, false); err != nil {
-			return err
-		}
+		row += count
 	}
 
 	return nil
+}
+
+func appendRandomBytesBatch(rs *vector.FunctionResult[types.Varlena], data []byte, sizes []uint16) error {
+	var values [randomBytesBatchRows][]byte
+	var isNull [randomBytesBatchRows]bool
+	for i, size := range sizes {
+		values[i], data = data[:size], data[size:]
+		isNull[i] = size == 0
+	}
+	// RANDOM_BYTES returns a flat BLOB, so no text collation checks are needed.
+	return vector.AppendBytesList(rs.GetResultVector(), values[:len(sizes)], isNull[:len(sizes)], rs.MPool())
 }
 
 // validatePasswordStrength calculates password strength score (0-100)
