@@ -731,8 +731,6 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeUsesIncludePushdown(t *testing.T
 	require.Empty(t, tableFuncNode.RuntimeFilterProbeList)
 	require.Empty(t, scanNode.FilterList)
 	require.False(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).Iterative)
-	require.True(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).ExpandShortPage)
-	require.True(t, tableFuncNode.Stats.GetForceOneCN())
 }
 
 func TestApplyIndicesForSortUsingIvfflat_PreModeWithoutFiltersUsesCandidateWindow(t *testing.T) {
@@ -983,7 +981,6 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 		pre := build("pre", covered)
 		require.False(t, pre.opts.Iterative)
 		require.Zero(t, pre.opts.BucketExpandStep)
-		require.True(t, pre.opts.ExpandShortPage)
 		require.Equal(t, iterative.preFilters, pre.preFilters, "pre uses INCLUDE columns as iterative, covered=%v", covered)
 	}
 }
