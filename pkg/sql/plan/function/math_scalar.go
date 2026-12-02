@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package momath
+package function
 
 import (
 	"math"
@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
-func Acos(v float64) (float64, error) {
+func mathAcos(v float64) (float64, error) {
 	if v < -1 || v > 1 {
 		// MySQL is totally F***ed.
 		return 0, moerr.NewInvalidArgNoCtx("acos", v)
@@ -31,7 +31,7 @@ func Acos(v float64) (float64, error) {
 	}
 }
 
-func Asin(v float64) (float64, error) {
+func mathAsin(v float64) (float64, error) {
 	if v < -1 || v > 1 {
 		return 0, moerr.NewInvalidArgNoCtx("asin", v)
 	} else {
@@ -39,15 +39,7 @@ func Asin(v float64) (float64, error) {
 	}
 }
 
-func Atan(v float64) (float64, error) {
-	return math.Atan(v), nil
-}
-
-func Cos(v float64) (float64, error) {
-	return math.Cos(v), nil
-}
-
-func Cot(v float64) (float64, error) {
+func mathCot(v float64) (float64, error) {
 	if v == 0 {
 		return 0, moerr.NewInvalidArgNoCtx("cot", "0")
 	}
@@ -59,15 +51,7 @@ func Cot(v float64) (float64, error) {
 	return r, nil
 }
 
-func Exp(v float64) (float64, error) {
-	r := math.Exp(v)
-	if math.IsInf(r, 0) {
-		return 0, moerr.NewOutOfRangeNoCtxf("float64", "DOUBLE value is out of range in 'exp(%v)'", v)
-	}
-	return r, nil
-}
-
-func Sqrt(v float64) (float64, error) {
+func mathSqrt(v float64) (float64, error) {
 	if v < 0 {
 		return 0, moerr.NewInvalidArgNoCtx("Sqrt", v)
 	} else {
@@ -75,7 +59,7 @@ func Sqrt(v float64) (float64, error) {
 	}
 }
 
-func Ln(v float64) (float64, error) {
+func mathLn(v float64) (float64, error) {
 	if v <= 0 {
 		return 0, moerr.NewInvalidArgNoCtx("ln", v)
 	} else {
@@ -83,7 +67,7 @@ func Ln(v float64) (float64, error) {
 	}
 }
 
-func Log2(v float64) (float64, error) {
+func mathLog2(v float64) (float64, error) {
 	if v <= 0 {
 		return 0, moerr.NewInvalidArgNoCtx("log2", v)
 	} else {
@@ -91,7 +75,7 @@ func Log2(v float64) (float64, error) {
 	}
 }
 
-func Lg(v float64) (float64, error) {
+func mathLg(v float64) (float64, error) {
 	if v <= 0 {
 		return 0, moerr.NewInvalidArgNoCtx("log10", v)
 	} else {
@@ -99,11 +83,7 @@ func Lg(v float64) (float64, error) {
 	}
 }
 
-func Sin(v float64) (float64, error) {
-	return math.Sin(v), nil
-}
-
-func Sinh(v float64) (float64, error) {
+func mathSinh(v float64) (float64, error) {
 	r := math.Sinh(v)
 	if math.IsInf(r, 0) && !math.IsInf(v, 0) {
 		// Go's math.Sinh overflows once math.Exp(|v|) overflows (~709.78),
@@ -119,12 +99,8 @@ func Sinh(v float64) (float64, error) {
 	return r, nil
 }
 
-func Tan(v float64) (float64, error) {
-	return math.Tan(v), nil
-}
-
-func AbsSigned[T constraints.Signed | constraints.Float](v T) (T, error) {
-	//NOTE: AbsSigned specifically deals with int and float and not uint.
+func absSigned[T constraints.Signed | constraints.Float](v T) (T, error) {
+	//NOTE: absSigned specifically deals with int and float and not uint.
 	// If we have uint, we return the value as such.
 	// Return positive zero for both floating-point zero representations.
 	if v == 0 {

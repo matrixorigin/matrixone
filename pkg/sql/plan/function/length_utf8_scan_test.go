@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package lengthutf8
+package function
 
 import (
 	"bytes"
@@ -22,7 +22,7 @@ import (
 
 // This independent oracle preserves the historical step rule for malformed
 // sequences; utf8.RuneCount would change the existing contract.
-func scanReference(s []byte) uint64 {
+func lengthUTF8Reference(s []byte) uint64 {
 	var count uint64
 	for i := 0; i < len(s); count++ {
 		b := s[i]
@@ -39,7 +39,7 @@ func scanReference(s []byte) uint64 {
 	return count
 }
 
-func TestScanFollowupUTF8(t *testing.T) {
+func TestStrLengthUTF8Scan(t *testing.T) {
 	for _, n := range []int{0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 129} {
 		for _, seed := range [][]byte{{'a'}, {0}, {0x7f}, {0x80}, {0xff}, []byte("中文"), []byte("😀"), {'a', 0xc0, 0x80, 'b'}, {0xf0, 0x9f}} {
 			s := bytes.Repeat(seed, (n+len(seed)-1)/len(seed))
@@ -49,7 +49,7 @@ func TestScanFollowupUTF8(t *testing.T) {
 				copy(buf[offset:], s)
 				view := buf[offset : offset+n]
 				before := bytes.Clone(buf)
-				if got, want := CountUTF8CodePoints(view), scanReference(view); got != want {
+				if got, want := strLengthUTF8(view), lengthUTF8Reference(view); got != want {
 					t.Fatalf("n=%d offset=%d data=%x: got%d want%d", n, offset, view, got, want)
 				}
 				if !bytes.Equal(before, buf) {
@@ -65,7 +65,7 @@ func TestScanFollowupUTF8(t *testing.T) {
 			for value := 0; value < 256; value++ {
 				s := bytes.Repeat([]byte{'a'}, n)
 				s[at] = byte(value)
-				if got, want := CountUTF8CodePoints(s), scanReference(s); got != want {
+				if got, want := strLengthUTF8(s), lengthUTF8Reference(s); got != want {
 					t.Fatalf("n=%d at=%d byte=%x: got%d want%d", n, at, value, got, want)
 				}
 			}
@@ -73,9 +73,9 @@ func TestScanFollowupUTF8(t *testing.T) {
 	}
 }
 
-var scanCount uint64
+var lengthUTF8Count uint64
 
-func BenchmarkScanFollowupUTF8(b *testing.B) {
+func BenchmarkStrLengthUTF8(b *testing.B) {
 	patterns := []struct {
 		name string
 		data []byte
@@ -93,7 +93,7 @@ func BenchmarkScanFollowupUTF8(b *testing.B) {
 				b.SetBytes(int64(n))
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					scanCount = CountUTF8CodePoints(s)
+					lengthUTF8Count = strLengthUTF8(s)
 				}
 			})
 		}

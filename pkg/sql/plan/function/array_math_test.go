@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package moarray
+package function
 
 import (
 	"math"
@@ -26,7 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-func TestAdd(t *testing.T) {
+func TestArrayAdd(t *testing.T) {
 	type args struct {
 		leftArgF32  []float32
 		rightArgF32 []float32
@@ -61,12 +61,12 @@ func TestAdd(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.rightArgF32 != nil {
-				if gotRes, err := Add[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
+				if gotRes, err := arrayAdd[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
 					t.Errorf("Add() = %v, want %v", gotRes, tt.wantF32)
 				}
 			}
 			if tt.args.rightArgF64 != nil {
-				if gotRes, err := Add[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(gotRes, tt.wantF64) {
+				if gotRes, err := arrayAdd[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(gotRes, tt.wantF64) {
 					t.Errorf("Add() = %v, want %v", gotRes, tt.wantF64)
 				}
 			}
@@ -74,7 +74,7 @@ func TestAdd(t *testing.T) {
 	}
 }
 
-func TestSubtract(t *testing.T) {
+func TestArraySubtract(t *testing.T) {
 	type args struct {
 		leftArgF32  []float32
 		rightArgF32 []float32
@@ -109,12 +109,12 @@ func TestSubtract(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.rightArgF32 != nil {
-				if gotRes, err := Subtract[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
+				if gotRes, err := arraySubtract[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
 					t.Errorf("Subtract() = %v, want %v", gotRes, tt.wantF32)
 				}
 			}
 			if tt.args.rightArgF64 != nil {
-				if gotRes, err := Subtract[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
+				if gotRes, err := arraySubtract[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
 					t.Errorf("Subtract() = %v, want %v", gotRes, tt.wantF64)
 				}
 			}
@@ -122,7 +122,7 @@ func TestSubtract(t *testing.T) {
 	}
 }
 
-func TestMultiply(t *testing.T) {
+func TestArrayMultiply(t *testing.T) {
 	type args struct {
 		leftArgF32  []float32
 		rightArgF32 []float32
@@ -162,12 +162,12 @@ func TestMultiply(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.rightArgF32 != nil {
-				if gotRes, err := Multiply[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(tt.wantF32, gotRes) {
+				if gotRes, err := arrayMultiply[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(tt.wantF32, gotRes) {
 					t.Errorf("Multiply() = %v, want %v", gotRes, tt.wantF32)
 				}
 			}
 			if tt.args.rightArgF64 != nil {
-				if gotRes, err := Multiply[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
+				if gotRes, err := arrayMultiply[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
 					t.Errorf("Multiply() = %v, want %v", gotRes, tt.wantF64)
 				}
 			}
@@ -175,7 +175,7 @@ func TestMultiply(t *testing.T) {
 	}
 }
 
-func TestDivide(t *testing.T) {
+func TestArrayDivide(t *testing.T) {
 	type args struct {
 		leftArgF32  []float32
 		rightArgF32 []float32
@@ -227,19 +227,19 @@ func TestDivide(t *testing.T) {
 
 			if tt.args.rightArgF32 != nil {
 				if tt.wantErr {
-					if _, gotErr := Divide[float32](tt.args.leftArgF32, tt.args.rightArgF32); gotErr == nil {
+					if _, gotErr := arrayDivide[float32](tt.args.leftArgF32, tt.args.rightArgF32); gotErr == nil {
 						t.Errorf("Divide() should throw error")
 					}
-				} else if gotRes, err := Divide[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
+				} else if gotRes, err := arrayDivide[float32](tt.args.leftArgF32, tt.args.rightArgF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
 					t.Errorf("Divide() = %v, want %v", gotRes, tt.wantF32)
 				}
 			}
 			if tt.args.rightArgF64 != nil {
 				if tt.wantErr {
-					if _, gotErr := Divide[float64](tt.args.leftArgF64, tt.args.rightArgF64); gotErr == nil {
+					if _, gotErr := arrayDivide[float64](tt.args.leftArgF64, tt.args.rightArgF64); gotErr == nil {
 						t.Errorf("Divide() should throw error")
 					}
-				} else if gotRes, err := Divide[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
+				} else if gotRes, err := arrayDivide[float64](tt.args.leftArgF64, tt.args.rightArgF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
 					t.Errorf("Divide() = %v, want %v", gotRes, tt.wantF64)
 				}
 			}
@@ -247,7 +247,7 @@ func TestDivide(t *testing.T) {
 	}
 }
 
-func TestCompare(t *testing.T) {
+func TestArrayCompare(t *testing.T) {
 	type args struct {
 		leftArgF32  []float32
 		rightArgF32 []float32
@@ -320,47 +320,7 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-func TestCast(t *testing.T) {
-	type args struct {
-		argF32 []float32
-		argF64 []float64
-	}
-	type testCase struct {
-		name    string
-		args    args
-		wantF32 []float32
-		wantF64 []float64
-	}
-	tests := []testCase{
-		{
-			name:    "Test1 - float32 to float64",
-			args:    args{argF32: []float32{1, 2, 3}},
-			wantF64: []float64{1, 2, 3},
-		},
-		{
-			name:    "Test2 - float64 to float32",
-			args:    args{argF64: []float64{1, 4, 3}},
-			wantF32: []float32{1, 4, 3},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-
-			if tt.args.argF32 != nil && tt.wantF64 != nil {
-				if gotResF64, err := Cast[float32, float64](tt.args.argF32); err != nil || !util.InEpsilonF64Slice(gotResF64, tt.wantF64) {
-					t.Errorf("Cast() = %v, want %v", gotResF64, tt.wantF64)
-				}
-			}
-			if tt.args.argF64 != nil && tt.wantF32 != nil {
-				if gotResF32, err := Cast[float64, float32](tt.args.argF64); err != nil || !reflect.DeepEqual(gotResF32, tt.wantF32) {
-					t.Errorf("Cast() = %v, want %v", gotResF32, tt.wantF32)
-				}
-			}
-		})
-	}
-}
-
-func TestAbs(t *testing.T) {
+func TestArrayAbs(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -397,7 +357,7 @@ func TestAbs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argF32 != nil {
-				gotRes, err := Abs[float32](tt.args.argF32)
+				gotRes, err := arrayAbs[float32](tt.args.argF32)
 				if err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
 					t.Errorf("Abs() = %v, want %v", gotRes, tt.wantF32)
 				}
@@ -408,7 +368,7 @@ func TestAbs(t *testing.T) {
 				}
 			}
 			if tt.args.argF64 != nil {
-				gotRes, err := Abs[float64](tt.args.argF64)
+				gotRes, err := arrayAbs[float64](tt.args.argF64)
 				if err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
 					t.Errorf("Abs() = %v, want %v", gotRes, tt.wantF64)
 				}
@@ -422,7 +382,7 @@ func TestAbs(t *testing.T) {
 	}
 }
 
-func TestNormalizeL2(t *testing.T) {
+func TestArrayNormalizeL2(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -483,20 +443,20 @@ func TestNormalizeL2(t *testing.T) {
 			if tt.args.argF32 != nil {
 				res := make([]float32, len(tt.args.argF32))
 				if tt.wantErr {
-					if err := NormalizeL2[float32](tt.args.argF32, res); err == nil {
+					if err := arrayNormalizeL2[float32](tt.args.argF32, res); err == nil {
 						t.Errorf("NormalizeL2() should throw error")
 					}
-				} else if err := NormalizeL2[float32](tt.args.argF32, res); err != nil || !reflect.DeepEqual(tt.wantF32, res) {
+				} else if err := arrayNormalizeL2[float32](tt.args.argF32, res); err != nil || !reflect.DeepEqual(tt.wantF32, res) {
 					t.Errorf("NormalizeL2() = %v, want %v", res, tt.wantF32)
 				}
 			}
 			if tt.args.argF64 != nil {
 				res := make([]float64, len(tt.args.argF64))
 				if tt.wantErr {
-					if err := NormalizeL2[float64](tt.args.argF64, res); err == nil {
+					if err := arrayNormalizeL2[float64](tt.args.argF64, res); err == nil {
 						t.Errorf("NormalizeL2() should throw error")
 					}
-				} else if err := NormalizeL2[float64](tt.args.argF64, res); err != nil || !util.InEpsilonF64Slice(tt.wantF64, res) {
+				} else if err := arrayNormalizeL2[float64](tt.args.argF64, res); err != nil || !util.InEpsilonF64Slice(tt.wantF64, res) {
 					t.Errorf("NormalizeL2() = %v, want %v", res, tt.wantF64)
 				}
 			}
@@ -504,7 +464,7 @@ func TestNormalizeL2(t *testing.T) {
 	}
 }
 
-func TestSqrt(t *testing.T) {
+func TestArraySqrt(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -544,20 +504,20 @@ func TestSqrt(t *testing.T) {
 
 			if tt.args.argF32 != nil {
 				if tt.wantErr {
-					if _, err := Sqrt[float32](tt.args.argF32); err == nil {
+					if _, err := arraySqrt[float32](tt.args.argF32); err == nil {
 						t.Errorf("Sqrt() should throw error")
 					}
-				} else if gotRes, err := Sqrt[float32](tt.args.argF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
+				} else if gotRes, err := arraySqrt[float32](tt.args.argF32); err != nil || !reflect.DeepEqual(gotRes, tt.wantF32) {
 					t.Errorf("Sqrt() = %v, want %v", err, tt.wantErr)
 					t.Errorf("Sqrt() = %v, want %v", gotRes, tt.wantF32)
 				}
 			}
 			if tt.args.argF64 != nil {
 				if tt.wantErr {
-					if _, err := Sqrt[float64](tt.args.argF64); err == nil {
+					if _, err := arraySqrt[float64](tt.args.argF64); err == nil {
 						t.Errorf("Sqrt() should throw error")
 					}
-				} else if gotRes, err := Sqrt[float64](tt.args.argF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
+				} else if gotRes, err := arraySqrt[float64](tt.args.argF64); err != nil || !util.InEpsilonF64Slice(tt.wantF64, gotRes) {
 					t.Errorf("Sqrt() = %v, want %v", gotRes, tt.wantF64)
 				}
 			}
@@ -566,7 +526,7 @@ func TestSqrt(t *testing.T) {
 	}
 }
 
-func TestSummation(t *testing.T) {
+func TestArraySummation(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -592,12 +552,12 @@ func TestSummation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argF32 != nil {
-				if gotRes, err := Summation[float32](tt.args.argF32); err != nil || !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, err := arraySummation[float32](tt.args.argF32); err != nil || !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("Summation() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argF64 != nil {
-				if gotRes, err := Summation[float64](tt.args.argF64); err != nil || !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, err := arraySummation[float64](tt.args.argF64); err != nil || !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("Summation() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -606,7 +566,7 @@ func TestSummation(t *testing.T) {
 	}
 }
 
-func TestInnerProduct(t *testing.T) {
+func TestArrayInnerProduct(t *testing.T) {
 	type args struct {
 		argLeftF32  []float32
 		argRightF32 []float32
@@ -635,12 +595,12 @@ func TestInnerProduct(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argLeftF32 != nil {
-				if gotRes, _ := InnerProduct[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayInnerProduct[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("InnerProduct() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argLeftF64 != nil {
-				if gotRes, _ := InnerProduct[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayInnerProduct[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("InnerProduct() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -649,7 +609,7 @@ func TestInnerProduct(t *testing.T) {
 	}
 }
 
-func TestL1Norm(t *testing.T) {
+func TestArrayL1Norm(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -675,12 +635,12 @@ func TestL1Norm(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argF32 != nil {
-				if gotRes, _ := L1Norm[float32](tt.args.argF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL1Norm[float32](tt.args.argF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L1Norm() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argF64 != nil {
-				if gotRes, _ := L1Norm[float64](tt.args.argF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL1Norm[float64](tt.args.argF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L1Norm() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -689,7 +649,7 @@ func TestL1Norm(t *testing.T) {
 	}
 }
 
-func TestL2Norm(t *testing.T) {
+func TestArrayL2Norm(t *testing.T) {
 	type args struct {
 		argF32 []float32
 		argF64 []float64
@@ -717,12 +677,12 @@ func TestL2Norm(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argF32 != nil {
-				if gotRes, _ := L2Norm[float32](tt.args.argF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL2Norm[float32](tt.args.argF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L2Norm() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argF64 != nil {
-				if gotRes, _ := L2Norm[float64](tt.args.argF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL2Norm[float64](tt.args.argF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L2Norm() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -731,7 +691,7 @@ func TestL2Norm(t *testing.T) {
 	}
 }
 
-func TestCosineSimilarity(t *testing.T) {
+func TestArrayCosineSimilarity(t *testing.T) {
 	type args struct {
 		argLeftF32  []float32
 		argRightF32 []float32
@@ -795,12 +755,12 @@ func TestCosineSimilarity(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argLeftF32 != nil {
-				if gotRes, _ := CosineSimilarity[float32](tt.args.argLeftF32, tt.args.argRightF32); !reflect.DeepEqual(tt.want, gotRes) {
+				if gotRes, _ := arrayCosineSimilarity[float32](tt.args.argLeftF32, tt.args.argRightF32); !reflect.DeepEqual(tt.want, gotRes) {
 					t.Errorf("CosineSimilarity() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argLeftF64 != nil {
-				if gotRes, _ := CosineSimilarity[float64](tt.args.argLeftF64, tt.args.argRightF64); !reflect.DeepEqual(tt.want, gotRes) {
+				if gotRes, _ := arrayCosineSimilarity[float64](tt.args.argLeftF64, tt.args.argRightF64); !reflect.DeepEqual(tt.want, gotRes) {
 					t.Errorf("CosineSimilarity() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -809,7 +769,7 @@ func TestCosineSimilarity(t *testing.T) {
 	}
 }
 
-func TestL1Distance(t *testing.T) {
+func TestArrayL1Distance(t *testing.T) {
 	type args struct {
 		argLeftF32  []float32
 		argRightF32 []float32
@@ -850,12 +810,12 @@ func TestL1Distance(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argLeftF32 != nil {
-				if gotRes, _ := L1Distance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL1Distance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L1Distance() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argLeftF64 != nil {
-				if gotRes, _ := L1Distance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL1Distance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L1Distance() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -868,13 +828,13 @@ func TestL1Distance(t *testing.T) {
 // exists. Without it the caller gets the kernel's bare internal error — whose text also
 // differs between the SIMD and scalar builds — instead of the invalid-input error
 // l2_distance and cosine_distance return, which names both dimensions.
-func TestL1DistanceDimensionMismatch(t *testing.T) {
+func TestArrayL1DistanceDimensionMismatch(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		run  func() (float64, error)
 	}{
-		{"float32", func() (float64, error) { return L1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2}) }},
-		{"float64", func() (float64, error) { return L1Distance[float64]([]float64{1, 2}, []float64{1, 2, 3}) }},
+		{"float32", func() (float64, error) { return arrayL1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2}) }},
+		{"float64", func() (float64, error) { return arrayL1Distance[float64]([]float64{1, 2}, []float64{1, 2, 3}) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := tt.run()
@@ -887,15 +847,15 @@ func TestL1DistanceDimensionMismatch(t *testing.T) {
 	}
 
 	// Same class and message as the L2 sibling on the same inputs — the point of routing
-	// l1_distance through moarray rather than calling the kernel directly.
-	_, l1err := L1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
-	_, l2err := L2Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
+	// through arrayL1Distance rather than calling the kernel directly.
+	_, l1err := arrayL1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
+	_, l2err := arrayL2Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
 	require.Error(t, l1err)
 	require.Error(t, l2err)
 	require.Equal(t, l2err.Error(), l1err.Error())
 }
 
-func TestL2Distance(t *testing.T) {
+func TestArrayL2Distance(t *testing.T) {
 	type args struct {
 		argLeftF32  []float32
 		argRightF32 []float32
@@ -926,12 +886,12 @@ func TestL2Distance(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argLeftF32 != nil {
-				if gotRes, _ := L2Distance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL2Distance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L2Distance() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argLeftF64 != nil {
-				if gotRes, _ := L2Distance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayL2Distance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("L2Distance() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -940,32 +900,32 @@ func TestL2Distance(t *testing.T) {
 	}
 }
 
-func TestL2DistanceSq(t *testing.T) {
+func TestArrayL2DistanceSq(t *testing.T) {
 	// diffs 9,18,27 -> 81+324+729 = 1134 (exact in float32).
-	gotF32, err := L2DistanceSq[float32]([]float32{1, 2, 3}, []float32{10, 20, 30})
+	gotF32, err := arrayL2DistanceSq[float32]([]float32{1, 2, 3}, []float32{10, 20, 30})
 	require.NoError(t, err)
 	require.Equal(t, 1134.0, gotF32)
 
-	// #29040: L2DistanceSq returns the RAW float64 square and must NOT round into the float32 domain.
+	// #29040: arrayL2DistanceSq returns the RAW float64 square and must NOT round into the float32 domain.
 	// IVF uses it as its internal squared intermediate and then does sqrt + round ONCE. Rounding the
 	// square here would make IVF compute float32(sqrt(float32(sq))) while the scalar l2_distance is
 	// float32(sqrt(sq)) -- a boundary mismatch. Use [1.00000006,0,0] vs 0: the raw square is not
 	// float32-representable, and IVF's L2 (sqrt+round of the raw square) must equal the scalar L2.
 	v1, v2 := []float64{1.00000006, 0, 0}, []float64{0, 0, 0}
-	sq, err := L2DistanceSq[float64](v1, v2)
+	sq, err := arrayL2DistanceSq[float64](v1, v2)
 	require.NoError(t, err)
 	require.NotEqual(t, float64(float32(sq)), sq, "the squared distance must be raw float64, not float32-rounded")
-	scalarL2, err := L2Distance[float64](v1, v2)
+	scalarL2, err := arrayL2Distance[float64](v1, v2)
 	require.NoError(t, err)
 	require.Equal(t, scalarL2, float64(float32(math.Sqrt(sq))),
 		"IVF path float32(sqrt(rawSq)) must equal the scalar l2_distance (no double-rounding)")
 
 	// Dimension mismatch is rejected.
-	_, err = L2DistanceSq[float32]([]float32{1, 2}, []float32{1, 2, 3})
+	_, err = arrayL2DistanceSq[float32]([]float32{1, 2}, []float32{1, 2, 3})
 	require.Error(t, err)
 }
 
-func TestCosineDistance(t *testing.T) {
+func TestArrayCosineDistance(t *testing.T) {
 	type args struct {
 		argLeftF32  []float32
 		argRightF32 []float32
@@ -994,12 +954,12 @@ func TestCosineDistance(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argLeftF32 != nil {
-				if gotRes, _ := CosineDistance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayCosineDistance[float32](tt.args.argLeftF32, tt.args.argRightF32); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("CosineDistance() = %v, want %v", gotRes, tt.want)
 				}
 			}
 			if tt.args.argLeftF64 != nil {
-				if gotRes, _ := CosineDistance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
+				if gotRes, _ := arrayCosineDistance[float64](tt.args.argLeftF64, tt.args.argRightF64); !util.InEpsilonF64(tt.want, gotRes) {
 					t.Errorf("CosineDistance() = %v, want %v", gotRes, tt.want)
 				}
 			}
@@ -1008,7 +968,7 @@ func TestCosineDistance(t *testing.T) {
 	}
 }
 
-func TestScalarOp(t *testing.T) {
+func TestArrayScalarOp(t *testing.T) {
 	type args struct {
 		argVecF32 []float32
 		argVecF64 []float64
@@ -1068,11 +1028,11 @@ func TestScalarOp(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 
 			if tt.args.argVecF32 != nil {
-				if gotRes, _ := ScalarOp[float32](tt.args.argVecF32, tt.args.argOp, tt.args.argSca); !reflect.DeepEqual(gotRes, tt.wantVecF32) {
+				if gotRes, _ := arrayScalarOp[float32](tt.args.argVecF32, tt.args.argOp, tt.args.argSca); !reflect.DeepEqual(gotRes, tt.wantVecF32) {
 					t.Errorf("ScalarOp() = %v, want %v", gotRes, tt.wantVecF32)
 				}
 			} else if tt.args.argVecF64 != nil {
-				if gotRes, _ := ScalarOp[float64](tt.args.argVecF64, tt.args.argOp, tt.args.argSca); !reflect.DeepEqual(gotRes, tt.wantVecF64) {
+				if gotRes, _ := arrayScalarOp[float64](tt.args.argVecF64, tt.args.argOp, tt.args.argSca); !reflect.DeepEqual(gotRes, tt.wantVecF64) {
 					t.Errorf("ScalarOp() = %v, want %v", gotRes, tt.wantVecF64)
 				}
 			}
@@ -1083,52 +1043,52 @@ func TestScalarOp(t *testing.T) {
 
 // TestVectorVectorArithmeticRejectsOverflow guards #29085: vector-vector +,-,*,/ must reject a
 // result that overflows the element type instead of returning/persisting Infinity, matching the
-// check ScalarOp already applies to vector-scalar arithmetic.
+// check arrayScalarOp already applies to vector-scalar arithmetic.
 func TestVectorVectorArithmeticRejectsOverflow(t *testing.T) {
 	const wantErr = "vector contains infinity values"
 
 	// Each op, both element types, with finite inputs whose result overflows the type.
 	t.Run("f32 add", func(t *testing.T) {
-		_, err := Add[float32]([]float32{3e38, 3e38}, []float32{3e38, 3e38})
+		_, err := arrayAdd[float32]([]float32{3e38, 3e38}, []float32{3e38, 3e38})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f32 subtract", func(t *testing.T) {
-		_, err := Subtract[float32]([]float32{3e38, 3e38}, []float32{-3e38, -3e38})
+		_, err := arraySubtract[float32]([]float32{3e38, 3e38}, []float32{-3e38, -3e38})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f32 multiply", func(t *testing.T) {
-		_, err := Multiply[float32]([]float32{2e19, 2e19}, []float32{2e19, 2e19})
+		_, err := arrayMultiply[float32]([]float32{2e19, 2e19}, []float32{2e19, 2e19})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f32 divide", func(t *testing.T) {
-		_, err := Divide[float32]([]float32{3e38, 3e38}, []float32{1e-1, 1e-1})
+		_, err := arrayDivide[float32]([]float32{3e38, 3e38}, []float32{1e-1, 1e-1})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f64 add", func(t *testing.T) {
-		_, err := Add[float64]([]float64{1e308, 1e308}, []float64{1e308, 1e308})
+		_, err := arrayAdd[float64]([]float64{1e308, 1e308}, []float64{1e308, 1e308})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f64 subtract", func(t *testing.T) {
-		_, err := Subtract[float64]([]float64{1e308, 1e308}, []float64{-1e308, -1e308})
+		_, err := arraySubtract[float64]([]float64{1e308, 1e308}, []float64{-1e308, -1e308})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f64 multiply", func(t *testing.T) {
-		_, err := Multiply[float64]([]float64{2e200, 2e200}, []float64{2e200, 2e200})
+		_, err := arrayMultiply[float64]([]float64{2e200, 2e200}, []float64{2e200, 2e200})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f64 divide", func(t *testing.T) {
-		_, err := Divide[float64]([]float64{1e308, 1e308}, []float64{1e-308, 1e-308})
+		_, err := arrayDivide[float64]([]float64{1e308, 1e308}, []float64{1e-308, 1e-308})
 		require.ErrorContains(t, err, wantErr)
 	})
 
 	// Finite results are unaffected (no false positives).
 	t.Run("f32 finite control", func(t *testing.T) {
-		got, err := Add[float32]([]float32{1, 2, 3}, []float32{3, 4, 5})
+		got, err := arrayAdd[float32]([]float32{1, 2, 3}, []float32{3, 4, 5})
 		require.NoError(t, err)
 		require.Equal(t, []float32{4, 6, 8}, got)
 	})
 	t.Run("f64 finite control", func(t *testing.T) {
-		got, err := Multiply[float64]([]float64{2, 3}, []float64{4, 5})
+		got, err := arrayMultiply[float64]([]float64{2, 3}, []float64{4, 5})
 		require.NoError(t, err)
 		require.Equal(t, []float64{8, 15}, got)
 	})
@@ -1137,23 +1097,23 @@ func TestVectorVectorArithmeticRejectsOverflow(t *testing.T) {
 	// test catches it, whereas a plain math.IsInf check would let it through.
 	t.Run("f32 nan from inf inputs", func(t *testing.T) {
 		inf := float32(math.Inf(1))
-		_, err := Subtract[float32]([]float32{inf, inf}, []float32{inf, inf})
+		_, err := arraySubtract[float32]([]float32{inf, inf}, []float32{inf, inf})
 		require.ErrorContains(t, err, wantErr)
 	})
 	t.Run("f64 nan from inf inputs", func(t *testing.T) {
 		inf := math.Inf(1)
-		_, err := Divide[float64]([]float64{inf, inf}, []float64{inf, inf})
+		_, err := arrayDivide[float64]([]float64{inf, inf}, []float64{inf, inf})
 		require.ErrorContains(t, err, wantErr)
 	})
 
 	// The overflow check does not mask the pre-existing div-by-zero and dimension guards.
 	t.Run("divide by zero still rejected", func(t *testing.T) {
-		_, err := Divide[float64]([]float64{1, 2}, []float64{1, 0})
+		_, err := arrayDivide[float64]([]float64{1, 2}, []float64{1, 0})
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), wantErr)
 	})
 	t.Run("dimension mismatch still rejected", func(t *testing.T) {
-		_, err := Add[float32]([]float32{1, 2, 3}, []float32{1, 2})
+		_, err := arrayAdd[float32]([]float32{1, 2, 3}, []float32{1, 2})
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), wantErr)
 	})
@@ -1163,11 +1123,11 @@ func TestVectorVectorArithmeticRejectsOverflow(t *testing.T) {
 // MaxInt64) keeps the rest of the vector, and subvector(v, MinInt64) is empty.
 func TestSubArrayExtremePositions(t *testing.T) {
 	s := []int8{1, 2, 3}
-	require.Equal(t, []int8{2, 3}, SubArrayFromLeftWithLength(s, 1, math.MaxInt64))
-	require.Equal(t, []int8{2, 3}, SubArrayFromRightWithLength(s, 2, math.MaxInt64))
-	require.Empty(t, SubArrayFromRightWithLength(s, math.MinInt64, 1))
-	require.Empty(t, SubArrayFromRight(s, math.MinInt64))
-	require.Empty(t, SubArrayFromLeft(s, math.MaxInt64))
-	require.Equal(t, []int8{3}, SubArrayFromRight(s, 1))
-	require.Equal(t, []float32{2}, SubArrayFromLeftWithLength([]float32{1, 2, 3}, 1, 1))
+	require.Equal(t, []int8{2, 3}, subArrayFromLeftWithLength(s, 1, math.MaxInt64))
+	require.Equal(t, []int8{2, 3}, subArrayFromRightWithLength(s, 2, math.MaxInt64))
+	require.Empty(t, subArrayFromRightWithLength(s, math.MinInt64, 1))
+	require.Empty(t, subArrayFromRight(s, math.MinInt64))
+	require.Empty(t, subArrayFromLeft(s, math.MaxInt64))
+	require.Equal(t, []int8{3}, subArrayFromRight(s, 1))
+	require.Equal(t, []float32{2}, subArrayFromLeftWithLength([]float32{1, 2, 3}, 1, 1))
 }
