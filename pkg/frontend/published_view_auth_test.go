@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -452,6 +453,7 @@ func TestPublishedViewExternalDependencyIsPublicOnly(t *testing.T) {
 			require.Nil(t, edge)
 			if tc.named && !tc.private && !tc.different {
 				require.ErrorIs(t, err, plan2.ErrPublishedViewPublicOnly)
+				require.NotErrorIs(t, moerr.NewInternalErrorNoCtx("relation is eligible for public binding only"), plan2.ErrPublishedViewPublicOnly)
 				require.True(t, named)
 			} else {
 				require.ErrorContains(t, err, "do not have privilege")

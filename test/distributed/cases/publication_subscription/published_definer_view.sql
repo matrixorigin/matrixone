@@ -57,7 +57,8 @@ grant select on table pv_local.scalar_rows to pv_reader;
 -- The subscriber's own schema has the same meaning alone and in SHOW.
 select exists (select 1 from mo_catalog.mo_database where datname = 'pv_local') as has_local_schema;
 show full tables from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
--- @ignore:10
+-- Create_time and the publisher's allocated Role_id vary; keep checking Role_name.
+-- @ignore:10,17
 show table status from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
 -- @session
 
@@ -89,7 +90,7 @@ execute pv_read using @pv_min;
 execute pv_read;
 select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
 show full tables from pv_alias where exists (select 1 from pv_local.scalar_rows);
--- @ignore:10
+-- @ignore:10,17
 show table status from pv_alias where exists (select 1 from pv_local.scalar_rows);
 -- @session
 
@@ -263,10 +264,10 @@ drop role pv_owner;
 select id from pv_csv_alias.csv_v order by id;
 drop database pv_csv_alias;
 -- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
--- @ignore:10
+-- @ignore:10,17
 -- @sortkey:0
 show table status from pv_alias where name in ('v','comparison_v');
--- @ignore:10
+-- @ignore:10,17
 show table status from pv_alias where Role_name is null;
 -- @ignore:10
 show table status from pv_alias where Role_name = 'accountadmin' and Comment = 'VIEW';

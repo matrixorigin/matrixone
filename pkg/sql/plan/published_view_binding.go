@@ -41,7 +41,7 @@ type PublishedViewBindingMapping struct {
 // ErrPublishedViewPublicOnly identifies a checked, explicitly published
 // relation outside the private subset. The draft cannot use it; only the
 // original public binder may proceed if no private edge has been requested.
-var ErrPublishedViewPublicOnly = errors.New("relation is eligible for public binding only")
+var ErrPublishedViewPublicOnly error = moerr.NewInternalErrorNoCtx("relation is eligible for public binding only")
 
 type PublishedViewBindingAccess struct {
 	Named   func(string) bool
