@@ -260,7 +260,7 @@ func TestInitExecuteStmtParamPreservesNumericProtocolProvenance(t *testing.T) {
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
-		vector.PrepareParamFloat,
+		vector.PrepareParamFloat32,
 		vector.PrepareParamFloat,
 		vector.PrepareParamDecimal,
 		vector.PrepareParamDecimal,
