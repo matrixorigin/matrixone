@@ -4562,14 +4562,14 @@ func migrateTempTables(
 
 // migrationPrincipal snapshots the identity used for authorization. SET ROLE
 // updates DefaultRoleID and DefaultRole on the authenticated TenantInfo.
-func (tenant *TenantInfo) migrationPrincipal() query.MigrateSessionPrincipal {
-	tenant.mu.Lock()
-	defer tenant.mu.Unlock()
+func (ti *TenantInfo) migrationPrincipal() query.MigrateSessionPrincipal {
+	ti.mu.Lock()
+	defer ti.mu.Unlock()
 	return query.MigrateSessionPrincipal{
-		AccountID:       tenant.TenantID,
-		UserID:          tenant.UserID,
-		PrimaryRoleID:   tenant.DefaultRoleID,
-		PrimaryRoleName: tenant.DefaultRole,
+		AccountID:       ti.TenantID,
+		UserID:          ti.UserID,
+		PrimaryRoleID:   ti.DefaultRoleID,
+		PrimaryRoleName: ti.DefaultRole,
 	}
 }
 
