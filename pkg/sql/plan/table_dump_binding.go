@@ -992,7 +992,7 @@ func releasedBitCountExpressionIsBounded(table *planpb.TableDef, item tableDumpE
 		return proof.checkIsBounded(expr)
 	case "default":
 		typ := item.col.Typ
-		if item.expr.GetLit() == nil || !types.T(typ.Id).ToType().IsNumeric() || isAttributedDecimalPlanType(typ) {
+		if item.expr.GetLit() == nil || !releasedBitCountNativeNumericType(types.T(typ.Id)) || isAttributedDecimalPlanType(typ) {
 			return false
 		}
 		proof.defaultType = &typ
@@ -1038,6 +1038,11 @@ func (proof releasedBitCountProof) arithmeticIsBounded(expr tree.Expr) bool {
 	return ok
 }
 
+func releasedBitCountNativeNumericType(oid types.T) bool {
+	return releasedBitCountFloatOverload(oid) >= 0 || oid.ToType().IsIntOrUint() ||
+		oid.IsDecimal() || oid == types.T_bit
+}
+
 func releasedBitCountFloatCastType(cast *tree.CastExpr) types.T {
 	if typ, ok := cast.Type.(*tree.T); ok {
 		switch defines.MysqlType(typ.InternalType.Oid) {
@@ -1063,8 +1068,7 @@ func (proof releasedBitCountProof) columnOperandType(expr tree.Expr) types.T {
 		col := FindColumn(proof.table.Cols, e.ColName())
 		if col != nil && !col.Hidden && col.Typ.Enumvalues == "" {
 			oid := types.T(col.Typ.Id)
-			if oid == types.T_float32 || oid == types.T_float64 || oid == types.T_bit ||
-				oid.ToType().IsIntOrUint() || oid.IsDecimal() {
+			if releasedBitCountNativeNumericType(oid) {
 				return oid
 			}
 		}
@@ -1076,7 +1080,7 @@ func (proof releasedBitCountProof) columnOperandType(expr tree.Expr) types.T {
 	case *tree.UnaryExpr:
 		if e.Op == tree.UNARY_MINUS || e.Op == tree.UNARY_PLUS {
 			oid := proof.columnOperandType(e.Expr)
-			if oid == types.T_float32 || oid == types.T_float64 {
+			if releasedBitCountFloatOverload(oid) >= 0 {
 				return oid
 			}
 		}
@@ -1105,7 +1109,7 @@ func (proof releasedBitCountProof) operandIsBounded(operand tree.Expr) bool {
 		return true
 	case tree.P_decimal:
 		oid := types.T(proof.defaultType.Id)
-		return oid == types.T_float32 || oid == types.T_float64 || oid.IsDecimal()
+		return releasedBitCountFloatOverload(oid) >= 0 || oid.IsDecimal()
 	default:
 		return false
 	}
