@@ -49,6 +49,7 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -1200,9 +1201,11 @@ type SessionLoggerGetter interface {
 }
 
 type ExecCtx struct {
-	reqCtx      context.Context
-	prepareStmt *PrepareStmt
-	runResult   *util.RunResult
+	catalogPins      *engine.TenantCatalogPins
+	catalogPinsOwner *ExecCtx // derived contexts can copy ExecCtx by value
+	reqCtx           context.Context
+	prepareStmt      *PrepareStmt
+	runResult        *util.RunResult
 	// rootSQLOverride is the authoritative SQL for a statement planned
 	// recursively inside this request, such as the statement owned by PREPARE.
 	// A nil value falls back to the session SQL.
@@ -1344,6 +1347,7 @@ func (execCtx *ExecCtx) withRootSQL(rootSQL string, fn func() error) error {
 }
 
 func (execCtx *ExecCtx) Close() {
+	defer execCtx.releaseCatalogPins()
 	if execCtx.cursorResultSaver != nil && execCtx.reqCtx != nil && execCtx.ses != nil {
 		_ = execCtx.cursorResultSaver.Abort(execCtx)
 	}
@@ -1381,6 +1385,13 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.selectInto = nil
 	execCtx.explainResultRowsLine = ""
 	execCtx.rewriteEnabled = false
+}
+
+func (execCtx *ExecCtx) releaseCatalogPins() {
+	if execCtx.catalogPinsOwner == execCtx {
+		execCtx.catalogPins.Close()
+	}
+	execCtx.catalogPins, execCtx.catalogPinsOwner = nil, nil
 }
 
 // outputCallBackFunc is the callback function to send the result to the client.

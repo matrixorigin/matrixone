@@ -738,7 +738,7 @@ func (db *txnDatabase) getTableItem(
 	}
 	var err error
 	c := engine.GetLatestCatalogCache()
-	found := c.GetTable(&item)
+	found, visible := c.LookupTable(&item)
 	if found {
 		// mo_tables can arrive before mo_columns. A published canonical
 		// schema is complete even when its legacy Defs slice is nil.
@@ -765,7 +765,7 @@ func (db *txnDatabase) getTableItem(
 		}
 	}
 	var tableitem *cache.TableItem
-	if found ||
+	if found || !visible ||
 		!c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) ||
 		!engine.pClient.CanServeAccount(accountID, db.op.SnapshotTS()) {
 		logutil.Info("catalog-load loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))

@@ -83,6 +83,7 @@ func (s *service) initDistributedTAE(
 		),
 		disttae.WithMoTableStatsConf(s.cfg.Engine.Stats),
 		disttae.WithFullCatalogSubscription(s.cfg.Engine.CatalogSubscriptionMode == "full"),
+		disttae.WithCatalogIdlePolicy(s.cfg.Engine.CatalogIdleMode, s.cfg.Engine.CatalogIdleTTL.Duration, s.cfg.Engine.CatalogRetainAccounts),
 		disttae.WithSQLExecFunc(internalExecutorFactory),
 		disttae.WithMoServerStateChecker(func() bool {
 			return frontend.MoServerIsStarted(s.cfg.UUID)

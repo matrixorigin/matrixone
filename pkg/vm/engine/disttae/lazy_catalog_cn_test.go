@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 )
 
 func TestLazyCatalogCNState_BasicStateTransitions(t *testing.T) {
@@ -52,6 +54,42 @@ func TestLazyCatalogCNState_BasicStateTransitions(t *testing.T) {
 	gotTS, ok := s.getAccountReadyTS(10)
 	assert.True(t, ok)
 	assert.Equal(t, readyTS, gotTS)
+}
+
+func TestLazyCatalogIdleFilterCount(t *testing.T) {
+	s := newLazyCatalogCNState()
+	p := newCatalogIdlePolicy("evict", time.Hour, nil)
+	s.idle = p
+	s.bindIdleCache(cache.NewCatalog())
+	p.start = time.Now().Add(-2 * time.Hour)
+	ts := timestamp.Timestamp{PhysicalTime: 100}
+	p.finishFrameLocked(ts)
+	for _, id := range []uint32{7, 8} {
+		s.setAccountReady(id, ts)
+		p.usage[id].last.Store(1)
+	}
+	s.scanIdleCatalog(t.Context())
+	require.EqualValues(t, 2, p.filteredAccounts.Load())
+	s.setAccountReady(7, ts)
+	require.EqualValues(t, 1, p.filteredAccounts.Load())
+	entry := api.Entry{TableId: catalog.MO_TABLES_ID}
+	catalog.SetLazyCatalogEntryAccountSummary(&entry, 8)
+	handled, err := s.routeIdleEntry(p.cache, &entry)
+	require.NoError(t, err)
+	require.True(t, handled)
+	s.setAccountReady(8, ts)
+	require.Zero(t, p.filteredAccounts.Load())
+
+	// A retry on the same stream is still one filtered account.
+	s.mu.Lock()
+	e := s.getOrCreateEntry(9)
+	s.setStateLocked(e, accountResubscribing)
+	s.setStateLocked(e, accountResubscribing)
+	s.setStateLocked(e, accountEvicted)
+	s.mu.Unlock()
+	require.EqualValues(t, 1, p.filteredAccounts.Load())
+	s.resetAllStates()
+	require.Zero(t, p.filteredAccounts.Load())
 }
 
 func TestLazyCatalogCNState_CatchingUpCount(t *testing.T) {

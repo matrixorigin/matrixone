@@ -97,6 +97,7 @@ func (cc *CatalogCache) DebugAccountContents(
 	if cc == nil {
 		return contents
 	}
+	cc = cc.WithoutActivity()
 	if limit <= 0 {
 		limit = 100
 	}

@@ -137,8 +137,11 @@ type Config struct {
 	// FileService file service configuration
 
 	Engine struct {
-		Type                    EngineType `toml:"type"`
-		CatalogSubscriptionMode string     `toml:"catalog-subscription-mode"`
+		Type                    EngineType    `toml:"type"`
+		CatalogSubscriptionMode string        `toml:"catalog-subscription-mode"`
+		CatalogIdleMode         string        `toml:"catalog-cache-idle-mode"`
+		CatalogIdleTTL          toml.Duration `toml:"catalog-cache-idle-ttl"`
+		CatalogRetainAccounts   []uint32      `toml:"catalog-cache-retain-accounts"`
 
 		// only prefetch the matched dbname.tablename
 		//	'^mo_catalog\.mo_tables$',
@@ -375,6 +378,15 @@ func (c *Config) Validate() error {
 	case "lazy", "full":
 	default:
 		return moerr.NewBadConfigNoCtx("unsupported catalog-subscription-mode: " + c.Engine.CatalogSubscriptionMode)
+	}
+	switch c.Engine.CatalogIdleMode {
+	case "", "off":
+	case "observe", "evict":
+		if c.Engine.CatalogSubscriptionMode != "lazy" || c.Engine.CatalogIdleTTL.Duration <= 0 {
+			return moerr.NewBadConfigNoCtx("catalog-cache-idle-mode requires lazy subscription and a positive catalog-cache-idle-ttl")
+		}
+	default:
+		return moerr.NewBadConfigNoCtx("unsupported catalog-cache-idle-mode: " + c.Engine.CatalogIdleMode)
 	}
 	if c.Cluster.RefreshInterval.Duration == 0 {
 		c.Cluster.RefreshInterval.Duration = time.Second * 10

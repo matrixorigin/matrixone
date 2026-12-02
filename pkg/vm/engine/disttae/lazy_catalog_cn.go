@@ -31,7 +31,32 @@ const (
 	accountCatchingUp
 	accountReadyDraining
 	accountReady
+	accountEvicting
+	accountEvicted
+	accountRebuilding
+	accountResubscribing
 )
+
+func (state catalogReadyState) filtersIdleUpdates() bool {
+	switch state {
+	case accountEvicting, accountEvicted, accountRebuilding, accountResubscribing:
+		return true
+	default:
+		return false
+	}
+}
+
+// setStateLocked maintains the stream's fast-path count only at filter boundaries.
+func (s *lazyCatalogCNState) setStateLocked(entry *accountCatalogEntry, state catalogReadyState) {
+	if p := s.idle; p != nil && p.evict && entry.state.filtersIdleUpdates() != state.filtersIdleUpdates() {
+		if state.filtersIdleUpdates() {
+			p.filteredAccounts.Add(1)
+		} else {
+			p.filteredAccounts.Add(-1)
+		}
+	}
+	entry.state = state
+}
 
 type accountCatalogEntry struct {
 	state   catalogReadyState
@@ -46,7 +71,8 @@ type activationResponseKey struct {
 // lazyCatalogCNState holds per-account catalog readiness state for a CN.
 // All fields are guarded by mu unless noted otherwise.
 type lazyCatalogCNState struct {
-	mu sync.RWMutex
+	mu   sync.RWMutex
+	idle *catalogIdlePolicy
 
 	enabled atomic.Bool
 
@@ -138,11 +164,12 @@ func (s *lazyCatalogCNState) beginCatchingUp(accountID uint32) (uint64, chan *lo
 	defer s.mu.Unlock()
 
 	seq := s.seqCounter.Add(1)
-	old := s.accounts[accountID]
-	if old == nil || old.state != accountCatchingUp {
+	entry := s.getOrCreateEntry(accountID)
+	if entry.state != accountCatchingUp {
 		s.catchingUpCount.Add(1)
 	}
-	s.accounts[accountID] = &accountCatalogEntry{state: accountCatchingUp}
+	s.setStateLocked(entry, accountCatchingUp)
+	entry.readyTS = timestamp.Timestamp{}
 	s.pendingSeq[accountID] = seq
 	s.accountDCA[accountID] = nil
 	response := make(chan *logtail.ActivateAccountForCatalogResponse, 1)
@@ -172,10 +199,11 @@ func (s *lazyCatalogCNState) setAccountReady(accountID uint32, readyTS timestamp
 	if e.state == accountCatchingUp {
 		s.catchingUpCount.Add(-1)
 	}
-	e.state = accountReady
+	s.setStateLocked(e, accountReady)
 	e.readyTS = readyTS
 	delete(s.pendingSeq, accountID)
 	s.wantedAccounts[accountID] = struct{}{}
+	s.idleReadyLocked(accountID)
 }
 
 // delayAccountCacheApply queues f for later flush if the account is currently
@@ -205,7 +233,7 @@ func (s *lazyCatalogCNState) beginAccountReadyTransition(accountID uint32, seq u
 		return nil, false
 	}
 	s.catchingUpCount.Add(-1)
-	e.state = accountReadyDraining
+	s.setStateLocked(e, accountReadyDraining)
 
 	fns := s.accountDCA[accountID]
 	delete(s.accountDCA, accountID)
@@ -220,10 +248,11 @@ func (s *lazyCatalogCNState) finishAccountReady(accountID uint32, seq uint64, re
 	if current, ok := s.pendingSeq[accountID]; !ok || current != seq || e == nil || e.state != accountReadyDraining {
 		return false
 	}
-	e.state = accountReady
+	s.setStateLocked(e, accountReady)
 	e.readyTS = readyTS
 	delete(s.pendingSeq, accountID)
 	s.wantedAccounts[accountID] = struct{}{}
+	s.idleReadyLocked(accountID)
 	return true
 }
 
@@ -244,10 +273,10 @@ func (s *lazyCatalogCNState) cleanupFailedActivation(accountID uint32, seq uint6
 
 	e := s.accounts[accountID]
 	if e != nil && e.state == accountCatchingUp {
-		e.state = accountInactive
+		s.setStateLocked(e, accountInactive)
 		s.catchingUpCount.Add(-1)
 	} else if e != nil && e.state == accountReadyDraining {
-		e.state = accountInactive
+		s.setStateLocked(e, accountInactive)
 	}
 	return true
 }
@@ -268,7 +297,12 @@ func (s *lazyCatalogCNState) snapshotWantedAccounts() []uint32 {
 // resetAllStates clears transport readiness but retains wanted accounts,
 // including when another reconnect fails before replay can restore them.
 func (s *lazyCatalogCNState) resetAllStates() {
+	if s.idle != nil {
+		s.idle.frame.Lock()
+		defer s.idle.frame.Unlock()
+	}
 	s.mu.Lock()
+	s.resetIdleStreamLocked()
 	pendingResponses := make([]chan *logtail.ActivateAccountForCatalogResponse, 0, len(s.pendingActivationResponses))
 	for _, ch := range s.pendingActivationResponses {
 		pendingResponses = append(pendingResponses, ch)
@@ -295,6 +329,11 @@ func (s *lazyCatalogCNState) resetAllStates() {
 func (s *lazyCatalogCNState) hasPendingActivationResponse(accountID uint32, seq uint64) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.idle != nil {
+		if r := s.idle.intents[accountID]; r != nil && seq != 0 && r.subSeq == seq {
+			return true
+		}
+	}
 	_, pending := s.pendingActivationResponses[activationResponseKey{accountID: accountID, seq: seq}]
 	return pending && s.pendingSeq[accountID] == seq
 }
@@ -304,6 +343,17 @@ func (s *lazyCatalogCNState) hasPendingActivationResponse(accountID uint32, seq 
 func (s *lazyCatalogCNState) deliverActivationResponse(resp *logtail.ActivateAccountForCatalogResponse) bool {
 	key := activationResponseKey{accountID: resp.GetAccountId(), seq: resp.GetSeq()}
 	s.mu.Lock()
+	if s.idle != nil {
+		if r := s.idle.intents[key.accountID]; r != nil && key.seq != 0 && r.subSeq == key.seq {
+			// The receive loop has applied TN history only to PartitionState.
+			// Subsequent deltas stay cache-silent until a complete local cut.
+			r.subSeq, r.minCut = 0, *resp.TargetTs
+			s.setStateLocked(s.getOrCreateEntry(key.accountID), accountEvicted)
+			s.idle.notifyLocked()
+			s.mu.Unlock()
+			return true
+		}
+	}
 	ch, ok := s.pendingActivationResponses[key]
 	if ok {
 		delete(s.pendingActivationResponses, key)
