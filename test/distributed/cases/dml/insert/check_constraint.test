@@ -102,7 +102,10 @@ select * from update_generated;
 
 insert into update_check values (2, 0, 0) on duplicate key update a = 4;
 select * from update_check where id = 2;
-insert into update_check values (2, 100, 0) on duplicate key update a = 3;
+-- A duplicate cannot repair a failing input CHECK. Reject the sibling insert too.
+insert into update_check values (9, 1, 2), (2, 100, 0) on duplicate key update a = 3;
+select * from update_check where id in (2, 9) order by id;
+insert into update_check values (2, 1, 2) on duplicate key update a = 3;
 select * from update_check where id = 2;
 
 set foreign_key_checks = 1;
@@ -186,7 +189,7 @@ create table check_fold_signed_zero(
     id int primary key, x double, s int, constraint ck_s check(s < 2)
 );
 insert into check_fold_signed_zero values (1, 0, 0);
-insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 2)
+insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 0)
     on duplicate key update x = if(values(s) = 1, cast('-0' as double), x),
         s = if(values(s) = 1, s, if(serial_full(x) = serial_full(cast('-0' as double)), 1, 2));
 select count(*) as retained_negative_zero from check_fold_signed_zero
@@ -200,10 +203,10 @@ create table check_fold_image(
     constraint ck_zero check(serial_full(x) <> serial_full(cast('-0' as double)))
 );
 insert into check_fold_image(id, x) values (1, 0), (2, 7);
-insert into check_fold_image(id, x) values (3, 5), (1, cast('-0' as double)), (1, 0)
-    on duplicate key update x = values(x);
-insert into check_fold_image(id, x) values (4, 0), (4, cast('-0' as double)), (4, 0)
-    on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (3, 5), (1, 4), (1, 0)
+    on duplicate key update x = if(values(x) = 4, cast('-0' as double), values(x));
+insert into check_fold_image(id, x) values (4, 0), (4, 4), (4, 0)
+    on duplicate key update x = if(values(x) = 4, cast('-0' as double), values(x));
 insert into check_fold_image(id, x) values (1, cast('-0' as double)) on duplicate key update x = values(x);
 -- A no-op keeps the old timestamp, on which the generated cast is valid.
 insert into check_fold_image(id, x) values (2, 7), (2, 7) on duplicate key update x = values(x);
@@ -222,6 +225,13 @@ insert into check_fold_generated_key(id, x, v) values (1, 1, 0);
 insert into check_fold_generated_key(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 1, 0)
     on duplicate key update x = if(x = 1, 2, 1), v = if(values(id) = 3, -1, v + 1);
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
+
+-- A later invalid input must not mask an earlier generated-key collision.
+-- The valid leading insert must roll back whichever error wins.
+insert into check_fold_generated_key(id, x, v) values (2, 2, 0);
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (1, 1, 0), (3, 3, -1) on duplicate key update x = 2;
+insert into check_fold_generated_key(id, x, v) values (4, 4, 0), (3, 3, -1), (1, 1, 0) on duplicate key update x = 2;
+select id, x, v, g from check_fold_generated_key order by id;
 
 -- Each input sees the generated key published by the preceding action.
 create table fold_generated_key_only(
