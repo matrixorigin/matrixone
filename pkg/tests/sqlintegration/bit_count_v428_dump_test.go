@@ -298,6 +298,56 @@ func TestLoadReleasedFoldedBitCountDefaults(t *testing.T) {
 	})
 }
 
+func TestLoadReleasedBitCountNativeAndSignedArchives(t *testing.T) {
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_native"))
+	require.NoError(t, err)
+	withBitCountDumpSession(t, "bit_count_release_native", func(s bitCountDumpSession) {
+		s.exec("set time_zone='+00:00'")
+		load := func(fixture, table, release, checksum string) {
+			t.Helper()
+			archive := filepath.Join(fixtures, fixture)
+			manifest := readBitCountArchive(t, archive, checksum)
+			s.exec(manifest.CreateSQL)
+			query := "load table " + table + " from '" + archive + "'"
+			_, err := s.conn.ExecContext(s.ctx, query)
+			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+			s.scalar("select count(*) from "+table, "0")
+			_, err = s.conn.ExecContext(s.ctx, query+" with release 'v4.2.99' checksum '"+checksum+"'")
+			require.ErrorContains(t, err, "requires a supported v4.2 GA release")
+			s.exec("drop table " + table)
+			s.exec(query + " with release '" + release + "' checksum '" + checksum + "'")
+		}
+
+		load("earliest_temporal", "temporal", "v4.2.0", "29a1a7dd89f590c956b2e5be5a8e68b188ac62909861f611a6be3616d60a7351")
+		s.scalar("select concat(elapsed, ':', b) from temporal where id=1", "-12:34:56.123456:1")
+		s.scalar("select count(*) from temporal where id=3 and elapsed is null and instant_at is null and b is null", "1")
+		s.exec("update temporal set d=3.9, elapsed='01:02:03.123456' where id=3")
+		s.scalar("select concat(elapsed, ':', b) from temporal where id=3", "01:02:03.123456:1")
+
+		load("earliest_default", "folded", "v4.2.0", "e5e0e29d7b8b1633c136f5c6a68bb006385bfeed4668f43f240dd343e75b34f4")
+		s.exec("insert into folded(id) values (2)")
+		s.scalar("select b from folded where id=2", "1")
+
+		load("signed", "negated", "v4.2.7", "9d0a57af2ee5c10872c8f44c1ca830bc932f79fe47ccc67a3a046b18b81e471e")
+		s.scalar("select concat_ws(':',b,p,fb) from negated where id=1", "62:1:62")
+		s.scalar("select count(*) from negated where id=3 and b is null and p is null and fb is null", "1")
+		s.exec("insert into negated(id,d,f) values (20,-3.9,-3.9)")
+		s.scalar("select concat_ws(':',b,p,fb) from negated where id=20", "1:62:1")
+
+		load("indexed_temporal", "temporal_keys", "v4.2.8", "fc9885df805abc7841b521156b76262ea7506b96e64352542e44a9b0f0b2e7da")
+		const lookup = "from temporal_keys force index(ix_time_at) where local_at='2024-02-29 01:02:03.654321'"
+		s.scalar("select b "+lookup+" and elapsed='-12:34:56.123456'", "1")
+		s.exec("update temporal_keys set elapsed='00:01:00.000001',d=-0.6 where local_at='2024-02-29 01:02:03.654321'")
+		s.scalar("select count(*) "+lookup+" and elapsed='-12:34:56.123456'", "0")
+		s.scalar("select b "+lookup+" and elapsed='00:01:00.000001'", "64")
+
+		load("native_scalars", "native", "v4.2.9", "808abe57249709cd7ddab3d7ae9bf9e1a6561004c976e0a0137e668d0216906c")
+		s.scalar("select concat_ws(':',yr,cast(flag as signed),hex(fixed_val),hex(bytes_val),b) from native where id=1", "2024:1:41000000:FF0012:1")
+		s.exec("update native set d=-0.6 where id=1")
+		s.scalar("select b from native where id=1", "64")
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))

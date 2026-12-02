@@ -148,9 +148,9 @@ func ConstructCreateTableSQLForReleasedNumericDumpHash(tableDef *plan.TableDef) 
 	return constructCreateTableSQLForDumpHash(tableDef, true)
 }
 
-func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, omitTableCharset bool) (string, error) {
+func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, false, omitTableCharset, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -176,7 +176,7 @@ func constructCreateTableSQLWithCommentFormat(
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
 	omitImplicitNullDefault bool,
-	omitTableCharset bool,
+	releasedV1Fingerprint bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -286,6 +286,10 @@ func constructCreateTableSQLWithCommentFormat(
 		}
 
 		typeStr := formatColTypeForSQLMode(col.Typ, sqlMode)
+		if releasedV1Fingerprint && col.Typ.Id == int32(types.T_bool) {
+			// Released v1 writers hashed BOOL for the native boolean type.
+			typeStr = "BOOL"
+		}
 		if strings.HasPrefix(typeStr, "ENUM") || strings.HasPrefix(typeStr, "SET") {
 			prefix := strings.IndexByte(typeStr, '(')
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
@@ -775,7 +779,7 @@ func constructCreateTableSQLWithCommentFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
-	if !omitTableCharset && tableDef.TableType != catalog.SystemExternalRel {
+	if !releasedV1Fingerprint && tableDef.TableType != catalog.SystemExternalRel {
 		// Replayed definitions (LIKE, rebuilds and historical restore) must not
 		// inherit a different target database default. Ordinary SHOW can omit
 		// general_ci only when the current database would actually supply it.
