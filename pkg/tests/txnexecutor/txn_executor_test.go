@@ -19,96 +19,79 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
-func Test_TxnExecutorExec(t *testing.T) {
-	c, err := embed.StartTestCluster(embed.WithCNCount(1))
-	if c != nil {
-		t.Cleanup(func() { require.NoError(t, c.Close()) })
+func TestTxnExecutor(t *testing.T) {
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithDataPath(t.TempDir()))
+	if cluster != nil {
+		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-
-	svc, err := c.GetCNService(0)
+	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
-
-	exec := testutils.GetSQLExecutor(svc)
-	require.NotNil(t, exec)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
+	exec := testutils.GetSQLExecutor(cn)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 
-	err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		_, err = txn.Exec("select count(*) from mo_catalog.mo_tables", executor.StatementOption{}.WithAccountID(1).WithUserID(2).WithRoleID(2))
+	t.Run("statement identity", func(t *testing.T) {
+		err := exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			opt := executor.StatementOption{}.WithAccountID(1).WithUserID(2).WithRoleID(2)
+			res, err := txn.Exec("select count(*) from mo_catalog.mo_tables", opt)
+			if err == nil {
+				res.Close()
+			}
+			return err
+		}, executor.Options{}.WithWaitCommittedLogApplied())
 		require.NoError(t, err)
-		return nil
-	}, executor.Options{}.WithWaitCommittedLogApplied())
-	require.NoError(t, err)
-}
+	})
 
-func TestPreparedParams(t *testing.T) {
-	embed.RunBaseClusterTests(t,
-		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
-
-			exec := testutils.GetSQLExecutor(cn)
-			require.NotNil(t, exec)
-
-			db := testutils.GetDatabaseName(t)
-			testutils.CreateTestDatabase(t, db, cn)
-
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute*5)
-			defer cancel()
-			exec.ExecTxn(
-				ctx,
-				func(txn executor.TxnExecutor) error {
-					txn.Use(db)
-
-					_, err := txn.Exec(
-						"create table t (id int primary key, name varchar(20))",
-						executor.StatementOption{},
-					)
-					require.NoError(t, err)
-
-					_, err = txn.Exec(
-						"insert into t values (?, ?), (?, ?)",
-						executor.StatementOption{}.WithParams([]string{"1", "test", "3", "test3"}),
-					)
-					require.NoError(t, err)
-
-					res, err := txn.Exec(
-						"select count(1) from t",
-						executor.StatementOption{},
-					)
-					require.NoError(t, err)
-					require.Equal(t, 2, testutils.ReadCount(res))
-					res.Close()
-					return nil
-				},
-				executor.Options{},
-			)
-
-			_, err = exec.Exec(
-				ctx,
-				"insert into t values (?, ?)",
-				executor.Options{}.WithDatabase(db).WithForceRebuildPlan().WithStatementOption(
-					executor.StatementOption{}.WithParams([]string{"2", "test2"}),
-				),
-			)
-			require.NoError(t, err)
-
-			res, err := exec.Exec(
-				ctx,
-				"select count(1) from t",
-				executor.Options{}.WithDatabase(db),
-			)
-			require.NoError(t, err)
-			require.Equal(t, 3, testutils.ReadCount(res))
+	t.Run("prepared parameters", func(t *testing.T) {
+		const db = "prepared_params"
+		testutils.CreateTestDatabase(t, db, cn)
+		const selectRows = "select concat(id, '=', name) from t order by id"
+		checkRows := func(res executor.Result, want ...string) {
+			t.Helper()
+			defer res.Close()
+			var got []string
+			res.ReadRows(func(_ int, columns []*vector.Vector) bool {
+				got = append(got, executor.GetStringRows(columns[0])...)
+				return true
+			})
+			require.Equal(t, want, got)
+		}
+		err := exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			txn.Use(db)
+			res, err := txn.Exec("create table t (id int primary key, name varchar(20))", executor.StatementOption{})
+			if err != nil {
+				return err
+			}
 			res.Close()
-		},
-	)
+			res, err = txn.Exec("insert into t values (?, ?), (?, ?)",
+				executor.StatementOption{}.WithParams([]string{"1", "test", "3", "test3"}))
+			if err != nil {
+				return err
+			}
+			res.Close()
+			res, err = txn.Exec(selectRows, executor.StatementOption{})
+			if err != nil {
+				return err
+			}
+			checkRows(res, "1=test", "3=test3")
+			return nil
+		}, executor.Options{})
+		require.NoError(t, err)
+		opts := executor.Options{}.WithDatabase(db)
+		res, err := exec.Exec(ctx, "insert into t values (?, ?)", opts.WithForceRebuildPlan().WithStatementOption(
+			executor.StatementOption{}.WithParams([]string{"2", "test2"})))
+		require.NoError(t, err)
+		res.Close()
+		res, err = exec.Exec(ctx, selectRows, opts)
+		require.NoError(t, err)
+		checkRows(res, "1=test", "2=test2", "3=test3")
+	})
 }

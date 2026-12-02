@@ -140,7 +140,7 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 }
 
 func TestAlterPublicationExplicitTargetLockScope(t *testing.T) {
-	const budget = 16
+	const budget = 4
 	locks := lockservice.Config{MaxLockRowCount: budget}
 	cluster := startAccountLockCluster(t, 2, locks, locks)
 	left, leftID := openAccountLockSQL(t, cluster, 0)
@@ -192,7 +192,7 @@ func TestAlterPublicationExplicitTargetLockScope(t *testing.T) {
 	const accountID = "select account_id from mo_catalog.mo_account where account_name=?"
 	gapID := number(t, accountID, "scope_gap")
 	require.Less(t, number(t, accountID, targets[0]), gapID)
-	require.Less(t, gapID, number(t, accountID, targets[budget]))
+	require.Less(t, gapID, number(t, accountID, targets[1]))
 
 	for _, tc := range []struct {
 		name      string
@@ -297,7 +297,7 @@ func TestAlterPublicationExplicitTargetLockScope(t *testing.T) {
 }
 
 func TestCreatePublicationBeyondLockSliceCapacity(t *testing.T) {
-	const maxSlice = 16
+	const maxSlice = 8
 	locks := lockservice.Config{MaxLockRowCount: 4, MaxFixedSliceSize: maxSlice}
 	// Constrain the publishing CN so the named grant crosses a lock-key segment.
 	// DROP ACCOUNT also cleans up system tables using ordinary range locks.
