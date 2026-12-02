@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -27,12 +28,48 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 )
+
+func TestDropTablePreservesOneShotRangeTracing(t *testing.T) {
+	if fault.Enable() {
+		t.Cleanup(func() { fault.Disable() })
+	}
+	require.NoError(t, fault.AddFaultPoint(t.Context(), objectio.FJ_Debug19524, "1:1::", "echo", 0, "", false))
+	t.Cleanup(func() { _, _ = fault.RemoveFaultPoint(context.Background(), objectio.FJ_Debug19524) })
+
+	readErr := errors.New("stop after checking table range tracing")
+	var sqlRead string
+	var traceTarget string
+	var traceInstalled bool
+	exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+		sqlRead = sql
+		_, traceTarget, traceInstalled = fault.TriggerFault(objectio.FJ_TraceRanges)
+		return executor.Result{}, readErr
+	})
+	_, db, txn, ctx := newResultOwnershipFixture(t, exec, false)
+	key := genTableKey(db.accountId, "tbl", db.databaseId, db.databaseName)
+	txn.tableCache.Store(key, &txnTableDelegate{origin: &txnTable{
+		db:        db,
+		tableId:   42,
+		tableName: "tbl",
+		tableDef:  &plan.TableDef{},
+	}})
+
+	require.ErrorIs(t, db.Delete(ctx, "tbl"), readErr)
+	require.Contains(t, sqlRead, catalog.MO_TABLES)
+	require.True(t, traceInstalled, "the SQL fallback must retain the one-shot range trace")
+	require.Equal(t, catalog.MO_TABLES, traceTarget)
+	_, _, traceInstalled = fault.TriggerFault(objectio.FJ_TraceRanges)
+	require.False(t, traceInstalled, "a failed SQL read must remove the temporary range trace")
+}
 
 func TestDropCatalogFilterAndCanceledRead(t *testing.T) {
 	for _, tc := range []struct {

@@ -226,7 +226,9 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 
 	var rows dropTableRows
 	found := false
-	if !forAlter && !objectio.Debug19524Injected() && txn.tableOps.existAndActive(genTableKey(accountId, name, db.databaseId, db.databaseName)) == nil {
+	// Fault checks consume a trigger. Carry the decision into the SQL fallback.
+	traceRanges := objectio.Debug19524Injected()
+	if !forAlter && !traceRanges && txn.tableOps.existAndActive(genTableKey(accountId, name, db.databaseId, db.databaseName)) == nil {
 		packer.Reset()
 		packer.EncodeUint32(accountId)
 		packer.EncodeStringType([]byte(db.databaseName))
@@ -237,7 +239,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		}
 	}
 	if !found {
-		rows, err = db.readTableDropRows(ctx, accountId, name, id)
+		rows, err = db.readTableDropRows(ctx, accountId, name, id, traceRanges)
 		if err != nil {
 			return err
 		}
@@ -334,13 +336,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	return nil
 }
 
-func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, name string, id uint64) (dropTableRows, error) {
+func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, name string, id uint64, traceRanges bool) (dropTableRows, error) {
 	// 1.1 table rowid
 	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
 
 	rmFault := func() {}
 
-	if objectio.Debug19524Injected() {
+	if traceRanges {
 		var err error
 		if rmFault, err = objectio.InjectLogRanges(
 			ctx,
