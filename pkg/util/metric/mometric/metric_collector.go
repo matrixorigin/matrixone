@@ -259,6 +259,8 @@ func (c *metricFSCollector) Start(ctx context.Context) bool {
 	return true
 }
 
+const metricDrainTimeout = 10 * time.Second
+
 func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
@@ -268,26 +270,54 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	}
 	cuDone, _ := c.cuPipe.Stop(graceful)
 	done := make(chan struct{})
+	drainer, _ := c.writerFactory.(interface {
+		DrainMetricUploads(context.Context, string, string) error
+	})
+	waitAndDrain := func(tbl *table.Table, pipeDone <-chan struct{}) {
+		<-pipeDone
+		if !graceful || drainer == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), metricDrainTimeout)
+		defer cancel()
+		if err := drainer.DrainMetricUploads(ctx, tbl.Account, tbl.Table); err != nil {
+			logutil.Errorf("[Metric] pending %s uploads were not drained: %v", tbl.Table, err)
+		}
+	}
+	var drains sync.WaitGroup
+	drains.Go(func() { waitAndDrain(SingleMetricTable, metricDone) })
+	drains.Go(func() { waitAndDrain(SqlStatementCUTable, cuDone) })
 	go func() {
-		<-metricDone
-		<-cuDone
+		drains.Wait()
 		close(done)
 	}()
 	return done, true
 }
 
 func (c *metricFSCollector) SendMetrics(ctx context.Context, mfs []*pb.MetricFamily) error {
+	var sendErr error
 	for _, mf := range mfs {
-		pipe := c.metricPipe
+		pipe, destination := c.metricPipe, SingleMetricTable.GetName()
 		if mf.GetName() == SqlStatementCUTable.GetName() {
-			pipe = c.cuPipe
+			pipe, destination = c.cuPipe, SqlStatementCUTable.GetName()
 		}
 		if err := pipe.SendItem(ctx, mf); err != nil {
-			return err
+			if err == bp.ErrItemQueueFull {
+				v2.GetTraceCollectorDiscardItemCounter(destination).Inc()
+			}
+			if sendErr == nil {
+				sendErr = fmt.Errorf("%s: %w", destination, err)
+			}
 		}
 	}
-	return nil
+	return sendErr
 }
+
+const (
+	metricItemQueueCapacity  = 256
+	metricBatchQueueCapacity = 2 // CSV writers may allocate MiB-sized buffers.
+	metricFamiliesPerBatch   = 64
+)
 
 func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOpt) MetricCollector {
 	initOpts := defaultCollectorOpts()
@@ -302,7 +332,8 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 		return bp.NewBaseBatchPipe[*pb.MetricFamily, *table.RowRequest](c,
 			bp.PipeWithBatchWorkerNum(c.opts.sqlWorkerNum),
 			// A full upload retry queue can block until storage recovers.
-			bp.PipeWithGracefulStopTimeout(10*time.Second),
+			bp.PipeWithGracefulStopTimeout(metricDrainTimeout),
+			bp.PipeWithBoundedQueues{Items: metricItemQueueCapacity, Batches: metricBatchQueueCapacity},
 			bp.PipeWithItemNameFormatter(func(bp.HasName) string { return tbl.GetName() }),
 		)
 	}
@@ -355,6 +386,15 @@ type mfsetETL struct {
 	bufferCount atomic.Int32
 	// bufferBackOffThreshold check backoff case.
 	bufferBackOffThreshold int32
+}
+
+func (s *mfsetETL) Reset() {
+	clear(s.mfs)
+	s.mfset.Reset()
+}
+
+func (s *mfsetETL) ShouldFlush() bool {
+	return len(s.mfs) >= metricFamiliesPerBatch || s.mfset.ShouldFlush()
 }
 
 // GetBatch builds one request for this buffer's destination table.

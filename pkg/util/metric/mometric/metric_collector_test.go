@@ -374,7 +374,15 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 		t.Fatal("ordinary metric did not reach the saturated publisher")
 	}
 
-	require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{samples(SqlStatementCUTable.GetName(), 42, 43)}))
+	// Keep the publisher blocked while overflowing the upstream queues. A healthy
+	// table in the same call must still be admitted and written.
+	burst := make([]*pb.MetricFamily, 0, 513)
+	for range 512 {
+		burst = append(burst, samples("ordinary", 23, 24))
+	}
+	burst = append(burst, samples(SqlStatementCUTable.GetName(), 42, 43))
+	sendErr := collector.SendMetrics(ctx, burst)
+	require.ErrorContains(t, sendErr, "collector item queue is full")
 	requireCUFile := func(value string) {
 		t.Helper()
 		select {
@@ -406,4 +414,54 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 	}
 	_, err = base.StatFile(ctx, blockedPath)
 	require.NoError(t, err, "active upload must retain its original key until recovery")
+}
+
+func TestFSCollectorDrainsPendingUploadWithoutAnotherWrite(t *testing.T) {
+	ctx := t.Context()
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { base.Close(context.Background()) })
+	fs := &metricCollectorOutageFS{FileService: base, failures: make(chan string, 1)}
+	factory := export.GetWriterFactory(fs, "node", "CN", false)
+	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+	require.True(t, collector.Start(ctx))
+	t.Cleanup(func() {
+		if done, stopped := collector.Stop(false); stopped {
+			<-done
+		}
+	})
+	now := time.Now().UnixMicro()
+	require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+		Name: "test_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+		Metric: []*pb.Metric{
+			{Counter: &pb.Counter{Value: 31}, Collecttime: now},
+			{Counter: &pb.Counter{Value: 32}, Collecttime: now},
+		},
+	}}))
+
+	var failedPath string
+	select {
+	case failedPath = <-fs.failures:
+	case <-time.After(3 * time.Second):
+		t.Fatal("collector did not attempt the metric upload")
+	}
+	_, err = base.StatFile(ctx, failedPath)
+	require.Error(t, err)
+
+	// No more batches arrive after storage recovers. Stop must retry the same
+	// publication key and wait for its original payload to reach storage.
+	fs.recovered.Store(true)
+	done, stopped := collector.Stop(true)
+	require.True(t, stopped)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("collector did not drain pending uploads")
+	}
+	vec := fileservice.IOVector{FilePath: failedPath, Entries: []fileservice.IOEntry{{Size: -1}}}
+	require.NoError(t, base.Read(ctx, &vec))
+	defer vec.Release()
+	data := string(vec.Entries[0].Data)
+	require.Contains(t, data, ",31,node,CN,")
+	require.Contains(t, data, ",32,node,CN,")
 }
