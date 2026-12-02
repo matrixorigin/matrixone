@@ -204,6 +204,32 @@ func TestAlterCheckKeepsReleasedNameProvenance(t *testing.T) {
 	}
 }
 
+func TestInplaceRenameKeepsReleasedCheckOrdinals(t *testing.T) {
+	for _, actions := range []string{
+		"rename column v to amount, rename to renamed",
+		"rename to renamed, rename column v to amount",
+	} {
+		t.Run(actions, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v > 0), constraint __mo_chk_2 check(v < 10))")
+			source := mock.ctxt.tables["check_t"]
+			source.Checks[0].Name = "__mo_chk_1"
+			source.Checks[0].GeneratedNameOrdinal = 0
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+actions)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, planpb.AlterTable_INPLACE, alter.GetAlgorithmType())
+			checks := alter.GetCopyTableDef().GetChecks()
+			require.Len(t, checks, 2)
+			require.Equal(t, uint32(1), checks[0].GeneratedNameOrdinal)
+			require.Zero(t, checks[1].GeneratedNameOrdinal)
+			require.Contains(t, checks[0].OriginSql, "amount")
+			require.Contains(t, checks[1].OriginSql, "amount")
+			require.Zero(t, source.Checks[0].GeneratedNameOrdinal)
+		})
+	}
+}
+
 func TestAlterCheckRejectsInvalidActions(t *testing.T) {
 	for _, test := range []struct{ clause, want string }{
 		{"add constraint ck check(v>0)", "duplicate check constraint"},

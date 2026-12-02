@@ -1862,11 +1862,11 @@ func tableDumpMainRelationHasHash(manifest *tableDumpManifest, hash string) bool
 	return false
 }
 
-func tableDumpRenamedCheckHash(
-	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, declaredNames []string,
-) (string, map[string]string, error) {
+func matchTableDumpRenamedChecks(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, declaredNames []string, mode string,
+) (tableDumpSchemaMatch, error) {
 	if len(target.Checks) != len(declaredNames) {
-		return "", nil, nil
+		return tableDumpSchemaMatch{}, nil
 	}
 	verification := *target
 	var aliases map[string]string
@@ -1893,13 +1893,18 @@ func tableDumpRenamedCheckHash(
 		aliases[strings.ToLower(check.Name)] = strings.ToLower(copy.Name)
 	}
 	if aliases == nil {
-		return "", nil, nil
+		return tableDumpSchemaMatch{}, nil
 	}
 	hash, err := tableSchemaHashWithResolver(ctx, &verification, nil)
-	if err != nil || hash != manifest.SchemaHash || !tableDumpMainRelationHasHash(manifest, hash) {
-		return "", nil, err
+	if err != nil {
+		return tableDumpSchemaMatch{}, err
 	}
-	return hash, aliases, nil
+	if hash == manifest.SchemaHash && tableDumpMainRelationHasHash(manifest, hash) {
+		return tableDumpSchemaMatch{hash: hash, checkAliases: aliases}, nil
+	}
+	// A re-dump can carry both the source CHECK names and a released
+	// collation. Verify that complete source schema against the same hashes.
+	return matchTableDumpReleasedSchema(ctx, &verification, manifest, aliases, mode)
 }
 
 // tableDumpReleasedV1Fingerprint deterministically reproduces the released v1
@@ -2675,19 +2680,28 @@ func matchTableDumpMainSchema(
 	}
 	if len(target.Checks) != 0 && (target.Name != manifest.SourceTable || len(manifest.CheckOrdinals) != 0) {
 		names := sqlplan.TableCheckDeclarationNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
-		renamed, aliases, err := tableDumpRenamedCheckHash(ctx, target, manifest, names)
-		if err != nil || renamed != "" {
-			return tableDumpSchemaMatch{hash: renamed, checkAliases: aliases}, err
+		match, err := matchTableDumpRenamedChecks(ctx, target, manifest, names, mode)
+		if err != nil || match.hash != "" {
+			return match, err
 		}
 	}
-	if manifest.Version == tableDumpFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
-		aliases := make(map[string]string)
-		released, err := tableDumpReleasedMainHash(ctx, target, manifest, aliases, mode)
-		if err != nil || released != "" {
-			return tableDumpSchemaMatch{hash: released, checkAliases: aliases, released: true}, err
-		}
+	return matchTableDumpReleasedSchema(ctx, target, manifest, nil, mode)
+}
+
+func matchTableDumpReleasedSchema(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, aliases map[string]string, mode string,
+) (tableDumpSchemaMatch, error) {
+	if manifest.Version != tableDumpFormatVersion && manifest.Version != tableDumpBoundFormatVersion {
+		return tableDumpSchemaMatch{}, nil
 	}
-	return tableDumpSchemaMatch{}, nil
+	if aliases == nil {
+		aliases = make(map[string]string)
+	}
+	hash, err := tableDumpReleasedMainHash(ctx, target, manifest, aliases, mode)
+	if err != nil || hash == "" {
+		return tableDumpSchemaMatch{}, err
+	}
+	return tableDumpSchemaMatch{hash: hash, checkAliases: aliases, released: true}, nil
 }
 
 func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string) (string, error) {

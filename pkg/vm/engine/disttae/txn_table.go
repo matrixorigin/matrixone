@@ -2144,11 +2144,17 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
 			rename := req.GetRenameTable()
-			structuredChecks := false
-			for _, check := range tbl.extraInfo.Checks {
-				structuredChecks = structuredChecks || check != nil
-			}
-			if !structuredChecks && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) {
+			if slices.ContainsFunc(tbl.extraInfo.Checks, func(c *plan.CheckDef) bool { return c != nil }) {
+				// The original CREATE can prove a released anonymous CHECK only
+				// while it still names this table. Persist that proof with the rename.
+				source := &plan.TableDef{
+					Name: tbl.tableName, DbName: tbl.db.databaseName,
+					Createsql: tbl.createSql, Checks: tbl.extraInfo.Checks,
+				}
+				checks := plan2.RecoverGeneratedCheckOrdinals(ctx, source).Checks
+				tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(checks, rename.OldName, rename.NewName)
+				rename.Checks = api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
+			} else if tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel {
 				createSQL, err := plan2.RenameLegacyCheckConstraintNames(ctx, tbl.createSql, rename.OldName, rename.NewName)
 				if err != nil {
 					return err
@@ -2163,13 +2169,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
-			// Generated CHECK names (<table>_chk_<n>) follow the table they were
-			// generated for. Without this the renamed table keeps owning the old
-			// table's generated names, and recreating a table under the old name
-			// trips ER_CHECK_CONSTRAINT_DUP_NAME (3822).
-			tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(
-				tbl.extraInfo.Checks, rename.OldName, rename.NewName,
-			)
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
 			replaceDefReq = req

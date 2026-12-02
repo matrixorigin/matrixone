@@ -2430,6 +2430,47 @@ func TestTableDumpReleasedPowerPackedIndexFingerprints(t *testing.T) {
 
 }
 
+func TestTableDumpRenamedCheckWithReleasedCollation(t *testing.T) {
+	// Fingerprint from a v4.2.9 table re-dumped after an in-place rename.
+	const fingerprint = "e8c4067807fba556a949552cd64999025740f4b81e9b418502a87ee5aad69e06"
+	const ddl = "create table renamed(id int not null, n int, primary key(id), constraint __mo_chk_1 check(n > 0))"
+	def := &plan.TableDef{
+		Name: "copy", Createsql: strings.Replace(ddl, "renamed", "copy", 1), DefaultCharset: uint32(types.CharsetUTF8),
+		Cols: []*plan.ColDef{
+			{Name: "id", Primary: true, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}, Default: &plan.Default{}},
+			{Name: "n", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{NullAbility: true}},
+		},
+		Pkey:   &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Checks: []*plan.CheckDef{{Name: "copy_chk_1", GeneratedNameOrdinal: 1, OriginSql: "`n` > 0"}},
+	}
+	manifest := tableDumpManifest{
+		Version: tableDumpFormatVersion, SourceTable: "renamed", CreateSQL: ddl,
+		CheckOrdinals: sqlplan.TableDumpCheckOrdinals{1}, SchemaHash: fingerprint,
+		Relations: []tableDumpRelation{{Role: "main", SourceTable: "renamed", SchemaHash: fingerprint, LogicalSchemaHash: fingerprint}},
+	}
+	match := func(target *plan.TableDef, m *tableDumpManifest) tableDumpSchemaMatch {
+		hash, err := tableSchemaHash(target)
+		require.NoError(t, err)
+		got, err := matchTableDumpMainSchema(t.Context(), target, m, hash, "")
+		require.NoError(t, err)
+		return got
+	}
+	got := match(def, &manifest)
+	require.Equal(t, fingerprint, got.hash)
+	require.Equal(t, "__mo_chk_1", got.checkAliases["copy_chk_1"])
+	require.True(t, got.released)
+	require.Equal(t, "copy_chk_1", def.Checks[0].Name)
+
+	explicit := manifest
+	explicit.CheckOrdinals = nil
+	require.Empty(t, match(def, &explicit).hash)
+	changed := proto.Clone(def).(*plan.TableDef)
+	changed.Checks[0].OriginSql = "`n` >= 0"
+	require.Empty(t, match(changed, &manifest).hash)
+	manifest.Relations[0].LogicalSchemaHash = "different"
+	require.Empty(t, match(def, &manifest).hash)
+}
+
 func TestTableDumpReleasedRenamedAnonymousShow(t *testing.T) {
 	// Release RENAME retained the original anonymous CHECK before the KEY.
 	// The published SHOW CREATE names the CHECK and prints it after the KEY.

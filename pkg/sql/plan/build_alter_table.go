@@ -1582,7 +1582,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 
 	// MODIFY/CHANGE inherit the statement's final default, just as COPY and
@@ -1604,7 +1604,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if algorithm == plan.AlterTable_COPY {
 		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
 	} else {
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
 }
 
