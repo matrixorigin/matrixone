@@ -57,6 +57,7 @@ type tableDumpExpressionVisitor struct {
 	hasIntegerDivision    bool
 	hasSpecial            bool
 	hasPower              bool
+	hasRandomBytes        bool
 	hasTimestampAdd       bool
 	hasUnixTimestamp      bool
 	hasJSON               bool
@@ -79,6 +80,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasSpecial = true
 		case "pow", "power":
 			v.hasPower = true
+		case "random_bytes":
+			v.hasRandomBytes = true
 		case "time":
 			v.hasTimeString = true
 		case "timestampadd":
@@ -260,6 +263,7 @@ const (
 	tableDumpBindingPreTimeNullability       tableDumpBindingMode = 1 << 17
 	tableDumpBindingPrePowerNullResults      tableDumpBindingMode = 1 << 18
 	tableDumpBindingPreEnumSetLabelDisplay   tableDumpBindingMode = 1 << 19
+	tableDumpBindingReleasedRandomBytes      tableDumpBindingMode = 1 << 20
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -485,6 +489,10 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
 	if item.kind == "generated" || item.kind == "check" {
 		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
+	}
+	if mode&tableDumpBindingReleasedRandomBytes != 0 {
+		bindCtx = function.WithReleasedRandomBytesForTableDump(bindCtx)
+		mode &^= tableDumpBindingReleasedRandomBytes
 	}
 	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
@@ -1260,6 +1268,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				for _, mode := range baseModes {
 					modes = append(modes, mode|tableDumpBindingPreIncompleteTemporal)
 				}
+			}
+			// v4.2 persisted both the physical argument conversion and the BLOB
+			// return type. Prove an actual supplied tree before restoring it.
+			if supplied != nil && visit.hasRandomBytes && (item.kind == "check" || item.kind == "generated") {
+				modes = append(modes, tableDumpBindingReleasedRandomBytes)
 			}
 			if ddlScope != nil && visit.hasColumn {
 				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
