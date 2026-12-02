@@ -363,10 +363,10 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 				ft, err = fulltext2.FlattenJSONColumn(value)
 			}
 			if err != nil {
-				// Old writers accepted partial-NULL rows before parsing
-				// JSON text. Skip the bad text and still emit the event so
-				// an upsert can replace its previous postings.
-				if columnType.IsMySQLString() &&
+				// Released writers accepted partial-NULL rows without parsing
+				// their JSON text. This includes text read from a DATALINK.
+				// Emit the event so an upsert can replace previous postings.
+				if (columnType.IsMySQLString() || columnType == types.T_datalink) &&
 					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
 					slices.ContainsFunc(w.textPos, func(pos int32) bool { return row[pos] == nil }) {
 					continue

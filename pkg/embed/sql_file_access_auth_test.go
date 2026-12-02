@@ -269,6 +269,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		remoteObjects := map[string][]byte{"/bucket/content.txt": []byte("matrixone stage content")}
 		remoteObjects["/bucket/build.json"] = []byte(`{"term":"buildleaf"}`)
 		remoteObjects["/bucket/insert.json"] = []byte(`{"term":"insertleaf"}`)
+		remoteObjects["/bucket/malformed.json"] = []byte("{bad")
 		for _, name := range []string{"mo.pdf", "chinese.pdf", "file-sample_100kB.docx"} {
 			data, err := os.ReadFile(filepath.Join("..", "..", "test", "distributed", "resources", "fulltext", name))
 			require.NoError(t, err)
@@ -528,20 +529,52 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		for _, parser := range []string{fulltext2.ParserJSON, fulltext2.ParserJSONValue} {
 			t.Run("DATALINK with NULL sibling "+parser, func(t *testing.T) {
 				table := "dl_" + parser
-				mustExec(t, tenant, "create table "+table+" (id bigint primary key, fpath datalink, sibling text)")
-				mustExec(t, tenant, "insert into "+table+" values (1, 'stage://sql_file_access_stage/build.json', NULL)")
-				mustExec(t, tenant, "create fulltext2 index ftidx on "+table+"(fpath,sibling) with parser "+parser)
-				mustExec(t, tenant, "insert into "+table+" values (2, 'stage://sql_file_access_stage/insert.json', NULL)")
+				const schema = " (id bigint primary key, fpath datalink, sibling text, body text)"
+				const buildLink = "'stage://sql_file_access_stage/build.json'"
+				const insertLink = "'stage://sql_file_access_stage/insert.json'"
+				const badLink = "'stage://sql_file_access_stage/malformed.json'"
+				const columns = "(fpath,sibling,body)"
+				mustExec(t, tenant, "create table "+table+schema)
+				mustExec(t, tenant, "insert into "+table+" values "+
+					"(1,"+buildLink+",NULL,NULL), (2,"+badLink+",NULL,'{\"term\":\"keptbuild\"}'), (3,"+insertLink+",NULL,NULL)")
+				mustExec(t, tenant, "create fulltext2 index ftidx on "+table+columns+" with parser "+parser)
+
+				// Commit the malformed update and later valid insert together so
+				// one durable tail covers both before MATCH can cache a snapshot.
+				tx, err := tenant.BeginTx(t.Context(), nil)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				_, err = tx.ExecContext(t.Context(), "update "+table+" set fpath="+badLink+" where id=3")
+				require.NoError(t, err)
+				_, err = tx.ExecContext(t.Context(), "insert into "+table+" values (4,"+insertLink+",NULL,NULL)")
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
 				waitTail(t, table, "ftidx", -1)
 
-				// Distinct terms prove both the CREATE snapshot and CDC indexed
-				// file content, with the first MATCH after the tail is durable.
-				match := "select id from " + table + " where match(fpath,sibling) against(? in boolean mode)"
-				var id int64
-				require.NoError(t, tenant.QueryRow(match, "buildleaf").Scan(&id))
-				require.Equal(t, int64(1), id)
-				require.NoError(t, tenant.QueryRow(match, "insertleaf").Scan(&id))
-				require.Equal(t, int64(2), id)
+				assertMatches := func() {
+					t.Helper()
+					match := "select id from " + table + " where match" + columns + " against(? in boolean mode) order by id"
+					for _, want := range []struct {
+						term string
+						id   int64
+					}{{"buildleaf", 1}, {"keptbuild", 2}, {"insertleaf", 4}} {
+						var id int64
+						require.NoError(t, tenant.QueryRow(match, want.term).Scan(&id), want.term)
+						require.Equal(t, want.id, id, want.term)
+					}
+				}
+				assertMatches()
+				mustExec(t, tenant, "alter table "+table+" alter reindex ftidx fulltext2 force_sync")
+				assertMatches()
+
+				control := table + "_control"
+				mustExec(t, tenant, "create table "+control+schema)
+				mustExec(t, tenant, "insert into "+control+" values (1,"+badLink+",'\"left\"','\"right\"')")
+				_, err = tenant.Exec("create fulltext2 index ftidx on " + control + columns + " with parser " + parser)
+				require.ErrorContains(t, err, "json text {bad")
+				mustExec(t, tenant, "update "+control+" set fpath='stage://sql_file_access_stage/missing.json', sibling=NULL")
+				_, err = tenant.Exec("create fulltext2 index missing_ftidx on " + control + columns + " with parser " + parser)
+				require.ErrorContains(t, err, "file missing.json is not found")
 			})
 		}
 

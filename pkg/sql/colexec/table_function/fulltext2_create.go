@@ -269,6 +269,7 @@ func (u *fulltext2CreateState) rowTerms(tf *TableFunction, proc *process.Process
 				continue
 			}
 
+			columnType := argVecs[i].GetType().Oid
 			raw, binary, err := fulltext2SourceColumnBytes(argVecs[i], proc, nthRow)
 			if err != nil {
 				return nil, err
@@ -284,8 +285,8 @@ func (u *fulltext2CreateState) rowTerms(tf *TableFunction, proc *process.Process
 			if err != nil {
 				// Released writers skipped the entire row if an indexed
 				// column was NULL. Keep such rows buildable even if one
-				// sibling contains invalid JSON text.
-				if argVecs[i].GetType().Oid.IsMySQLString() &&
+				// sibling contains invalid JSON text, including from a DATALINK.
+				if (columnType.IsMySQLString() || columnType == types.T_datalink) &&
 					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
 					slices.ContainsFunc(argVecs[2:textEnd], func(vec *vector.Vector) bool {
 						return vec.IsNull(uint64(nthRow))
