@@ -4524,7 +4524,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
-			checkName = nextUnnamedCheckConstraintName(createTable.TableDef)
+			checkName = AutoCheckConstraintName(createTable.TableDef.Name, len(createTable.TableDef.Checks)+1)
 		}
 		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos); err != nil {
 			return err
@@ -4918,10 +4918,9 @@ func ctasNeedsExplicitSourceProjection(cols, sourceCols []*ColDef) bool {
 	return false
 }
 
-// nextUnnamedCheckConstraintName names an unnamed CHECK the way MySQL does:
-// <table>_chk_<ordinal> counting this table's CHECK definitions from one.
-func nextUnnamedCheckConstraintName(tableDef *TableDef) string {
-	return fmt.Sprintf("%s_chk_%d", tableDef.Name, len(tableDef.Checks)+1)
+// AutoCheckConstraintName names an unnamed CHECK by its one-based position.
+func AutoCheckConstraintName(tableName string, ordinal int) string {
+	return fmt.Sprintf("%s_chk_%d", tableName, ordinal)
 }
 
 // Ordinary data-branch clones also run through ExecRestore, which sets both

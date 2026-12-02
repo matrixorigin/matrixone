@@ -39,6 +39,19 @@ transaction, so a failed load rolls back the new table. Replay can bind
 historical `RANDOM_BYTES` generated columns and CHECK constraints. Ordinary
 DDL applies the current determinism rules.
 
+New dumps render `create_sql` from the live catalog, including indexes
+added after table creation. They use the default parser spelling. During
+restore, distinct parse candidates for older SQL are compared against the
+archive's schema fingerprint before executing CREATE. Verified anonymous CHECKs
+can receive target-local names. The original generated names participate in
+fingerprint and expression checks, and explicit CHECK names stay part of the
+schema identity.
+
+An older archive can contain stale CREATE text that omits index keys or other
+schema details. If the complete source CREATE definition is available, put it
+in `create_sql` in a copy of the archive and keep the existing fingerprints.
+`LOAD TABLE` verifies the supplied schema before installing any objects.
+
 Current frozen-base allocations: main charset118, coordinator subquery119, session
 authorization120, unsigned DECIMAL DIV121 and functions599/600 stay published;
 unary temporal122 and nonblocking row-lock123 stay published; fractional TIMESTAMPADD uses capability124, normalizer601 and end602. The allocation follows official main

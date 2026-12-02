@@ -175,11 +175,11 @@ func tableDumpParserModes() []string {
 	return tableDumpParserModesForFlags(0b111)
 }
 
-// A parser mode only needs to be considered when the origin contains syntax
+// TableDumpParserModesForOrigin selects parser modes when the origin contains syntax
 // whose meaning that mode changes. Omitting an irrelevant mode is equivalent
 // to the default parse, while retaining every relevant combination preserves
 // the complete migration witness set.
-func tableDumpParserModesForOrigin(origin string) []string {
+func TableDumpParserModesForOrigin(origin string) []string {
 	var relevant int
 	if strings.ContainsRune(origin, '\\') {
 		relevant |= 1 << 0 // NO_BACKSLASH_ESCAPES
@@ -1155,7 +1155,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		// The released CREATE and ALTER paths could bind against declared
 		// types or read-back catalog types respectively.
 		var releasedDeclaration, releasedCatalog tableDumpReleasedPowerProof
-		for _, mode := range tableDumpParserModesForOrigin(item.origin) {
+		for _, mode := range TableDumpParserModesForOrigin(item.origin) {
 			stmt, ast, visit, err := parseTableDumpExpression(ctx.GetContext(), item.origin, mode)
 			if err != nil {
 				continue

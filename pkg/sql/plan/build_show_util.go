@@ -142,6 +142,14 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 	return sql, err
 }
 
+// ConstructCreateTableSQLForDump renders the current schema for replay in the
+// default parser mode, with explicit database-independent defaults.
+func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
+	var replay string
+	_, _, err := constructCreateTableSQL(nil, tableDef, nil, false, nil, true, nil, false, "", &replay, nil, nil)
+	return replay, err
+}
+
 func constructCreateTableSQLWithCommentFormat(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -295,7 +303,9 @@ func constructCreateTableSQLWithCommentFormat(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					buf.WriteString(" DEFAULT NULL")
+					if replayOut == nil || col.Default.OriginString != "" {
+						buf.WriteString(" DEFAULT NULL")
+					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
@@ -1215,6 +1225,10 @@ func constructCheckDefs(tableDef *plan.TableDef, historicalDumpIdent bool) []str
 	checks := make([]string, 0, len(tableDef.Checks))
 	for _, check := range tableDef.Checks {
 		if check == nil || check.OriginSql == "" {
+			continue
+		}
+		if check.Name == "" {
+			checks = append(checks, "CHECK ("+check.OriginSql+")")
 			continue
 		}
 		// CHECK names are identifiers. Backtick quoting must not also apply
