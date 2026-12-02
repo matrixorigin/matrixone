@@ -120,7 +120,8 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 	require.Contains(t, statement, defines.IvfExactPkInName+"(`__mo_index_pri_col`, ?)")
 	require.NotContains(t, statement, "crc32")
 	require.NotContains(t, statement, "mod(")
-	require.Contains(t, statement, "ORDER BY vec_dist LIMIT 4")
+	require.NotContains(t, statement, "`__mo_index_centroid_fk_entry` IS NOT NULL")
+	require.Contains(t, statement, "ORDER BY `__mo_index_centroid_fk_entry` IS NULL, vec_dist LIMIT 4")
 }
 
 func integerSearchKeys(t *testing.T, mp *mpool.MPool, keys ...int64) *keycodec.KeyPayload {
@@ -534,7 +535,7 @@ func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {
 		calls := 0
 		runIvfExactSearch = func(p *sqlexec.SqlProcess, sql string, encoded []byte) (executor.Result, error) {
 			calls++
-			require.Contains(t, sql, "ORDER BY vec_dist LIMIT 1")
+			require.Contains(t, sql, "ORDER BY `__mo_index_centroid_fk_entry` IS NULL, vec_dist LIMIT 1")
 			var candidates vector.Vector
 			require.NoError(t, candidates.UnmarshalBinary(encoded))
 			defer candidates.Free(nil)

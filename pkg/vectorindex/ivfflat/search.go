@@ -385,13 +385,14 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 		inValues = append(inValues, strconv.FormatInt(c, 10))
 	}
 
-	predicate := fmt.Sprintf("%s IN (%s)",
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","))
+	predicate := fmt.Sprintf("%s IN (%s) AND %s IS NOT NULL",
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","),
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry))
 	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL, readerParam)
 	if err != nil {
 		return "", err
 	}
-	return sql + fmt.Sprintf(" LIMIT %d", roundLimit), nil
+	return sql + fmt.Sprintf(" ORDER BY vec_dist LIMIT %d", roundLimit), nil
 }
 
 func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
@@ -423,13 +424,12 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 	}
 
 	sql := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %d AND %s AND %s IS NOT NULL",
+		"SELECT %s FROM %s WHERE %s = %d AND %s",
 		strings.Join(selectCols, ", "),
 		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
 		version,
 		predicate,
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
 	)
 	if pushdownFilterSQL != "" {
 		// pushdownFilterSQL is produced by the optimizer's AST deparse path after
@@ -467,7 +467,7 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 			sql += " AND " + distance + " " + side.op + " " + strconv.FormatFloat(bound, 'e', -1, 64)
 		}
 	}
-	return sql + " ORDER BY vec_dist", nil
+	return sql, nil
 }
 
 func sortAndLimitExactResults(
@@ -658,14 +658,16 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 	includeCols []string,
 	limit uint,
 ) ([]any, []float64, error) {
-	// Search the active index version across all lists. NULL entries cannot
-	// contribute a distance and must not use up the SQL Top-K budget.
 	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
 	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL, sqlproc.IndexReaderParam)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Filter eligible keys before reading the vector column. Sorting NULL
+	// entries last keeps them out of the Top-K of valid distances, and
+	// readSearchRows discards them when fewer than K entries qualify.
+	sql += fmt.Sprintf(" ORDER BY %s IS NULL, vec_dist", sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry))
 	if limit > 0 {
 		sql += fmt.Sprintf(" LIMIT %d", limit)
 	}

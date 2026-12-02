@@ -220,13 +220,12 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	runIvfExactSearch = func(sqlproc *sqlexec.SqlProcess, sql string, _ []byte) (executor.Result, error) {
 		capturedSQL = sql
 		bat := batch.NewWithSize(3)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-		bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
-		bat.Vecs[2] = vector.NewVec(types.T_varchar.ToType())
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(42), false, m))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(400), false, m))
-		require.NoError(t, vector.AppendBytes(bat.Vecs[2], []byte("covered"), false, m))
-		bat.SetRowCount(1)
+		// With fewer than K valid distances the last candidate has a NULL
+		// distance. Its key and INCLUDE value must stay out of the result.
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{42, 43}, nil, m)
+		bat.Vecs[1] = testutil.MakeFloat64Vector([]float64{400, 0}, []uint64{1}, m)
+		bat.Vecs[2] = testutil.MakeVarcharVector([]string{"covered", "excluded"}, nil, m)
+		bat.SetRowCount(2)
 		return executor.Result{Mp: m, Batches: []*batch.Batch{bat}}, nil
 	}
 
@@ -243,7 +242,7 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	includeResult := &vectorindex.IvfIncludeResult{}
 	rt := vectorindex.RuntimeConfig{
 		Limit:                   3,
-		RuntimeFilterData:       integerSearchKeys(t, m, 42),
+		RuntimeFilterData:       integerSearchKeys(t, m, 42, 43),
 		Probe:                   1,
 		OrigFuncName:            metric.DistFn_L2Distance,
 		RequestedIncludeColumns: []string{"payload"},
@@ -263,6 +262,6 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	require.Contains(t, capturedSQL, "vecint8_from_base64('"+wantPayload+"')")
 	require.NotContains(t, capturedSQL, "vecf32_from_base64")
 	require.Contains(t, capturedSQL, "`__mo_index_pri_col`, ?)")
-	require.Contains(t, capturedSQL, "ORDER BY vec_dist LIMIT 3")
+	require.Contains(t, capturedSQL, "ORDER BY `__mo_index_centroid_fk_entry` IS NULL, vec_dist LIMIT 3")
 	require.True(t, rt.SearchCursor.Exhausted)
 }
