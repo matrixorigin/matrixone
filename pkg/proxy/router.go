@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/petermattis/goid"
@@ -375,14 +376,17 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 	return s, nil
 }
 
-// RouteForTransfer selects a CN for session transfer / migration. It uses the
-// same label/filter selection as Route, but intentionally bypasses the
-// breaker/probe gate so transfer traffic does not consume or mutate
-// breaker-managed recovery probes.
+// RouteForTransfer selects a CN for migration within the current route tier.
+// Transfer traffic bypasses the breaker so it leaves recovery probes to new sessions.
 func (r *router) RouteForTransfer(
 	ctx context.Context, sid string, c clientInfo, filter func(string) bool,
 ) (*CNServer, error) {
-	cns := r.routeCandidates(sid, c, filter)
+	// Exclusions apply within the resolved tier. An excluded source or a failed
+	// destination is still part of the cluster's tenant placement.
+	cns := r.routeCandidates(sid, c, nil)
+	if filter != nil {
+		cns = slices.DeleteFunc(cns, func(cn *CNServer) bool { return filter(cn.addr) })
+	}
 	cnCount := len(cns)
 	v2.ProxyAvailableBackendServerNumGauge.
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))
@@ -429,25 +433,59 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	// all working CNs. The full snapshot is required because labeled and empty
 	// CNs form priority tiers: whether a cached fallback remains eligible can
 	// change when another CN is added or removed.
+	eligible, err := preferredTierContains(context.Background(), candidates, client, cn.uuid)
+	return err == nil && eligible
+}
+
+// transferStillNeeded rechecks drain and evacuation requests against current
+// discovery before either the worker or a client response starts migration.
+func transferStillNeeded(ctx context.Context, mc clusterservice.MOCluster, client clientInfo, source *CNServer, typ transferType) bool {
+	if typ == transferByScaling || source.pluginSelected {
+		needed := true
+		err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, mc,
+			clusterservice.NewServiceIDSelector(source.uuid), func(cn metadata.CNService) bool {
+				if typ == transferByScaling {
+					needed = isDraining(cn)
+				} else {
+					needed = !canRouteToCN(cn)
+				}
+				return false
+			})
+		return err == nil && needed
+	}
+
+	var candidates []metadata.CNService
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, mc, clusterservice.NewSelector(),
+		func(cn metadata.CNService) bool {
+			if canRouteToCN(cn) {
+				candidates = append(candidates, cn)
+			}
+			return true
+		})
+	if err != nil {
+		return false
+	}
+	eligible, err := preferredTierContains(ctx, candidates, client, source.uuid)
+	return err == nil && !eligible
+}
+
+func preferredTierContains(
+	ctx context.Context, candidates []metadata.CNService, client clientInfo, source string,
+) (bool, error) {
 	eligible := false
 	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
 	appendFn := func(service *metadata.CNService) {
-		if service.ServiceID == cn.uuid {
+		if service.ServiceID == source {
 			eligible = true
 		}
 	}
+	var err error
 	if client.isSuperTenant() {
-		if err := route.RouteForSuperTenantCandidates(
-			context.Background(), candidates, selector, client.username, nil, appendFn,
-		); err != nil {
-			return false
-		}
-	} else if err := route.RouteForCommonTenantCandidates(
-		context.Background(), candidates, selector, nil, appendFn,
-	); err != nil {
-		return false
+		err = route.RouteForSuperTenantCandidates(ctx, candidates, selector, client.username, nil, appendFn)
+	} else {
+		err = route.RouteForCommonTenantCandidates(ctx, candidates, selector, nil, appendFn)
 	}
-	return eligible
+	return eligible, err
 }
 
 func (r *router) connect(
