@@ -1134,6 +1134,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
+	// ivf_search reads index metadata, centroids and entries in the statement
+	// transaction. A historical table scan must rank the vectors at its own timestamp.
+	if vecCtx.rankOption == nil && IsSnapshotValid(vecCtx.scanNode.GetScanSnapshot()) {
+		return nil, nil
+	}
 
 	if vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "force" {
 		return nil, nil
@@ -1564,6 +1569,32 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// The exact pre-filter payload can use TagSorted64. During a rolling
 		// upgrade an older remote reader cannot decode that tag, so retain the
 		// original relational plan until the deployment-wide protocol gate rises.
+		return nodeID, nil
+	}
+	if IsSnapshotValid(scanNode.ScanSnapshot) {
+		// An explicit IVF search omits NULL distances before pagination. Rank the
+		// same domain using the source snapshot, after the usual applicability
+		// and protocol checks, without reading current index tables.
+		nonNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(orderExpr)})
+		if err != nil {
+			return nodeID, err
+		}
+		builder.stabilizeExactVectorSort(vecCtx)
+		historicalSort := DeepCopyNode(sortNode)
+		historicalSort.Children[0] = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_FILTER, Children: []int32{sortNode.Children[0]}, FilterList: []*plan.Expr{nonNull},
+		}, ctx)
+		if sortNode.Limit == nil {
+			// The pagination owner may be the scan or the projection. Move its
+			// window above the NULL check and apply OFFSET exactly once.
+			if scanNode.Limit != nil {
+				scanNode.Limit, scanNode.Offset = nil, nil
+			} else {
+				projNode.Limit, projNode.Offset = nil, nil
+			}
+			historicalSort.Limit, historicalSort.Offset = vectorResultPagination(vecCtx)
+		}
+		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
 		return nodeID, nil
 	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
