@@ -442,6 +442,12 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, error) {
 	pattern, hasPatternCollation := collationForExpression(args[2])
 	patternType := makeTypeByPlan2Expr(args[2])
+	jsonPattern := patternType.Oid == types.T_json
+	if jsonPattern {
+		// MySQL JSON values expose their serialized text with implicit utf8mb4_bin.
+		pattern = expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 2}
+		hasPatternCollation = true
+	}
 	scalarPattern := function.JSONSearchScalarStringArgument(patternType)
 	if !hasPatternCollation && !scalarPattern {
 		// An untyped pattern must retain its domain for prepared rebinding.
@@ -469,15 +475,26 @@ func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, e
 	}
 	selected, _, err := resolveExpressionCollation(ctx, "json_search", candidates)
 	if err != nil {
+		if binary, ok := pairwiseBinaryTieWinner(candidates); ok {
+			selected, err = binary, nil
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	if selected.charset == pattern.charset ||
-		selected == leaf && pattern.charset == uint32(types.CharsetLegacy) {
+	if !jsonPattern && (selected.charset == pattern.charset ||
+		selected == leaf && pattern.charset == uint32(types.CharsetLegacy)) {
 		return args, nil
 	}
 	target := args[2].Typ
+	castOverload := int32(0)
 	if scalarPattern {
 		target = types.T_varchar.ToType().PlanType()
+	}
+	if jsonPattern {
+		target = types.T_text.ToType().PlanType()
+		// The explicit JSON cast serializes JSON strings with their quotes.
+		castOverload = 1
 	}
 	selected.apply(&target)
 	if selected.charset == uint32(types.CharsetBinary) {
@@ -485,7 +502,7 @@ func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, e
 	} else if types.T(target.Id) == types.T_binary || types.T(target.Id) == types.T_varbinary {
 		target.Id = int32(types.T_varchar)
 	}
-	term, err := appendCastBeforeExpr(ctx, args[2], target)
+	term, err := appendCastBeforeExprWithOverload(ctx, args[2], target, castOverload)
 	if err != nil {
 		return nil, err
 	}
