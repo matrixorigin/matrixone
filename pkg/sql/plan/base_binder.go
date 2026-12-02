@@ -522,25 +522,11 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
-		groupRel := b.ctx.groupTag
-		groupType := b.ctx.groups[groupPos].Typ
-		if role := b.ctx.repeatedUpdateRole; role != nil {
-			groupRel, groupPos = role.capture(groupRel, groupPos, groupType)
-		}
-		expr = &plan.Expr{
-			Typ: groupType,
-			Expr: &plan.Expr_Corr{
-				Corr: &plan.CorrColRef{
-					RelPos: groupRel,
-					ColPos: groupPos,
-					Depth:  depth,
-				},
-			},
-		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
+			return nil, err
 		}
-		return
+		return b.groupedColumnRef(groupPos, depth)
 	}
 
 	if colPos != NotFound {
@@ -553,13 +539,25 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			}
 		}
 		rawSpecial := b.bindRawMySQLSpecialType
-		if binding := b.ctx.bindingByTag[relPos]; binding != nil && binding.indexBackfillRaw {
+		binding := b.ctx.bindingByTag[relPos]
+		if binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
 		}
 		// Display-wrapped special columns historically do not participate in
 		// this binder's bare-column accounting.
 		if rawSpecial || !isEnumOrSetPlanType(typ) {
 			b.boundCols = append(b.boundCols, table+"."+col)
+		}
+		if !rawSpecial {
+			ordinal, err := b.builder.projectedEmptyEnumOrdinal(binding, colPos)
+			if err != nil {
+				return nil, err
+			}
+			if ordinal != nil {
+				relPos, colPos = ordinal.GetCol().RelPos, ordinal.GetCol().ColPos
+				ordinal.Typ.NotNullable = typ.NotNullable
+				typ = &ordinal.Typ
+			}
 		}
 		if role := b.ctx.repeatedUpdateRole; role != nil && depth > 0 {
 			relPos, colPos = role.capture(relPos, colPos, *typ)
@@ -3778,6 +3776,14 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 	}
 
 	switch name {
+	case "grouping":
+		// GROUPING reads the rollup marker on the group key's vector.
+		// Rendering an ENUM label creates a new vector without that marker.
+		for i, arg := range args {
+			if raw := enumDisplayColumn(arg); raw.GetCol() != nil {
+				args[i] = raw
+			}
+		}
 	case "and", "or", "not", "xor":
 		// why not append cast function?
 		// for i := 0; i < len(args); i++ {
