@@ -1433,38 +1433,21 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		return nodeID, err
 	}
 
-	// Persist the inferred auto mode back to the plan nodes so downstream
-	// adaptive-vector-search checks see the same mode consistently.
-	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
-		if vecCtx.rankOption == nil {
-			vecCtx.rankOption = &plan.RankOption{}
-		}
-		vecCtx.rankOption.Mode = "auto"
-
-		// Sync back to nodes
-		if sortNode.RankOption == nil {
-			sortNode.RankOption = vecCtx.rankOption
-		}
-		if scanNode.RankOption == nil {
-			scanNode.RankOption = vecCtx.rankOption
-		}
-		if projNode.RankOption == nil {
-			projNode.RankOption = vecCtx.rankOption
-		}
-	}
-
-	rangeFilters := scanNode.FilterList
-	// Extraction compacts its input in place. Preserve the original predicates
-	// when they can be needed to build the exact domain before ranking.
+	ordinaryOrder := vecCtx.rankOption == nil
 	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
 		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
-	if keepRangePredicate {
-		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
-	}
-	filtersWithoutRange, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
+	filtersWithoutRange, distRange := builder.getDistRangeFromFilters(scanNode.FilterList, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
 	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
 	if err != nil {
 		return nodeID, err
+	}
+	if distRange != nil {
+		// An exact WHERE bound needs the current source vector in its original precision.
+		// A quantized or asynchronously maintained entry can straddle that bound.
+		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
+		if asyncIndex || quantization.Exists() {
+			return nodeID, nil
+		}
 	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 	if err != nil {
@@ -1506,6 +1489,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// pre-filter path and use the legacy single-round IVF search.
 	includeModeFallbackToPre := vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include" && len(remainingFilters) > 0
 	usePreFilter := ivfCtx.pushdownEnabled || includeModeFallbackToPre
+	// Bound parameters and folded IN lists need not have a lossless SQL
+	// representation in the entries scan. For ordinary INCLUDE searches use
+	// the typed PK domain before Top-K, not a fixed over-fetch followed by WHERE.
+	if ordinaryOrder && !ivfCtx.isAutoMode && len(includeColumns) != 0 && len(remainingFilters) != 0 {
+		businessFilters, _ := removeIvfCandidateImpliedNotNullFilter(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
+		if !usePreFilter && len(businessFilters) != 0 && types.T(ivfCtx.pkType.Id).IsFloat() {
+			// A SQL-equality PK join can equate distinct stored +0/-0 keys.
+			return nodeID, nil
+		}
+		usePreFilter = usePreFilter || len(businessFilters) != 0
+	}
 	if (vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)) &&
 		types.T(ivfCtx.pkType.Id).IsInteger() &&
 		!localProtocolEnablesSortedMembershipFilter(
@@ -1515,6 +1509,26 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// original relational plan until the deployment-wide protocol gate rises.
 		return nodeID, nil
 	}
+	// Persist the inferred auto mode back to the plan nodes so downstream
+	// adaptive-vector-search checks see the same mode consistently.
+	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
+		if vecCtx.rankOption == nil {
+			vecCtx.rankOption = &plan.RankOption{}
+		}
+		vecCtx.rankOption.Mode = "auto"
+
+		// Sync back to nodes
+		if sortNode.RankOption == nil {
+			sortNode.RankOption = vecCtx.rankOption
+		}
+		if scanNode.RankOption == nil {
+			scanNode.RankOption = vecCtx.rankOption
+		}
+		if projNode.RankOption == nil {
+			projNode.RankOption = vecCtx.rankOption
+		}
+	}
+
 	canIndexOnly := !vecCtx.hasMembership &&
 		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))

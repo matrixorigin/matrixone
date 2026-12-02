@@ -138,20 +138,16 @@ func GenVectorByVarValueWithAllocation(
 func AppendAnyToStringVector(proc *process.Process, val any, vec *vector.Vector) error {
 	if val == nil {
 		return vector.AppendBytes(vec, []byte{}, true, proc.Mp())
-	} else {
-		strVal := getVal(val)
-		return vector.AppendBytes(vec, []byte(strVal), false, proc.Mp())
 	}
+	return vector.AppendBytes(vec, []byte(getVal(val)), false, proc.Mp())
 }
 
 func SetAnyToStringVector(proc *process.Process, val any, vec *vector.Vector, idx int) error {
 	if val == nil {
 		vec.GetNulls().Set(uint64(idx))
 		return nil
-	} else {
-		strVal := getVal(val)
-		return vector.SetBytesAt(vec, idx, []byte(strVal), proc.Mp())
 	}
+	return vector.SetBytesAt(vec, idx, []byte(getVal(val)), proc.Mp())
 }
 
 func SetBytesToAnyVector(ctx context.Context, val string, row int,
