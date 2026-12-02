@@ -38,21 +38,38 @@ import (
 
 const issue27332FloatValue = 100000008
 
-// go-sql-driver sends Go float32 values as MYSQL_TYPE_DOUBLE. Send the
-// precision test's single parameter using the FLOAT packet layout instead.
-type issue27332FloatParamConn struct {
+// go-sql-driver does not send MYSQL_TYPE_FLOAT or MYSQL_TYPE_BIT parameters.
+// Encode the tests' single parameters using those wire types.
+type issue27332ParamConn struct {
 	net.Conn
 	sentFloat *atomic.Bool
+	sentBit   *atomic.Bool
 }
 
-func (c issue27332FloatParamConn) Write(packet []byte) (int, error) {
+func (c issue27332ParamConn) Write(packet []byte) (int, error) {
 	const commandOffset, typeOffset, valueOffset = 4, 16, 18
 	const stmtExecute = 0x17
-	if len(packet) != valueOffset+8 || packet[commandOffset] != stmtExecute ||
-		packet[typeOffset] != byte(defines.MYSQL_TYPE_DOUBLE) {
+	if len(packet) != valueOffset+8 || packet[commandOffset] != stmtExecute {
 		return c.Conn.Write(packet)
 	}
-	value := math.Float64frombits(binary.LittleEndian.Uint64(packet[valueOffset:]))
+
+	valueBits := binary.LittleEndian.Uint64(packet[valueOffset:])
+	// The BIT test's unsigned 2 already has the eight-byte BIT value layout.
+	if packet[typeOffset] == byte(defines.MYSQL_TYPE_LONGLONG) &&
+		packet[typeOffset+1] == 0x80 && valueBits == 2 {
+		bitPacket := [valueOffset + 8]byte(packet)
+		bitPacket[typeOffset] = byte(defines.MYSQL_TYPE_BIT)
+		n, err := c.Conn.Write(bitPacket[:])
+		if err == nil && n == len(bitPacket) {
+			c.sentBit.Store(true)
+		}
+		return n, err
+	}
+
+	if packet[typeOffset] != byte(defines.MYSQL_TYPE_DOUBLE) {
+		return c.Conn.Write(packet)
+	}
+	value := math.Float64frombits(valueBits)
 	if value != issue27332FloatValue && value != 1.2 {
 		return c.Conn.Write(packet)
 	}
@@ -80,13 +97,13 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 		require.NoError(t, err)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		const network = "issue27332-tcp"
-		var sentFloat atomic.Bool
+		var sentFloat, sentBit atomic.Bool
 		mysqlDriver.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
 			raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 			if err != nil {
 				return nil, err
 			}
-			return issue27332FloatParamConn{Conn: raw, sentFloat: &sentFloat}, nil
+			return issue27332ParamConn{Conn: raw, sentFloat: &sentFloat, sentBit: &sentBit}, nil
 		})
 		defer mysqlDriver.DeregisterDialContext(network)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/?interpolateParams=false", network, port))
@@ -260,6 +277,42 @@ func TestIssue27332PreparedEnumSetUpdate(t *testing.T) {
 				require.Equal(t, wantRows("z", 3, "a", 2, "y,2", 6, 35), readRows(t))
 			})
 		}
+
+		mustExec(t, ctx, conn, "update t set b='A',n=36")
+		t.Run("text_bit_member_collision", func(t *testing.T) {
+			mustExec(t, ctx, conn, "prepare bit_assignment from 'update t set e=?,s=?'")
+			defer mustExec(t, ctx, conn, "deallocate prepare bit_assignment")
+
+			mustExec(t, ctx, conn, "set @v=cast(2 as bit(8))")
+			mustExec(t, ctx, conn, "execute bit_assignment using @v,@v")
+			require.Equal(t, wantRows("y", 2, "A", 1, "y", 2, 36), readRows(t))
+
+			mustExec(t, ctx, conn, "set @v='2'")
+			mustExec(t, ctx, conn, "execute bit_assignment using @v,@v")
+			require.Equal(t, wantRows("2", 1, "A", 1, "2", 4, 36), readRows(t))
+		})
+		t.Run("binary_bit_member_collision", func(t *testing.T) {
+			enumStmt, err := conn.PrepareContext(ctx, "update t set e=?")
+			require.NoError(t, err)
+			defer enumStmt.Close()
+			setStmt, err := conn.PrepareContext(ctx, "update t set s=?")
+			require.NoError(t, err)
+			defer setStmt.Close()
+
+			for _, stmt := range []*sql.Stmt{enumStmt, setStmt} {
+				sentBit.Store(false)
+				_, err := stmt.ExecContext(ctx, uint64(2))
+				require.NoError(t, err)
+				require.True(t, sentBit.Load(), "expected an outgoing MYSQL_TYPE_BIT parameter")
+			}
+			require.Equal(t, wantRows("y", 2, "A", 1, "y", 2, 36), readRows(t))
+
+			for _, stmt := range []*sql.Stmt{enumStmt, setStmt} {
+				_, err := stmt.ExecContext(ctx, "2")
+				require.NoError(t, err)
+			}
+			require.Equal(t, wantRows("2", 1, "A", 1, "2", 4, 36), readRows(t))
+		})
 
 		members := make([]string, 64)
 		for i := range members {
