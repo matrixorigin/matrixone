@@ -188,6 +188,31 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext, planningInput *Plannin
 			paramTypes = []int32{int32(types.T_varchar)}
 		}
 	}
+	// SHOW VARIABLES evaluates its WHERE predicate in the frontend from the
+	// stored AST, so its queryless DDL carrier must still advertise the marker
+	// slots recovered from that AST; the frontend substitutes each slot's
+	// bound value at execution time. The LIKE filter formats raw AST text and
+	// cannot consume a marker, so reject that form instead of succeeding with
+	// a silently dropped parameter count.
+	if show, ok := preparedStmt.(*tree.ShowVariables); ok && sourceParameterCount > 0 {
+		if show.Where != nil && show.Like == nil {
+			paramTypes = make([]int32, sourceParameterCount)
+			for i := range paramTypes {
+				paramTypes[i] = int32(types.T_varchar)
+			}
+		} else {
+			return nil, moerr.NewInvalidInput(ctx.GetContext(),
+				"SHOW VARIABLES parameter markers are supported only in the WHERE clause")
+		}
+	}
+	// SHOW COLLATION runs entirely in the frontend from its stored AST and
+	// keeps no query plan here, so its filters cannot bind an EXECUTE
+	// parameter: reject markers instead of succeeding with a silently dropped
+	// parameter count.
+	if _, ok := preparedStmt.(*tree.ShowCollation); ok && sourceParameterCount > 0 {
+		return nil, moerr.NewInvalidInput(ctx.GetContext(),
+			"SHOW COLLATION filters do not support parameter markers")
+	}
 	viewSchemas, err := collectPrepareViewSchemas(ctx)
 	if err != nil {
 		return nil, err

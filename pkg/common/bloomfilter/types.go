@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 // InitialMemoryCapacity describes the backing created by New, excluding the
@@ -35,7 +36,7 @@ func InitialMemoryCapacity(rowCount int64, probability float64) uint64 {
 type sharedData struct {
 	bitmap   bitmap.Bitmap
 	hashSeed []uint64
-	refCount int32
+	refCount refs.Count
 }
 
 // BloomFilter is a handle to the bloom filter data. It contains private scratch buffers
@@ -66,8 +67,8 @@ func New(rowCount int64, probability float64, mp *mpool.MPool) (BloomFilter, err
 	}
 	shared := &sharedData{
 		hashSeed: hashSeed,
-		refCount: 1,
 	}
+	shared.refCount.Store(1)
 	if err := shared.bitmap.InitWithSize(bitSize, mp); err != nil {
 		return BloomFilter{}, err
 	}

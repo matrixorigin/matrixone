@@ -29,9 +29,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -150,7 +150,7 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 		tbl.InsertLocked(un)
 		err = db.AddEntryLocked(tbl, un.GetTxn(), true)
 		if err != nil {
-			logutil.Warn(catalog.SimplePPString(common.PPL3))
+			logutil.Warn(catalog.SimplePPString(model.PPL3))
 			panic(err)
 		}
 		cmd.applyCommitFn = func() {
@@ -662,7 +662,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tid)
@@ -670,7 +670,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	objID := stats.ObjectName().ObjectId()
@@ -802,7 +802,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tbid)
@@ -810,7 +810,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	newObject := func() *ObjectEntry {

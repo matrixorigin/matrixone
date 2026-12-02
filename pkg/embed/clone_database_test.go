@@ -26,8 +26,7 @@ import (
 )
 
 func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
-	defer func() { require.NoError(t, CloseBaseClusterTests()) }()
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))

@@ -26,6 +26,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/arrowipc"
 	"github.com/matrixorigin/matrixone/pkg/container/arrowipc/ipcflatbuf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -329,7 +330,7 @@ func (r *rangeReadAtSeeker) Seek(offset int64, whence int) (int64, error) {
 }
 
 type rangeMessageReader struct {
-	refs                  atomic.Int64
+	refs                  refs.Count
 	ctx                   context.Context
 	reader                fileservice.LeasedRangeReader
 	path                  string
@@ -375,26 +376,11 @@ func (r *rangeMessageReader) Retain() {
 	if r == nil {
 		panic("retain released Arrow range message reader")
 	}
-	for {
-		refs := r.refs.Load()
-		if refs <= 0 {
-			panic("retain released Arrow range message reader")
-		}
-		if r.refs.CompareAndSwap(refs, refs+1) {
-			return
-		}
-	}
+	r.refs.Retain()
 }
 
 func (r *rangeMessageReader) Release() {
-	if r == nil {
-		return
-	}
-	refs := r.refs.Add(-1)
-	if refs < 0 {
-		panic("Arrow range message reader release underflow")
-	}
-	if refs != 0 {
+	if r == nil || !r.refs.Release() {
 		return
 	}
 	r.releaseCurrent()

@@ -91,10 +91,11 @@ func nestedResultColumnCTEPlan(t testing.TB, expression string, depth int) *pb.P
 }
 
 func TestIntegerResultColumnsSkipBooleanGraph(t *testing.T) {
-	// Use the actual planner at the review's twelve-level scale, not a small
-	// synthetic DAG. Plan construction is outside the measured extraction.
-	p := nestedResultColumnCTEPlan(t, "role_id", 12)
-	require.GreaterOrEqual(t, len(p.GetQuery().Nodes), 32000)
+	// A real CTE plan with thousands of nodes separates result metadata's
+	// constant allocation allowance from a per-node walk. The benchmark
+	// retains the twelve-level reproduction for measuring larger plans.
+	p := nestedResultColumnCTEPlan(t, "role_id", 9)
+	require.GreaterOrEqual(t, len(p.GetQuery().Nodes), 4000)
 	var columns []*pb.ColDef
 	allocs := testing.AllocsPerRun(3, func() { columns = GetResultColumnsFromPlan(p) })
 	require.Len(t, columns, 1)

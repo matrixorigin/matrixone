@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
@@ -4948,29 +4949,10 @@ func allCorrColsAtDepthOne(expr *plan.Expr) bool {
 	return true
 }
 
-// Node_PARTITION builds pkg/compare comparators for these types. Keep this
-// list aligned with compare.New so an otherwise valid equality key cannot
-// reach the partition operator with a nil comparator.
+// correlatedPaginationPartitionTypeSupported reports whether Node_PARTITION can
+// compare a key of type typ.
 func correlatedPaginationPartitionTypeSupported(typ types.T) bool {
-	switch typ {
-	case types.T_bool, types.T_bit,
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_float32, types.T_float64,
-		types.T_date, types.T_datetime, types.T_time, types.T_timestamp,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_TS, types.T_Rowid, types.T_Blockid, types.T_uuid,
-		types.T_enum, types.T_year,
-		types.T_char, types.T_varchar, types.T_blob, types.T_binary,
-		types.T_varbinary, types.T_json, types.T_text, types.T_datalink,
-		types.T_geometry,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16,
-		types.T_array_float16, types.T_array_int8, types.T_array_uint8,
-		types.T_array_float8, types.T_array_float4:
-		return true
-	default:
-		return false
-	}
+	return vector.SupportsSQLCompare(typ)
 }
 
 func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
