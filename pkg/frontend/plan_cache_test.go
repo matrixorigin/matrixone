@@ -157,6 +157,43 @@ func TestPlanCacheRefreshRespectsProtocolAndSampleLifetime(t *testing.T) {
 	require.Equal(t, 1, ast.freed)
 }
 
+func TestSchemaInvalidationRetiresOnlyTheStaleSQL(t *testing.T) {
+	for _, outcome := range []string{"aborted", "executed"} {
+		t.Run(outcome, func(t *testing.T) {
+			ses := &Session{planCache: newPlanCache(2)}
+			old, fresh, unrelated := &trackedStatement{}, &trackedStatement{}, &trackedStatement{}
+			version := currentProtocolVersion(nil)
+			cw := &TxnComputationWrapper{stmt: old, plan: &plan.Plan{}, protocolVersion: version}
+			request := []ComputationWrapper{cw}
+			ses.cacheExecutedPlans("target", request, version)
+			ses.cacheTestPlan("other", []tree.Statement{unrelated}, []*plan.Plan{{}})
+
+			ses.invalidateCachedPlan("target")
+			cw.ResetPlanAndStmt(fresh)
+			require.Zero(t, old.freed, "the executing request can still refer to the old AST")
+			var rebuilt *plan.Plan
+			if outcome == "executed" {
+				rebuilt = &plan.Plan{}
+				cw.plan = rebuilt
+				ses.cacheExecutedPlans("target", request, version)
+			}
+			cw.Free()
+			cached := ses.getCachedPlan("target")
+			if rebuilt == nil {
+				require.Nil(t, cached)
+			} else {
+				require.NotNil(t, cached)
+				require.Same(t, rebuilt, cached.statements[0].plan)
+				require.Zero(t, fresh.freed)
+			}
+			require.Equal(t, 1, old.freed)
+			require.Same(t, unrelated, ses.getCachedPlan("other").statements[0].stmt)
+			ses.cleanCache()
+			require.Equal(t, 1, fresh.freed)
+		})
+	}
+}
+
 func Test_LRU(t *testing.T) {
 	pc := newPlanCache(3)
 

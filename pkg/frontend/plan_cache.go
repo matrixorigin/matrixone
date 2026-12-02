@@ -74,8 +74,8 @@ func (pc *planCache) cache(cp *cachedPlan) {
 	}
 }
 
-// cacheExecutedPlans transfers the ASTs only on insertion. On a hit the cache
-// already owns them. Refresh a changed access path only after successful execution.
+// Keep the cached ASTs on hits. A reparse can replace a stale entry once the
+// whole request succeeds with its own ASTs and cacheable plans.
 func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, protocolVersion int64) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -84,8 +84,10 @@ func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, pro
 		return
 	}
 	if elem := pc.cachePool[sql]; elem != nil {
-		elem.Value.(*cachedPlan).refresh(cws, protocolVersion)
-		return
+		if cached := elem.Value.(*cachedPlan); !cached.invalid {
+			cached.refresh(cws, protocolVersion)
+			return
+		}
 	}
 
 	for _, cw := range cws {
@@ -106,7 +108,7 @@ func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, pro
 // Each cached AST keeps its ownership and protocol. A cache-only sample
 // cannot replace the last reusable plan.
 func (cp *cachedPlan) refresh(cws []ComputationWrapper, protocolVersion int64) {
-	if cp.invalid || cp.protocolVersion != protocolVersion || len(cp.statements) != len(cws) {
+	if cp.protocolVersion != protocolVersion || len(cp.statements) != len(cws) {
 		return
 	}
 	for i, cw := range cws {
@@ -117,6 +119,18 @@ func (cp *cachedPlan) refresh(cws []ComputationWrapper, protocolVersion int64) {
 		tcw, ok := cw.(*TxnComputationWrapper)
 		if ok && tcw.stmtBorrowed && tcw.stmt == slot.stmt && tcw.protocolVersion == protocolVersion && checkNodeCanCache(tcw.plan) {
 			slot.plan, slot.indexStats = tcw.plan, tcw.indexStats
+		}
+	}
+}
+
+// The active request may still use this entry's ASTs. Retire them when a
+// successful reparse installs its own ASTs or when the next request looks up the SQL.
+func (ses *Session) invalidateCachedPlan(sql string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if pc := ses.planCache; pc != nil {
+		if elem := pc.cachePool[sql]; elem != nil {
+			elem.Value.(*cachedPlan).invalid = true
 		}
 	}
 }

@@ -4530,8 +4530,9 @@ func dispatchStmt(ses FeSession,
 			return err
 		}
 		if flag {
-			//plan changed
-			//clear all cached plan and parse sql again
+			if s, ok := ses.(*Session); ok {
+				s.invalidateCachedPlan(execCtx.input.getHash())
+			}
 			var stmts []tree.Statement
 			stmts, err = parseSql(execCtx, ses.GetMySQLParser())
 			if err != nil {
