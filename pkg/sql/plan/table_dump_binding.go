@@ -19,6 +19,7 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -287,9 +288,26 @@ const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
 const tableDumpBindingFrozenFloatDefaults tableDumpBindingMode = 1 << 13
 const tableDumpBindingPreJSONFolding tableDumpBindingMode = 1 << 14
 
-type tableDumpReleasedPowerProof struct {
-	expr                      *planpb.Expr
-	found, matched, ambiguous bool
+type tableDumpReleasedBindingProof struct {
+	expr                               *planpb.Expr
+	releasedPower, releasedRandomBytes bool
+	matched, ambiguous                 bool
+}
+
+// TableDumpV1RandomBytesEra describes which binding a verified v1 schema
+// fingerprint can establish for RANDOM_BYTES. Unknown schemas need both proofs.
+type TableDumpV1RandomBytesEra uint8
+
+const (
+	TableDumpV1RandomBytesUnknown TableDumpV1RandomBytesEra = iota
+	TableDumpV1RandomBytesReleased
+	TableDumpV1RandomBytesCurrent
+)
+
+type tableDumpV1BindingRecovery struct {
+	expressions    map[int]*planpb.Expr
+	randomBytesEra TableDumpV1RandomBytesEra
+	releasedPower  bool
 }
 
 type tableDumpDefaultSession struct {
@@ -867,38 +885,34 @@ func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 // reports whether at least one matches a released POW binding.
 func ProveTableDumpReleasedPower(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
 	releasedPower := false
-	_, err := analyzeTableDumpBindings(ctx, target, supplied, tableDumpMaxCandidateVisits, nil, &releasedPower, nil)
+	_, err := analyzeTableDumpBindings(ctx, target, supplied, tableDumpMaxCandidateVisits, nil, &releasedPower)
 	return releasedPower && err == nil, err
 }
 
-// RecoverTableDumpV1Bindings reconstructs the released POW bindings that a
-// v1 manifest could not store. It returns an owned replacement when a CHECK
-// or column expression changes, plus whether a released binding was proved.
+// RecoverTableDumpV1Bindings verifies a SQL-only archive whose schema
+// fingerprint does not identify a released writer.
 func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*planpb.TableDef, bool, error) {
-	recovered := make(map[int]*planpb.Expr)
-	releasedWitness := make(map[int]bool)
-	sensitive, err := analyzeTableDumpBindings(ctx, target, nil, tableDumpMaxCandidateVisits, recovered, nil, releasedWitness)
+	return RecoverTableDumpV1BindingsForEra(ctx, target, TableDumpV1RandomBytesUnknown)
+}
+
+// RecoverTableDumpV1BindingsForEra returns an owned definition when any
+// expression changes and reports whether a released POW binding was proved.
+func RecoverTableDumpV1BindingsForEra(ctx CompilerContext, target *planpb.TableDef, randomBytesEra TableDumpV1RandomBytesEra) (*planpb.TableDef, bool, error) {
+	recovery := tableDumpV1BindingRecovery{expressions: make(map[int]*planpb.Expr), randomBytesEra: randomBytesEra}
+	sensitive, err := analyzeTableDumpBindings(ctx, target, nil, tableDumpMaxCandidateVisits, &recovery, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	if sensitive {
 		return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "legacy table dump cannot verify persisted expression bindings; create a new dump")
 	}
-	if len(recovered) == 0 {
+	if len(recovery.expressions) == 0 {
 		return nil, false, nil
-	}
-	// Explicit analyzer provenance: only a released POW witness — recorded by
-	// the released-power capture itself, not inferred from any expression
-	// shape — may claim the released-power return, including when the
-	// matching catalog already stores that binding.
-	releasedRecovered := false
-	for _, proved := range releasedWitness {
-		releasedRecovered = releasedRecovered || proved
 	}
 	var replacement *planpb.TableDef
 	var owners []tableDumpExpression
 	for i, item := range tableDumpExpressions(target) {
-		expr := recovered[i]
+		expr := recovery.expressions[i]
 		if expr == nil || proto.Equal(item.expr, expr) {
 			continue
 		}
@@ -917,7 +931,7 @@ func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*
 			owner.col.GeneratedCol.Expr = expr
 		}
 	}
-	return replacement, releasedRecovered, nil
+	return replacement, recovery.releasedPower, nil
 }
 
 func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
@@ -1091,12 +1105,11 @@ func tableDumpBindingScope(target, ddlScope *planpb.TableDef, item tableDumpExpr
 }
 
 func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int) (bool, error) {
-	return analyzeTableDumpBindings(ctx, target, supplied, candidateVisitLimit, nil, nil, nil)
+	return analyzeTableDumpBindings(ctx, target, supplied, candidateVisitLimit, nil, nil)
 }
 
 func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int,
-	recoverExpressions map[int]*planpb.Expr, matchedReleasedPower *bool,
-	recoverReleasedWitness map[int]bool,
+	recovery *tableDumpV1BindingRecovery, matchedReleasedPower *bool,
 ) (bool, error) {
 	if ctx == nil || target == nil {
 		return false, moerr.NewInvalidInputNoCtx("table dump binding context is unavailable")
@@ -1159,12 +1172,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		}
 		var matched bool
 		var parsed bool
-		recoverPower := false
-		recoverPowerOwner := recoverExpressions != nil &&
+		recoverRelease := false
+		recoverPowerOwner := recovery != nil &&
 			(item.kind == "default" || (item.kind == "check" || item.kind == "generated") && tableDumpHasPower(item.expr, false))
 		// The released CREATE and ALTER paths could bind against declared
 		// types or read-back catalog types respectively.
-		var releasedDeclaration, releasedCatalog tableDumpReleasedPowerProof
+		var releasedDeclaration, releasedCatalog tableDumpReleasedBindingProof
 		for _, mode := range TableDumpParserModesForOrigin(item.origin) {
 			stmt, ast, visit, err := parseTableDumpExpression(ctx.GetContext(), item.origin, mode)
 			if err != nil {
@@ -1176,9 +1189,22 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				stmt.Free()
 				return false, moerr.NewInvalidInputNoCtx("table dump expression AST exceeds limit")
 			}
+			hasRandomBytes := visit.hasRandomBytes && (item.kind == "check" || item.kind == "generated")
+			randomBytesEra := TableDumpV1RandomBytesUnknown
+			if recovery != nil {
+				randomBytesEra = recovery.randomBytesEra
+			}
+			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
 			proveReleasedPower := recoverPowerOwner && visit.hasPower
-			recoverPower = recoverPower || proveReleasedPower
+			var releasedModes tableDumpBindingMode
 			if proveReleasedPower {
+				releasedModes |= tableDumpBindingPrePowerNullResults
+			}
+			if proveReleasedRandomBytes {
+				releasedModes |= tableDumpBindingReleasedRandomBytes
+			}
+			if releasedModes != 0 {
+				recoverRelease = true
 				if v1ReleaseScope == nil {
 					v1ReleaseScope = tableDumpV1ReleaseScope(target)
 				}
@@ -1269,10 +1295,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingPreIncompleteTemporal)
 				}
 			}
-			// v4.2 persisted both the physical argument conversion and the BLOB
-			// return type. Prove an actual supplied tree before restoring it.
-			if supplied != nil && visit.hasRandomBytes && (item.kind == "check" || item.kind == "generated") {
-				modes = append(modes, tableDumpBindingReleasedRandomBytes)
+			// SQL alone cannot choose between the old and current contracts.
+			// Include both when checking a supplied tree or an unproven v1 era.
+			if hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesUnknown {
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingReleasedRandomBytes)
+				}
+			}
+			if proveReleasedRandomBytes {
+				for i := range modes {
+					modes[i] |= tableDumpBindingReleasedRandomBytes
+				}
 			}
 			if ddlScope != nil && visit.hasColumn {
 				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
@@ -1304,7 +1337,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingPreEnumSetLabelDisplay)
 				}
 			}
-			primaryMode := tableDumpBindingCurrent
+			primaryMode := tableDumpBindingCurrent | releasedModes
 			if visit.hasPower && supplied == nil {
 				// POW plans in SQL-only v1 manifests predate the NULL-producing
 				// overload. Verify or reconstruct the released binding.
@@ -1337,7 +1370,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				proc.GetSessionInfo().TimeZone = tz
 				proc.GetSessionInfo().LCTimeNames = lc
 				scope, declaration, bindingMode := tableDumpBindingScope(target, ddlScope, item, mode)
-				if proveReleasedPower {
+				if releasedModes != 0 {
 					if mode&tableDumpBindingDDLColumnScope == 0 {
 						scope = v1ReleaseScope
 						declaration.col = tableDumpV1ReleaseColumn(item.col, target.Name)
@@ -1480,7 +1513,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						(dependency.releasedPower || tableDumpHasPower(candidate, true)) && sameTableDumpBoundExpression(want, candidate) {
 						*matchedReleasedPower = true
 					}
-					if proveReleasedPower {
+					if releasedModes != 0 {
 						proof := &releasedDeclaration
 						if mode&tableDumpBindingDDLColumnScope != 0 {
 							proof = &releasedCatalog
@@ -1510,7 +1543,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 								// era scoping as the tree witness: state that
 								// a released POWER binding was found only
 								// from an authentic storage-era candidate.
-								proof.found = proof.found || dependency.releasedPower || tableDumpHasPower(candidate, true)
+								proof.releasedPower = proof.releasedPower || proveReleasedPower &&
+									(dependency.releasedPower || tableDumpHasPower(candidate, true))
+								proof.releasedRandomBytes = proof.releasedRandomBytes || proveReleasedRandomBytes
 							}
 							if !proof.matched {
 								proof.matched = sameTableDumpBoundExpression(want, candidate)
@@ -1520,7 +1555,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 									// stored target selects a scope by complete match.
 									legacyDependency := dependency
 									dependency = tableDumpDefaultSession{}
-									current, currentErr := bind(increment, mode&^tableDumpBindingPrePowerNullResults, zone, locale)
+									current, currentErr := bind(increment, mode&^releasedModes, zone, locale)
 									dependency = legacyDependency
 									if fatal != nil {
 										stmt.Free()
@@ -1539,7 +1574,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					} else if first == nil {
 						first = candidate
 					} else if !sameTableDumpBoundExpression(first, candidate) {
-						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recoverExpressions != nil && enumSetLabelDisplay {
+						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
 							// A SQL-only v1 manifest predates the label change, and
 							// the shipping writer never emits an ambiguous SQL-only
 							// archive, so only the raw era can have written these
@@ -1548,12 +1583,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							// example the DDL-scope variants) must agree with it,
 							// and every other era divergence keeps its own
 							// sensitivity rules.
-							if recoverExpressions[i] == nil {
-								recoverExpressions[i] = candidate
-							} else if !sameTableDumpBoundExpression(recoverExpressions[i], candidate) {
+							if recovery.expressions[i] == nil {
+								recovery.expressions[i] = candidate
+							} else if !sameTableDumpBoundExpression(recovery.expressions[i], candidate) {
 								sensitive = true
 							}
-						} else if recoverExpressions == nil || mode&tableDumpBindingDDLColumnScope == 0 ||
+						} else if recovery == nil || mode&tableDumpBindingDDLColumnScope == 0 ||
 							!sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope) {
 							// For a SQL-only archive, independently bound declaration
 							// and catalog scopes can differ only in their annotations.
@@ -1647,7 +1682,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 			}
 			stmt.Free()
-			if matched && !recoverPower {
+			if matched && !recoverRelease {
 				break
 			}
 		}
@@ -1660,20 +1695,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				!sameProjectedBoundExpression(releasedDeclaration.expr, releasedCatalog.expr, boundExpressionCatalogColumnScope) {
 				sensitive = true
 			}
-			if releasedDeclaration.matched && releasedDeclaration.found {
-				recoverExpressions[i] = releasedDeclaration.expr
-				if recoverReleasedWitness != nil {
-					// Provenance, not shape: only this released POW
-					// capture may claim the released-power return.
-					recoverReleasedWitness[i] = true
-				}
+			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes) {
+				recovery.expressions[i] = releasedDeclaration.expr
+				recovery.releasedPower = recovery.releasedPower || releasedDeclaration.releasedPower
 			}
-			if releasedCatalog.matched && releasedCatalog.found && (recoverExpressions[i] == nil ||
-				proto.Equal(item.expr, releasedCatalog.expr)) {
-				recoverExpressions[i] = releasedCatalog.expr
-				if recoverReleasedWitness != nil {
-					recoverReleasedWitness[i] = true
-				}
+			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes) &&
+				(recovery.expressions[i] == nil || proto.Equal(item.expr, releasedCatalog.expr)) {
+				recovery.expressions[i] = releasedCatalog.expr
+				recovery.releasedPower = recovery.releasedPower || releasedCatalog.releasedPower
 			}
 		}
 		if !parsed || !matched {

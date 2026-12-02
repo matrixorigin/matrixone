@@ -12,6 +12,7 @@ remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
 remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
 remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
 remove files from stage if exists 'stage://table_dump_load_stage/named/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_alias/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';
@@ -98,6 +99,29 @@ create table named_src (id int);
 alter table named_src add constraint named_src_chk_1 check (id > 0);
 dump table named_src to 'stage://table_dump_load_stage/named' metadata only;
 load table named_dst from 'stage://table_dump_load_stage/named';
+
+-- The destination's generated name can collide with a source explicit symbol.
+create database table_dump_load_check_alias_bvt;
+create table check_alias_src (v int, constraint dst_chk_2 check (v > 0), check (v < 100), constraint renamed_dst_chk_2 check (v <> 50));
+dump table check_alias_src to 'stage://table_dump_load_stage/check_alias' metadata only;
+load table table_dump_load_check_alias_bvt.dst from 'stage://table_dump_load_stage/check_alias';
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'dst'
+order by constraint_name;
+insert into table_dump_load_check_alias_bvt.dst values (1);
+insert into table_dump_load_check_alias_bvt.dst values (101);
+insert into table_dump_load_check_alias_bvt.dst values (0);
+alter table table_dump_load_check_alias_bvt.dst rename to renamed_dst;
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'renamed_dst'
+order by constraint_name;
+alter table table_dump_load_check_alias_bvt.renamed_dst rename column v to n;
+alter table table_dump_load_check_alias_bvt.renamed_dst rename to final_dst, rename column n to amount;
+select constraint_name from information_schema.table_constraints
+where table_schema = 'table_dump_load_check_alias_bvt' and table_name = 'final_dst'
+order by constraint_name;
+insert into table_dump_load_check_alias_bvt.final_dst values (0);
+drop database table_dump_load_check_alias_bvt;
 set sql_mode = @dump_sql_mode;
 
 -- Persisted expressions may be authored under different division increments.
@@ -260,6 +284,15 @@ insert into restored_bound_anon values (-1,4);
 set sql_mode = @dump_sql_mode;
 drop stage table_dump_legacy_random_stage;
 
+-- A released SQL-only archive can contain a narrower CHECK comparison.
+create stage table_dump_narrow_random_stage url = 'file://$resources/table_dump_random_bytes_v428/';
+load table restored_narrow from 'stage://table_dump_narrow_random_stage/';
+select id, n, bytes from restored_narrow order by id;
+insert into restored_narrow values (2, 1, 32);
+insert into restored_narrow values (3, 1, 256);
+select id, n, bytes from restored_narrow order by id;
+drop stage table_dump_narrow_random_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';
@@ -270,6 +303,7 @@ remove files from stage if exists 'stage://table_dump_load_stage/indexed/*';
 remove files from stage if exists 'stage://table_dump_load_stage/schema/*';
 remove files from stage if exists 'stage://table_dump_load_stage/altered/*';
 remove files from stage if exists 'stage://table_dump_load_stage/named/*';
+remove files from stage if exists 'stage://table_dump_load_stage/check_alias/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_reverse/*';
 remove files from stage if exists 'stage://table_dump_load_stage/binding_position/*';

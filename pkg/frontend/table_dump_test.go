@@ -2340,11 +2340,18 @@ func TestTableDumpReleasedPowerPackedIndexFingerprints(t *testing.T) {
 	v3 := tableDumpRelation{Role: "index", IndexName: "k_b", SourceTable: releasedName,
 		SchemaHash:        "851c1a3832f3c1d9f5c965f3fd90ad9fbe7911da93bb4b5c52f30efd04e76966",
 		LogicalSchemaHash: "e02dab002d27faa1c8316b60a7d5de7335150b1ade69d3ed3d3105294bd2b822"}
-	for version, relation := range map[int]tableDumpRelation{1: v1, 3: v3} {
-		match, err := tableDumpReleasedIndexSchemaMatches(t.Context(), master, index, fresh, relation, version)
+	for _, tc := range []struct {
+		version  int
+		relation tableDumpRelation
+	}{
+		{tableDumpFormatVersion, v1},
+		{tableDumpFormatVersion, v3},
+		{tableDumpBoundFormatVersion, v3},
+	} {
+		match, err := tableDumpReleasedIndexSchemaMatches(t.Context(), master, index, fresh, tc.relation, tc.version)
 		require.NoError(t, err)
-		require.True(t, match, "complete released index schema for v%d", version)
-		require.False(t, tableDumpRelationSchemaMatches(fresh, relation), "this is not a normal match")
+		require.True(t, match, "complete released index schema for v%d", tc.version)
+		require.False(t, tableDumpRelationSchemaMatches(fresh, tc.relation), "this is not a normal match")
 	}
 
 	for _, tc := range []struct {

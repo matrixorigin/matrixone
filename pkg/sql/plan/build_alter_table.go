@@ -170,6 +170,31 @@ func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	return false
 }
 
+// TableDefWithIndexVisibility returns a definition with index visibility from
+// the same transaction snapshot. Only the index definitions and options need
+// to be copied for reconciliation; all other metadata remains read-only.
+func TableDefWithIndexVisibility(ctx CompilerContext, tableID uint64, def *TableDef) (*TableDef, error) {
+	if def == nil || len(def.Indexes) == 0 {
+		return def, nil
+	}
+	copy := *def
+	copy.Indexes = make([]*IndexDef, len(def.Indexes))
+	for i, index := range def.Indexes {
+		if index != nil {
+			copiedIndex := *index
+			if index.Option != nil {
+				option := *index.Option
+				copiedIndex.Option = &option
+			}
+			copy.Indexes[i] = &copiedIndex
+		}
+	}
+	if err := reconcileIndexVisibility(ctx, tableID, &copy, nil); err != nil {
+		return nil, err
+	}
+	return &copy, nil
+}
+
 func reconcileIndexVisibility(
 	ctx CompilerContext,
 	tableID uint64,

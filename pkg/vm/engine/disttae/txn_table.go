@@ -2151,8 +2151,8 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 					Name: tbl.tableName, DbName: tbl.db.databaseName,
 					Createsql: tbl.createSql, Checks: tbl.extraInfo.Checks,
 				}
-				checks := plan2.RecoverGeneratedCheckOrdinals(ctx, source).Checks
-				tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(checks, rename.OldName, rename.NewName)
+				source = plan2.RecoverGeneratedCheckOrdinals(ctx, source)
+				tbl.extraInfo.Checks = plan2.RenameTableCheckConstraintNames(ctx, source, rename.OldName, rename.NewName)
 				rename.Checks = api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
 			} else if tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel {
 				createSQL, err := plan2.RenameLegacyCheckConstraintNames(ctx, tbl.createSql, rename.OldName, rename.NewName)

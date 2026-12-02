@@ -750,7 +750,7 @@ func (c *Compile) validateRenamedCheckConstraintNames(database, oldName, newName
 // names in one set: the rename-column request overwrites the catalog checks,
 // so carrying the pre-rename names would leave the renamed table owning
 // <t>_chk_<n> and block recreating `t`.
-func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
+func composeCheckNamesAcrossAlterActions(ctx context.Context, qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
 	if len(checks) == 0 {
 		return checks
 	}
@@ -760,7 +760,13 @@ func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.Ch
 			continue
 		}
 		if act, ok := action.Action.(*plan.AlterTable_Action_AlterName); ok {
-			composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			if original := qry.GetTableDef(); original != nil {
+				source := *original
+				source.Checks = composed
+				composed = plan2.RenameTableCheckConstraintNames(ctx, &source, act.AlterName.OldName, act.AlterName.NewName)
+			} else {
+				composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			}
 		}
 	}
 	return composed
@@ -1705,7 +1711,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				if err != nil {
 					return err
 				}
-				if err := c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks); err != nil {
+				if slices.ContainsFunc(currentDef.Checks, func(check *plan.CheckDef) bool { return check != nil }) {
+					source := plan2.RecoverGeneratedCheckOrdinals(c.proc.Ctx, currentDef)
+					renamed := plan2.RenameTableCheckConstraintNames(c.proc.Ctx, source, oldName, newName)
+					err = c.validateIntroducedCheckConstraintNames(dbName, oldName, catalogChecks, renamed)
+				} else {
+					err = c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -1722,7 +1735,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			// already carry the final CHECK names; it overwrites the catalog
 			// checks below, so the separate rename-table rewrite must not be
 			// lost.
-			checks = composeCheckNamesAcrossAlterActions(qry, checks)
+			checks = composeCheckNamesAcrossAlterActions(c.proc.Ctx, qry, checks)
 			reqs = append(reqs, api.NewRenameColumnReqWithChecks(
 				did, tid,
 				act.AlterRenameColumn.OldName, // origin name

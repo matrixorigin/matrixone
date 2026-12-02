@@ -4490,7 +4490,25 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
+	ordinals, replayChecks := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+	checkTableName := createTable.TableDef.Name
+	var usedCheckNames map[string]bool
+	var preferredCheckOrdinals map[uint32]bool
+	nextCheckOrdinal := uint32(1)
+	if replayChecks && len(pendingChecks) != 0 {
+		// Reserve explicit symbols regardless of declaration order. A fallback
+		// must leave every other generated CHECK's preferred suffix free.
+		usedCheckNames = make(map[string]bool, len(pendingChecks))
+		preferredCheckOrdinals = make(map[uint32]bool, len(pendingChecks))
+		for i, check := range pendingChecks {
+			if check.name == "" || ordinals.IsLegacyGenerated(i, check.name) {
+				preferredCheckOrdinals[ordinals.ForCheck(i)] = true
+			} else {
+				usedCheckNames[strings.ToLower(check.name)] = true
+			}
+		}
+	}
+	for position, check := range pendingChecks {
 		if !check.enforced {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
@@ -4513,15 +4531,23 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 		checkName := check.name
 		var generatedOrdinal uint32
-		ordinals, _ := ctx.GetContext().Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
-		position := len(createTable.TableDef.Checks)
 		if checkName == "" || ordinals.IsLegacyGenerated(position, checkName) {
 			// Unnamed CHECKs are named <table>_chk_<n>, unique to the owning
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
 			generatedOrdinal = ordinals.ForCheck(position)
-			checkName = AutoCheckConstraintName(createTable.TableDef.Name, int(generatedOrdinal))
+			checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
+			if replayChecks {
+				for usedCheckNames[strings.ToLower(checkName)] {
+					if !preferredCheckOrdinals[nextCheckOrdinal] {
+						generatedOrdinal = nextCheckOrdinal
+						checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
+					}
+					nextCheckOrdinal++
+				}
+				usedCheckNames[strings.ToLower(checkName)] = true
+			}
 		}
 		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {
 			return err

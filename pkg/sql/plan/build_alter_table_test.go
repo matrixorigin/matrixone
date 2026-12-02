@@ -1450,7 +1450,7 @@ func TestReconcileIndexVisibilityRejectsMissingMetadata(t *testing.T) {
 	require.False(t, isSet, "incomplete metadata must not partially update the source definition")
 }
 
-func TestReconcileIndexVisibilityOverridesStaleMarker(t *testing.T) {
+func TestTableDefWithIndexVisibilityOverridesStaleMarkerOnCopy(t *testing.T) {
 	mock := NewMockOptimizer(false, nil)
 	proc := testutil.NewProc(t)
 	proc.ReplaceTopCtx(defines.AttachAccountId(context.Background(), catalog.System_Account))
@@ -1469,10 +1469,14 @@ func TestReconcileIndexVisibilityOverridesStaleMarker(t *testing.T) {
 	tableDef := &TableDef{Indexes: []*plan.IndexDef{{IndexName: "idx_visibility"}}}
 	catalog.SetIndexVisibility(tableDef.Indexes[0], true)
 
-	require.NoError(t, reconcileIndexVisibility(&mock.ctxt, 272464, tableDef, nil))
-	visible, isSet := catalog.GetIndexVisibility(tableDef.Indexes[0])
+	reconciled, err := TableDefWithIndexVisibility(&mock.ctxt, 272464, tableDef)
+	require.NoError(t, err)
+	visible, isSet := catalog.GetIndexVisibility(reconciled.Indexes[0])
 	require.True(t, isSet)
 	require.False(t, visible)
+	visible, isSet = catalog.GetIndexVisibility(tableDef.Indexes[0])
+	require.True(t, isSet)
+	require.True(t, visible)
 }
 
 func TestBuildShowCreateTableReconcilesLegacyIndexVisibility(t *testing.T) {
