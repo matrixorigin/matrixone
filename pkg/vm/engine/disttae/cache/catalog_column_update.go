@@ -25,7 +25,7 @@ import (
 
 // columnUpdateLeavesProjectionUnchanged recognizes column-only catalog updates
 // that change no cached attribute (for example a derived unsigned flag). Raw
-// catalog replay still applies the update. The caller holds tableChange; never
+// catalog replay still applies the update. Only inspect immutable versions; never
 // publish a synthetic table version or assemble a schema from a partial update.
 // DDL table and column events are delivered together, tables first. This is not
 // recovery for missing DDL events or corrupted catalogs.

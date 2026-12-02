@@ -2489,9 +2489,11 @@ func doShowPublicationCoverage(ctx context.Context, ses *Session, spc *tree.Show
 		// For account level, we don't query tables since dbName is "*"
 		if !isAccountLevel {
 			if tenantInfo.TenantID != pubInfo.PubAccountId {
-				if err := activateAccountCatalogIfNeeded(ctx, ses, pubInfo.PubAccountId); err != nil {
+				releaseTarget, err := acquireAccountCatalog(ctx, ses, pubInfo.PubAccountId)
+				if err != nil {
 					return err
 				}
+				defer releaseTarget()
 			}
 			systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 			querySQL := fmt.Sprintf(
@@ -2653,10 +2655,12 @@ func resolvePublicationDatabaseByName(
 	}
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	for _, accountID := range targetAccountIDs {
-		if err = activatePublicationCatalog(ctx, bh, accountID); err != nil {
+		var releaseTarget func()
+		if releaseTarget, err = acquirePublicationCatalog(ctx, bh, accountID); err != nil {
 			return
 		}
 		row, err = publicationDatabaseRow(systemCtx, bh, dbName, accountID)
+		releaseTarget()
 		if err != nil {
 			return
 		}
@@ -2673,11 +2677,11 @@ func resolvePublicationDatabaseByName(
 	return
 }
 
-func activatePublicationCatalog(ctx context.Context, bh BackgroundExec, accountID uint32) error {
+func acquirePublicationCatalog(ctx context.Context, bh BackgroundExec, accountID uint32) (func(), error) {
 	if back, ok := bh.(*backExec); ok {
-		return activateAccountCatalogIfNeeded(ctx, back.backSes, accountID)
+		return acquireAccountCatalog(ctx, back.backSes, accountID)
 	}
-	return nil
+	return func() {}, nil
 }
 
 // An empty result is a catalog miss; SQL and decoding errors must not be
@@ -2759,9 +2763,11 @@ func getDbAccountIdAndTypeById(
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	row, err := publicationCatalogRow(systemCtx, bh, sql)
 	lookupAfterActivation := func(id uint32) (ExecResult, error) {
-		if err := activatePublicationCatalog(ctx, bh, id); err != nil {
+		releaseTarget, err := acquirePublicationCatalog(ctx, bh, id)
+		if err != nil {
 			return nil, err
 		}
+		defer releaseTarget()
 		return publicationCatalogRow(systemCtx, bh, sql)
 	}
 	if err == nil && row == nil && publisherID != sysAccountID {
@@ -3230,9 +3236,11 @@ func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscribe
 		// On a lazy CN the subscriber is active, but the publisher may not be.
 		// Prepare its catalog before looking up the persisted physical database
 		// identity. Activation is not proof that the publisher owns that database.
-		if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(accId)); err != nil {
+		var releaseTarget func()
+		if releaseTarget, err = acquireAccountCatalog(ctx, ses, uint32(accId)); err != nil {
 			return nil, err
 		}
+		defer releaseTarget()
 		// The subscription must resolve its published objects in the account
 		// that physically owns the published database - the same identity
 		// CREATE, ALTER and subscription admission validate. It coincides

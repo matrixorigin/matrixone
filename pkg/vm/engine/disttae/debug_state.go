@@ -34,6 +34,7 @@ type DebugCatalogState struct {
 }
 
 type DebugLazyCatalogState struct {
+	Idle                           *CatalogIdleReport      `json:"idle,omitempty"`
 	Enabled                        bool                    `json:"enabled"`
 	CatchingUpCount                int                     `json:"catching_up_count"`
 	PendingActivationResponseCount int                     `json:"pending_activation_response_count"`
@@ -43,25 +44,27 @@ type DebugLazyCatalogState struct {
 }
 
 type DebugLazyAccountState struct {
-	AccountID         uint32               `json:"account_id"`
-	State             string               `json:"state"`
-	ReadyTS           *timestamp.Timestamp `json:"ready_ts,omitempty"`
-	PendingSeq        uint64               `json:"pending_seq"`
-	DelayedApplyCount int                  `json:"delayed_apply_count"`
+	Idle              *DebugCatalogIdleAccount `json:"idle,omitempty"`
+	AccountID         uint32                   `json:"account_id"`
+	State             string                   `json:"state"`
+	ReadyTS           *timestamp.Timestamp     `json:"ready_ts,omitempty"`
+	PendingSeq        uint64                   `json:"pending_seq"`
+	DelayedApplyCount int                      `json:"delayed_apply_count"`
 }
 
 type DebugCatalogAccountState struct {
-	AccountID              uint32               `json:"account_id"`
-	Present                bool                 `json:"present"`
-	State                  string               `json:"state"`
-	InWantedAccounts       bool                 `json:"in_wanted_accounts"`
-	PendingSeq             uint64               `json:"pending_seq"`
-	DelayedApplyCount      int                  `json:"delayed_apply_count"`
-	ReadyTS                *timestamp.Timestamp `json:"ready_ts,omitempty"`
-	LatestLogtailAppliedTS timestamp.Timestamp  `json:"latest_logtail_applied_ts"`
-	RequestedSnapshotTS    *timestamp.Timestamp `json:"requested_snapshot_ts,omitempty"`
-	CanServeLatest         bool                 `json:"can_serve_latest"`
-	CanServeSnapshot       *bool                `json:"can_serve_snapshot,omitempty"`
+	Idle                   *DebugCatalogIdleAccount `json:"idle,omitempty"`
+	AccountID              uint32                   `json:"account_id"`
+	Present                bool                     `json:"present"`
+	State                  string                   `json:"state"`
+	InWantedAccounts       bool                     `json:"in_wanted_accounts"`
+	PendingSeq             uint64                   `json:"pending_seq"`
+	DelayedApplyCount      int                      `json:"delayed_apply_count"`
+	ReadyTS                *timestamp.Timestamp     `json:"ready_ts,omitempty"`
+	LatestLogtailAppliedTS timestamp.Timestamp      `json:"latest_logtail_applied_ts"`
+	RequestedSnapshotTS    *timestamp.Timestamp     `json:"requested_snapshot_ts,omitempty"`
+	CanServeLatest         bool                     `json:"can_serve_latest"`
+	CanServeSnapshot       *bool                    `json:"can_serve_snapshot,omitempty"`
 }
 
 type DebugCatalogCacheState struct {
@@ -72,6 +75,26 @@ type DebugCatalogCacheState struct {
 	CanServeLatest         bool                              `json:"can_serve_latest"`
 	CanServeSnapshot       bool                              `json:"can_serve_snapshot"`
 	Contents               cache.DebugCatalogAccountContents `json:"contents"`
+}
+
+type DebugCatalogIdleAccount struct {
+	Holders        int        `json:"holders"`
+	LastCatalogUse *time.Time `json:"last_catalog_use,omitempty"`
+	Candidate      bool       `json:"candidate"`
+}
+
+func (s *lazyCatalogCNState) debugIdleAccountLocked(id uint32) *DebugCatalogIdleAccount {
+	p := s.idle
+	if p == nil || p.usage[id] == nil {
+		return nil
+	}
+	u := p.usage[id]
+	out := &DebugCatalogIdleAccount{Holders: u.holders, Candidate: s.candidateLocked(id, p.now())}
+	if last := u.last.Load(); last != 0 {
+		ts := p.start.Add(time.Duration(last - 1))
+		out.LastCatalogUse = &ts
+	}
+	return out
 }
 
 type DebugCatalogActivationState struct {
@@ -208,8 +231,7 @@ func (s *lazyCatalogCNState) debugState(accountFilter *uint32) DebugLazyCatalogS
 		return DebugLazyCatalogState{}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 
 	state := DebugLazyCatalogState{
 		Enabled:                        s.enabled.Load(),
@@ -219,26 +241,14 @@ func (s *lazyCatalogCNState) debugState(accountFilter *uint32) DebugLazyCatalogS
 		Accounts:                       make([]DebugLazyAccountState, 0),
 	}
 
-	s.inflightActivations.Range(func(_, _ any) bool {
-		state.InflightActivationCount++
-		return true
-	})
-
-	for accountID := range s.wantedAccounts {
-		if accountFilter != nil && *accountFilter != accountID {
-			continue
-		}
-		state.WantedAccounts = append(state.WantedAccounts, accountID)
+	if p := s.idle; p != nil {
+		report := p.report
+		report.RecoveryIntents, report.DCABytes = len(p.intents), p.bytes
+		state.Idle = &report
 	}
-	sort.Slice(state.WantedAccounts, func(i, j int) bool {
-		return state.WantedAccounts[i] < state.WantedAccounts[j]
-	})
-
-	for accountID, entry := range s.accounts {
-		if accountFilter != nil && *accountFilter != accountID {
-			continue
-		}
+	appendAccount := func(accountID uint32, entry *accountCatalogEntry) {
 		accountState := DebugLazyAccountState{
+			Idle:              s.debugIdleAccountLocked(accountID),
 			AccountID:         accountID,
 			State:             accountReadyStateString(entry.state),
 			PendingSeq:        s.pendingSeq[accountID],
@@ -250,6 +260,33 @@ func (s *lazyCatalogCNState) debugState(accountFilter *uint32) DebugLazyCatalogS
 		}
 		state.Accounts = append(state.Accounts, accountState)
 	}
+	if accountFilter != nil {
+		id := *accountFilter
+		if _, wanted := s.wantedAccounts[id]; wanted {
+			state.WantedAccounts = append(state.WantedAccounts, id)
+		}
+		if entry := s.accounts[id]; entry != nil {
+			appendAccount(id, entry)
+		}
+	} else {
+		state.WantedAccounts = make([]uint32, 0, len(s.wantedAccounts))
+		state.Accounts = make([]DebugLazyAccountState, 0, len(s.accounts))
+		for id := range s.wantedAccounts {
+			state.WantedAccounts = append(state.WantedAccounts, id)
+		}
+		for id, entry := range s.accounts {
+			appendAccount(id, entry)
+		}
+	}
+	s.mu.RUnlock()
+
+	s.inflightActivations.Range(func(_, _ any) bool {
+		state.InflightActivationCount++
+		return true
+	})
+	sort.Slice(state.WantedAccounts, func(i, j int) bool {
+		return state.WantedAccounts[i] < state.WantedAccounts[j]
+	})
 	sort.Slice(state.Accounts, func(i, j int) bool {
 		return state.Accounts[i].AccountID < state.Accounts[j].AccountID
 	})
@@ -266,13 +303,14 @@ func (s *lazyCatalogCNState) debugAccountState(accountID uint32) DebugCatalogAcc
 		return state
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	if !s.enabled.Load() {
 		return state
 	}
 	state.State = "absent"
+	state.Idle = s.debugIdleAccountLocked(accountID)
 	_, state.InWantedAccounts = s.wantedAccounts[accountID]
 
 	entry, ok := s.accounts[accountID]
@@ -314,8 +352,8 @@ func (s *lazyCatalogCNState) debugActivationHistory(accountFilter *uint32, limit
 		limit = 50
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	events := make([]DebugCatalogActivationEvent, 0, min(limit, len(s.activationHistory)))
 	for i := len(s.activationHistory) - 1; i >= 0 && len(events) < limit; i-- {
@@ -338,6 +376,14 @@ func accountReadyStateString(state catalogReadyState) string {
 		return "ready_draining"
 	case accountReady:
 		return "ready"
+	case accountEvicting:
+		return "evicting"
+	case accountEvicted:
+		return "evicted"
+	case accountRebuilding:
+		return "rebuilding"
+	case accountResubscribing:
+		return "resubscribing"
 	default:
 		return "unknown"
 	}

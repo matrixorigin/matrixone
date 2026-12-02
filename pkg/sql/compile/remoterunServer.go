@@ -731,6 +731,13 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		defer registrations.cleanup()
 		receiver.colexecServer.RecordBuiltPipeline(receiver.clientSession, receiver.messageId, runCompile.proc)
 
+		if engine.TracksTenantCatalog(runCompile.e) {
+			runCompile.remoteCatalogPins = new(engine.TenantCatalogPins)
+			defer func() {
+				runCompile.remoteCatalogPins.Close()
+				runCompile.remoteCatalogPins = nil
+			}()
+		}
 		if runErr = runCompile.activateRemoteTenantCatalog(runCompile.proc.Ctx); runErr != nil {
 			return runErr
 		}
@@ -1168,6 +1175,9 @@ func (c *Compile) activateRemoteTenantCatalog(ctx context.Context) error {
 		return nil
 	}
 	// Remote operators can resolve names without authenticating a local session.
+	if c.remoteCatalogPins != nil {
+		return c.remoteCatalogPins.Hold(ctx, c.e, accountID)
+	}
 	return activator.ActivateTenantCatalog(ctx, accountID)
 }
 

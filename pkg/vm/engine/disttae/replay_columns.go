@@ -69,12 +69,12 @@ func replayKeyEqual(a, b replayColumnKey) bool {
 
 // consumeReplayColumns owns every batch in bs, including on error. Windows borrow
 // from a source batch and never survive its cleanup; carry owns only one table.
-func consumeReplayColumns(ctx context.Context, bs []*batch.Batch, mp *mpool.MPool, ts types.TS, insert func(*batch.Batch)) error {
+func consumeReplayColumns(ctx context.Context, bs []*batch.Batch, mp *mpool.MPool, ts types.TS, insert func(context.Context, *batch.Batch) error) error {
 	return consumeReplayColumnsWithFaults(ctx, bs, mp, ts, insert, nil, nil)
 }
 
 // copyWindow is scoped to one invocation and permits testing a partially copied carry.
-func consumeReplayColumnsWithFaults(ctx context.Context, bs []*batch.Batch, mp *mpool.MPool, ts types.TS, insert func(*batch.Batch), copyWindow func(*batch.Batch, *batch.Batch, int, int, *mpool.MPool) error, appendTS func(*vector.Vector, types.TS, *mpool.MPool) error) error {
+func consumeReplayColumnsWithFaults(ctx context.Context, bs []*batch.Batch, mp *mpool.MPool, ts types.TS, insert func(context.Context, *batch.Batch) error, copyWindow func(*batch.Batch, *batch.Batch, int, int, *mpool.MPool) error, appendTS func(*vector.Vector, types.TS, *mpool.MPool) error) error {
 	copyCarry := func(dst, src *batch.Batch, offset, count int) error {
 		if copyWindow != nil {
 			return copyWindow(dst, src, offset, count, mp)
@@ -122,7 +122,9 @@ func consumeReplayColumnsWithFaults(ctx context.Context, bs []*batch.Batch, mp *
 			return err
 		}
 		if carry != nil {
-			insert(carry)
+			if err := insert(ctx, carry); err != nil {
+				return err
+			}
 			carry.Clean(mp)
 			carry = nil
 		}
@@ -199,8 +201,11 @@ func consumeReplayColumnsWithFaults(ctx context.Context, bs []*batch.Batch, mp *
 			if err != nil {
 				return err
 			}
-			insert(w)
+			err = insert(ctx, w)
 			w.FreeWindow()
+			if err != nil {
+				return err
+			}
 		}
 		if tail < rows {
 			carry = batch.NewWithSize(len(b.Vecs))

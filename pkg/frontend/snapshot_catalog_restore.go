@@ -66,13 +66,17 @@ func preflightHistoricalCDCAccountRestore(ctx context.Context, bh BackgroundExec
 func preflightRestoreAccountMetadata(ctx context.Context, ses *Session, bh BackgroundExec, ts int64, sourceAccount, targetAccount uint32, targetExists bool) error {
 	// Both the historical inventory and current target checks read tenant catalogs.
 	// This is before target creation, so only an existing target can be activated.
-	if err := activateAccountCatalogIfNeeded(ctx, ses, sourceAccount); err != nil {
+	releaseSource, err := acquireAccountCatalog(ctx, ses, sourceAccount)
+	if err != nil {
 		return err
 	}
+	defer releaseSource()
 	if targetExists && sourceAccount != targetAccount {
-		if err := activateAccountCatalogIfNeeded(ctx, ses, targetAccount); err != nil {
+		releaseTarget, err := acquireAccountCatalog(ctx, ses, targetAccount)
+		if err != nil {
 			return err
 		}
+		defer releaseTarget()
 	}
 	if err := preflightHistoricalCDCAccountRestore(ctx, bh, ts, sourceAccount); err != nil {
 		return err

@@ -57,6 +57,12 @@ const tableChangeBucketCount = 4096
 
 // catalog cache
 type CatalogCache struct {
+	*catalogCacheData
+	touch      func(uint32)
+	visibility CatalogVisibility
+}
+
+type catalogCacheData struct {
 	mu struct {
 		sync.Mutex
 		start types.TS

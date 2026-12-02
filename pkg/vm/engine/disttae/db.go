@@ -415,6 +415,9 @@ func (e *Engine) init(ctx context.Context) error {
 		return err
 	}
 
+	if s := e.pClient.lazyCatalog; s != nil && s.idle != nil {
+		s.bindIdleCache(newcache)
+	}
 	e.catalog.Store(newcache)
 	return nil
 }
