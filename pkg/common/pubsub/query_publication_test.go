@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
@@ -35,10 +36,14 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, d, *actual)
 
-	for _, raw := range []string{"", "{", strings.Repeat(" ", MaxQueryPublicationDefinitionBytes+1)} {
+	for _, raw := range []string{"", strings.Repeat(" ", MaxQueryPublicationDefinitionBytes+1)} {
 		_, err = DecodeQueryPublication(raw)
-		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	}
+	_, err = DecodeQueryPublication("{")
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, err, &syntaxErr)
+
 	for _, mutate := range []func(*QueryPublicationDefinition){
 		func(a *QueryPublicationDefinition) { a.Version++ },
 		func(a *QueryPublicationDefinition) { a.ID = "" },
@@ -50,14 +55,23 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 			a.Columns = []QueryPublicationColumn{{Name: "id", Type: plan.Type{Id: 254}}}
 		},
 
-		func(a *QueryPublicationDefinition) { a.Columns = append(a.Columns, QueryPublicationColumn{Name: "ID"}) },
+		func(a *QueryPublicationDefinition) {
+			columns := append([]QueryPublicationColumn(nil), a.Columns...)
+			a.Columns = append(columns, QueryPublicationColumn{Name: "ID"})
+		},
+		func(a *QueryPublicationDefinition) { a.Sources = []QueryPublicationSource{{Name: "t"}} },
+		func(a *QueryPublicationDefinition) {
+			a.Sources = []QueryPublicationSource{
+				{Name: "t", LogicalID: 1, Columns: []QueryPublicationColumn{{Name: "id"}, {Name: "id"}}},
+			}
+		},
 	} {
 		candidate := d
 		mutate(&candidate)
 		raw, marshalErr := json.Marshal(candidate)
 		require.NoError(t, marshalErr)
 		_, err = DecodeQueryPublication(string(raw))
-		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	}
 
 	publication := &PubInfo{

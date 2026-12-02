@@ -15,13 +15,13 @@ show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 publication01    republication01    *    acc01        2025-07-18 22:52:28    null    publish before creating snapshot
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-0    sys    publication01    republication01    319060    1    *    acc01    2025-07-18 22:52:28    null    0    1    publish before creating snapshot
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+0  ¦  sys  ¦  publication01  ¦  republication01  ¦  274372  ¦  1  ¦  *  ¦  acc01  ¦  2026-12-02 11:22:14  ¦  null  ¦  0  ¦  1  ¦  publish before creating snapshot  ¦  0  ¦  null
 drop publication publication01;
 drop database republication01;
 restore account sys{snapshot="sp01"};
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]
 show databases;
 Database
 information_schema
@@ -83,8 +83,8 @@ show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 pub02    repub02    *    acc01        2025-07-18 22:52:28    null    publish before creating snapshot
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-0    sys    pub02    repub02    319088    1    *    acc01    2025-07-18 22:52:28    null    0    1    publish before creating snapshot
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+0  ¦  sys  ¦  pub02  ¦  repub02  ¦  274420  ¦  1  ¦  *  ¦  acc01  ¦  2026-12-02 11:22:14  ¦  null  ¦  0  ¦  1  ¦  publish before creating snapshot  ¦  0  ¦  null
 drop database if exists sub01;
 create database sub01 from sys publication pub02;
 show databases;
@@ -117,7 +117,7 @@ restore account sys{snapshot="sp02"};
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]
 show databases;
 Database
 information_schema
@@ -230,8 +230,8 @@ system
 system_metrics
 drop snapshot sp01;
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-0    sys    pub03    repub03    319118    1    *    acc01    2025-07-18 22:52:28    null    0    1    create repub03
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+0  ¦  sys  ¦  pub03  ¦  repub03  ¦  274471  ¦  1  ¦  *  ¦  acc01  ¦  2026-12-02 11:22:15  ¦  null  ¦  0  ¦  1  ¦  create repub03  ¦  0  ¦  null
 show databases;
 Database
 information_schema
@@ -263,8 +263,8 @@ create snapshot sp02 for account acc01;
 drop publication if exists pub03;
 create publication pub04 database db01 account acc01 comment 'create pub04';
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-0    sys    pub04    db01    319136    1    *    acc01    2025-07-18 22:52:29    null    0    1    create pub04
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+0  ¦  sys  ¦  pub04  ¦  db01  ¦  274504  ¦  1  ¦  *  ¦  acc01  ¦  2026-12-02 11:22:15  ¦  null  ¦  0  ¦  1  ¦  create pub04  ¦  0  ¦  null
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 pub04    db01    *    acc01        2025-07-18 22:52:29    null    create pub04
@@ -475,8 +475,8 @@ create snapshot sp100 for account;
 drop publication if exists pub07;
 create publication pub07 database test01 account acc01 comment 'publish test01';
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-0    sys    pub07    test01    319282    1    *    acc01    2025-07-18 22:52:30    null    0    1    publish test01
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+0  ¦  sys  ¦  pub07  ¦  test01  ¦  274723  ¦  1  ¦  *  ¦  acc01  ¦  2026-12-02 11:22:18  ¦  null  ¦  0  ¦  1  ¦  publish test01  ¦  0  ¦  null
 drop snapshot if exists sp101;
 create snapshot sp101 for account;
 drop database if exists sub07;
@@ -498,7 +498,7 @@ use sub07;
 internal error: there is no publication pub07
 restore account sys{snapshot="sp101"};
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]
 show databases;
 Database
 information_schema
@@ -699,8 +699,8 @@ a    b
 3    2
 restore account acc02{snapshot="sp105"} to account acc03;
 select * from mo_catalog.mo_pubs;
-account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
-346    acc01    pub10    test04    319544    1    *    acc02    2025-07-18 22:52:32    null    2    2    publish test03
+➤ account_id[4,32,0]  ¦  account_name[12,-1,0]  ¦  pub_name[12,-1,0]  ¦  database_name[12,-1,0]  ¦  database_id[-5,64,0]  ¦  all_table[-7,1,0]  ¦  table_list[12,0,0]  ¦  account_list[12,0,0]  ¦  created_time[93,64,0]  ¦  update_time[93,64,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  comment[12,0,0]  ¦  scope_kind[-6,8,0]  ¦  query_definition[12,0,0]  𝄀
+9  ¦  acc01  ¦  pub10  ¦  test04  ¦  275107  ¦  1  ¦  *  ¦  acc02  ¦  2026-12-02 11:22:20  ¦  null  ¦  2  ¦  2  ¦  publish test03  ¦  0  ¦  null
 show databases;
 Database
 information_schema

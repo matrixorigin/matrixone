@@ -17,11 +17,11 @@ package pubsub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -83,7 +83,7 @@ type QueryPublicationDefinition struct {
 
 func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 	if len(raw) == 0 || len(raw) > MaxQueryPublicationDefinitionBytes {
-		return nil, errors.New("invalid query publication definition size")
+		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition size")
 	}
 	d := new(QueryPublicationDefinition)
 	if err := json.Unmarshal([]byte(raw), d); err != nil {
@@ -92,26 +92,26 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 	if d.Version != QueryPublicationVersion || len(d.ID) != 36 || d.SQL == "" ||
 		d.DivPrecisionIncrement < 0 || d.DivPrecisionIncrement > 30 ||
 		d.LowerCaseTableNames < 0 || d.LowerCaseTableNames > 2 || len(d.Sources) == 0 || len(d.Columns) == 0 {
-		return nil, errors.New("invalid query publication definition")
+		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition")
 	}
 	seen := make(map[string]struct{}, len(d.Columns))
 	for _, col := range d.Columns {
 		name := strings.ToLower(col.Name)
 		if _, duplicate := seen[name]; duplicate || name == "" || !col.validOutputType() {
-			return nil, errors.New("invalid query publication output")
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication output")
 		}
 		seen[name] = struct{}{}
 	}
 	clear(seen)
 	for _, source := range d.Sources {
 		if _, duplicate := seen[source.Name]; duplicate || source.Name == "" || source.LogicalID == 0 {
-			return nil, errors.New("invalid query publication source")
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication source")
 		}
 		seen[source.Name] = struct{}{}
 		seenColumns := make(map[string]struct{}, len(source.Columns))
 		for _, col := range source.Columns {
 			if _, duplicate := seenColumns[col.Name]; duplicate || col.Name == "" || !col.validOutputType() {
-				return nil, errors.New("invalid query publication source column")
+				return nil, moerr.NewInvalidInputNoCtx("invalid query publication source column")
 			}
 			seenColumns[col.Name] = struct{}{}
 		}

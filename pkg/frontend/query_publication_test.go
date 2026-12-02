@@ -18,15 +18,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/btree"
@@ -520,6 +523,97 @@ func (e *queryPublicationAccountLockTestExec) Service() string { return e.servic
 func (e *queryPublicationAccountLockTestExec) GetLastAffectedRows() int64 { return e.affectedRows }
 func (e *queryPublicationAccountLockTestExec) SetLastAffectedRows(rows int64) {
 	e.affectedRows = rows
+}
+
+type queryPublicationWrappedExec struct {
+	BackgroundExec
+	beforeExec func(context.Context, string)
+}
+
+func (e *queryPublicationWrappedExec) UnwrapBackgroundExec() BackgroundExec {
+	return e.BackgroundExec
+}
+
+func (e *queryPublicationWrappedExec) Exec(ctx context.Context, sql string) error {
+	e.beforeExec(ctx, sql)
+	return e.BackgroundExec.Exec(ctx, sql)
+}
+
+func TestQueryPublicationWrappedExecutorUsesNativeCatalog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	historicalTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	publications := mock_frontend.NewMockRelation(ctrl)
+	back := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+		txnHandler: &TxnHandler{storage: storage, txnOp: txn},
+	}}}
+	wrapped := &queryPublicationWrappedExec{BackgroundExec: back}
+	requireDatabaseAccount := func(want uint32) func(context.Context, string, TxnOperator) {
+		return func(databaseCtx context.Context, _ string, _ TxnOperator) {
+			got, err := defines.GetAccountId(databaseCtx)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	}
+
+	ts := timestamp.Timestamp{PhysicalTime: 10}
+	txn.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 15})
+	txn.EXPECT().CloneSnapshotOp(ts).Return(historicalTxn)
+	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historicalTxn).
+		Do(requireDatabaseAccount(catalog.System_Account)).Return(database, nil)
+	database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(publications, nil)
+	publications.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: []*plan.ColDef{
+		{Name: "scope_kind"}, {Name: "query_definition"},
+	}})
+	scope, definition := publicationCatalogColumns(ctx, wrapped, ts.PhysicalTime)
+	require.Equal(t, "scope_kind", scope)
+	require.Equal(t, "query_definition", definition)
+
+	source := queryPublicationRestoreSource{account: 4, db: "db", table: "t"}
+	target := queryPublicationRestoreTarget{source: 4, target: 5, db: "db", table: "t"}
+	ctx = trackQueryPublicationRestore(ctx)
+	state := queryPublicationRestoreState(ctx)
+	state.needed = map[queryPublicationRestoreSource]struct{}{source: {}}
+	restored := mock_frontend.NewMockRelation(ctrl)
+	storage.EXPECT().Database(gomock.Any(), target.db, txn).
+		Do(requireDatabaseAccount(target.target)).Return(database, nil)
+	database.EXPECT().Relation(gomock.Any(), target.table, nil).Return(restored, nil)
+	restored.EXPECT().GetTableID(gomock.Any()).Return(uint64(101))
+	recordQueryPublicationRestoreTable(ctx, wrapped, target.source, target.target, &tableInfo{
+		dbName: target.db, tblName: target.table, relKind: catalog.SystemOrdinaryRel,
+	})
+	require.Equal(t, uint64(101), state.recreated[target])
+}
+
+func TestQueryPublicationWrappedExecutorPreservesPublisherLock(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+	backend.init()
+	writes := 0
+	wrapped := &queryPublicationWrappedExec{BackgroundExec: backend, beforeExec: func(lockCtx context.Context, sql string) {
+		account, err := defines.GetAccountId(lockCtx)
+		require.NoError(t, err)
+		require.Equal(t, uint32(catalog.System_Account), account)
+		require.True(t, defines.ExactCatalogRows(lockCtx))
+		require.Equal(t, pubsub.QueryPublicationPublisherLockSQL(4), sql)
+		writes++
+	}}
+	for _, affected := range []int64{1, 0} {
+		backend.read = func(context.Context, string) (ExecResult, error) {
+			backend.affectedRows = affected
+			return &MysqlResultSet{}, nil
+		}
+		err := lockQueryPublicationPublisher(ctx, wrapped, 4)
+		if affected == 1 {
+			require.NoError(t, err)
+		} else {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+		}
+	}
+	require.Equal(t, 2, writes)
 }
 
 func TestQueryPublicationLocksPublisherInAccountOrder(t *testing.T) {

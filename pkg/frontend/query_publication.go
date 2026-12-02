@@ -49,7 +49,7 @@ func publicationCatalogProjection(ctx context.Context, bh BackgroundExec, sql st
 }
 
 func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS int64) (scope, definition string) {
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return "", ""
 	}
@@ -91,7 +91,7 @@ func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS
 }
 
 func publicationCatalogTableDef(ctx context.Context, bh BackgroundExec, restoreTS int64) (*plan.TableDef, error) {
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return nil, moerr.NewInternalError(ctx, "publication catalog requires a SQL transaction")
 	}
@@ -123,7 +123,7 @@ func publicationCatalogTableDef(ctx context.Context, bh BackgroundExec, restoreT
 }
 
 func historicalPublicationProjection(ctx context.Context, bh BackgroundExec, sql string, ts int64) (string, error) {
-	if _, ok := bh.(*backExec); !ok {
+	if _, ok := unwrapBackgroundExec(bh).(*backExec); !ok {
 		return sql, nil
 	}
 	catalogDef, err := publicationCatalogTableDef(ctx, bh, ts)
@@ -297,9 +297,9 @@ func samePublicationForAlter(a, b *pubsub.PubInfo) bool {
 }
 
 func lockQueryPublicationPublisher(ctx context.Context, bh BackgroundExec, account uint32) error {
-	rows, ok := bh.(interface{ GetLastAffectedRows() int64 })
+	rows, ok := unwrapBackgroundExec(bh).(backgroundExecAffectedRows)
 	if !ok {
-		return moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
+		return moerr.NewInternalError(ctx, "query publication publisher lock requires affected row counts")
 	}
 	system := defines.WithExactCatalogRows(defines.AttachAccountId(ctx, catalog.System_Account))
 	bh.ClearExecResultSet()
@@ -313,7 +313,7 @@ func lockQueryPublicationPublisher(ctx context.Context, bh BackgroundExec, accou
 }
 
 func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64, replay *pubsub.QueryPublicationDefinition) ([]byte, error) {
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return nil, moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
 	}

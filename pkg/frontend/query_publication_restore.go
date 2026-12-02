@@ -279,7 +279,7 @@ func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, 
 	if _, needed := state.needed[queryPublicationRestoreSource{account: source, db: tbl.dbName, table: tbl.tblName}]; !needed {
 		return
 	}
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return
 	}
@@ -301,7 +301,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 		return moerr.NewInvalidInputf(ctx, "cannot restore query publication %s: source identity or schema changed", pub.PubName)
 	}
 	state := queryPublicationRestoreState(ctx)
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if state == nil || !ok || ts <= 0 {
 		return fail()
 	}

@@ -57,10 +57,27 @@ type backExec struct {
 	statsArray *statistic.StatsArray
 }
 
+// A decorator can implement UnwrapBackgroundExec to expose the session state
+// of the executor that actually runs its statements. Callers still execute
+// statements on the outer BackgroundExec.
+func unwrapBackgroundExec(bh BackgroundExec) BackgroundExec {
+	for {
+		wrapper, ok := bh.(interface{ UnwrapBackgroundExec() BackgroundExec })
+		if !ok {
+			return bh
+		}
+		bh = wrapper.UnwrapBackgroundExec()
+	}
+}
+
 type backExecProcessHook func(context.Context, *process.Process) error
 
-type backgroundExecRowCount interface {
+type backgroundExecAffectedRows interface {
 	GetLastAffectedRows() int64
+}
+
+type backgroundExecRowCount interface {
+	backgroundExecAffectedRows
 	SetLastAffectedRows(int64)
 }
 
