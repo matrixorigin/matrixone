@@ -690,10 +690,9 @@ func TestRemapCloneRoutineStatementsClosesNestedDatabaseReferences(t *testing.T)
 		stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
-		_, err = remapCloneRoutineStatements(
-			context.Background(), stmts, "source_db", "target_db", 1, false, true,
-		)
-		require.NoError(t, err)
+		require.NoError(t, remapCloneRoutineStatements(
+			context.Background(), stmts, map[string]string{"source_db": "target_db"}, 1,
+		))
 		return tree.StringWithOpts(stmts[0], dialect.MYSQL, tree.WithSingleQuoteString())
 	}
 
@@ -743,8 +742,8 @@ func TestRemapCloneRoutineStatementsClosesNestedDatabaseReferences(t *testing.T)
 			`alter table source_db.child drop column parent_id`, 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
-		_, err = remapCloneRoutineStatements(
-			context.Background(), stmts, "source_db", "target_db", 1, false, true,
+		err = remapCloneRoutineStatements(
+			context.Background(), stmts, map[string]string{"source_db": "target_db"}, 1,
 		)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "cannot be safely remapped")

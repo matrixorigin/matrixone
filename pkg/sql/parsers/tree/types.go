@@ -62,8 +62,6 @@ type GeoMetadata struct {
 	Float32 bool
 }
 
-const defaultGeographySRID uint32 = 4326
-
 // NewSpatialType builds a geometry column type from a DDL spatial type keyword,
 // resolving the aliased forms:
 //
@@ -82,7 +80,7 @@ func NewSpatialType(keyword string) *T {
 	sridDefined := false
 	if name == "GEOGRAPHY" {
 		name = "GEOMETRY"
-		srid = defaultGeographySRID
+		srid = 4326
 		sridDefined = true
 	}
 	locale := ""
@@ -185,31 +183,16 @@ type InternalType struct {
 
 func (node *InternalType) Format(ctx *FmtCtx) {
 	fs := strings.ToLower(node.FamilyString)
-	geo := node.GeoMetadata
-	// GEOGRAPHY[32] carries the default SRID in syntax, including in CAST
-	// targets where an appended SRID clause would be invalid.
-	geography := ctx.preserveExecutableSyntax && fs == "geometry" &&
-		geo != nil && geo.SRIDDefined && geo.SRID == defaultGeographySRID
-	if geography {
-		fs = "geography"
-	}
 	ctx.WriteString(fs)
-	if ctx.preserveExecutableSyntax && geo != nil && geo.Float32 {
-		ctx.WriteString("32")
-	}
 
 	switch fs {
 	case "set", "enum":
 		if len(node.EnumValues) > 0 {
 			ctx.WriteByte('(')
 			for i, enum := range node.EnumValues {
-				if ctx.preserveExecutableSyntax {
-					ctx.WriteStringQuote(enum)
-				} else {
-					ctx.WriteByte('"')
-					ctx.WriteString(enum)
-					ctx.WriteByte('"')
-				}
+				ctx.WriteByte('"')
+				ctx.WriteString(enum)
+				ctx.WriteByte('"')
 				if i < len(node.EnumValues)-1 {
 					ctx.WriteByte(',')
 				}
@@ -261,11 +244,7 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 			ctx.WriteByte(')')
 		}
 	default:
-		// FLOAT(p,0) and FLOAT(p) can select different widths. DOUBLE
-		// and REAL also distinguish an explicit zero scale from omission.
-		explicitZeroScale := ctx.preserveExecutableSyntax && node.Scale == 0 && node.DisplayWith > 0 &&
-			(fs == "float" || fs == "double" || fs == "real")
-		if node.Scale > 0 || explicitZeroScale {
+		if node.Scale > 0 {
 			ctx.WriteByte('(')
 			if node.DisplayWith == -1 {
 				ctx.WriteString(strconv.FormatInt(int64(0), 10))
@@ -295,30 +274,10 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 	if node.Zerofill {
 		ctx.WriteString(" zerofill")
 	}
-	if geo != nil && geo.SRIDDefined && !geography {
+	if node.GeoMetadata != nil && node.GeoMetadata.SRIDDefined {
 		ctx.WriteString(" srid ")
-		ctx.WriteString(strconv.FormatUint(uint64(geo.SRID), 10))
+		ctx.WriteString(strconv.FormatUint(uint64(node.GeoMetadata.SRID), 10))
 	}
-}
-
-func (node *InternalType) formatCastTarget(ctx *FmtCtx) {
-	if !ctx.preserveExecutableSyntax {
-		node.Format(ctx)
-		return
-	}
-	name := strings.ToLower(node.FamilyString)
-	if node.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) && (name == "int" || name == "integer") {
-		// The SIGNED/UNSIGNED prefix selects a 64-bit cast. An INT or
-		// INTEGER followed by UNSIGNED is a 32-bit column type.
-		if node.Unsigned {
-			ctx.WriteString("unsigned ")
-		} else {
-			ctx.WriteString("signed ")
-		}
-		ctx.WriteString(name)
-		return
-	}
-	node.Format(ctx)
 }
 
 // sql type

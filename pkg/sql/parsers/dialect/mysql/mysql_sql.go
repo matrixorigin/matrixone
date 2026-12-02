@@ -19560,7 +19560,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:3542
 		{
-			name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName(yyDollar[2].cstrUnion().Origin()), 0) // Match the catalog spelling of qualified table references.
+			name := yyDollar[2].cstrUnion()
 			secondaryRole := false
 			var secondaryRoleType tree.SecondaryRoleType = 0
 			var role *tree.Role
@@ -22838,7 +22838,7 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line mysql_sql.y:5960
 		{
-			yyVAL.str = yylex.(*Lexer).GetDbOrTblName(yyDollar[2].cstrUnion().Origin())
+			yyVAL.str = yyDollar[2].cstrUnion().Compare()
 		}
 	case 825:
 		yyDollar = yyS[yypt-2 : yypt+1]
@@ -26078,7 +26078,7 @@ yydefault:
 		var yyLOCAL tree.TableExpr
 //line mysql_sql.y:8291
 		{
-			yyLOCAL = &tree.JoinTableExpr{Left: yyDollar[1].tableExprUnion(), Right: yyDollar[3].tableExprUnion(), JoinType: tree.JOIN_TYPE_CROSS, Comma: true}
+			yyLOCAL = &tree.JoinTableExpr{Left: yyDollar[1].tableExprUnion(), Right: yyDollar[3].tableExprUnion(), JoinType: tree.JOIN_TYPE_CROSS}
 		}
 		yyVAL.union = yyLOCAL
 	case 1173:
@@ -33764,7 +33764,7 @@ yydefault:
 		var yyLOCAL tree.Expr
 //line mysql_sql.y:13576
 		{
-			yyLOCAL = &tree.CastExpr{Expr: yyDollar[3].exprUnion(), Type: yyDollar[5].columnTypeUnion(), ConvertSyntax: true}
+			yyLOCAL = tree.NewCastExpr(yyDollar[3].exprUnion(), yyDollar[5].columnTypeUnion())
 		}
 		yyVAL.union = yyLOCAL
 	case 2019:

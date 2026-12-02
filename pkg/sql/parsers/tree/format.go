@@ -17,7 +17,6 @@ package tree
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
@@ -41,7 +40,6 @@ type FmtCtx struct {
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
 	preserveBinaryHexLiterals     bool
-	preserveExecutableSyntax      bool
 	viewDefinition                bool
 	paramExprOffset               bool
 	detectDateTimeFormat          bool
@@ -151,17 +149,6 @@ func (ctx *FmtCtx) NoBackslashEscape() bool { return ctx.noBackslashEscape }
 func WithPreserveBinaryHexLiterals() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.preserveBinaryHexLiterals = true
-	})
-}
-
-// WithPreserveExecutableSyntax uses SQL string literals and retains
-// syntax choices that affect reparsing.
-// Display formatting also supplies implicit result column names and keeps its
-// existing spellings.
-func WithPreserveExecutableSyntax() FmtCtxOption {
-	return FmtCtxOption(func(ctx *FmtCtx) {
-		ctx.preserveExecutableSyntax = true
-		ctx.singleQuoteString = true
 	})
 }
 
@@ -324,19 +311,11 @@ func (ctx *FmtCtx) WriteValue(t P_TYPE, v string) (int, error) {
 }
 
 func (ctx *FmtCtx) WriteStringQuote(v string) (int, error) {
-	if ctx.preserveExecutableSyntax && !utf8.ValidString(v) {
-		return fmt.Fprintf(ctx, "_utf8mb4 X'%x'", v)
-	}
 	if ctx.quoteString {
 		return ctx.WriteString(fmt.Sprintf("%q", v))
+	} else {
+		return ctx.WriteString(v)
 	}
-	if ctx.singleQuoteString {
-		if !ctx.NoBackslashEscape() {
-			v = FormatString(v)
-		}
-		return ctx.WriteValue(P_char, v)
-	}
-	return ctx.WriteString(v)
 }
 
 // needParens says if we need a parenthesis

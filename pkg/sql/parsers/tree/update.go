@@ -61,11 +61,7 @@ func (node *Update) Format(ctx *FmtCtx) {
 	}
 	if node.Tables != nil {
 		ctx.WriteByte(' ')
-		if ctx.preserveExecutableSyntax && !node.MultiTable && len(node.Tables) == 1 {
-			formatJoinOperand(ctx, node.Tables[0], false)
-		} else {
-			node.Tables.Format(ctx)
-		}
+		node.Tables.Format(ctx)
 	}
 	ctx.WriteString(" set")
 	if node.Exprs != nil {
@@ -74,23 +70,29 @@ func (node *Update) Format(ctx *FmtCtx) {
 	}
 	if node.From != nil {
 		ctx.WriteByte(' ')
-		from := node.From
-		// UPDATE FROM has historically grouped nested right joins in its
-		// display output. Executable SQL already preserves joins and commas
-		// through the shared join formatter.
-		if !ctx.preserveExecutableSyntax {
-			for _, table := range from.Tables {
-				if joinTreeHasRightJoin(table) {
-					grouped := make(TableExprs, len(from.Tables))
-					for i, item := range from.Tables {
-						grouped[i] = parenthesizeRightJoins(item)
-					}
-					from = &From{Tables: grouped}
-					break
-				}
+		// JoinTableExpr.Format does not parenthesize nested join trees in the
+		// right operand, so "FROM b, c JOIN d ON ..." (AST: b CROSS (c INNER
+		// d)) would emit "b cross join c inner join d on ..." and re-parse
+		// left-associatively as "(b CROSS c) INNER d", changing semantics.
+		// Walk the FROM tree and rebuild it with a ParenTableExpr wrapping
+		// each JoinTableExpr that appears as a right operand, leaving the
+		// original AST untouched.
+		fromOut := node.From
+		needRebuild := false
+		for _, t := range node.From.Tables {
+			if joinTreeHasRightJoin(t) {
+				needRebuild = true
+				break
 			}
 		}
-		from.Format(ctx)
+		if needRebuild {
+			rebuilt := make(TableExprs, len(node.From.Tables))
+			for i, t := range node.From.Tables {
+				rebuilt[i] = parenthesizeRightJoins(t)
+			}
+			fromOut = &From{Tables: rebuilt}
+		}
+		fromOut.Format(ctx)
 	}
 	if node.Where != nil {
 		ctx.WriteByte(' ')
@@ -548,6 +550,7 @@ type Fields struct {
 
 func (node *Fields) Format(ctx *FmtCtx) {
 	ctx.WriteString("fields")
+	prefix := ""
 	if node.Terminated != nil {
 		ctx.WriteString(" terminated by ")
 		if node.Terminated.Value == "" {
@@ -555,20 +558,24 @@ func (node *Fields) Format(ctx *FmtCtx) {
 		} else {
 			ctx.WriteStringQuote(node.Terminated.Value)
 		}
+		prefix = " "
 	}
-	if node.EnclosedBy != nil && (node.Optionally || node.EnclosedBy.Value != 0 || ctx.singleQuoteString) {
-		if node.Optionally {
-			ctx.WriteString(" optionally")
-		}
-		ctx.WriteString(" enclosed by ")
+	if node.Optionally {
+		ctx.WriteString(prefix)
+		ctx.WriteString("optionally enclosed by ")
 		if node.EnclosedBy.Value == 0 {
 			ctx.WriteString("''")
 		} else {
 			ctx.WriteStringQuote(string(node.EnclosedBy.Value))
 		}
+	} else if node.EnclosedBy != nil && node.EnclosedBy.Value != 0 {
+		ctx.WriteString(prefix)
+		ctx.WriteString("enclosed by ")
+		ctx.WriteStringQuote(string(node.EnclosedBy.Value))
 	}
 	if node.EscapedBy != nil {
-		ctx.WriteString(" escaped by ")
+		ctx.WriteString(prefix)
+		ctx.WriteString("escaped by ")
 		if node.EscapedBy.Value == 0 {
 			ctx.WriteString("''")
 		} else {
@@ -720,65 +727,55 @@ func escapeExportParamLiteral(val string) string {
 }
 
 func (ep *ExportParam) Format(ctx *FmtCtx) {
-	if ep.FilePath == "" && !(ctx.singleQuoteString && ep.Outfile) {
+	if ep.FilePath == "" {
 		return
 	}
 	ep.format(ctx, true)
 }
 
 func (ep *ExportParam) format(ctx *FmtCtx, withOutfile bool) {
-	writeOperand := ctx.WriteString
-	if ctx.singleQuoteString {
-		writeOperand = ctx.WriteStringQuote
-	}
 	ctx.WriteString("into")
 	if withOutfile {
 		ctx.WriteString(" outfile")
 	}
 	ctx.WriteByte(' ')
-	writeOperand(ep.FilePath)
+	ctx.WriteString(ep.FilePath)
 	// Format option (csv, jsonline, parquet)
 	if ep.ExportFormat != "" {
 		ctx.WriteString(" format ")
-		writeOperand(ep.ExportFormat)
+		ctx.WriteString(ep.ExportFormat)
 	}
 	// SplitSize option
 	if ep.SplitSize != 0 {
 		ctx.WriteString(" splitsize ")
-		writeOperand(strconv.FormatUint(ep.SplitSize, 10))
+		ctx.WriteString(strconv.FormatUint(ep.SplitSize, 10))
 	}
 	// Fields option (only for csv format or when format is not specified)
-	if ep.Fields != nil && (ctx.singleQuoteString || ep.ExportFormat == "" || ep.ExportFormat == "csv") {
+	if ep.Fields != nil && (ep.ExportFormat == "" || ep.ExportFormat == "csv") {
 		ctx.WriteByte(' ')
 		ep.Fields.Format(ctx)
 	}
-	if ep.Lines != nil && (ctx.singleQuoteString || ep.ExportFormat == "" || ep.ExportFormat == "csv") {
+	if ep.Lines != nil && (ep.ExportFormat == "" || ep.ExportFormat == "csv") {
 		ctx.WriteByte(' ')
 		ep.Lines.Format(ctx)
 	}
 	ctx.WriteString(" header ")
-	writeOperand(strconv.FormatBool(ep.Header))
+	if ep.Header {
+		ctx.WriteString("true")
+	} else {
+		ctx.WriteString("false")
+	}
 	if ep.MaxFileSize != 0 {
 		ctx.WriteString(" max_file_size ")
-		size := ep.MaxFileSize
-		if ctx.singleQuoteString {
-			size /= 1024 // SQL input is in KiB, while the AST stores bytes.
-		}
-		ctx.WriteString(strconv.FormatUint(size, 10))
+		ctx.WriteString(strconv.FormatUint(ep.MaxFileSize, 10))
 	}
 	if len(ep.ForceQuote) > 0 {
 		ctx.WriteString(" force_quote")
 		prefix := " "
-		if ctx.singleQuoteString {
-			prefix = " ("
-		}
-		for _, name := range ep.ForceQuote {
+		for i := 0; i < len(ep.ForceQuote); i++ {
 			ctx.WriteString(prefix)
-			ctx.WriteIdentifier(Identifier(name))
+			ctx.WriteString(ep.ForceQuote[i])
 			prefix = ", "
-		}
-		if ctx.singleQuoteString {
-			ctx.WriteByte(')')
 		}
 	}
 }

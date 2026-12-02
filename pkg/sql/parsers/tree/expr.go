@@ -314,16 +314,7 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.PrintExpr(node, node.Left, true)
 		ctx.WriteByte(' ')
 	}
-	op := node.Op.ToString()
-	if ctx.preserveExecutableSyntax {
-		switch node.Op {
-		case REG_MATCH:
-			op = "regexp"
-		case NOT_REG_MATCH:
-			op = "not regexp"
-		}
-	}
-	ctx.WriteString(op)
+	ctx.WriteString(node.Op.ToString())
 	if node.Op == MEMBER_OF {
 		ctx.WriteString(" (")
 		ctx.PrintExpr(node, node.Right, false)
@@ -1013,21 +1004,16 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		ctx.sawDateTimeFormat = true
 	}
 
-	if strings.EqualFold(funcName, "interval") && len(node.Exprs) == 2 {
-		_, timeUnit := node.Exprs[1].(*TimeUnitExpr)
-		// Executable SQL needs to distinguish the interval expression from
-		// the two-argument function. Keep legacy display headings stable.
-		if timeUnit || !ctx.preserveExecutableSyntax {
-			ctx.WriteString("INTERVAL ")
-			node.Exprs[0].Format(ctx)
-			ctx.WriteByte(' ')
-			if nv, ok := node.Exprs[1].(*NumVal); ok {
-				ctx.WriteString(nv.String())
-			} else {
-				node.Exprs[1].Format(ctx)
-			}
-			return
+	if strings.ToLower(funcName) == "interval" && len(node.Exprs) == 2 {
+		ctx.WriteString("INTERVAL ")
+		node.Exprs[0].Format(ctx)
+		ctx.WriteByte(' ')
+		if nv, ok := node.Exprs[1].(*NumVal); ok {
+			ctx.WriteString(nv.String())
+		} else {
+			node.Exprs[1].Format(ctx)
 		}
+		return
 	}
 
 	if funcName != "" {
@@ -1075,10 +1061,6 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		node.Exprs[0].Format(ctx)
 		ctx.WriteString(", ")
 		node.Exprs[1].Format(ctx)
-		if ctx.preserveExecutableSyntax && node.OrderBy != nil && !node.WithinGroup {
-			ctx.WriteByte(' ')
-			node.OrderBy.Format(ctx)
-		}
 	} else if isGroupConcat && len(node.Exprs) > 0 {
 		// The parser stores GROUP_CONCAT's separator as the final expression so
 		// binders can consume it uniformly. It is not a concatenated argument.
@@ -1126,9 +1108,7 @@ func formatFuncExprs(ctx *FmtCtx, node *FuncExpr) {
 		node.Exprs[1].Format(ctx)
 		return
 	}
-	// Executable SQL writes time units through TimeUnitExpr. Function
-	// arguments still need normal quoting, including nested string literals.
-	if ctx.preserveExecutableSyntax || !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
+	if !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
 		node.Exprs.Format(ctx)
 		return
 	}
@@ -1459,7 +1439,7 @@ func (node *SerialExtractExpr) Format(ctx *FmtCtx) {
 	ctx.WriteString(", ")
 	node.IndexExpr.Format(ctx)
 	ctx.WriteString(" as ")
-	node.ResultType.(*T).InternalType.formatCastTarget(ctx)
+	node.ResultType.(*T).InternalType.Format(ctx)
 	ctx.WriteByte(')')
 }
 
@@ -1501,34 +1481,16 @@ type CastExpr struct {
 	exprImpl
 	Expr Expr
 	Type ResolvableTypeReference
-	// CONVERT uses a different target-type grammar from CAST.
-	ConvertSyntax bool
 }
 
 func (node *CastExpr) Format(ctx *FmtCtx) {
-	convert := ctx.preserveExecutableSyntax && node.ConvertSyntax
-	if convert {
-		ctx.WriteString("convert(")
-	} else {
-		ctx.WriteString("cast(")
-	}
+	ctx.WriteString("cast(")
 	node.Expr.Format(ctx)
-	if convert {
-		ctx.WriteString(", ")
-	} else {
-		ctx.WriteString(" as ")
-	}
+	ctx.WriteString(" as ")
 	typ := node.Type.(*T).InternalType
-	switch {
-	case convert && !typ.CastCharsetSpecified && strings.EqualFold(typ.FamilyString, "varchar"):
-		// CONVERT(..., CHAR) uses VARCHAR internally when length is omitted.
-		ctx.WriteString("char")
-	case convert && typ.Family == TimeFamily && typ.DisplayWith == DefaultDisplayWidth:
-		// The CONVERT grammar represents an explicit TIME(0) with width -1.
-		ctx.WriteString("time(0)")
-	case !typ.CastCharsetSpecified:
-		typ.formatCastTarget(ctx)
-	default:
+	if !typ.CastCharsetSpecified {
+		typ.Format(ctx)
+	} else {
 		// CHAR without a length is represented internally as VARCHAR for cast
 		// width semantics. Keep the original CHAR target in formatted SQL so the
 		// CHARACTER SET suffix remains parseable and round-trips.
@@ -1580,7 +1542,7 @@ func (node *BitCastExpr) Format(ctx *FmtCtx) {
 	ctx.WriteString("bit_cast(")
 	node.Expr.Format(ctx)
 	ctx.WriteString(" as ")
-	node.Type.(*T).InternalType.formatCastTarget(ctx)
+	node.Type.(*T).InternalType.Format(ctx)
 	ctx.WriteByte(')')
 }
 
@@ -2077,10 +2039,6 @@ func (s SampleExpr) Format(ctx *FmtCtx) {
 		if s.level == SampleUsingRow {
 			ctx.WriteString(", 'row'")
 		}
-	} else if ctx.preserveExecutableSyntax {
-		percent := strconv.FormatFloat(s.k, 'f', 2, 64)
-		ctx.WriteString(strings.TrimSuffix(percent, "0"))
-		ctx.WriteString(" percent")
 	} else {
 		ctx.WriteString(fmt.Sprintf("%.1f percent", s.k))
 	}

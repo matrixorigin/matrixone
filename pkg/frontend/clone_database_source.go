@@ -919,35 +919,23 @@ func rewriteCloneStoredProcedureBodies(
 ) ([]storedProcedureDefinition, error) {
 	rewritten := slices.Clone(procedures)
 	for i := range rewritten {
-		if strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
-			body, err := rewriteCloneSQLRoutineBody(
-				ctx,
-				rewritten[i].body,
-				rewritten[i].sqlMode,
-				srcDBName,
-				dstDBName,
-				lowerCaseTableNames,
-				cloneSQLProcedureBody,
+		procedure := &rewritten[i]
+		var body string
+		var err error
+		switch {
+		case strings.EqualFold(procedure.lang, string(tree.SQL)):
+			body, err = rewriteCloneSQLRoutineBody(
+				ctx, procedure.body, procedure.sqlMode, srcDBName, dstDBName, lowerCaseTableNames, cloneSQLProcedureBody,
 			)
-			if err != nil {
-				return nil, err
-			}
-			rewritten[i].body = body
+		case strings.EqualFold(procedure.lang, "starlark"):
+			body, err = rewriteCloneStarlarkProcedureBody(ctx, procedure.body, srcDBName, dstDBName, lowerCaseTableNames)
+		default:
 			continue
 		}
-		if strings.EqualFold(rewritten[i].lang, "starlark") {
-			body, err := rewriteCloneStarlarkProcedureBody(
-				ctx,
-				rewritten[i].body,
-				srcDBName,
-				dstDBName,
-				lowerCaseTableNames,
-			)
-			if err != nil {
-				return nil, err
-			}
-			rewritten[i].body = body
+		if err != nil {
+			return nil, err
 		}
+		procedure.body = body
 	}
 	return rewritten, nil
 }
@@ -1018,7 +1006,7 @@ func rewriteCloneSQLRoutineBody(
 	lowerCaseTableNames int64,
 	kind cloneSQLBodyKind,
 ) (string, error) {
-	if srcDBName == "" || srcDBName == dstDBName {
+	if kind != cloneStarlarkSQLLiteral && (srcDBName == "" || srcDBName == dstDBName) {
 		return body, nil
 	}
 
@@ -1030,70 +1018,32 @@ func rewriteCloneSQLRoutineBody(
 		return "", err
 	}
 	defer freeStatements(stmts)
-	// SQL functions expand into the caller's query and do not set its default database.
-	defaultDatabaseKnown := kind != cloneSQLFunctionBody &&
-		((kind == cloneSQLProcedureBody && lowerCaseTableNames != 2) ||
-			cloneRoutineKeepsDefaultDatabase(stmts, srcDBName, lowerCaseTableNames))
-	rewritten, err := rewriteParsedCloneSQLRoutineBody(ctx, stmts, body, sqlMode, srcDBName, dstDBName,
-		lowerCaseTableNames, kind, defaultDatabaseKnown)
-	if err != nil {
-		return "", err
-	}
-	if parseAsExpression && rewritten != body {
-		rewritten = strings.TrimPrefix(rewritten, "select ")
-	}
-	return rewritten, nil
-}
-
-func rewriteParsedCloneSQLRoutineBody(
-	ctx context.Context,
-	stmts []tree.Statement,
-	body, sqlMode, srcDBName, dstDBName string,
-	lowerCaseTableNames int64,
-	kind cloneSQLBodyKind,
-	defaultDatabaseKnown bool,
-) (string, error) {
-	starlarkSQL := kind == cloneStarlarkSQLLiteral
-	if starlarkSQL && len(stmts) != 1 {
+	if kind == cloneStarlarkSQLLiteral && len(stmts) != 1 {
 		return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
 	}
 
 	options := []tree.FmtCtxOption{
+		tree.WithSingleQuoteString(),
 		tree.WithQuoteIdentifier(),
 		tree.WithPreserveBinaryHexLiterals(),
-		tree.WithPreserveExecutableSyntax(),
 	}
 	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
 		options = append(options, tree.WithNoBackslashEscape())
 	}
 	original := formatCloneRoutineStatements(stmts, options...)
-	remapped, err := remapCloneRoutineStatements(
-		ctx, stmts, srcDBName, dstDBName, lowerCaseTableNames, starlarkSQL, defaultDatabaseKnown,
-	)
-	if err != nil {
-		return "", err
+	var databases map[string]string
+	if srcDBName != "" && srcDBName != dstDBName {
+		databases = map[string]string{srcDBName: dstDBName}
 	}
-	if starlarkSQL && !remapped {
-		return body, nil
+	if err := remapCloneRoutineStatements(ctx, stmts, databases, lowerCaseTableNames); err != nil {
+		return "", err
 	}
 	rewritten := formatCloneRoutineStatements(stmts, options...)
 	if rewritten == original {
-		if starlarkSQL {
-			return "", moerr.NewNotSupported(ctx, "Starlark SQL formatting discarded a database remap")
-		}
 		return body, nil
 	}
-	if starlarkSQL {
-		// Background execution reparses the persisted SQL as a single statement.
-		// Reject lossy formatter output that no longer satisfies that boundary.
-		formatted, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, rewritten, lowerCaseTableNames, sqlMode)
-		if err != nil {
-			return "", err
-		}
-		defer freeStatements(formatted)
-		if len(formatted) != 1 {
-			return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
-		}
+	if parseAsExpression {
+		rewritten = strings.TrimPrefix(rewritten, "select ")
 	}
 	return rewritten, nil
 }

@@ -1233,7 +1233,7 @@ var (
 		comment,
 		character_set_client,
 		collation_connection,
-	database_collation) values ('%s','%s','%s',%s,'%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
+		database_collation) values ('%s','%s','%s',%s,'%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
 
 	updateMoStoredProcedureFormat = `update mo_catalog.mo_stored_procedure
 			set 
@@ -14167,7 +14167,7 @@ func doInterpretCall(
 		return nil, moerr.NewNoUDFNoCtx(string(call.Name.Name.ObjectName))
 	}
 
-	fmtctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true), tree.WithQuoteIdentifier())
+	fmtctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
 	argsAttr = make(map[string]tree.InOutArgType)
 	argsMap = make(map[string]tree.Expr) // map arg to param
 	argsType = make(map[string]plan.Type)

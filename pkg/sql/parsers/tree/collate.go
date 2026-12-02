@@ -19,11 +19,6 @@ type CollateExpr struct {
 
 func (node *CollateExpr) Format(ctx *FmtCtx) {
 	_, parenthesized := node.Expr.(*ParenExpr)
-	if query, ok := node.Expr.(*Subquery); ctx.preserveExecutableSyntax && ok && !query.Exists {
-		// The scalar subquery already prints its parentheses. Adding a pair
-		// changes the implicit name when the stored SQL is parsed again.
-		_, parenthesized = query.Select.(*ParenSelect)
-	}
 	if !parenthesized {
 		ctx.WriteByte('(')
 	}

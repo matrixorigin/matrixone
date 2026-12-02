@@ -134,14 +134,14 @@ type ProcedureName struct {
 
 func (node *ProcedureName) Format(ctx *FmtCtx) {
 	if node.Name.ExplicitCatalog {
-		ctx.WriteIdentifier(node.Name.CatalogName)
+		ctx.WriteString(string(node.Name.CatalogName))
 		ctx.WriteByte('.')
 	}
 	if node.Name.ExplicitSchema {
-		ctx.WriteIdentifier(node.Name.SchemaName)
+		ctx.WriteString(string(node.Name.SchemaName))
 		ctx.WriteByte('.')
 	}
-	ctx.WriteIdentifier(node.Name.ObjectName)
+	ctx.WriteString(string(node.Name.ObjectName))
 }
 
 func (node *ProcedureName) HasNoNameQualifier() bool {

@@ -67,33 +67,10 @@ type VarAssignmentExpr struct {
 }
 
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
-	if ctx.preserveExecutableSyntax && (node.SetNames || node.CharsetRequest) {
-		ctx.WriteString(node.Name)
-		ctx.WriteByte(' ')
-		node.Value.Format(ctx)
-		if node.Reserved != nil {
-			ctx.WriteString(" collate ")
-			node.Reserved.Format(ctx)
-		}
-		return
+	if node.Global {
+		ctx.WriteString("global ")
 	}
-	switch {
-	case ctx.preserveExecutableSyntax && !node.System:
-		ctx.WriteByte('@')
-		name := node.Name
-		if node.Global {
-			name = "global." + name
-		}
-		ctx.WriteIdentifier(Identifier(name))
-	case ctx.preserveExecutableSyntax && !node.Global && node.TxnScope == TransactionScopeNext:
-		ctx.WriteString("@@")
-		ctx.WriteIdentifier(Identifier(node.Name))
-	default:
-		if node.Global {
-			ctx.WriteString("global ")
-		}
-		ctx.WriteString(node.Name)
-	}
+	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")
 	if node.Value != nil {
 		ctx.WriteByte(' ')

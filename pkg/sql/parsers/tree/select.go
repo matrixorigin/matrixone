@@ -1663,7 +1663,6 @@ var _ TableExpr = &Subquery{}
 type JoinTableExpr struct {
 	TableExpr
 	JoinType  string
-	Comma     bool // Parsed from a comma-separated table list.
 	Left      TableExpr
 	Right     TableExpr
 	Cond      JoinCond
@@ -1672,14 +1671,8 @@ type JoinTableExpr struct {
 }
 
 func (node *JoinTableExpr) Format(ctx *FmtCtx) {
-	if ctx.preserveExecutableSyntax && node.Comma {
-		node.Left.Format(ctx)
-		ctx.WriteString(", ")
-		formatJoinOperand(ctx, node.Right, false)
-		return
-	}
 	if node.Left != nil {
-		formatJoinOperand(ctx, node.Left, false)
+		node.Left.Format(ctx)
 	}
 	if node.JoinType != "" && node.Right != nil {
 		ctx.WriteByte(' ')
@@ -1700,7 +1693,7 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 	}
 	if node.Right != nil {
 		ctx.WriteByte(' ')
-		formatJoinOperand(ctx, node.Right, true)
+		node.Right.Format(ctx)
 	}
 	if node.Cond != nil {
 		ctx.WriteByte(' ')
@@ -1710,27 +1703,6 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 		ctx.WriteString(" tolerance ")
 		node.Tolerance.Format(ctx)
 	}
-}
-
-func formatJoinOperand(ctx *FmtCtx, operand TableExpr, right bool) {
-	// The parser can represent parentheses by nesting the operand. A comma
-	// list also needs grouping on the left of an explicit JOIN or APPLY.
-	if ctx.preserveExecutableSyntax {
-		group := false
-		switch node := operand.(type) {
-		case *JoinTableExpr:
-			group = right || node.Comma
-		case *ApplyTableExpr:
-			group = right
-		}
-		if group {
-			ctx.WriteByte('(')
-			operand.Format(ctx)
-			ctx.WriteByte(')')
-			return
-		}
-	}
-	operand.Format(ctx)
 }
 
 func NewJoinTableExpr(jt string, l, r TableExpr, jc JoinCond) *JoinTableExpr {
@@ -1808,11 +1780,11 @@ type ApplyCond interface {
 }
 
 func (node *ApplyTableExpr) Format(ctx *FmtCtx) {
-	formatJoinOperand(ctx, node.Left, false)
+	node.Left.Format(ctx)
 	ctx.WriteByte(' ')
 	ctx.WriteString(strings.ToLower(node.ApplyType))
 	ctx.WriteByte(' ')
-	formatJoinOperand(ctx, node.Right, true)
+	node.Right.Format(ctx)
 }
 
 // the parenthesized TableExpr.

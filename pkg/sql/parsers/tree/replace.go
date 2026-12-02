@@ -52,31 +52,18 @@ func (node *Replace) Format(ctx *FmtCtx) {
 		ctx.WriteByte(')')
 	}
 
-	if node.IsSetFormat {
-		ctx.WriteString(" set ")
-		values := node.Rows.Select.(*ValuesClause).Rows[0]
-		for i, value := range values {
-			if i > 0 {
-				ctx.WriteString(", ")
-			}
-			node.ColumnNames[i].Format(ctx)
-			ctx.WriteString(" = ")
-			value.Format(ctx)
-		}
-	} else {
-		if node.ColumnNames != nil {
-			ctx.WriteString(" (")
-			formatUnresolvedNames(ctx, node.ColumnNames)
-			ctx.WriteByte(')')
-		} else if node.Columns != nil {
-			ctx.WriteString(" (")
-			node.Columns.Format(ctx)
-			ctx.WriteByte(')')
-		}
-		if node.Rows != nil {
-			ctx.WriteByte(' ')
-			node.Rows.Format(ctx)
-		}
+	if node.ColumnNames != nil {
+		ctx.WriteString(" (")
+		formatUnresolvedNames(ctx, node.ColumnNames)
+		ctx.WriteByte(')')
+	} else if node.Columns != nil {
+		ctx.WriteString(" (")
+		node.Columns.Format(ctx)
+		ctx.WriteByte(')')
+	}
+	if node.Rows != nil {
+		ctx.WriteByte(' ')
+		node.Rows.Format(ctx)
 	}
 	if len(node.Returning) > 0 {
 		ctx.WriteString(" returning ")

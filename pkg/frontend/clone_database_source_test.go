@@ -612,6 +612,39 @@ func TestRestoreCloneDatabaseStoredProcedures(t *testing.T) {
 	require.Equal(t, []string{checkSQL}, bh.executedSQLs)
 }
 
+func TestPersistStoredProcedureBodyRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	tenant := &TenantInfo{User: "root1", DefaultRoleID: accountAdminRoleID}
+	procedures := []storedProcedureDefinition{
+		{name: "p", dbName: "target_db", lang: "starlark", body: `# body comment
+rows, err = mo.sql("select 'O''Brien'")
+out_answer = "left\\right"
+`},
+		{name: "p", dbName: "target_db", lang: "sql", body: "begin\nselect 'O''Brien', 'left\\\\right';\nend"},
+	}
+	for _, procedure := range procedures {
+		t.Run(procedure.lang, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			seedAccountUser(bh, 0, "root1")
+
+			require.NoError(t, persistStoredProcedure(ctx, bh, tenant, procedure, nil))
+			insert, err := parsers.ParseOne(ctx, dialect.MYSQL, bh.executedSQLs[len(bh.executedSQLs)-1], 1)
+			require.NoError(t, err)
+			defer insert.Free()
+			row := insert.(*tree.Insert).Rows.Select.(*tree.ValuesClause).Rows[0]
+			require.Equal(t, procedure.body, row[3].(*tree.NumVal).String())
+
+			existing := newMrsForOwner([][]interface{}{{int64(42)}})
+			require.NoError(t, persistStoredProcedure(ctx, bh, tenant, procedure, []ExecResult{existing}))
+			update, err := parsers.ParseOne(ctx, dialect.MYSQL, bh.executedSQLs[len(bh.executedSQLs)-1], 1)
+			require.NoError(t, err)
+			defer update.Free()
+			require.Equal(t, procedure.body, update.(*tree.Update).Exprs[2].Expr.(*tree.NumVal).String())
+		})
+	}
+}
+
 func TestRewriteCloneStoredProcedureBodies(t *testing.T) {
 	procedures := []storedProcedureDefinition{{
 		name: "p_source_reference",
@@ -625,7 +658,7 @@ func TestRewriteCloneStoredProcedureBodies(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
 	require.Contains(t, rewritten[0].body, "from `target_db`.`control_t`")
-	require.Contains(t, rewritten[0].body, "call `target_db`.`p_inner`()")
+	require.Contains(t, rewritten[0].body, "call target_db.p_inner()")
 	require.Contains(t, rewritten[0].body, "from `other_db`.`control_t`")
 	require.Contains(t, rewritten[0].body, "'source_db'")
 	require.NotContains(t, rewritten[0].body, "source_db.control_t")
@@ -662,7 +695,7 @@ func TestRewriteCloneStoredProcedureBodiesRewritesNestedControlFlow(t *testing.T
 		require.Contains(t, rewritten[0].body, "`target_db`.`"+table+"`")
 		require.NotContains(t, rewritten[0].body, "source_db."+table)
 	}
-	require.Contains(t, rewritten[0].body, "call `target_db`.`p_inner`()")
+	require.Contains(t, rewritten[0].body, "call target_db.p_inner()")
 	require.Equal(t, procedures[0].body, `begin
 			if exists (select 1 from source_db.if_table) then
 				select id from source_db.then_table;
@@ -709,24 +742,22 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 		require.Contains(t, rewritten[0].body, "`target_db`.`"+table+"`")
 	}
 	for _, show := range []string{
-		"show table status from `target_db`",
-		"show sequences from `target_db`",
-		"show tables from `target_db`",
-		"show triggers from `target_db`",
-		"show create database `target_db`",
-		"show table_number from `target_db`",
+		"show table status from target_db",
+		"show sequences from target_db",
+		"show tables from target_db",
+		"show triggers from target_db",
+		"show create database target_db",
+		"show table_number from target_db",
 		"show databases",
 		"show variables",
 		"show status",
-		"use `target_db`",
+		"use target_db",
 	} {
 		require.Contains(t, rewritten[0].body, show)
 	}
 	require.NotContains(t, rewritten[0].body, "source_db.")
 	require.NotContains(t, rewritten[0].body, "from source_db")
-	require.NotContains(t, rewritten[0].body, "from `source_db`")
 	require.NotContains(t, rewritten[0].body, "use source_db")
-	require.NotContains(t, rewritten[0].body, "use `source_db`")
 }
 
 func TestRewriteCloneRoutineBodiesPreserveOpaqueLanguagesAndRejectInvalidSQL(t *testing.T) {
@@ -799,7 +830,7 @@ out_o = run()
 	require.Contains(t, rewritten[0].body, "# Preserve this comment when rewriting the loop body.")
 	require.Contains(t, rewritten[0].body, "`target_db`.`clone_probe`")
 	require.Contains(t, rewritten[0].body, "'source_db'")
-	require.Contains(t, rewritten[0].body, "other_db.control_t")
+	require.Contains(t, rewritten[0].body, `    other, err = mo.sql("select v from other_db.control_t")`)
 	require.NotContains(t, rewritten[0].body, "source_db.clone_probe")
 
 	// A clone must not rewrite unrelated Starlark just to normalize formatting.
@@ -968,49 +999,19 @@ rows, err = run_sql("select 1")
 			want: "exactly one argument",
 		},
 		{
-			name: "prepared statement body is unknown during clone",
-			body: `rows, err = mo.sql("execute prepared_probe")`,
+			name: "opaque prepared SQL",
+			body: `rows, err = mo.sql("prepare p from 'select * from source_db.probe'")`,
 			want: "cannot be safely remapped",
 		},
 		{
-			name: "inline load has a non-round-trippable payload",
-			body: `rows, err = mo.sql("load data inline format='csv', data='O''Brien' into table source_db.probe fields terminated by ','")`,
-			want: "cannot be safely remapped",
+			name: "non-string literal",
+			body: `rows, err = mo.sql(1)`,
+			want: "requires a string literal",
 		},
 		{
-			name: "CTAS explicit definitions are not preserved by formatting",
-			body: `rows, err = mo.sql("create table source_db.copy (extra int default 7, id int primary key) as select id from source_db.probe")`,
-			want: "cannot safely remap table definitions",
-		},
-		{
-			name: "prepared CTAS also requires auditing the table definition",
-			body: `rows, err = mo.sql("prepare p from create table dest (extra int default 7, id int primary key) as select id from source_db.probe")`,
-			want: "cannot safely remap table definitions",
-		},
-		{
-			name: "create table cluster key is omitted by formatting",
-			body: `rows, err = mo.sql("create table source_db.clustered (a int, b int) cluster by(a, b)")`,
-			want: "cannot safely remap table definitions",
-		},
-		{
-			name: "create table comment bytes change when reformatted",
-			body: `rows, err = mo.sql(r"create table source_db.commented (a int) comment 'left\\nright'")`,
-			want: "cannot safely remap table definitions",
-		},
-		{
-			name: "alter table definition is not reformatted",
-			body: `rows, err = mo.sql("alter table source_db.probe add column extra int default 7")`,
-			want: "cannot safely remap table definitions",
-		},
-		{
-			name: "table function with opaque relation arguments",
-			body: `rows, err = mo.sql("select * from metadata_scan('fixture.probe', '*')")`,
-			want: "cannot be safely remapped",
-		},
-		{
-			name: "scalar function with opaque relation arguments",
-			body: `rows, err = mo.sql("select MO_TABLE_ROWS('fixture', 'probe')")`,
-			want: "cannot be safely remapped",
+			name: "missing argument",
+			body: `rows, err = mo.sql()`,
+			want: "requires exactly one argument",
 		},
 		{
 			name: "multiple SQL statements",
@@ -1035,295 +1036,6 @@ rows, err = run_sql("select 1")
 				1,
 			)
 			require.ErrorContains(t, err, tt.want)
-		})
-	}
-}
-
-func TestRewriteCloneStarlarkSQLPreservesQuotedProcedureNames(t *testing.T) {
-	rewritten, err := rewriteCloneSQLRoutineBody(
-		context.Background(), "call `source_db`.`order`()",
-		"", "source_db", "target_db", 1, cloneStarlarkSQLLiteral,
-	)
-	require.NoError(t, err)
-	require.Equal(t, "call `target_db`.`order`()", rewritten)
-}
-
-func TestRewriteCloneStarlarkSQLAllowsValueTableFunctions(t *testing.T) {
-	const query = "select * from generate_series(1, 2) as values_only"
-	rewritten, err := rewriteCloneSQLRoutineBody(
-		context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral,
-	)
-	require.NoError(t, err)
-	require.Equal(t, query, rewritten)
-}
-
-func TestRewriteCloneStarlarkSQLKeepsUnqualifiedTableDefinition(t *testing.T) {
-	const query = `create table commented (a int) comment 'left\\nright'`
-	for _, text := range []string{query, "prepare p from " + query} {
-		rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), text, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-		require.NoError(t, err)
-		require.Equal(t, text, rewritten)
-	}
-}
-
-func TestRewriteCloneStarlarkSQLPreservesDescribeColumn(t *testing.T) {
-	const query = "describe source_db.probe `other-col`"
-	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Equal(t, "describe `target_db`.`probe` `other-col`", rewritten)
-}
-
-func TestRewriteCloneStarlarkSQLPreservesShowObjectNames(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		query     string
-		parts     int
-		tableName string
-		schema    string
-		fromDB    string
-	}{
-		{
-			query: "show columns from `sales.led``ger` from source_db",
-			parts: 1, tableName: "sales.led`ger", fromDB: "target_db",
-		},
-		{
-			query: "show columns from source_db.`sales.ledger`",
-			parts: 2, tableName: "sales.ledger", schema: "target_db",
-		},
-	} {
-		t.Run(tc.query, func(t *testing.T) {
-			rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-			require.NoError(t, err)
-			statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
-			require.NoError(t, err)
-			defer freeStatements(statements)
-			require.Len(t, statements, 1)
-			columns := statements[0].(*tree.ShowColumns)
-			require.Equal(t, tc.parts, columns.Table.NumParts)
-			require.Equal(t, tc.tableName, columns.Table.GetTableName())
-			require.Equal(t, tc.schema, columns.Table.GetDBName())
-			require.Equal(t, tc.fromDB, columns.DBName)
-		})
-	}
-}
-
-func TestRewriteCloneStarlarkSQLShowTablesPredicateScope(t *testing.T) {
-	ctx := context.Background()
-	const unchanged = "show tables from other_db where tables_in_other_db = 'probe'"
-	rewritten, err := rewriteCloneSQLRoutineBody(ctx, unchanged, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Equal(t, unchanged, rewritten)
-
-	const ambiguous = "show tables where exists (select 1 from source_db.probe where tables_in_source_db = 'probe')"
-	_, err = rewriteCloneSQLRoutineBody(ctx, ambiguous, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.ErrorContains(t, err, "cannot safely remap a SHOW TABLES column reference in a predicate with a subquery")
-}
-
-func TestRewriteCloneStarlarkSQLPreservesOutfileOptions(t *testing.T) {
-	ctx := context.Background()
-	const query = `select id from source_db.probe into outfile 'target''file.csv' format 'csv' splitsize '2K' fields terminated by '||' enclosed by '' escaped by '!' lines starting by '>' terminated by '\r\n' header 'false' max_file_size 8 force_quote (id)`
-	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Contains(t, rewritten, "`target_db`.`probe`")
-	original, err := parsers.Parse(ctx, dialect.MYSQL, query, 1)
-	require.NoError(t, err)
-	defer freeStatements(original)
-	statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
-	require.NoError(t, err)
-	defer freeStatements(statements)
-	require.Len(t, statements, 1)
-	originalSelect := original[0].(*tree.Select)
-	rewrittenSelect := statements[0].(*tree.Select)
-	expected := tree.SelectIntoExportOr(originalSelect.Select, originalSelect.Ep)
-	actual := tree.SelectIntoExportOr(rewrittenSelect.Select, rewrittenSelect.Ep)
-	require.NotNil(t, expected)
-	require.Equal(t, expected, actual)
-}
-
-func TestRewriteCloneStarlarkSQLPreservesJSONTableColumnSyntax(t *testing.T) {
-	const query = "select jt.`item-id` from source_db.probe t, json_table(t.doc, '$[*]' columns (`item-id` int path '$' null on error null on empty)) jt"
-	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Contains(t, rewritten, "`target_db`.`probe`")
-	require.Contains(t, rewritten, "columns(`item-id` int path '$' null on error null on empty)")
-}
-
-func TestRewriteCloneStarlarkSQLPreservesRightJoinGrouping(t *testing.T) {
-	const query = "select * from source_db.t1 natural join (source_db.t2 natural join source_db.t3)"
-	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Contains(t, rewritten, "`target_db`.`t1` natural join (`target_db`.`t2` natural join `target_db`.`t3`)")
-}
-
-func TestRewriteCloneStarlarkSQLPreservesSamplePercent(t *testing.T) {
-	ctx := context.Background()
-	const query = "select sample(v, 0.04 percent) from source_db.probe"
-	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Contains(t, rewritten, "`target_db`.`probe`")
-	statements, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, rewritten, 1, "")
-	require.NoError(t, err)
-	defer freeStatements(statements)
-	require.Len(t, statements, 1)
-	clause := statements[0].(*tree.Select).Select.(*tree.SelectClause)
-	sample := clause.Exprs[0].Expr.(*tree.SampleExpr)
-	rows, _, _, percent := sample.GetSampleDetail()
-	require.False(t, rows)
-	require.Equal(t, 0.04, percent)
-}
-
-func TestRewriteCloneStarlarkSQLPreservesUpdateTableSyntax(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name       string
-		tables     string
-		formatted  string
-		multiTable bool
-	}{
-		{
-			name:       "comma-separated targets after explicit join",
-			tables:     "source_db.t1 cross join source_db.t2, source_db.t3",
-			formatted:  "`target_db`.`t1` cross join `target_db`.`t2`, `target_db`.`t3`",
-			multiTable: true,
-		},
-		{
-			name:      "explicit join",
-			tables:    "source_db.t1 cross join source_db.t2",
-			formatted: "`target_db`.`t1` cross join `target_db`.`t2`",
-		},
-		{
-			name:      "parenthesized left join operand",
-			tables:    "(source_db.t1, source_db.t2) cross join source_db.t3",
-			formatted: "(`target_db`.`t1`, `target_db`.`t2`) cross join `target_db`.`t3`",
-		},
-		{
-			name:      "parenthesized single target expression",
-			tables:    "(source_db.t1, source_db.t2)",
-			formatted: "(`target_db`.`t1`, `target_db`.`t2`)",
-		},
-		{
-			name:       "parenthesized right comma operand",
-			tables:     "source_db.t1, (source_db.t2, source_db.t3)",
-			formatted:  "`target_db`.`t1`, (`target_db`.`t2`, `target_db`.`t3`)",
-			multiTable: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			query := "update " + tc.tables + " set t1.v = 1 returning t1.v"
-			rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-			require.NoError(t, err)
-			require.Contains(t, rewritten, "update "+tc.formatted+" set ")
-			statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
-			require.NoError(t, err)
-			defer freeStatements(statements)
-			require.Len(t, statements, 1)
-			require.Equal(t, tc.multiTable, statements[0].(*tree.Update).MultiTable)
-		})
-	}
-}
-
-func TestRewriteCloneStarlarkSQLPreservesSetAssignmentKinds(t *testing.T) {
-	ctx := context.Background()
-	const query = "prepare p from set names utf8mb4 collate utf8mb4_bin, @probe = (select max(v) from source_db.t), @@transaction_isolation = 'READ-COMMITTED'"
-	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-	require.NoError(t, err)
-	require.Contains(t, rewritten, "`target_db`.`t`")
-	statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
-	require.NoError(t, err)
-	defer freeStatements(statements)
-	require.Len(t, statements, 1)
-	assignments := statements[0].(*tree.PrepareStmt).Stmt.(*tree.SetVar).Assignments
-	require.Len(t, assignments, 3)
-	require.True(t, assignments[0].SetNames)
-	require.Equal(t, "utf8mb4_bin", assignments[0].Reserved.(*tree.NumVal).String())
-	require.False(t, assignments[1].System)
-	require.Equal(t, "probe", assignments[1].Name)
-	require.True(t, assignments[2].System)
-	require.Equal(t, tree.TransactionScopeNext, assignments[2].TxnScope)
-}
-
-func TestRewriteCloneStarlarkSQLPreservesStoredStringValues(t *testing.T) {
-	ctx := context.Background()
-	const value = "north\\west's archive"
-	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
-		literal := strings.ReplaceAll(value, "'", "''")
-		if mode == "" {
-			literal = strings.ReplaceAll(literal, `\`, `\\`)
-		}
-		literal = "'" + literal + "'"
-		for _, tc := range []struct {
-			name  string
-			query string
-			read  func(tree.Statement) string
-		}{
-			{
-				name:  "partition",
-				query: "insert overwrite analytics.gold_orders partition(`region-code` = " + literal + ") select v from source_db.t",
-				read: func(stmt tree.Statement) string {
-					return stmt.(*tree.Insert).PartitionValues[0].Expr.(fmt.Stringer).String()
-				},
-			},
-			{
-				name:  "enum",
-				query: "select cast(1 as enum(" + literal + ", 'east')) from source_db.t",
-				read: func(stmt tree.Statement) string {
-					expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
-					return expr.Type.(*tree.T).InternalType.EnumValues[0]
-				},
-			},
-			{
-				name:  "dump table",
-				query: "dump table source_db.t to " + literal + " metadata only",
-				read:  func(stmt tree.Statement) string { return stmt.(*tree.DumpTable).Path },
-			},
-			{
-				name:  "load table",
-				query: "load table source_db.t from " + literal,
-				read:  func(stmt tree.Statement) string { return stmt.(*tree.LoadTable).Path },
-			},
-		} {
-			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, mode, "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-				require.NoError(t, err)
-				require.Contains(t, rewritten, "`target_db`.`t`")
-				for _, text := range []string{tc.query, rewritten} {
-					statements, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, text, 1, mode)
-					require.NoError(t, err)
-					defer freeStatements(statements)
-					require.Len(t, statements, 1)
-					require.Equal(t, value, tc.read(statements[0]))
-				}
-			})
-		}
-	}
-}
-
-func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
-	ctx := context.Background()
-	for _, target := range []string{
-		"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned",
-		"float(25, 0)", "float(25)", "double(25, 0)", "real(25, 0)",
-		"geometry", "geometry32", "point32", "geometrycollection32", "geography", "geography32",
-	} {
-		t.Run(target, func(t *testing.T) {
-			query := "select cast(v as " + target + ") from source_db.probe"
-			rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
-			require.NoError(t, err)
-			require.Contains(t, rewritten, "`target_db`.`probe`")
-			castType := func(sql string) tree.InternalType {
-				statements, err := parsers.Parse(ctx, dialect.MYSQL, sql, 1)
-				require.NoError(t, err)
-				defer freeStatements(statements)
-				clause := statements[0].(*tree.Select).Select.(*tree.SelectClause)
-				return clause.Exprs[0].Expr.(*tree.CastExpr).Type.(*tree.T).InternalType
-			}
-			original, actual := castType(query), castType(rewritten)
-			require.Equal(t, original.Oid, actual.Oid)
-			require.Equal(t, original.Width, actual.Width)
-			require.Equal(t, original.Unsigned, actual.Unsigned)
-			require.Equal(t, original.DisplayWith, actual.DisplayWith)
-			require.Equal(t, original.Scale, actual.Scale)
-			require.Equal(t, original.GeoMetadata, actual.GeoMetadata)
 		})
 	}
 }

@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
@@ -189,37 +188,6 @@ func NewNumVal[T bool | int64 | uint64 | float64 | string](val T, originString s
 }
 
 func (node *NumVal) Format(ctx *FmtCtx) {
-	if ctx.preserveExecutableSyntax {
-		if (node.ValType == P_hexnum || node.ValType == P_ScoreBinaryHexnum) &&
-			strings.HasPrefix(node.origString, "0x") && len(node.origString)%2 == 0 {
-			digits := node.origString[2:]
-			// Bare 0x parses as an identifier, and the unquoted hex
-			// syntax folds uppercase digits, changing implicit headings.
-			if digits == "" || strings.ContainsAny(digits, "ABCDEF") {
-				if node.ValType == P_ScoreBinaryHexnum {
-					ctx.WriteString("_binary ")
-				}
-				fmt.Fprintf(ctx, "X'%s'", digits)
-				return
-			}
-		}
-		if node.ValType == P_bit && node.origString == "0b" {
-			ctx.WriteString("B''")
-			return
-		}
-	}
-	if ctx.preserveExecutableSyntax && !utf8.ValidString(node.origString) {
-		switch node.ValType {
-		case P_ScoreBinary:
-			ctx.WriteString("_binary ")
-			fallthrough
-		case P_char:
-			// The introducer decodes hex as a STRING token, so this
-			// preserves the text/binary-string distinction and width.
-			fmt.Fprintf(ctx, "_utf8mb4 X'%x'", node.origString)
-			return
-		}
-	}
 	if node.ValType == P_ScoreBinaryHexnum && (ctx.preserveBinaryHexLiterals || ctx.ModeIndependentStringLiterals()) {
 		fmt.Fprintf(ctx, "_binary %s", node.origString)
 		return

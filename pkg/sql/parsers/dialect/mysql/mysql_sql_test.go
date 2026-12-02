@@ -3022,9 +3022,6 @@ var (
 			input:  "select CAST('10 ' as unsigned);",
 			output: "select cast(10  as unsigned)",
 		}, {
-			input:  "select 'abc' regexp 'ABC', 'abc' not regexp 'ABC';",
-			output: "select abc reg_match ABC, abc not reg_match ABC",
-		}, {
 			input:  "select CAST('10 ' as unsigned integer);",
 			output: "select cast(10  as integer unsigned)",
 		}, {
@@ -3430,10 +3427,10 @@ var (
 			output: "replace into pet values (Sunsweet05, Dsant05, otter, f, 30.11, 2), (Sunsweet06, Dsant06, otter, m, 30.11, 3)",
 		}, {
 			input:  "REPLACE INTO t1 SET f1 = -1.0e+30, f2 = 'exore', f3 = 123",
-			output: "replace into t1 set f1 = -1.0e+30, f2 = exore, f3 = 123",
+			output: "replace into t1 (f1, f2, f3) values (-1.0e+30, exore, 123)",
 		}, {
 			input:  "REPLACE INTO t1 SET f1 = -1;",
-			output: "replace into t1 set f1 = -1",
+			output: "replace into t1 (f1) values (-1)",
 		}, {
 			input:  "replace into t1 values (18446744073709551615), (0xFFFFFFFFFFFFFFFE), (18446744073709551613), (18446744073709551612)",
 			output: "replace into t1 values (18446744073709551615), (0xfffffffffffffffe), (18446744073709551613), (18446744073709551612)",
@@ -4071,9 +4068,6 @@ var (
 		}, {
 			input:  "explain a",
 			output: "show columns from a",
-		}, {
-			input:  "describe db.a other_col",
-			output: "describe db.a other_col",
 		}, {
 			input: "show index from t where true",
 		}, {
@@ -6189,45 +6183,6 @@ var (
 		}}
 )
 
-func TestExecutableConvertPreservesTargetType(t *testing.T) {
-	for _, target := range []string{
-		"time", "time(0)", "time(3)", "datetime", "datetime(0)", "datetime(3)",
-		"date", "year(0)", "year(4)", "decimal(9, 0)", "decimal(9, 3)", "json",
-		"binary", "binary(8)", "char", "char(0)", "char(3) character set utf8mb4",
-		"signed", "signed integer", "unsigned", "unsigned int",
-	} {
-		t.Run(target, func(t *testing.T) {
-			stmt, err := ParseOne(t.Context(), "select convert(v, "+target+")", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
-			require.Contains(t, executable, "convert(")
-			reparsed, err := ParseOne(t.Context(), executable, 1)
-			require.NoError(t, err)
-			defer reparsed.Free()
-			original := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
-			actual := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
-			require.Equal(t, original.Type, actual.Type)
-		})
-	}
-}
-
-func TestExecutableIntervalSyntax(t *testing.T) {
-	ctx := context.Background()
-	const input = "select interval(5, length('abc')), interval(5, length('abc'), 20), interval 1 day"
-	stmt, err := ParseOne(ctx, input, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
-	require.Equal(t, "select interval(5, length('abc')), interval(5, length('abc'), 20), INTERVAL 1 day", executable)
-	reparsed, err := ParseOne(ctx, executable, 1)
-	require.NoError(t, err)
-	defer reparsed.Free()
-	require.Equal(t, executable, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithPreserveExecutableSyntax()))
-	require.Equal(t, "select INTERVAL 5 length(abc), interval(5, length(abc), 20), INTERVAL 1 day", tree.String(stmt, dialect.MYSQL))
-}
-
 func TestValid(t *testing.T) {
 	ctx := context.TODO()
 	for _, tcase := range validSQL {
@@ -6641,51 +6596,6 @@ func TestCharsetIntroducerLiteralValue(t *testing.T) {
 	require.Equal(t, tree.P_char, literal.ValType)
 	require.Equal(t, "test", literal.String())
 	require.True(t, clause.Exprs[0].As.Empty())
-}
-
-func TestExecutableSQLPreservesHexAndBitLiterals(t *testing.T) {
-	ctx := context.Background()
-	const query = "select X'', B'', _binary X'', X'ff', X'Ff', _binary X'FF', 0xAbc"
-	stmt, err := ParseOne(ctx, query, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax(), tree.WithPreserveBinaryHexLiterals())
-	require.Equal(t, "select X'', B'', _binary X'', 0xff, X'Ff', _binary X'FF', 0xabc", executable)
-	reparsed, err := ParseOne(ctx, executable, 1)
-	require.NoError(t, err)
-	defer reparsed.Free()
-	expected := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
-	actual := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs
-	require.Len(t, actual, len(expected))
-	for i, expr := range expected {
-		original := expr.Expr.(*tree.NumVal)
-		restored := actual[i].Expr.(*tree.NumVal)
-		require.Equal(t, original.ValType, restored.ValType)
-		require.Equal(t, original.String(), restored.String())
-	}
-}
-
-func TestExecutableSQLPreservesNonUTF8StringLiterals(t *testing.T) {
-	ctx := context.Background()
-	const sql = "select _utf8mb4 X'ff5c', _binary _utf8mb4 X'ff5c'"
-	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
-		stmt, err := ParseOneWithSQLMode(ctx, sql, 1, mode)
-		require.NoError(t, err)
-		formatted := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
-		stmt.Free()
-		require.Equal(t, sql, formatted)
-
-		reparsed, err := ParseOneWithSQLMode(ctx, formatted, 1, mode)
-		require.NoError(t, err)
-		defer reparsed.Free()
-		clause := reparsed.(*tree.Select).Select.(*tree.SelectClause)
-		for i, kind := range []tree.P_TYPE{tree.P_char, tree.P_ScoreBinary} {
-			literal := clause.Exprs[i].Expr.(*tree.NumVal)
-			require.Equal(t, kind, literal.ValType)
-			require.Equal(t, "\xff\\", literal.String())
-		}
-	}
 }
 
 func TestCharsetIntroducerHexLiteralValue(t *testing.T) {

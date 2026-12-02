@@ -3540,7 +3540,7 @@ begin_stmt:
 use_stmt:
     USE db_name_ident
     {
-        name := tree.NewCStr(yylex.(*Lexer).GetDbOrTblName($2.Origin()), 0) // Match the catalog spelling of qualified table references.
+        name := $2
         secondaryRole := false
         var secondaryRoleType tree.SecondaryRoleType = 0
         var role *tree.Role
@@ -5958,7 +5958,7 @@ database_name_opt:
     }
 |   from_or_in ident
     {
-        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+        $$ = $2.Compare()
     }
 
 table_column_name:
@@ -8289,7 +8289,7 @@ table_references:
     }
 |   table_references ',' escaped_table_reference
     {
-        $$ = &tree.JoinTableExpr{Left: $1, Right: $3, JoinType: tree.JOIN_TYPE_CROSS, Comma: true}
+        $$ = &tree.JoinTableExpr{Left: $1, Right: $3, JoinType: tree.JOIN_TYPE_CROSS}
     }
 
 escaped_table_reference:
@@ -13574,7 +13574,7 @@ simple_expr:
     }
 |   CONVERT '(' expression ',' mysql_cast_type ')'
     {
-        $$ = &tree.CastExpr{Expr: $3, Type: $5, ConvertSyntax: true}
+        $$ = tree.NewCastExpr($3, $5)
     }
 |   CONVERT '(' expression USING charset_name ')'
     {

@@ -21,7 +21,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"go.starlark.net/resolve"
 	"go.starlark.net/syntax"
 )
@@ -32,19 +31,12 @@ type cloneStarlarkEdit struct {
 	replacement string
 }
 
-type cloneStarlarkSQLCall struct {
-	literal    *syntax.Literal
-	query      string
-	statements []tree.Statement
-}
-
 type cloneStarlarkBodyRewriter struct {
 	ctx                 context.Context
 	body                string
 	srcDBName           string
 	dstDBName           string
 	lowerCaseTableNames int64
-	calls               []cloneStarlarkSQLCall
 	edits               []cloneStarlarkEdit
 }
 
@@ -55,9 +47,6 @@ func rewriteCloneStarlarkProcedureBody(
 	dstDBName string,
 	lowerCaseTableNames int64,
 ) (string, error) {
-	if srcDBName == "" || srcDBName == dstDBName {
-		return body, nil
-	}
 	// Use source positions to preserve the original comments. RetainComments
 	// would run the parser's comment walker, which does not handle while loops.
 	file, err := matrixoneStarlarkFileOptions.Parse("", body, 0)
@@ -78,25 +67,8 @@ func rewriteCloneStarlarkProcedureBody(
 		dstDBName:           dstDBName,
 		lowerCaseTableNames: lowerCaseTableNames,
 	}
-	defer func() {
-		for _, call := range rewriter.calls {
-			freeStatements(call.statements)
-		}
-	}()
-	if err = rewriter.walkStmts(file.Stmts); err != nil {
+	if err := rewriter.walkStmts(file.Stmts); err != nil {
 		return "", err
-	}
-	defaultDatabaseKnown := true
-	for _, call := range rewriter.calls {
-		if !cloneRoutineKeepsDefaultDatabase(call.statements, srcDBName, lowerCaseTableNames) {
-			defaultDatabaseKnown = false
-			break
-		}
-	}
-	for _, call := range rewriter.calls {
-		if err := rewriter.rewriteMoSQLCall(call, defaultDatabaseKnown); err != nil {
-			return "", err
-		}
 	}
 	if len(rewriter.edits) == 0 {
 		return body, nil
@@ -124,11 +96,11 @@ func (r *cloneStarlarkBodyRewriter) walkStmts(stmts []syntax.Stmt) error {
 func (r *cloneStarlarkBodyRewriter) walkStmt(stmt syntax.Stmt) error {
 	switch stmt := stmt.(type) {
 	case *syntax.ExprStmt:
-		return r.walkExpr(stmt.X, nil)
+		return r.walkExpr(stmt.X)
 	case *syntax.BranchStmt:
 		return nil
 	case *syntax.IfStmt:
-		if err := r.walkExpr(stmt.Cond, nil); err != nil {
+		if err := r.walkExpr(stmt.Cond); err != nil {
 			return err
 		}
 		if err := r.walkStmts(stmt.True); err != nil {
@@ -136,15 +108,15 @@ func (r *cloneStarlarkBodyRewriter) walkStmt(stmt syntax.Stmt) error {
 		}
 		return r.walkStmts(stmt.False)
 	case *syntax.WhileStmt:
-		if err := r.walkExpr(stmt.Cond, nil); err != nil {
+		if err := r.walkExpr(stmt.Cond); err != nil {
 			return err
 		}
 		return r.walkStmts(stmt.Body)
 	case *syntax.AssignStmt:
-		if err := r.walkExpr(stmt.LHS, nil); err != nil {
+		if err := r.walkExpr(stmt.LHS); err != nil {
 			return err
 		}
-		return r.walkExpr(stmt.RHS, nil)
+		return r.walkExpr(stmt.RHS)
 	case *syntax.DefStmt:
 		for _, param := range stmt.Params {
 			if err := r.walkParam(param); err != nil {
@@ -153,15 +125,15 @@ func (r *cloneStarlarkBodyRewriter) walkStmt(stmt syntax.Stmt) error {
 		}
 		return r.walkStmts(stmt.Body)
 	case *syntax.ForStmt:
-		if err := r.walkExpr(stmt.Vars, nil); err != nil {
+		if err := r.walkExpr(stmt.Vars); err != nil {
 			return err
 		}
-		if err := r.walkExpr(stmt.X, nil); err != nil {
+		if err := r.walkExpr(stmt.X); err != nil {
 			return err
 		}
 		return r.walkStmts(stmt.Body)
 	case *syntax.ReturnStmt:
-		return r.walkExpr(stmt.Result, nil)
+		return r.walkExpr(stmt.Result)
 	case *syntax.LoadStmt:
 		return nil
 	default:
@@ -173,14 +145,9 @@ func (r *cloneStarlarkBodyRewriter) walkStmt(stmt syntax.Stmt) error {
 	}
 }
 
-func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *syntax.CallExpr) error {
+func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr) error {
 	if expr == nil {
 		return nil
-	}
-	if dot, ok := expr.(*syntax.DotExpr); ok && isStarlarkMoSQL(dot) {
-		if parentCall == nil || parentCall.Fn != expr {
-			return r.unsupportedMoSQL(expr, "must be used as a direct call")
-		}
 	}
 
 	switch expr := expr.(type) {
@@ -196,51 +163,51 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 	case *syntax.TupleExpr:
 		return r.walkExprs(expr.List)
 	case *syntax.ParenExpr:
-		return r.walkExpr(expr.X, nil)
+		return r.walkExpr(expr.X)
 	case *syntax.CondExpr:
-		if err := r.walkExpr(expr.Cond, nil); err != nil {
+		if err := r.walkExpr(expr.Cond); err != nil {
 			return err
 		}
-		if err := r.walkExpr(expr.True, nil); err != nil {
+		if err := r.walkExpr(expr.True); err != nil {
 			return err
 		}
-		return r.walkExpr(expr.False, nil)
+		return r.walkExpr(expr.False)
 	case *syntax.IndexExpr:
-		if err := r.walkExpr(expr.X, nil); err != nil {
+		if err := r.walkExpr(expr.X); err != nil {
 			return err
 		}
-		return r.walkExpr(expr.Y, nil)
+		return r.walkExpr(expr.Y)
 	case *syntax.DictEntry:
-		if err := r.walkExpr(expr.Key, nil); err != nil {
+		if err := r.walkExpr(expr.Key); err != nil {
 			return err
 		}
-		return r.walkExpr(expr.Value, nil)
+		return r.walkExpr(expr.Value)
 	case *syntax.SliceExpr:
-		if err := r.walkExpr(expr.X, nil); err != nil {
+		if err := r.walkExpr(expr.X); err != nil {
 			return err
 		}
-		if err := r.walkExpr(expr.Lo, nil); err != nil {
+		if err := r.walkExpr(expr.Lo); err != nil {
 			return err
 		}
-		if err := r.walkExpr(expr.Hi, nil); err != nil {
+		if err := r.walkExpr(expr.Hi); err != nil {
 			return err
 		}
-		return r.walkExpr(expr.Step, nil)
+		return r.walkExpr(expr.Step)
 	case *syntax.Comprehension:
-		if err := r.walkExpr(expr.Body, nil); err != nil {
+		if err := r.walkExpr(expr.Body); err != nil {
 			return err
 		}
 		for _, clause := range expr.Clauses {
 			switch clause := clause.(type) {
 			case *syntax.IfClause:
-				if err := r.walkExpr(clause.Cond, nil); err != nil {
+				if err := r.walkExpr(clause.Cond); err != nil {
 					return err
 				}
 			case *syntax.ForClause:
-				if err := r.walkExpr(clause.Vars, nil); err != nil {
+				if err := r.walkExpr(clause.Vars); err != nil {
 					return err
 				}
-				if err := r.walkExpr(clause.X, nil); err != nil {
+				if err := r.walkExpr(clause.X); err != nil {
 					return err
 				}
 			}
@@ -249,31 +216,32 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 	case *syntax.DictExpr:
 		return r.walkExprs(expr.List)
 	case *syntax.UnaryExpr:
-		return r.walkExpr(expr.X, nil)
+		return r.walkExpr(expr.X)
 	case *syntax.BinaryExpr:
-		if err := r.walkExpr(expr.X, nil); err != nil {
+		if err := r.walkExpr(expr.X); err != nil {
 			return err
 		}
-		return r.walkExpr(expr.Y, nil)
+		return r.walkExpr(expr.Y)
 	case *syntax.DotExpr:
+		if isStarlarkMoSQL(expr) {
+			return r.unsupportedMoSQL(expr, "must be used as a direct call")
+		}
 		if isStarlarkMoModule(expr.X) {
 			return nil
 		}
-		return r.walkExpr(expr.X, nil)
+		return r.walkExpr(expr.X)
 	case *syntax.CallExpr:
-		if isStarlarkMoSQLCall(expr) {
-			if err := r.collectMoSQLCall(expr); err != nil {
-				return err
-			}
+		if isStarlarkMoSQL(expr.Fn) {
+			return r.rewriteMoSQLCall(expr)
 		}
-		if err := r.walkExpr(expr.Fn, expr); err != nil {
+		if err := r.walkExpr(expr.Fn); err != nil {
 			return err
 		}
 		for _, arg := range expr.Args {
 			if keyword, ok := arg.(*syntax.BinaryExpr); ok && keyword.Op == syntax.EQ {
 				arg = keyword.Y
 			}
-			if err := r.walkExpr(arg, nil); err != nil {
+			if err := r.walkExpr(arg); err != nil {
 				return err
 			}
 		}
@@ -284,7 +252,7 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 				return err
 			}
 		}
-		return r.walkExpr(expr.Body, nil)
+		return r.walkExpr(expr.Body)
 	default:
 		return moerr.NewNotSupportedf(
 			r.ctx,
@@ -299,24 +267,24 @@ func (r *cloneStarlarkBodyRewriter) walkParam(param syntax.Expr) error {
 	case *syntax.Ident:
 		return nil
 	case *syntax.BinaryExpr:
-		return r.walkExpr(param.Y, nil)
+		return r.walkExpr(param.Y)
 	case *syntax.UnaryExpr:
 		return nil
 	default:
-		return r.walkExpr(param, nil)
+		return r.walkExpr(param)
 	}
 }
 
 func (r *cloneStarlarkBodyRewriter) walkExprs(exprs []syntax.Expr) error {
 	for _, expr := range exprs {
-		if err := r.walkExpr(expr, nil); err != nil {
+		if err := r.walkExpr(expr); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *cloneStarlarkBodyRewriter) collectMoSQLCall(call *syntax.CallExpr) error {
+func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) error {
 	if len(call.Args) != 1 {
 		return r.unsupportedMoSQL(call, "requires exactly one argument")
 	}
@@ -336,37 +304,14 @@ func (r *cloneStarlarkBodyRewriter) collectMoSQLCall(call *syntax.CallExpr) erro
 	if !ok {
 		return r.unsupportedMoSQL(call, "requires a string literal")
 	}
-	// mo.sql calls BackgroundExec.Exec, which parses with the default
-	// SQL mode and permits a single statement.
-	statements, _, err := parseCloneRoutineBody(r.ctx, query, "", r.lowerCaseTableNames, false)
-	if err != nil {
-		return r.sqlRewriteError(literal, err)
-	}
-	if len(statements) != 1 {
-		freeStatements(statements)
-		return r.sqlRewriteError(literal, moerr.NewNotSupported(r.ctx, "mo.sql requires a single SQL statement"))
-	}
-	r.calls = append(r.calls, cloneStarlarkSQLCall{literal: literal, query: query, statements: statements})
-	return nil
-}
-
-func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call cloneStarlarkSQLCall, defaultDatabaseKnown bool) error {
-	literal := call.literal
-	rewritten, err := rewriteParsedCloneSQLRoutineBody(
-		r.ctx,
-		call.statements,
-		call.query,
-		"",
-		r.srcDBName,
-		r.dstDBName,
-		r.lowerCaseTableNames,
-		cloneStarlarkSQLLiteral,
-		defaultDatabaseKnown,
+	// BackgroundExec.Exec always parses with the default SQL mode.
+	rewritten, err := rewriteCloneSQLRoutineBody(
+		r.ctx, query, "", r.srcDBName, r.dstDBName, r.lowerCaseTableNames, cloneStarlarkSQLLiteral,
 	)
 	if err != nil {
 		return r.sqlRewriteError(literal, err)
 	}
-	if rewritten == call.query {
+	if rewritten == query {
 		return nil
 	}
 	// Starlark strings cannot quote invalid UTF-8 bytes. Reject SQL that
@@ -417,10 +362,6 @@ func isStarlarkMoModule(expr syntax.Expr) bool {
 func isStarlarkMoSQL(expr syntax.Expr) bool {
 	dot, ok := expr.(*syntax.DotExpr)
 	return ok && dot.Name.Name == "sql" && isStarlarkMoModule(dot.X)
-}
-
-func isStarlarkMoSQLCall(call *syntax.CallExpr) bool {
-	return call != nil && isStarlarkMoSQL(call.Fn)
 }
 
 func cloneStarlarkByteOffset(src string, pos syntax.Position) (int, error) {
