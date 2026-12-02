@@ -1501,16 +1501,34 @@ type CastExpr struct {
 	exprImpl
 	Expr Expr
 	Type ResolvableTypeReference
+	// CONVERT uses a different target-type grammar from CAST.
+	ConvertSyntax bool
 }
 
 func (node *CastExpr) Format(ctx *FmtCtx) {
-	ctx.WriteString("cast(")
-	node.Expr.Format(ctx)
-	ctx.WriteString(" as ")
-	typ := node.Type.(*T).InternalType
-	if !typ.CastCharsetSpecified {
-		typ.formatCastTarget(ctx)
+	convert := ctx.preserveExecutableSyntax && node.ConvertSyntax
+	if convert {
+		ctx.WriteString("convert(")
 	} else {
+		ctx.WriteString("cast(")
+	}
+	node.Expr.Format(ctx)
+	if convert {
+		ctx.WriteString(", ")
+	} else {
+		ctx.WriteString(" as ")
+	}
+	typ := node.Type.(*T).InternalType
+	switch {
+	case convert && !typ.CastCharsetSpecified && strings.EqualFold(typ.FamilyString, "varchar"):
+		// CONVERT(..., CHAR) uses VARCHAR internally when length is omitted.
+		ctx.WriteString("char")
+	case convert && typ.Family == TimeFamily && typ.DisplayWith == DefaultDisplayWidth:
+		// The CONVERT grammar represents an explicit TIME(0) with width -1.
+		ctx.WriteString("time(0)")
+	case !typ.CastCharsetSpecified:
+		typ.formatCastTarget(ctx)
+	default:
 		// CHAR without a length is represented internally as VARCHAR for cast
 		// width semantics. Keep the original CHAR target in formatted SQL so the
 		// CHARACTER SET suffix remains parseable and round-trips.

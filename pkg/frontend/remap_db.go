@@ -175,16 +175,24 @@ func remapCloneRoutineStatements(
 	lowerCaseTableNames int64,
 	starlarkSQL bool,
 ) (bool, error) {
-	normalized, err := parsers.NormalizeAndValidateRemapDb(
-		ctx, map[string]string{sourceDatabase: targetDatabase}, lowerCaseTableNames,
-	)
-	if err != nil {
-		return false, err
+	// CLONE supplies database object names, which can contain quoted or
+	// non-ASCII identifier characters. The remapdb hint's ASCII syntax
+	// does not apply to these names.
+	if parsers.IsSystemDatabase(sourceDatabase) || parsers.IsSystemDatabase(targetDatabase) {
+		return false, moerr.NewParseErrorf(ctx, "remapdb must not remap a system database, got %q -> %q", sourceDatabase, targetDatabase)
+	}
+	sourceKey := tree.NewCStr(sourceDatabase, lowerCaseTableNames).Compare()
+	targetKey := tree.NewCStr(targetDatabase, lowerCaseTableNames).Compare()
+	if sourceKey == targetKey {
+		return false, moerr.NewParseErrorf(ctx, "remapdb: database %q must not be both a source and a destination (chaining is not allowed)", sourceKey)
+	}
+	if lowerCaseTableNames == 1 {
+		targetDatabase = targetKey
 	}
 	unsupported := false
 	var walkErr error
 	walk := remapDbContext{
-		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames,
+		ctx: ctx, databases: map[string]string{sourceKey: targetDatabase}, lowerCaseTableNames: lowerCaseTableNames,
 		remapUseDatabase: true, unsupported: &unsupported,
 	}
 	if starlarkSQL {

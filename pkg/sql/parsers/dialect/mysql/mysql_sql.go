@@ -33764,7 +33764,7 @@ yydefault:
 		var yyLOCAL tree.Expr
 //line mysql_sql.y:13576
 		{
-			yyLOCAL = tree.NewCastExpr(yyDollar[3].exprUnion(), yyDollar[5].columnTypeUnion())
+			yyLOCAL = &tree.CastExpr{Expr: yyDollar[3].exprUnion(), Type: yyDollar[5].columnTypeUnion(), ConvertSyntax: true}
 		}
 		yyVAL.union = yyLOCAL
 	case 2019:

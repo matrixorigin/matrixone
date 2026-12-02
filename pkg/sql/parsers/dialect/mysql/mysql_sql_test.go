@@ -6189,6 +6189,29 @@ var (
 		}}
 )
 
+func TestExecutableConvertPreservesTargetType(t *testing.T) {
+	for _, target := range []string{
+		"time", "time(0)", "time(3)", "datetime", "datetime(0)", "datetime(3)",
+		"date", "year(0)", "year(4)", "decimal(9, 0)", "decimal(9, 3)", "json",
+		"binary", "binary(8)", "char", "char(0)", "char(3) character set utf8mb4",
+		"signed", "signed integer", "unsigned", "unsigned int",
+	} {
+		t.Run(target, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "select convert(v, "+target+")", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			executable := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithPreserveExecutableSyntax())
+			require.Contains(t, executable, "convert(")
+			reparsed, err := ParseOne(t.Context(), executable, 1)
+			require.NoError(t, err)
+			defer reparsed.Free()
+			original := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
+			actual := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
+			require.Equal(t, original.Type, actual.Type)
+		})
+	}
+}
+
 func TestExecutableIntervalSyntax(t *testing.T) {
 	ctx := context.Background()
 	const input = "select interval(5, length('abc')), interval(5, length('abc'), 20), interval 1 day"

@@ -261,6 +261,13 @@ create procedure db_join_clone_src.p_hex_heading() language 'starlark'
 $$
 rows, err = mo.sql("prepare clone_hex_heading from select BIT_COUNT(X'FF') from db_join_clone_src.literal_probe")
 $$;
+create table db_join_clone_src.convert_probe(n int);
+insert into db_join_clone_src.convert_probe values (0);
+create procedure db_join_clone_src.p_time_convert(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("update db_join_clone_src.convert_probe set n = n + 1 where convert('04:05:06.123456', time(0)) is null")
+out_answer = 1 if err == None else 0
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -349,8 +356,36 @@ call db_join_clone_dst.p_hex_heading();
 execute clone_hex_heading;
 deallocate prepare clone_hex_heading;
 select count(*) as preserved_hex_spelling from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_hex_heading' and locate(cast('BIT_COUNT(X''FF'')' as binary), cast(body as binary)) > 0;
+call db_join_clone_src.p_time_convert(@convert_source);
+call db_join_clone_dst.p_time_convert(@convert_target);
+select @convert_source, @convert_target;
+select n as source_updates from db_join_clone_src.convert_probe;
+select n as clone_updates from db_join_clone_dst.convert_probe;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
+
+create database `clone_销售`;
+create table `clone_销售`.probe(n int);
+insert into `clone_销售`.probe values (7);
+create procedure `clone_销售`.p_constant(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select 42")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
+create procedure `clone_销售`.p_read(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select n from `clone_销售`.probe")
+out_answer = -1 if err != None else int(rows[0][0])
+$$;
+create database `clone_销售副本` clone `clone_销售`;
+update `clone_销售副本`.probe set n = 9;
+call `clone_销售副本`.p_constant(@unicode_clone_constant);
+select @unicode_clone_constant;
+call `clone_销售`.p_read(@unicode_source);
+call `clone_销售副本`.p_read(@unicode_clone);
+select @unicode_source, @unicode_clone;
+drop database `clone_销售副本`;
+drop database `clone_销售`;
 
 -- Rejected SQL must roll back the cloned database and all copied metadata.
 create database db_clone_unaudited;

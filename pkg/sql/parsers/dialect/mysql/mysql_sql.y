@@ -13574,7 +13574,7 @@ simple_expr:
     }
 |   CONVERT '(' expression ',' mysql_cast_type ')'
     {
-        $$ = tree.NewCastExpr($3, $5)
+        $$ = &tree.CastExpr{Expr: $3, Type: $5, ConvertSyntax: true}
     }
 |   CONVERT '(' expression USING charset_name ')'
     {
