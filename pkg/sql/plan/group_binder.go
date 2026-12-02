@@ -109,11 +109,22 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			}
 			b.ctx.groupByParamAst[key] = int32(len(b.ctx.groups))
 		}
-		if !registerAst {
-			b.ctx.groups = append(b.ctx.groups, expr)
-			return nil, nil
+		if _, bare := unwrapParenExpr(astExpr).(*tree.UnresolvedName); bare {
+			raw := enumDisplayColumn(expr)
+			if raw.GetCol() != nil && enumHasEmptyMember(&raw.Typ) {
+				// The error ordinal and the declared empty member have the same
+				// label. Group on their single stored key and render it on read.
+				if b.ctx.enumOrdinalGroups == nil {
+					b.ctx.enumOrdinalGroups = make(map[int32]bool)
+				}
+				b.ctx.enumOrdinalGroups[int32(len(b.ctx.groups))] = true
+				expr = raw
+			}
 		}
 		b.ctx.groups = append(b.ctx.groups, expr)
+		if !registerAst {
+			return nil, nil
+		}
 	}
 
 	if isRoot && b.ctx.isGroupingSet {
@@ -129,6 +140,27 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 	}
 
 	return expr, err
+}
+
+// groupedColumnRef binds the visible value to the aggregate output, including
+// an outer aggregate referenced by a correlated subquery.
+func (b *baseBinder) groupedColumnRef(pos, depth int32) (*plan.Expr, error) {
+	typ := b.ctx.groups[pos].Typ
+	display := b.ctx.enumOrdinalGroups[pos]
+	tag := b.ctx.groupTag
+	var ref *plan.Expr
+	if depth == 0 {
+		ref = GetColExpr(typ, tag, pos)
+	} else {
+		if role := b.ctx.repeatedUpdateRole; role != nil {
+			tag, pos = role.capture(tag, pos, typ)
+		}
+		ref = &plan.Expr{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: tag, ColPos: pos, Depth: depth}}}
+	}
+	if display {
+		return makeEnumOrSetDisplayValue(b.GetContext(), ref)
+	}
+	return ref, nil
 }
 
 func parameterizedGroupByKey(ast string, expr *plan.Expr) string {

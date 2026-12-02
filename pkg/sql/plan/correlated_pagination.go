@@ -421,6 +421,8 @@ func emptyCorrelatedScalarResultSafe(expr *plan.Expr) bool {
 		}
 		expectedName := ""
 		switch fid {
+		case function.CAST_INDEX_TO_VALUE:
+			return directScalarProjectionCorr(expr) != nil
 		case function.CAST:
 			expectedName = "cast"
 			if len(item.F.Args) != 2 || item.F.Args[1] == nil || item.F.Args[1].GetT() == nil {
@@ -932,6 +934,8 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 			return false
 		}
 		switch item.F.Func.ObjName {
+		case moEnumCastIndexToValueFun:
+			return directScalarProjectionCorr(expr) != nil
 		case "cast":
 			return (paginationCastConversionSafe(expr) || allowLiteralCasts && paginationIntegerLiteralCastSafe(expr)) && paginationExpressionSafeWithLiteralCasts(item.F.Args[0], allowLiteralCasts)
 		default:

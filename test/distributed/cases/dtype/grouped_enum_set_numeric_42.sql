@@ -140,15 +140,14 @@ prepare scalar_quantified from 'select (select o.e in (select ?) from grouped_va
 -- @regex("dynamic quantified comparison with correlated ENUM/SET display",true)
 prepare scalar_quantified_reverse from 'select (select ? in (select o.e) from grouped_values i where i.id=o.id) from numeric_labels o group by o.id,o.e';
 
--- An empty member makes grouped displays ambiguous with the zero value.
+-- The empty ENUM member has its own ordinal. A grouped SET still needs
+-- a reversible display to recover its bitmap.
 create table ambiguous_labels (id int, e enum('', '1'), s set('', '1'));
 insert into ambiguous_labels values (1,'1','1'),(2,'',''),(3,null,null);
 select (select a.e) + 0, (select a.s) + 0 from ambiguous_labels a where id=1;
--- @regex("numeric scalar with non-reversible ENUM/SET display",true)
-select (select a.e) + 0 from ambiguous_labels a group by a.e;
--- @regex("correlated special IN comparison requires a proven numeric contract",true)
+select (select a.e) + 0 from ambiguous_labels a group by a.e order by a.e;
 select (select a.e in (1,2) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
+from ambiguous_labels a group by a.id,a.e order by a.id;
 -- @regex("correlated special IN comparison requires a proven numeric contract",true)
 select (select a.e in (2,'x') from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e;
@@ -157,12 +156,10 @@ select (select 1 in (a.e,3) from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e;
 -- @regex("numeric scalar IN list needs a proven lossless shared type",true)
 select 2 in ((select a.e),3) from ambiguous_labels a group by a.e;
--- @regex("numeric correlated value with non-reversible ENUM/SET display",true)
 select (select a.e in (select 2) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
--- @regex("numeric correlated value with non-reversible ENUM/SET display",true)
+from ambiguous_labels a group by a.id,a.e order by a.id;
 select (select 2 in (select a.e) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
+from ambiguous_labels a group by a.id,a.e order by a.id;
 -- @regex("numeric scalar IN list needs a proven lossless shared type",true)
 select (select a.e) in (2,'x') from ambiguous_labels a group by a.e;
 select (select a.e) in ('1','x') from ambiguous_labels a where id=1 group by a.e;
@@ -173,6 +170,26 @@ select (select cast(a.s as unsigned) from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.s;
 select a.id, (select concat(a.e,'') from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e order by a.id;
+
+-- A direct correlated label stays nullable when the inner row is absent.
+select a.id, if(a.id=1,(select a.e from grouped_values i where i.id=a.id),'other') as label,
+       (select a.e from grouped_values i where i.id=a.id limit 0) as empty_label
+from ambiguous_labels a group by a.id,a.e order by a.id;
+
+-- Group by the stored ordinal even when two members differ only by case,
+-- or when ordinal zero and a declared member both display as an empty string.
+create table binary_empty (e enum('A','a','') collate utf8mb4_bin);
+insert into binary_empty values (2),(3),(1),(3);
+select e+0,count(*) from binary_empty group by e order by e;
+insert ignore into binary_empty values (0);
+insert into binary_empty values (null);
+select hex(e),e+0,count(*) from binary_empty group by e order by e;
+select concat(e,''),count(*) from binary_empty where e+0 in (0,3) group by concat(e,'');
+select count(*) from (select distinct concat(e,'') from binary_empty where e+0 in (0,3)) d;
+with g as (select e,count(*) n from binary_empty group by e)
+select e+0,n from g order by 1;
+select d.e+0,count(*) from (select e from binary_empty) d group by d.e order by 1;
+select grouping(e),e+0,count(*) from binary_empty group by e with rollup order by 1,2;
 
 -- Explicit numeric casts must use the same grouped provenance.
 select cast(e as signed), count(*) from grouped_values group by e order by e+0;
