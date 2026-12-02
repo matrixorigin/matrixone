@@ -1225,20 +1225,25 @@ check_failed_resource_actions(){
       return
     fi
   fi
-  text="$(pcs status 2>&1)" || trc=$?
+  text="$(LC_ALL=C pcs status 2>/dev/null)" || trc=$?
   if [ "$trc" != 0 ]; then
     bad "不能确认 Failed Actions：pcs status 退出码 ${trc}，读不到状态不能当成没有失败"
     return
   fi
-  if printf '%s\n' "$text" | grep -qiE '^[[:space:]]*Failed Fencing Actions:[[:space:]]*$'; then
+  if grep -qiE '^[[:space:]]*Failed Fencing Actions:[[:space:]]*$' <<< "$text"; then
     bad "存在 Failed Fencing Actions（历史隔离失败记录；不表示 fencing 设备当前已停止）"
     return
   fi
-  if printf '%s\n' "$text" | grep -qiE '^[[:space:]]*Failed (Resource )?Actions:[[:space:]]*$'; then
+  if grep -qiE '^[[:space:]]*Failed (Resource )?Actions:[[:space:]]*$' <<< "$text"; then
     bad "存在 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
     return
   fi
-  # 结构化结果和文本标题都没有失败记录，才报告没有失败。
+  # XML 中没有资源失败记录时，仍需可识别的文本状态来检查历史 fencing 失败。
+  if ! grep -qiE '^[[:space:]]*Cluster name:[[:space:]]*[^[:space:]]' <<< "$text" ||
+     ! grep -qiE '^[[:space:]]*(Full List of Resources:|([*][[:space:]]+)?No resources)[[:space:]]*$' <<< "$text"; then
+    bad "不能确认 Failed Actions：pcs status 输出为空或无法识别"
+    return
+  fi
   ok "无 Failed Actions"
 }
 
