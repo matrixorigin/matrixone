@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -34,6 +35,7 @@ func TestJSONSearchRegistrationAndTypeCheck(t *testing.T) {
 		{types.T_text.ToType(), types.T_char.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType()},
 		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_int64.ToType()},
 		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_json.ToType()},
+		{types.T_json.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_json.ToType()},
 		{types.T_json.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()},
 		{types.T_any.ToType(), types.T_any.ToType(), types.T_any.ToType()},
 	} {
@@ -439,4 +441,48 @@ func TestJSONSearchNullScalarDoesNotAllocate(t *testing.T) {
 	require.ErrorContains(t, err, "Incorrect arguments to json_search")
 	_, err = path(1)
 	require.ErrorContains(t, err, "invalid json path '1'")
+}
+
+func TestJSONSearchReservesTemporaryPathsInResultAccount(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"` + strings.Repeat("a", 8192) + `":"x"}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"one"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"x"}, nil),
+	}
+	fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
+	defer fc.Free()
+	require.False(t, proc.Mp().IsView())
+
+	for _, tc := range []struct {
+		name      string
+		limit     uint64
+		wantError bool
+	}{
+		{"reject temporary growth", 12 << 10, true},
+		{"release temporary paths after writing", 128 << 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+			require.NoError(t, err)
+			account, err := registry.Open(tc.limit)
+			require.NoError(t, err)
+			pool, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+			out := vector.NewFunctionResultWrapper(types.T_json.ToType(), pool)
+			defer func() {
+				out.Free()
+				require.Zero(t, account.Snapshot().Used)
+			}()
+			require.NoError(t, out.PreExtendAndReset(1))
+
+			err = JSONSearch(fc.parameters, out, proc, 1)
+			if tc.wantError {
+				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, `"$.`+strings.Repeat("a", 8192)+`"`, jsonVectorRowString(t, out.GetResultVector(), 0))
+		})
+	}
 }

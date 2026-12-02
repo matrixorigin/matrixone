@@ -46,6 +46,11 @@ SELECT JSON_UNQUOTE(JSON_EXTRACT('{"你":"x"}', JSON_UNQUOTE(JSON_SEARCH('{"你"
 SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a":"plain","a ":"spaced"}', '$.a ')) AS legacy_spaced_key;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a ')) AS legacy_updated_key;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a')) AS legacy_neighbor_key;
+SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{}', '$.missing')) IS NULL AS json_path_sql_null;
+SELECT JSON_SEARCH(NULL, 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) IS NULL AS null_document_json_path;
+SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) AS invalid_json_path;
+SELECT JSON_SEARCH('{"℘":"x"}', 'one', 'x', NULL, '$.℘') AS identifier_start_path;
+SELECT JSON_SEARCH('{"a·b":"x"}', 'one', 'x', NULL, '$.a·b') AS identifier_continue_path;
 SELECT JSON_SEARCH('{"🧪":"x"}', 'one', 'x', NULL, '$.🧪') AS unquoted_symbol_key;
 SELECT JSON_UNQUOTE(JSON_SEARCH('{"a/b":"x"}', 'one', 'x', NULL, '$."a\\/b"')) = '$."a/b"' AS escaped_slash_key;
 SELECT JSON_UNQUOTE(JSON_SEARCH('{"🧪":"x"}', 'one', 'x', NULL, '$."\\ud83e\\uddea"')) = '$."🧪"' AS escaped_surrogate_key;

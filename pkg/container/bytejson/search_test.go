@@ -159,6 +159,8 @@ func TestSearchStringPathsRoundTripsKeys(t *testing.T) {
 		{`{"🧪":"x"}`, `$."🧪"`},
 		{`{"字":"x"}`, `$.字`},
 		{`{"你":"x"}`, `$.你`},
+		{`{"℘":"x"}`, `$.℘`},
+		{`{"a·b":"x"}`, `$.a·b`},
 		{`{"à":"x"}`, `$.à`},
 		{`{"Å":"x"}`, `$.Å`},
 		{`{"a\"b":"x"}`, `$."a\"b"`},
@@ -189,7 +191,7 @@ func TestSearchStringPathsVisitsRepeatedRecursiveStateOnce(t *testing.T) {
 }
 
 func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
-	doc, err := ParseFromByteSlice([]byte(`{"a/b":"x","🧪":"x","你":"x"}`))
+	doc, err := ParseFromByteSlice([]byte(`{"a/b":"x","🧪":"x","你":"x","℘":"x","a·b":"x"}`))
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		filter, want string
@@ -197,6 +199,8 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 		{`$."a\/b"`, `$."a/b"`},
 		{`$."\ud83e\uddea"`, `$."🧪"`},
 		{`$.你`, `$.你`},
+		{`$.℘`, `$.℘`},
+		{`$.a·b`, `$.a·b`},
 	} {
 		path, err := ParseSearchPath(tc.filter)
 		require.NoError(t, err)
@@ -207,7 +211,7 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 		require.True(t, exists)
 		require.Equal(t, "x", string(value.GetString()))
 	}
-	for _, invalid := range []string{`$.🧪`, `$."\ud800"`, `$."\udfff"`, `$."truncated\`} {
+	for _, invalid := range []string{`$.🧪`, `$.·ab`, `$."\ud800"`, `$."\udfff"`, `$."truncated\`} {
 		_, err = ParseSearchPath(invalid)
 		require.ErrorContains(t, err, "invalid json path")
 	}

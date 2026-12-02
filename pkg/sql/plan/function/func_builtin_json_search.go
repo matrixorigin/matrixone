@@ -33,7 +33,7 @@ func jsonSearchTypeSupported(typ types.Type, argument int) bool {
 	if typ.Oid == types.T_any {
 		return true
 	}
-	if typ.Oid == types.T_json && argument <= 2 || typ.Oid == types.T_bit && argument == 2 {
+	if typ.Oid == types.T_json && argument != 3 || typ.Oid == types.T_bit && argument == 2 {
 		return true
 	}
 	if (argument == 1 || argument == 2 || argument >= 4) && JSONSearchScalarStringArgument(typ) {
@@ -161,33 +161,38 @@ func jsonSearchCheckArgumentType(
 	return nil
 }
 
-func jsonSearchParseDocument(
+func jsonSearchDocumentParser(
 	proc *process.Process,
-	input *vector.Vector,
-	raw []byte,
+	oid types.T,
 	isBinary bool,
-) (bytejson.ByteJson, error) {
+) func([]byte) (bytejson.ByteJson, error) {
 	if isBinary {
-		return bytejson.Null, moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
-	}
-	if input.GetType().Oid == types.T_json {
-		document := types.DecodeJson(raw)
-		if !bytejson.IsValidByteJson(document) {
-			return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid JSON document")
+		return func([]byte) (bytejson.ByteJson, error) {
+			return bytejson.Null, moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 		}
-		if err := bytejson.ValidateJSONDocumentDepth(document); err != nil {
-			return bytejson.Null, err
+	}
+	if oid == types.T_json {
+		return func(raw []byte) (bytejson.ByteJson, error) {
+			document := types.DecodeJson(raw)
+			if !bytejson.IsValidByteJson(document) {
+				return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid JSON document")
+			}
+			if err := bytejson.ValidateJSONDocumentDepth(document); err != nil {
+				return bytejson.Null, err
+			}
+			return document, nil
+		}
+	}
+	return func(raw []byte) (bytejson.ByteJson, error) {
+		document, err := types.ParseSliceToByteJsonWithDepthLimit(raw, bytejson.JSONDocumentMaxNestingDepth)
+		if err != nil {
+			if bytejson.IsJSONDocumentDepthError(err) {
+				return bytejson.Null, err
+			}
+			return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid JSON document")
 		}
 		return document, nil
 	}
-	document, err := types.ParseSliceToByteJsonWithDepthLimit(raw, bytejson.JSONDocumentMaxNestingDepth)
-	if err != nil {
-		if bytejson.IsJSONDocumentDepthError(err) {
-			return bytejson.Null, err
-		}
-		return bytejson.Null, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid JSON document")
-	}
-	return document, nil
 }
 
 // ValidateJSONSearchDocuments checks the active rows before evaluating a
@@ -197,13 +202,13 @@ func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, is
 		return moerr.NewInvalidArg(proc.Ctx, "json_search argument", 1)
 	}
 	values := vector.GenerateFunctionStrParameter(input)
-	isBinary := isBinaryStringVector(input, isBin)
+	parseDocument := jsonSearchDocumentParser(proc, input.GetType().Oid, isBinaryStringVector(input, isBin))
 	if input.IsConst() && length > 0 {
 		raw, null := values.GetStrValue(0)
 		if null {
 			return nil
 		}
-		_, err := jsonSearchParseDocument(proc, input, raw, isBinary)
+		_, err := parseDocument(raw)
 		return err
 	}
 	for row := 0; row < length; row++ {
@@ -211,7 +216,7 @@ func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, is
 			continue
 		}
 		if raw, null := values.GetStrValue(uint64(row)); !null {
-			if _, err := jsonSearchParseDocument(proc, input, raw, isBinary); err != nil {
+			if _, err := parseDocument(raw); err != nil {
 				return err
 			}
 		}
@@ -250,7 +255,7 @@ func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int)
 }
 
 func jsonSearchPathReader(input *vector.Vector, proc *process.Process, isBin bool) func(int) (*bytejson.Path, error) {
-	if JSONSearchScalarStringArgument(*input.GetType()) {
+	if input.GetType().Oid == types.T_json || JSONSearchScalarStringArgument(*input.GetType()) {
 		textAt := jsonSearchScalarTextReader(input, proc)
 		return func(row int) (*bytejson.Path, error) {
 			text, null, err := textAt(row)
@@ -410,7 +415,7 @@ func JSONSearch(
 	if len(readPaths) == 0 {
 		paths[0] = bytejson.NewRecursiveSearchPath()
 	}
-	binaryDocument := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
+	parseDocument := jsonSearchDocumentParser(proc, parameters[0].GetType().Oid, isBinaryStringVector(parameters[0], result.ArgumentIsBin(0)))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	binaryEscape := len(parameters) >= 4 && isBinaryStringVector(parameters[3], result.ArgumentIsBin(3))
@@ -484,7 +489,9 @@ func JSONSearch(
 		}
 	}
 	var reserve func(uint64) (func(), error)
-	if mp := proc.Mp(); mp.IsView() {
+	// An expression can attach its account to the result while the process
+	// still holds the base pool.
+	if mp := rs.MPool(); mp.IsView() {
 		reserve = func(size uint64) (func(), error) {
 			lease, err := mp.ReservePinnedCapacity(size)
 			if err != nil {
@@ -501,7 +508,7 @@ func JSONSearch(
 			}
 			continue
 		}
-		document, err := jsonSearchParseDocument(proc, parameters[0], rawDocument, binaryDocument)
+		document, err := parseDocument(rawDocument)
 		if err != nil {
 			return err
 		}

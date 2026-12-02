@@ -454,10 +454,10 @@ func encodeSearchStringPaths(ctx context.Context, locations []string, dst []byte
 // JSON path names without quotes use ECMAScript identifier characters.
 func isSearchPathIdentifier(key string) bool {
 	for i, r := range key {
-		if r == '$' || r == '_' || unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) {
+		if r == '$' || r == '_' || unicode.IsLetter(r) || unicode.In(r, unicode.Nl, unicode.Other_ID_Start) {
 			continue
 		}
-		if i != 0 && (unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc) || r == '\u200c' || r == '\u200d') {
+		if i != 0 && (unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc, unicode.Other_ID_Continue) || r == '\u200c' || r == '\u200d') {
 			continue
 		}
 		return false

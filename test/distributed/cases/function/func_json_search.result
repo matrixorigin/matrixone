@@ -122,6 +122,20 @@ changed
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a')) AS legacy_neighbor_key;
 ➤ legacy_neighbor_key[12,2147483647,0]  𝄀
 plain
+SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{}', '$.missing')) IS NULL AS json_path_sql_null;
+➤ json_path_sql_null[-6,8,0]  𝄀
+1
+SELECT JSON_SEARCH(NULL, 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) IS NULL AS null_document_json_path;
+➤ null_document_json_path[-6,8,0]  𝄀
+1
+SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) AS invalid_json_path;
+invalid input: invalid json path '1'
+SELECT JSON_SEARCH('{"℘":"x"}', 'one', 'x', NULL, '$.℘') AS identifier_start_path;
+➤ identifier_start_path[-1,2147483647,0]  𝄀
+"$.℘"
+SELECT JSON_SEARCH('{"a·b":"x"}', 'one', 'x', NULL, '$.a·b') AS identifier_continue_path;
+➤ identifier_continue_path[-1,2147483647,0]  𝄀
+"$.a·b"
 SELECT JSON_SEARCH('{"🧪":"x"}', 'one', 'x', NULL, '$.🧪') AS unquoted_symbol_key;
 invalid input: invalid json path '$.🧪'
 SELECT JSON_UNQUOTE(JSON_SEARCH('{"a/b":"x"}', 'one', 'x', NULL, '$."a\\/b"')) = '$."a/b"' AS escaped_slash_key;
