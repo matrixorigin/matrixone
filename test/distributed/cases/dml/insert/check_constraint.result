@@ -145,7 +145,12 @@ constraint violation: Check constraint 'update_bounds' is violated
 select * from update_check where id = 2;
 id    a    b
 2    2    3
-insert into update_check values (2, 100, 0) on duplicate key update a = 3;
+insert into update_check values (9, 1, 2), (2, 100, 0) on duplicate key update a = 3;
+constraint violation: Check constraint 'update_bounds' is violated
+select * from update_check where id in (2, 9) order by id;
+id    a    b
+2    2    3
+insert into update_check values (2, 1, 2) on duplicate key update a = 3;
 select * from update_check where id = 2;
 id    a    b
 2    3    3

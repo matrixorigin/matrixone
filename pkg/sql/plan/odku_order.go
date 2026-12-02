@@ -16,7 +16,6 @@ package plan
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -89,12 +88,12 @@ func (builder *QueryBuilder) odkuActionChecks(t *plan.TableDef, tag int32, affec
 	for i, c := range t.Cols {
 		refs[i] = &plan.Expr{Typ: c.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: int32(i), Name: c.Name}}}
 	}
-	inserts, err := buildCheckConstraintExprs(builder, t, refs, false)
+	updates, err := buildCheckConstraintExprs(builder, t, refs, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Both actions validate every table CHECK against the row they produce.
-	updates := slices.Clone(inserts)
+	// Input table CHECKs have already run before arbitration.
+	var inserts []*plan.Expr
 	for i, c := range t.Cols {
 		if c.Name == catalog.Row_ID || c.Default == nil || c.Default.NullAbility || strings.HasPrefix(c.Name, catalog.PrefixCBColName) {
 			continue

@@ -102,7 +102,10 @@ select * from update_generated;
 
 insert into update_check values (2, 0, 0) on duplicate key update a = 4;
 select * from update_check where id = 2;
-insert into update_check values (2, 100, 0) on duplicate key update a = 3;
+-- A duplicate cannot repair a failing input CHECK. Reject the sibling insert too.
+insert into update_check values (9, 1, 2), (2, 100, 0) on duplicate key update a = 3;
+select * from update_check where id in (2, 9) order by id;
+insert into update_check values (2, 1, 2) on duplicate key update a = 3;
 select * from update_check where id = 2;
 
 set foreign_key_checks = 1;

@@ -2185,6 +2185,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				}
 			}
 		}
+		// CHECK applies to the materialized insert candidate even when a conflict
+		// will replace it with a different row. Update actions check their final image.
+		lastNodeID, err = appendCheckConstraintPlan(builder, bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, false)
+		if err != nil {
+			return 0, err
+		}
 		lastNodeID, targetPkPos, err = builder.buildODKUInput(
 			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, targetSkip, selectNode.ProjectList, odkuActions)
 		if err != nil {
