@@ -273,7 +273,8 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		defer bat.Clean(mp)
 		err = failed.Append(ctx, bat)
 		metaBytes := retainedDMLDataFileMetadataBytesForSchema(api.Schema{Fields: make([]api.SchemaField, 3)}, api.PartitionSpec{})
-		assertConsumerBudgetError(t, err, weight, metaBytes, weight)
+		dataPath := tableLocation + "/" + appendDataDir(request.StatementID, 45) + "/part-append-" + api.PathHash(request.StatementID) + "-1.parquet"
+		assertConsumerBudgetError(t, err, weight, metaBytes+4*int64(len(dataPath)), weight)
 		require.Equal(t, weight, inner.memoryBudget.usedBytes())
 		require.NoError(t, failed.Abort(ctx, err))
 		require.Equal(t, weight, inner.memoryBudget.usedBytes())
@@ -292,6 +293,36 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, next.Append(ctx, bat))
 		require.NoError(t, next.Commit(ctx))
 		require.Equal(t, nextReq.IdempotencyKey, commitReq.IdempotencyKey)
+	})
+	t.Run("closed_file_metadata_makes_room_for_next_file", func(t *testing.T) {
+		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
+		// Enough for one full metadata reservation, its payload, and one
+		// closed file with small bounds. Two full reservations cannot fit.
+		const limit = 224 << 10
+		f.opts.Config.Write.DMLMaxMemory = limit
+		f.opts.TargetFileSizeBytes = 1
+		req := request
+		req.StatementID = "small-retained-bounds"
+		req.IdempotencyKey = req.StatementID
+		coord, err := f.NewCoordinator(ctx, req)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, coord.Abort(ctx, nil)) })
+		require.NoError(t, coord.Begin(ctx, req))
+		bat, mp := appendGoldKPIBatch(t)
+		defer bat.Clean(mp)
+		require.NoError(t, coord.Append(ctx, bat))
+
+		inner := coord.(*appendRuntimeSharedCoordinatorScope).shared.inner.(*AppendRuntimeCoordinator)
+		used := inner.memoryBudget.usedBytes()
+		require.GreaterOrEqual(t, used, weight+int64(2*(2048+3*(8<<10))))
+		require.Less(t, used, weight+int64(2*(28<<10)))
+		require.NoError(t, coord.Commit(ctx))
+		require.Equal(t, req.IdempotencyKey, commitReq.IdempotencyKey)
+		require.Len(t, commitReq.Updates, 2)
+		snapshot := commitReq.Updates[0].Snapshot
+		require.NotNil(t, snapshot)
+		require.Equal(t, "2", snapshot.Summary["added-records"])
+		require.Equal(t, "2", snapshot.Summary["added-data-files"])
 	})
 	t.Run("pressure_upload_cancel_and_recover", func(t *testing.T) {
 		commitReq = api.CommitRequest{}
@@ -339,8 +370,8 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		var uncertain string
 		select {
 		case uncertain = <-started:
-			// The upload blocks inside closeActive, before it removes that
-			// writer. Inspect the other partition while Append is paused.
+			// The upload blocks inside closeActive. Inspect the other
+			// partition while Append is paused.
 			active := reflect.ValueOf(inner.writer).Elem().FieldByName("active")
 			otherRows := int64(0)
 			for _, key := range active.MapKeys() {
@@ -373,8 +404,14 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.ElementsMatch(t, []string{"s3://" + first, "s3://" + uncertain}, []string{store.orphanFiles[0].FilePath, store.orphanFiles[1].FilePath})
 		schema := api.Schema{Fields: []api.SchemaField{{ID: 1, Name: "id", Type: api.IcebergType{Kind: api.TypeLong}}, {ID: 2, Name: "region", Type: api.IcebergType{Kind: api.TypeString}}, {ID: 3, Name: "amount", Type: api.IcebergType{Kind: api.TypeString}}}}
 		spec := api.PartitionSpec{Fields: []api.PartitionField{{SourceID: 2, FieldID: 1000, Name: "region", Transform: "identity"}}}
-		metaBytes := retainedDMLDataFileMetadataBytesForSchema(schema, spec)
-		require.Equal(t, weight+2*metaBytes, inner.memoryBudget.usedBytes(), "only preserved and uploaded/uncertain metadata remain")
+		uncertainBytes := retainedDMLDataFileMetadataBytesForSchema(schema, spec) + 4*int64(len("s3://"+uncertain))
+		firstPath := "s3://" + first
+		publishedMin := int64(2048+3*(8<<10)+1024) +
+			4*int64(len(firstPath)+len(api.RedactPath(firstPath))+len(api.PathHash(firstPath))+len("region")+len("p0"))
+		used := inner.memoryBudget.usedBytes()
+		require.GreaterOrEqual(t, used, weight+uncertainBytes+publishedMin)
+		require.LessOrEqual(t, used, weight+uncertainBytes+publishedMin+256,
+			"only the id and region have small bounds in the successfully uploaded file")
 		require.Empty(t, commitReq.Updates)
 		f.opts.ObjectIOProvider = icebergio.ScopedProvider{FileService: fs}
 		nextReq := req
