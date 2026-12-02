@@ -54,12 +54,21 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.ordinal, got)
 			require.Equal(t, tc.truncated, truncated)
-			index, err := NewEnumCollatedIndex(strings.Split(tc.definition, ","), tc.identity)
+			members := EnumMembers(strings.Split(tc.definition, ","))
+			index, err := NewEnumCollatedIndex(members, tc.identity)
 			require.NoError(t, err)
 			indexed, indexedTruncated, err := index.Parse(tc.input)
 			require.NoError(t, err)
 			require.Equal(t, tc.ordinal, indexed)
 			require.Equal(t, tc.truncated, indexedTruncated)
+			for _, label := range members {
+				got, truncated, err := members.Assign(label, tc.identity)
+				require.NoError(t, err)
+				indexed, indexedTruncated, err := index.Parse(label)
+				require.NoError(t, err)
+				require.Equal(t, got, indexed)
+				require.Equal(t, truncated, indexedTruncated)
+			}
 		})
 	}
 }

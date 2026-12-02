@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -58,11 +59,19 @@ func EnumMemberKey(id uint32, value string) (string, error) {
 		return util.EqualFoldKey(value), nil
 	case EnumCollationUTF8Bin:
 		return value, nil
+	default:
+		key, err := appendEnumMemberWeights(nil, id, value)
+		return string(key), err
+	}
+}
+
+func appendEnumMemberWeights(dst []byte, id uint32, value string) ([]byte, error) {
+	switch id {
 	case EnumCollationGeneralCI:
-		if len(value) > math.MaxInt/4 {
-			return "", moerr.NewInvalidInputNoCtx("ENUM member key is too large")
+		if len(value) > (math.MaxInt-len(dst))/4 {
+			return nil, moerr.NewInvalidInputNoCtx("ENUM member key is too large")
 		}
-		return string(AppendEnumGeneralCIKey(make([]byte, 0, len(value)*4), []byte(value))), nil
+		return AppendEnumGeneralCIKey(slices.Grow(dst, len(value)*4), util.UnsafeStringToBytes(value)), nil
 	case EnumCollationUTF8MB4UnicodeCI:
 		// MySQL UCA4 ENUM comparison stops at the first malformed UTF-8 byte.
 		// Apply the same rule to both stored labels and input before weighting.
@@ -76,10 +85,9 @@ func EnumMemberKey(id uint32, value string) (string, error) {
 				i += size
 			}
 		}
-		key, err := collation.EnumMemberWeights(collation.UTF8MB4UnicodeCI, []byte(value))
-		return string(key), err
+		return collation.AppendEnumMemberWeights(dst, collation.UTF8MB4UnicodeCI, util.UnsafeStringToBytes(value))
 	default:
-		return "", moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
+		return nil, moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
 	}
 }
 
@@ -106,12 +114,14 @@ func AppendEnumGeneralCIKey(dst, value []byte) []byte {
 	return dst
 }
 
-// EnumCollatedIndex is scoped to a constant evaluation batch.
+// EnumCollatedIndex belongs to one evaluation batch or validation pass.
+// Parse reuses its weight buffer, so callers use the index sequentially.
 type EnumCollatedIndex struct {
 	members  []string
 	identity uint32
 	all      map[string]Enum
 	padded   map[string]Enum
+	scratch  []byte
 }
 
 func NewEnumCollatedIndex(members []string, id uint32) (*EnumCollatedIndex, error) {
@@ -124,7 +134,7 @@ func NewEnumCollatedIndex(members []string, id uint32) (*EnumCollatedIndex, erro
 	if err := validateEnumMemberCount(len(members)); err != nil {
 		return nil, err
 	}
-	index := &EnumCollatedIndex{members: members, identity: id, all: make(map[string]Enum, len(members)), padded: make(map[string]Enum)}
+	index := &EnumCollatedIndex{members: members, identity: id, all: make(map[string]Enum, len(members))}
 	for i, member := range members {
 		key, err := EnumMemberKey(id, member)
 		if err != nil {
@@ -134,6 +144,9 @@ func NewEnumCollatedIndex(members []string, id uint32) (*EnumCollatedIndex, erro
 			index.all[key] = Enum(i + 1)
 		}
 		if strings.HasSuffix(member, " ") {
+			if index.padded == nil {
+				index.padded = make(map[string]Enum)
+			}
 			if _, ok := index.padded[key]; !ok {
 				index.padded[key] = Enum(i + 1)
 			}
@@ -144,23 +157,35 @@ func NewEnumCollatedIndex(members []string, id uint32) (*EnumCollatedIndex, erro
 
 func (index *EnumCollatedIndex) Parse(name string) (Enum, bool, error) {
 	trimmed := strings.TrimRight(name, " ")
-	if trimmed != name {
-		key, err := EnumMemberKey(index.identity, name)
+	if trimmed != name && len(index.padded) != 0 {
+		value, err := index.lookup(index.padded, name)
 		if err != nil {
 			return 0, false, err
 		}
-		if value := index.padded[key]; value != 0 {
+		if value != 0 {
 			return value, false, nil
 		}
 	}
-	key, err := EnumMemberKey(index.identity, trimmed)
+	value, err := index.lookup(index.all, trimmed)
 	if err != nil {
 		return 0, false, err
 	}
-	if value := index.all[key]; value != 0 {
+	if value != 0 {
 		return value, false, nil
 	}
 	return ParseEnumNumericText(trimmed, len(index.members))
+}
+
+func (index *EnumCollatedIndex) lookup(ordinals map[string]Enum, value string) (Enum, error) {
+	if index.identity == EnumCollationUTF8Bin {
+		return ordinals[value], nil
+	}
+	key, err := appendEnumMemberWeights(index.scratch[:0], index.identity, value)
+	if err != nil {
+		return 0, err
+	}
+	index.scratch = key
+	return ordinals[string(key)], nil
 }
 
 func ParseEnumCollatedAssignment(definition, name string, id uint32) (Enum, bool, error) {
