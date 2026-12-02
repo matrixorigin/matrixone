@@ -25,39 +25,39 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTunnelDeliver_Deliver(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	logger := rt.Logger()
+	logger := runtime.DefaultRuntime().Logger()
+	queue := make(chan transferRequest, 2)
+	manager := newConnManager()
+	deliver := newTunnelDeliver(queue, logger, manager)
+	source := &CNServer{uuid: "cn", hash: "tenant"}
 
-	queue := make(chan *tunnel, 10)
-	deliver := newTunnelDeliver(queue, logger)
+	deliver.deliver(transferRequest{})
+	require.Empty(t, queue)
 
-	// a nil tunnel
-	deliver.deliver(nil, transferByRebalance, nil)
-	assert.Equal(t, 0, len(queue))
+	makeRequest := func(tun *tunnel) transferRequest {
+		tun.mu.sc = &mockServerConn{cn: source}
+		manager.connect(source, tun)
+		return transferRequest{
+			tunnel: tun, source: source.uuid, typ: transferByRebalance,
+			sequence: manager.conns[source.hash].cnTunnels[source.uuid][tun].sequence,
+		}
+	}
+	tun := &tunnel{cc: &clientConn{connID: 12}}
+	request := makeRequest(tun)
+	deliver.deliver(request)
+	require.Empty(t, queue)
 
-	tun1 := &tunnel{cc: &clientConn{connID: 12}}
-	deliver.deliver(tun1, transferByRebalance, nil)
-	assert.Equal(t, 0, len(queue))
-
-	startTunnel := func(tun *tunnel) {
+	tun.mu.started = true
+	func() {
 		tun.mu.Lock()
 		defer tun.mu.Unlock()
-		tun.mu.started = true
-	}
-
-	// start the tunnel
-	startTunnel(tun1)
-	func() {
-		tun1.mu.Lock()
-		defer tun1.mu.Unlock()
 		returned := make(chan struct{})
 		go func() {
-			deliver.deliver(tun1, transferByRebalance, nil)
+			deliver.deliver(request)
 			close(returned)
 		}()
 		select {
@@ -67,31 +67,36 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 			t.Fatal("delivery waited for a busy tunnel")
 		}
 	}()
-	tun1.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
+	tun.logger = logger
+	tun.setTransferIntent(transferByRebalance)
+	t.Cleanup(func() { tun.setTransferIntent(noTransferIntent) })
+	tun.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
 	for range 2 {
-		deliver.deliver(tun1, transferByScaling, nil)
-		assert.Equal(t, 0, len(queue))
-		assert.False(t, tun1.tryStartTransferAttempt())
-		tun1.observeMigrationClientActivity(frontend.COM_PING)
+		deliver.deliver(transferRequest{tunnel: tun, source: source.uuid, typ: transferByScaling})
+		require.Empty(t, queue)
+		require.Equal(t, noTransferIntent, tun.claimTransferIntent())
+		tun.observeMigrationClientActivity(frontend.COM_PING)
 	}
-	tun1.observeMigrationClientActivity(frontend.COM_STMT_CLOSE)
-	deliver.deliver(tun1, transferByRebalance, nil)
-	assert.Equal(t, 1, len(queue))
+	tun.observeMigrationClientActivity(frontend.COM_STMT_CLOSE)
+	deliver.deliver(request)
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 
-	// deliver again, but cannot deliver it.
-	deliver.deliver(tun1, transferByRebalance, nil)
-	assert.Equal(t, 1, len(queue))
+	second := makeRequest(&tunnel{cc: &clientConn{connID: 13}})
+	second.tunnel.mu.started = true
+	deliver.deliver(second)
+	require.Len(t, queue, 2)
 
-	for i := 0; i < 15; i++ {
-		tun := &tunnel{cc: &clientConn{connID: uint32(20 + i)}}
-		startTunnel(tun)
-		deliver.deliver(tun, transferByRebalance, nil)
-		if i < 9 {
-			assert.Equal(t, i+2, len(queue))
-		} else {
-			assert.Equal(t, 10, len(queue))
-		}
-	}
+	third := makeRequest(&tunnel{cc: &clientConn{connID: 14}})
+	third.tunnel.mu.started = true
+	deliver.deliver(third)
+	require.Len(t, queue, 2)
+	require.False(t, third.tunnel.mu.inTransfer, "a full queue must release admission")
+	require.Equal(t, request, <-queue)
+	deliver.deliver(third)
+	require.Len(t, queue, 2)
+	require.Equal(t, second, <-queue)
+	require.Equal(t, third, <-queue)
 }
 
 func TestMigrationRefusalClearedAfterForwardedStmtClose(t *testing.T) {
@@ -151,8 +156,11 @@ func TestMigrationRefusalClearedAfterForwardedStmtClose(t *testing.T) {
 	require.Equal(t, packet, got)
 	// No command or server response follows the close.
 	require.Eventually(t, func() bool { return !tun.migrationDeferred(time.Now()) }, time.Second, time.Millisecond)
-	queue := make(chan *tunnel, 1)
-	newTunnelDeliver(queue, logger).deliver(tun, transferByScaling, nil)
+	tun.mu.sc = &mockServerConn{cn: &CNServer{uuid: "draining"}}
+	queue := make(chan transferRequest, 1)
+	newTunnelDeliver(queue, logger, nil).deliver(transferRequest{
+		tunnel: tun, source: "draining", typ: transferByScaling,
+	})
 	require.Len(t, queue, 1)
 }
 

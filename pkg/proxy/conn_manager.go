@@ -91,7 +91,7 @@ func (s tunnelSet) countWithoutIntent(cutoff uint64, pluginOnly bool) int {
 	for t, registration := range s {
 		if registration.sequence <= cutoff &&
 			(!pluginOnly || registration.origin == routeOriginPlugin) &&
-			!t.transferIntent.Load() {
+			!t.hasTransferIntent() {
 			r++
 		}
 	}

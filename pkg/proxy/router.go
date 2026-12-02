@@ -433,25 +433,59 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	// all working CNs. The full snapshot is required because labeled and empty
 	// CNs form priority tiers: whether a cached fallback remains eligible can
 	// change when another CN is added or removed.
+	eligible, err := preferredTierContains(context.Background(), candidates, client, cn.uuid)
+	return err == nil && eligible
+}
+
+// transferStillNeeded rechecks drain and evacuation requests against current
+// discovery before either the worker or a client response starts migration.
+func transferStillNeeded(ctx context.Context, mc clusterservice.MOCluster, client clientInfo, source *CNServer, typ transferType) bool {
+	if typ == transferByScaling || source.pluginSelected {
+		needed := true
+		err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, mc,
+			clusterservice.NewServiceIDSelector(source.uuid), func(cn metadata.CNService) bool {
+				if typ == transferByScaling {
+					needed = isDraining(cn)
+				} else {
+					needed = !canRouteToCN(cn)
+				}
+				return false
+			})
+		return err == nil && needed
+	}
+
+	var candidates []metadata.CNService
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, mc, clusterservice.NewSelector(),
+		func(cn metadata.CNService) bool {
+			if canRouteToCN(cn) {
+				candidates = append(candidates, cn)
+			}
+			return true
+		})
+	if err != nil {
+		return false
+	}
+	eligible, err := preferredTierContains(ctx, candidates, client, source.uuid)
+	return err == nil && !eligible
+}
+
+func preferredTierContains(
+	ctx context.Context, candidates []metadata.CNService, client clientInfo, source string,
+) (bool, error) {
 	eligible := false
 	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
 	appendFn := func(service *metadata.CNService) {
-		if service.ServiceID == cn.uuid {
+		if service.ServiceID == source {
 			eligible = true
 		}
 	}
+	var err error
 	if client.isSuperTenant() {
-		if err := route.RouteForSuperTenantCandidates(
-			context.Background(), candidates, selector, client.username, nil, appendFn,
-		); err != nil {
-			return false
-		}
-	} else if err := route.RouteForCommonTenantCandidates(
-		context.Background(), candidates, selector, nil, appendFn,
-	); err != nil {
-		return false
+		err = route.RouteForSuperTenantCandidates(ctx, candidates, selector, client.username, nil, appendFn)
+	} else {
+		err = route.RouteForCommonTenantCandidates(ctx, candidates, selector, nil, appendFn)
 	}
-	return eligible
+	return eligible, err
 }
 
 func (r *router) connect(

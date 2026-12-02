@@ -47,8 +47,8 @@ type rebalancer struct {
 	connManager *connManager
 	// scaling is used to scale in the CN servers gracefully.
 	scaling *scaling
-	// queue takes the tunnels which need to do migration.
-	queue chan *tunnel
+	// queue owns admitted migration requests.
+	queue chan transferRequest
 	// tunnelDeliver is used to deliver tunnels to the queue.
 	tunnelDeliver *tunnelDeliver
 	// If disabled is true, rebalance does nothing.
@@ -98,14 +98,14 @@ func newRebalancer(
 		logger:      logger,
 		connManager: newConnManager(),
 		mc:          mc,
-		queue:       make(chan *tunnel, defaultQueueSize),
+		queue:       make(chan transferRequest, defaultQueueSize),
 	}
 	if logger != nil {
 		r.diagnosticLogger = logutil.NewRateLimitedLogger(logger.RawLogger())
 	} else {
 		r.diagnosticLogger = logutil.NewRateLimitedLogger(logutil.GetGlobalLogger())
 	}
-	r.tunnelDeliver = newTunnelDeliver(r.queue, logger)
+	r.tunnelDeliver = newTunnelDeliver(r.queue, logger, r.connManager)
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -155,21 +155,15 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		candidates := r.collectRebalanceCandidates(ctx, hash, pass)
-		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(candidates)))
-		for _, candidate := range candidates {
+		requests := r.collectRebalanceRequests(ctx, hash, pass)
+		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(requests)))
+		for _, request := range requests {
 			if ctx.Err() != nil {
 				return
 			}
-			r.deliverRebalanceCandidate(hash, candidate)
+			r.tunnelDeliver.deliver(request)
 		}
 	}
-}
-
-func (r *rebalancer) deliverRebalanceCandidate(hash LabelHash, c rebalanceCandidate) {
-	r.tunnelDeliver.deliver(c.tunnel, transferByRebalance, func() bool {
-		return r.connManager.hasRegistration(hash, c.source, c.tunnel, c.sequence)
-	})
 }
 
 type rebalancePass struct {
@@ -180,6 +174,10 @@ type rebalancePass struct {
 	refreshTried bool
 	refreshed    bool
 	probeUntil   time.Time
+	// Requests are sent by value, so a pass can reuse these buffers for each
+	// label group.
+	requests []transferRequest
+	probes   []transferRequest
 }
 
 func (r *rebalancer) startRebalancePass() *rebalancePass {
@@ -229,13 +227,7 @@ func (r *rebalancer) hasMissingPluginSource(hash LabelHash, pass *rebalancePass)
 	return false
 }
 
-type rebalanceCandidate struct {
-	source   string
-	tunnel   *tunnel
-	sequence uint64
-}
-
-func (r *rebalancer) collectRebalanceCandidates(ctx context.Context, hash LabelHash, pass *rebalancePass) []rebalanceCandidate {
+func (r *rebalancer) collectRebalanceRequests(ctx context.Context, hash LabelHash, pass *rebalancePass) []transferRequest {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -272,26 +264,26 @@ func (r *rebalancer) collectRebalanceCandidates(ctx context.Context, hash LabelH
 		return nil
 	}
 
-	result, needsTarget := r.selectRebalanceTunnels(hash, pass, selected)
-	for _, candidate := range needsTarget {
+	r.selectRebalanceTunnels(hash, pass, selected)
+	for _, candidate := range pass.probes {
 		if ctx.Err() != nil {
 			return nil
 		}
 		if pass.hasTarget(ctx, candidate, label.isSuperTenant()) {
-			result = append(result, candidate)
+			pass.requests = append(pass.requests, candidate)
 		}
 	}
-	return result
+	return pass.requests
 }
 
-func (r *rebalancer) selectRebalanceTunnels(
-	hash LabelHash, pass *rebalancePass, selected map[string]struct{},
-) ([]rebalanceCandidate, []rebalanceCandidate) {
+func (r *rebalancer) selectRebalanceTunnels(hash LabelHash, pass *rebalancePass, selected map[string]struct{}) {
+	pass.requests = pass.requests[:0]
+	pass.probes = pass.probes[:0]
 	r.connManager.Lock()
 	defer r.connManager.Unlock()
 	ci := r.connManager.conns[hash]
 	if ci == nil {
-		return nil, nil
+		return
 	}
 
 	var upperLimit, pluginUpperLimit int
@@ -316,13 +308,11 @@ func (r *rebalancer) selectRebalanceTunnels(
 		upperLimit, pluginUpperLimit = limit(routeCount), limit(total)
 	}
 
-	var result []rebalanceCandidate
-	var needsTarget []rebalanceCandidate
 	now := time.Now()
 	for source, tuns := range ci.cnTunnels {
 		if _, inRoute := selected[source]; inRoute {
 			excess := tuns.countWithoutIntent(pass.cutoff, false) - upperLimit
-			result = appendBalanceCandidates(result, source, tuns, excess, pass.cutoff, now, false)
+			pass.appendBalanceRequests(source, tuns, excess, now, false)
 			continue
 		}
 
@@ -335,48 +325,44 @@ func (r *rebalancer) selectRebalanceTunnels(
 			if reg.origin == routeOriginPlugin && (serving || !present && !pass.refreshed) {
 				continue
 			}
-			candidate := rebalanceCandidate{source, tun, reg.sequence}
+			evacuation := transferRequest{tunnel: tun, source: source, sequence: reg.sequence, typ: transferByEvacuation}
 			if len(selected) > 0 {
-				result = append(result, candidate)
+				pass.requests = append(pass.requests, evacuation)
 			} else if len(pass.candidates) > 0 {
-				needsTarget = append(needsTarget, candidate)
+				pass.probes = append(pass.probes, evacuation)
 			}
 		}
 		if serving && len(selected) > 0 {
 			// Preserve load balancing on live plugin-selected sources without
 			// treating a label mismatch as a reason to evacuate them.
 			excess := tuns.countWithoutIntent(pass.cutoff, true) - pluginUpperLimit
-			result = appendBalanceCandidates(result, source, tuns, excess, pass.cutoff, now, true)
+			pass.appendBalanceRequests(source, tuns, excess, now, true)
 		}
 	}
-	return result, needsTarget
 }
 
-func appendBalanceCandidates(
-	dst []rebalanceCandidate, source string, tuns tunnelSet, excess int, cutoff uint64, now time.Time, pluginOnly bool,
-) []rebalanceCandidate {
+func (p *rebalancePass) appendBalanceRequests(source string, tuns tunnelSet, excess int, now time.Time, pluginOnly bool) {
 	if excess <= 0 {
-		return dst
+		return
 	}
 	for tun, reg := range tuns {
-		if reg.sequence == 0 || reg.sequence > cutoff || pluginOnly && reg.origin != routeOriginPlugin ||
+		if reg.sequence == 0 || reg.sequence > p.cutoff || pluginOnly && reg.origin != routeOriginPlugin ||
 			tun.migrationDeferred(now) {
 			continue
 		}
-		dst = append(dst, rebalanceCandidate{source, tun, reg.sequence})
+		p.requests = append(p.requests, transferRequest{tunnel: tun, source: source, sequence: reg.sequence, typ: transferByRebalance})
 		// Pending intent is already excluded from the excess count, but
 		// queueing those tunnels can migrate them without client activity.
-		if !tun.transferIntent.Load() {
+		if !tun.hasTransferIntent() {
 			excess--
 			if excess == 0 {
-				break
+				return
 			}
 		}
 	}
-	return dst
 }
 
-func (p *rebalancePass) hasTarget(ctx context.Context, candidate rebalanceCandidate, superTenant bool) bool {
+func (p *rebalancePass) hasTarget(ctx context.Context, candidate transferRequest, superTenant bool) bool {
 	tun := candidate.tunnel
 	// The event handler can hold this lock during a client write. A busy
 	// tunnel can be reconsidered in the next pass.
@@ -423,9 +409,13 @@ func (p *rebalancePass) hasTarget(ctx context.Context, candidate rebalanceCandid
 func (r *rebalancer) handleTransfer(ctx context.Context) {
 	for {
 		select {
-		case tun := <-r.queue:
+		case request := <-r.queue:
 			v2.ProxyTransferQueueSizeGauge.Set(float64(len(r.queue)))
-			if err := tun.transfer(ctx); err != nil {
+			if ctx.Err() != nil {
+				request.tunnel.finishTransferAttempt(noTransferIntent, false)
+				return
+			}
+			if err := request.tunnel.transfer(ctx, request.typ); err != nil {
 				if !isMigrationRefusal(err) {
 					r.logger.Error("failed to do transfer", zap.Error(err))
 				}

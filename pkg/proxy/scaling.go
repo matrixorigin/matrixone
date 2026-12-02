@@ -40,6 +40,9 @@ type scaling struct {
 	mc clusterservice.MOCluster
 	// tunnelDeliver is used to deliver tunnel to the queue.
 	tunnelDeliver *tunnelDeliver
+	// Keep observed drains while the source still has sessions. Discovery can
+	// remove the CN before a busy tunnel admits the first transfer.
+	draining map[string]struct{}
 }
 
 func newScaling(
@@ -52,6 +55,7 @@ func newScaling(
 		connManager:   cm,
 		mc:            mc,
 		tunnelDeliver: tunnelDeliver,
+		draining:      make(map[string]struct{}),
 	}
 }
 
@@ -73,26 +77,29 @@ func (s *scaling) doScaling() {
 	if s.disabled {
 		return
 	}
-	drainingCNs := make([]string, 0, 100)
-	s.mc.GetCNService(clusterservice.NewSelectAll(), func(s metadata.CNService) bool {
-		if isDraining(s) {
-			drainingCNs = append(drainingCNs, s.ServiceID)
+	var observed int
+	s.mc.GetCNService(clusterservice.NewSelectAll(), func(cn metadata.CNService) bool {
+		if isDraining(cn) {
+			observed++
+			s.draining[cn.ServiceID] = struct{}{}
+		} else {
+			delete(s.draining, cn.ServiceID)
 		}
 		return true
 	})
-	v2.ProxyDrainCounter.Add(float64(len(drainingCNs)))
-	for _, cn := range drainingCNs {
-		tuns := s.connManager.getTunnelsByCNID(cn)
-		tunNum := len(tuns)
-		if tunNum == 0 {
+	v2.ProxyDrainCounter.Add(float64(observed))
+	for cn := range s.draining {
+		tunnels := s.connManager.getTunnelsByCNID(cn)
+		if len(tunnels) == 0 {
+			delete(s.draining, cn)
 			continue
 		}
 		s.logger.Info("transferring tunnels on CN",
-			zap.Int("tunnel number", len(tuns)),
+			zap.Int("tunnel number", len(tunnels)),
 			zap.String("CN ID", cn),
 		)
-		for _, t := range tuns {
-			s.tunnelDeliver.deliver(t, transferByScaling, nil)
+		for _, t := range tunnels {
+			s.tunnelDeliver.deliver(transferRequest{tunnel: t, source: cn, typ: transferByScaling})
 		}
 	}
 }

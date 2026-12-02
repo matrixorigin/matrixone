@@ -64,7 +64,7 @@ func (c *gatedDiscoveryCluster) pause() {
 }
 
 func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
-	candidates := r.collectRebalanceCandidates(context.Background(), hash, r.startRebalancePass())
+	candidates := r.collectRebalanceRequests(context.Background(), hash, r.startRebalancePass())
 	tunnels := make([]*tunnel, 0, len(candidates))
 	for _, candidate := range candidates {
 		tunnels = append(tunnels, candidate.tunnel)
@@ -450,31 +450,90 @@ func TestRebalanceRejectsSupersededRegistration(t *testing.T) {
 		{name: "reconnected to same CN", next: source},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			queue := make(chan *tunnel, 1)
-			re := &rebalancer{mc: mc, connManager: newConnManager(), tunnelDeliver: newTunnelDeliver(queue, logger)}
+			queue := make(chan transferRequest, 1)
+			manager := newConnManager()
+			re := &rebalancer{mc: mc, connManager: manager, tunnelDeliver: newTunnelDeliver(queue, logger, manager)}
 			tun := newTunnel(t.Context(), logger, nil)
 			t.Cleanup(func() { require.NoError(t, tun.Close()) })
 			tun.cc = &clientConn{}
 			tun.mu.started = true
+			tun.mu.sc = &mockServerConn{cn: source}
 			re.connManager.connect(source, tun)
-			candidates := re.collectRebalanceCandidates(t.Context(), hash, re.startRebalancePass())
+			candidates := re.collectRebalanceRequests(t.Context(), hash, re.startRebalancePass())
 			require.Len(t, candidates, 1)
 			last := source
 			if tc.next != nil {
 				// A competing migration finishes between selection and queue admission.
 				re.connManager.disconnect(source, tun)
 				re.connManager.connect(tc.next, tun)
+				tun.mu.sc = &mockServerConn{cn: tc.next}
 				last = tc.next
 			}
 			defer re.connManager.disconnect(last, tun)
-			re.deliverRebalanceCandidate(hash, candidates[0])
+			re.tunnelDeliver.deliver(candidates[0])
 			require.Equal(t, tc.queued, tun.mu.inTransfer)
 			if tc.queued {
 				require.Len(t, queue, 1)
-				require.Same(t, tun, <-queue)
+				require.Equal(t, candidates[0], <-queue)
 			} else {
 				require.Empty(t, queue)
 			}
+		})
+	}
+}
+
+func TestRebalanceCancelsObsoleteEvacuation(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	t.Cleanup(mc.Close)
+	hash := LabelHash("evacuation")
+	label := newLabelInfo("t1", nil)
+	preferred := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
+	other := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t2"}}}
+	source := prepareCN("source", hc, hash, label, other)
+	prepareCN("peer", hc, hash, label, preferred)
+	for _, deferred := range []bool{false, true} {
+		name := "waiting in queue"
+		if deferred {
+			name = "waiting for transaction"
+		}
+		t.Run(name, func(t *testing.T) {
+			hc.updateCN(source.uuid, source.addr, other)
+			mc.ForceRefresh(true)
+			manager := newConnManager()
+			queue := make(chan transferRequest, 1)
+			re := &rebalancer{mc: mc, connManager: manager,
+				tunnelDeliver: newTunnelDeliver(queue, rt.Logger(), manager)}
+			tun := newTunnel(t.Context(), rt.Logger(), newCounterSet(), withRebalancer(re))
+			t.Cleanup(func() { require.NoError(t, tun.Close()) })
+			tun.cc = &clientConn{}
+			tun.mu.started = true
+			tun.mu.sc = &mockServerConn{cn: source}
+			tun.mu.csp = &pipe{}
+			tun.mu.scp = &pipe{src: newMySQLConn("", nil, 0, nil, nil, false, 0)}
+			tun.mu.scp.mu.inTxn = true
+			manager.connect(source, tun)
+			re.doRebalanceContext(t.Context())
+			require.Len(t, queue, 1)
+			request := <-queue
+			if deferred {
+				require.ErrorIs(t, tun.transfer(t.Context(), request.typ), moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.True(t, tun.hasTransferIntent())
+			}
+
+			// Both CNs are eligible again. Destination selection could still
+			// find a peer, but this evacuation has lost its reason to move.
+			hc.updateCN(source.uuid, source.addr, preferred)
+			mc.ForceRefresh(true)
+			if deferred {
+				require.NoError(t, tun.transferSync(t.Context()))
+			} else {
+				require.NoError(t, tun.transfer(t.Context(), request.typ))
+				require.Zero(t, tun.counterSet.connMigrationRequested.Load())
+			}
+			require.False(t, tun.hasTransferIntent())
+			require.False(t, tun.mu.inTransfer)
 		})
 	}
 }
@@ -831,10 +890,12 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 
 	// Test admission as well as selection for a registration removed while
 	// the collector is waiting on the plugin.
-	queue := make(chan *tunnel, 1)
-	re.tunnelDeliver = newTunnelDeliver(queue, rt.Logger())
+	queue := make(chan transferRequest, 1)
+	re.tunnelDeliver = newTunnelDeliver(queue, rt.Logger(), manager)
 	tun.mu.started = true
+	tun.mu.sc = &mockServerConn{cn: source}
 	blocked.mu.started = true
+	blocked.mu.sc = &mockServerConn{cn: source}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	pr.plugin = &mockPlugin{mockRecommendCNFn: func(ctx context.Context, _ clientInfo) (*pluginpb.Recommendation, error) {
@@ -894,7 +955,7 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 		return &pluginpb.Recommendation{Action: pluginpb.Select, CN: recommended}, nil
 	}}
 	pass := re.startRebalancePass()
-	candidates := re.collectRebalanceCandidates(probeCtx, hash, pass)
+	candidates := re.collectRebalanceRequests(probeCtx, hash, pass)
 	require.Len(t, candidates, 1)
 	require.Same(t, tun, candidates[0].tunnel)
 }
@@ -976,10 +1037,10 @@ func TestCollectTunnelsRefreshHonorsCancellation(t *testing.T) {
 	gate := blockingRefreshCluster{MOCluster: mc, entered: make(chan struct{})}
 	re := &rebalancer{mc: gate, connManager: manager}
 	ctx, cancel := context.WithCancel(context.Background())
-	result := make(chan []rebalanceCandidate, 1)
+	result := make(chan []transferRequest, 1)
 	go func() {
 		pass := re.startRebalancePass()
-		result <- re.collectRebalanceCandidates(ctx, hash, pass)
+		result <- re.collectRebalanceRequests(ctx, hash, pass)
 	}()
 	select {
 	case <-gate.entered:

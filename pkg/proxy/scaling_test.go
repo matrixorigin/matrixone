@@ -125,14 +125,16 @@ func TestScalingRetainsUnqueuedDrain(t *testing.T) {
 			mc := clusterservice.NewMOCluster("", hc, time.Hour)
 			defer mc.Close()
 			mc.ForceRefresh(true)
-			queue := make(chan *tunnel, 1)
+			queue := make(chan transferRequest, 1)
 			manager := newConnManager()
-			s := newScaling(manager, newTunnelDeliver(queue, logger), mc, logger, false)
+			s := newScaling(manager, newTunnelDeliver(queue, logger, manager), mc, logger, false)
 			tun := newTunnel(t.Context(), logger, nil, withRebalancePolicy(RebalancePolicyPassive))
 			defer func() { require.NoError(t, tun.Close()) }()
 			tun.cc = &clientConn{}
 			tun.mu.started = true
-			manager.connect(&CNServer{uuid: "draining"}, tun)
+			source := &CNServer{uuid: "draining"}
+			tun.mu.sc = &mockServerConn{cn: source}
+			manager.connect(source, tun)
 			if reason == "busy" {
 				func() {
 					tun.mu.Lock()
@@ -149,15 +151,23 @@ func TestScalingRetainsUnqueuedDrain(t *testing.T) {
 					}
 				}()
 			} else {
-				queue <- nil
+				queue <- transferRequest{}
 				s.doScaling()
-				require.Nil(t, <-queue)
+				require.Equal(t, transferRequest{}, <-queue)
 			}
 			require.False(t, tun.mu.inTransfer)
 			require.Empty(t, queue)
-			require.True(t, tun.transferIntent.Load(), "the draining CN can disappear before the next scan")
-			require.NoError(t, tun.Close())
-			require.False(t, tun.transferIntent.Load(), "closing the tunnel releases the pending intent")
+			hc.Lock()
+			hc.value.CNStores = nil
+			hc.Unlock()
+			mc.ForceRefresh(true)
+			s.doScaling()
+			require.Len(t, queue, 1, "retain the drain after discovery removes the source")
+			require.Equal(t, transferRequest{tunnel: tun, source: source.uuid, typ: transferByScaling}, <-queue)
+
+			manager.disconnect(source, tun)
+			s.doScaling()
+			require.Empty(t, s.draining)
 		})
 	}
 }

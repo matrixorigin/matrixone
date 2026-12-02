@@ -90,11 +90,13 @@ func withCacheReuseBarrier() tunnelOption {
 	}
 }
 
-type transferType int
+type transferType uint8
 
 const (
-	transferByRebalance transferType = 0
-	transferByScaling   transferType = 1
+	noTransferIntent transferType = iota
+	transferByRebalance
+	transferByEvacuation
+	transferByScaling
 )
 
 // tunnel is used to forward client message to CN server.
@@ -127,19 +129,15 @@ type tunnel struct {
 	rebalancePolicy RebalancePolicy
 	// connCacheEnabled indicates if the connection cache is enabled.
 	connCacheEnabled bool
-	// transferType is the type for transferring: rebalancing and scaling.
-	transferType transferType
 	// realConn indicates the connection in the tunnel is a real network
 	// connection but not a net.Pipe. It is used for testing. If it does NOt
 	// run in testing, the Close() method does not to be called, as it is
 	// closed in goetty module.
 	realConn bool
 
-	// transferIntent indicates that this tunnel was tried to transfer to
-	// other servers, but not safe to. Set it to true to do the transfer
-	// more proactive.
-	// It only works if RebalancePolicy is "active".
-	transferIntent atomic.Bool
+	// transferIntent holds the reason to retry an unsafe transfer at the
+	// next safe response boundary. Passive rebalance reserves this for drains.
+	transferIntent atomic.Uint32
 	// A zero deadline waits for client activity. A nonzero deadline rate
 	// limits new attempts after changes that may have no client response.
 	migrationRetryAt atomic.Pointer[time.Time]
@@ -648,26 +646,24 @@ func (t *tunnel) canStartTransfer(sync bool) bool {
 	return true
 }
 
-func (t *tunnel) setTransferIntent(i bool) {
-	t.setTransferIntentForType(i, t.getTransferType())
+func (t *tunnel) hasTransferIntent() bool {
+	return t.transferIntent.Load() != uint32(noTransferIntent)
 }
 
-func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
-	if i && (t.ctx != nil && t.ctx.Err() != nil ||
-		t.rebalancePolicy == RebalancePolicyPassive && typ == transferByRebalance) {
+// setTransferIntent is called with t.mu held.
+func (t *tunnel) setTransferIntent(typ transferType) {
+	if typ != noTransferIntent && typ != transferByScaling && t.rebalancePolicy == RebalancePolicyPassive {
 		return
 	}
-	if t.transferIntent.Swap(i) != i {
-		t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
-		if i {
-			v2.ProxyConnectionsTransferIntentGauge.Inc()
-		} else {
-			v2.ProxyConnectionsTransferIntentGauge.Dec()
-		}
+	pending := typ != noTransferIntent
+	if hadIntent := t.transferIntent.Swap(uint32(typ)) != uint32(noTransferIntent); hadIntent == pending {
+		return
 	}
-	// A scaling caller can publish intent without the tunnel lock.
-	if i && t.ctx != nil && t.ctx.Err() != nil {
-		t.setTransferIntentForType(false, typ)
+	t.logger.Info("set tunnel transfer intent", zap.Bool("value", pending))
+	if pending {
+		v2.ProxyConnectionsTransferIntentGauge.Inc()
+	} else {
+		v2.ProxyConnectionsTransferIntentGauge.Dec()
 	}
 }
 
@@ -694,28 +690,36 @@ func (t *tunnel) deferMigration(err error, now time.Time) {
 	t.migrationRetryAt.Store(&retryAt)
 }
 
-func (t *tunnel) tryStartTransferAttempt() bool {
+func (t *tunnel) claimTransferIntent() transferType {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.mu.inTransfer || t.migrationDeferred(time.Now()) {
-		return false
+	typ := transferType(t.transferIntent.Load())
+	if typ == noTransferIntent || t.mu.closed || t.mu.inTransfer || t.migrationDeferred(time.Now()) {
+		return noTransferIntent
 	}
 	t.mu.inTransfer = true
-	return true
+	return typ
 }
 
-// finishTransferAttempt clears the queue latch for attempts that exit before pipes are paused.
-func (t *tunnel) finishTransferAttempt() {
+// finishTransferAttempt releases a reservation made before the pipes were paused.
+// An obsolete attempt clears its own intent. A retry retains the highest
+// priority pending reason, with scaling ahead of rebalance.
+func (t *tunnel) finishTransferAttempt(typ transferType, retry bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	pending := transferType(t.transferIntent.Load())
+	if retry && !t.mu.closed && typ > pending {
+		t.setTransferIntent(typ)
+	} else if !retry && typ == pending {
+		t.setTransferIntent(noTransferIntent)
+	}
 	t.mu.inTransfer = false
 }
 
 func (t *tunnel) finishTransfer(start time.Time) {
-	t.setTransferIntent(false)
-	t.setTransferType(transferByRebalance)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.setTransferIntent(noTransferIntent)
 	t.mu.inTransfer = false
 	resume := func(p *pipe) {
 		p.mu.Lock()
@@ -756,14 +760,15 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 }
 
 // transfer transfers the serverConn of tunnel to a new one.
-func (t *tunnel) transfer(ctx context.Context) error {
+func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
+	if t.cancelObsoleteTransfer(ctx, typ) {
+		return nil
+	}
 	t.counterSet.connMigrationRequested.Add(1)
 	// Must check if it is safe to start the transfer.
 	if ok := t.canStartTransfer(false); !ok {
 		t.logger.Info("cannot start transfer safely")
-		typ := t.getTransferType()
-		t.finishTransferAttempt()
-		t.setTransferIntentForType(true, typ)
+		t.finishTransferAttempt(typ, true)
 		t.counterSet.connMigrationCannotStart.Add(1)
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
@@ -801,13 +806,13 @@ func (t *tunnel) transfer(ctx context.Context) error {
 }
 
 func (t *tunnel) transferSync(ctx context.Context) error {
-	if ok := t.tryStartTransferAttempt(); !ok {
-		t.logger.Info("tunnel is already in transfer, skip sync transfer")
+	typ := t.claimTransferIntent()
+	if typ == noTransferIntent || t.cancelObsoleteTransfer(ctx, typ) {
 		return nil
 	}
 	// Must check if it is safe to start the transfer.
 	if ok := t.canStartTransfer(true); !ok {
-		t.finishTransferAttempt()
+		t.finishTransferAttempt(noTransferIntent, false)
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	start := time.Now()
@@ -824,6 +829,26 @@ func (t *tunnel) transferSync(ctx context.Context) error {
 	}
 	v2.ProxyTransferSuccessCounter.Inc()
 	return nil
+}
+
+func (t *tunnel) cancelObsoleteTransfer(ctx context.Context, typ transferType) bool {
+	if typ == transferByRebalance {
+		return false
+	}
+	// The reservation keeps the backend stable until this attempt finishes.
+	if t.rebalancer != nil && t.mu.sc != nil {
+		if source := t.mu.sc.GetCNServer(); source != nil {
+			client := clientInfo{labelInfo: source.reqLabel}
+			if cc, ok := t.cc.(*clientConn); ok {
+				client.username = cc.clientInfo.username
+			}
+			if transferStillNeeded(ctx, t.rebalancer.mc, client, source, typ) {
+				return false
+			}
+		}
+	}
+	t.finishTransferAttempt(typ, false)
+	return true
 }
 
 // getNewServerConn selects a new CN server and connects to it then
@@ -849,14 +874,6 @@ func (t *tunnel) getNewServerConn(ctx context.Context) (ServerConn, *MySQLConn, 
 	), nil
 }
 
-func (t *tunnel) getTransferType() transferType {
-	return t.transferType
-}
-
-func (t *tunnel) setTransferType(typ transferType) {
-	t.transferType = typ
-}
-
 // Close closes the tunnel.
 func (t *tunnel) Close() error {
 	t.closeOnce.Do(func() {
@@ -864,6 +881,7 @@ func (t *tunnel) Close() error {
 		// cancellation can race a replacement into publishing new state.
 		t.mu.Lock()
 		t.mu.closed = true
+		t.setTransferIntent(noTransferIntent)
 		cc, sc := t.mu.clientConn, t.mu.serverConn
 		serverC := t.mu.sc
 		t.mu.Unlock()
@@ -871,7 +889,6 @@ func (t *tunnel) Close() error {
 		if t.ctxCancel != nil {
 			t.ctxCancel()
 		}
-		t.setTransferIntentForType(false, transferByScaling)
 		// Close the event channels.
 		close(t.reqC)
 		// close(t.respC)
@@ -1090,7 +1107,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 				p.mu.inTxn = inTxn
 			}
 			p.tun.trackServerResponse(tempBuf)
-			if !p.mu.inTxn && p.tun.transferIntent.Load() && !rotated {
+			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated {
 				peer.wg.Add(1)
 				p.transferred = true
 			}

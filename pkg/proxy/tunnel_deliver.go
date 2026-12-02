@@ -23,6 +23,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
+// A request identifies the source seen by its producer. Rebalance requests
+// also carry the registration sequence to distinguish reconnections to it.
+type transferRequest struct {
+	tunnel   *tunnel
+	source   string
+	sequence uint64
+	typ      transferType
+}
+
 var (
 	eventTunnelTransferSkippedNotStarted = logutil.Event{Name: "proxy.tunnel.transfer-skipped-not-started", Message: "tunnel has not started, skip transfer"}
 	eventTunnelTransferSkippedInProgress = logutil.Event{Name: "proxy.tunnel.transfer-skipped-in-progress", Message: "tunnel is already in transfer, skip transfer"}
@@ -30,29 +39,20 @@ var (
 )
 
 type tunnelDeliver struct {
-	logger *log.MOLogger
-	queue  chan<- *tunnel
+	logger      *log.MOLogger
+	queue       chan<- transferRequest
+	connManager *connManager
 }
 
-// newTunnelDeliver creates a new tunnel deliver.
-func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) *tunnelDeliver {
-	return &tunnelDeliver{
-		logger: logger,
-		queue:  queue,
-	}
+func newTunnelDeliver(queue chan<- transferRequest, logger *log.MOLogger, cm *connManager) *tunnelDeliver {
+	return &tunnelDeliver{logger: logger, queue: queue, connManager: cm}
 }
 
-// deliver reserves the tunnel for the worker. validate, when set, checks
-// that the selected backend is still current while the reservation lock is held.
-func (d *tunnelDeliver) deliver(t *tunnel, typ transferType, validate func() bool) {
-	if t == nil {
-		return
-	}
-	if !t.mu.TryLock() {
-		if typ == transferByScaling {
-			// Discovery may remove the draining CN before the next pass.
-			t.setTransferIntentForType(true, transferByScaling)
-		}
+// deliver validates the source and claims the transfer under one tunnel lock.
+// A busy tunnel can be reconsidered without waiting on its data path.
+func (d *tunnelDeliver) deliver(request transferRequest) {
+	t := request.tunnel
+	if t == nil || !t.mu.TryLock() {
 		return
 	}
 	defer t.mu.Unlock()
@@ -69,20 +69,25 @@ func (d *tunnelDeliver) deliver(t *tunnel, typ transferType, validate func() boo
 		})
 		return
 	}
-	if validate != nil && !validate() {
+	if t.mu.sc == nil {
+		return
+	}
+	source := t.mu.sc.GetCNServer()
+	if source == nil || source.uuid != request.source {
+		return
+	}
+	// A re-registration on the same CN also invalidates a rebalance selection.
+	// This lock order matches replacement closing its old backend.
+	if request.typ != transferByScaling &&
+		!d.connManager.hasRegistration(source.hash, source.uuid, t, request.sequence) {
 		return
 	}
 
-	t.setTransferType(typ)
 	t.mu.inTransfer = true
 	select {
-	case d.queue <- t:
+	case d.queue <- request:
 	default:
 		t.mu.inTransfer = false
-		t.setTransferType(transferByRebalance)
-		if typ == transferByScaling {
-			t.setTransferIntentForType(true, transferByScaling)
-		}
 		d.logger.WarnEventLazy(eventProxyRebalanceQueueFull, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID()), zap.Int("queue-capacity", cap(d.queue))}
 		})
