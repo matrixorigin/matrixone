@@ -108,19 +108,48 @@ func (builder *QueryBuilder) makeUpdateChangedRowsExpr(
 	if proc == nil || !proc.Base.SessionInfo.CountUpdateChangedRows {
 		return nil, nil
 	}
-	return builder.makeUpdateChangedRowsPredicate(alias, selectNode, selectNodeTag, oldColName2Idx, newColName2Idx)
+	// The changed-row protocol marker keeps the historical collation-key
+	// comparison (committedBytes=false), so affected-row accounting and
+	// ODKU are unchanged by the automatic ON UPDATE fix.
+	return builder.makeUpdateChangedRowsPredicate(alias, selectNode, selectNodeTag, oldColName2Idx, newColName2Idx, false)
 }
 
 // makeUpdateChangedRowsPredicate is also used to guard automatic ON UPDATE
 // expressions. The changed-row marker is optional protocol metadata, but the
 // predicate itself is required for MySQL's rule that a no-op UPDATE must not
 // refresh CURRENT_TIMESTAMP columns.
+//
+// committedBytes is opt-in. MySQL refreshes an unassigned automatic ON
+// UPDATE timestamp exactly when the stored row image changes, so the
+// automatic ON UPDATE guard in bindUpdate passes true: assigned text columns
+// under a native Unicode collation are compared as serial()-packed
+// committed bytes instead of collation keys, which keeps <=> NULL-safe and
+// byte-exact, with CHAR keeping its trailing-space rtrim above.
+// Byte-identical assignments keep the timestamp. The changed-row protocol
+// marker passes false and keeps the historical collation-key comparison, so
+// ordinary affected-row counts and ODKU are unchanged, even for tables
+// without automatic columns.
+//
+// needCommittedBytesGuard reports which assigned column types <=> would
+// compare as native Unicode collation keys instead of committed bytes. It
+// is consulted only by this opt-in mode, i.e. by the automatic ON UPDATE
+// guard for issue #33660; binary-collated and legacy text identities already
+// compare raw bytes, and no column of any other type is rewritten.
+func needCommittedBytesGuard(typ plan.Type) bool {
+	switch types.T(typ.Id) {
+	case types.T_char, types.T_varchar, types.T_text:
+		return types.IsUnicodeCollation(uint8(typ.Charset))
+	}
+	return false
+}
+
 func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	alias string,
 	selectNode *plan.Node,
 	selectNodeTag int32,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	committedBytes bool,
 ) (*plan.Expr, error) {
 
 	updatedCols := make([]string, 0)
@@ -167,6 +196,21 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 				return nil, err
 			}
 			newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "rtrim", []*plan.Expr{newExpr})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if committedBytes && needCommittedBytesGuard(oldTyp) {
+			// <=> below would answer collation-key equality for this column:
+			// pack the committed byte representations first so the guard
+			// follows the stored row image. serial is the lossless packing of
+			// the original value; being strict it maps NULL cells to NULL, so
+			// <=> stays NULL-safe and byte-exact.
+			oldExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{oldExpr})
+			if err != nil {
+				return nil, err
+			}
+			newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{newExpr})
 			if err != nil {
 				return nil, err
 			}
@@ -879,7 +923,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 			needsAutomaticConsumer = true
 			predicate, predicateErr := builder.makeUpdateChangedRowsPredicate(
-				alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx)
+				alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx, true)
 			if predicateErr != nil {
 				return 0, predicateErr
 			}
