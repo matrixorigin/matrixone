@@ -211,7 +211,7 @@ func (node *DropIndex) Format(ctx *FmtCtx) {
 		ctx.WriteString(" if exists")
 	}
 	ctx.WriteByte(' ')
-	ctx.WriteString(string(node.Name))
+	ctx.WriteIdentifier(node.Name)
 
 	ctx.WriteString(" on ")
 	node.TableName.Format(ctx)

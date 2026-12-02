@@ -268,6 +268,17 @@ $$
 rows, err = mo.sql("update db_join_clone_src.convert_probe set n = n + 1 where convert('04:05:06.123456', time(0)) is null")
 out_answer = 1 if err == None else 0
 $$;
+create table db_join_clone_src.index_probe(n int);
+create procedure db_join_clone_src.p_create_index(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("create index `ix using btree` on db_join_clone_src.index_probe(n)")
+out_answer = 1 if err == None else 0
+$$;
+create procedure db_join_clone_src.p_drop_index(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("drop index `ix using btree` on db_join_clone_src.index_probe")
+out_answer = 1 if err == None else 0
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -361,6 +372,13 @@ call db_join_clone_dst.p_time_convert(@convert_target);
 select @convert_source, @convert_target;
 select n as source_updates from db_join_clone_src.convert_probe;
 select n as clone_updates from db_join_clone_dst.convert_probe;
+call db_join_clone_src.p_create_index(@index_source);
+call db_join_clone_dst.p_create_index(@index_target);
+select @index_source, @index_target;
+select table_schema, index_name from information_schema.statistics where table_schema in ('db_join_clone_src', 'db_join_clone_dst') and table_name = 'index_probe' order by table_schema, index_name;
+call db_join_clone_dst.p_drop_index(@index_dropped);
+select @index_dropped;
+select table_schema, index_name from information_schema.statistics where table_schema in ('db_join_clone_src', 'db_join_clone_dst') and table_name = 'index_probe' order by table_schema, index_name;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

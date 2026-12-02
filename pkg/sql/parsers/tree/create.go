@@ -4339,7 +4339,7 @@ func (node *CreateIndex) Format(ctx *FmtCtx) {
 	}
 
 	ctx.WriteString("index ")
-	node.Name.Format(ctx)
+	ctx.WriteIdentifier(node.Name)
 	ctx.WriteByte(' ')
 
 	if node.IndexOption != nil && node.IndexOption.IType != INDEX_TYPE_INVALID {
