@@ -285,6 +285,34 @@ select id,data,a,b,j,g,h,j is null,hex(j) from binding_nn_src order by id;
 2  ¦  {}  ¦  0  ¦  1  ¦  null  ¦  0  ¦  0  ¦  1  ¦  null  𝄀
 3  ¦  {"kind": null}  ¦  4  ¦  5  ¦  null  ¦  8  ¦  8  ¦  0  ¦  6E756C6C
 drop database table_dump_load_nn_restore_bvt;
+create stage table_dump_legacy_random_stage url = 'file://$resources/table_dump_random_bytes_v429/';
+begin;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+rollback;
+select count(*) as restored_tables from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_random_bytes';
+restored_tables
+0
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select id,n,hex(fingerprint) from restored_random_bytes order by id;
+id    n    hex(fingerprint)
+1    4    5F0CBB2D
+2    5    935F50E184
+insert into restored_random_bytes(id,n) values (3,8);
+select length(fingerprint) as bytes from restored_random_bytes where id=3;
+bytes
+8
+insert into restored_random_bytes(id,n) values (-1,4);
+constraint violation: Check constraint 'historical_valid' is violated
+create table new_random_check (n int, check(length(random_bytes(n)) = n));
+invalid input: check constraint cannot contain a non-deterministic function
+truncate table restored_random_bytes;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select count(*) as restored_rows from restored_random_bytes;
+restored_rows
+2
+drop stage table_dump_legacy_random_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';

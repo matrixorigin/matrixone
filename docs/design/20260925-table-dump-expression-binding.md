@@ -24,13 +24,20 @@ validator, execution path or expression cache is added.
 Binding-dependent dumps now emit format3 with the existing payload layout.
 New readers accept v1/v2/v3; v2/v3 share validation/restoration. Older v2 readers
 explicitly reject v3 instead of accepting and ignoring non-division bindings.
-An ambiguous v1 restore requests a new dump before object/catalog mutation.
+An ambiguous v1 restore requests a new dump before publishing the target.
 Whole declaration origins, positions, nullability, storage and types are checked;
 only expression fields are transplanted, preserving destination identity.
 Fresh SQL retains current normalization. Direct TIMESTAMPADD functional indexes
 remain excluded by their eligibility owner; ordinary indexes over generated
 results remain supported. Additional classification cost is confined to DDL,
 DUMP and LOAD; per-row normalization is unchanged.
+
+For a missing target in an existing database, administrator-only `LOAD TABLE`
+replays the self-contained `CREATE TABLE` from the archive under the requested
+target name. It verifies the schema and installs the objects in the same
+transaction, so a failed load rolls back the new table. Replay can bind
+historical `RANDOM_BYTES` generated columns and CHECK constraints. Ordinary
+DDL applies the current determinism rules.
 
 Current frozen-base allocations: main charset118, coordinator subquery119, session
 authorization120, unsigned DECIMAL DIV121 and functions599/600 stay published;
@@ -385,10 +392,9 @@ commit. Validate this path with an injected failure after ReplaceDef followed
 by a successful explicit COMMIT and catalog/readback check; if the rollback
 does not hold for LOAD, block delivery rather than rely on this assumption.
 
-LOAD already requires an account or system administrator. The new input remains
-untrusted despite that privilege: validate length before allocating, validate
-SQL-derived semantics before catalog write, scope all catalog lookups to the
-target tenant and locked table ID, and give deterministic errors without
+LOAD already requires an account or system administrator. Bound archive inputs,
+validate SQL-derived semantics before publishing the target, scope catalog
+lookups to the target tenant and locked table ID, and give deterministic errors without
 printing executable payloads or secrets. Existing statement/transaction
 logging provides diagnosis; a v1 precision rejection must identify the remedy.
 Rollback is to stop emitting v2 and use the old reader only for unaffected

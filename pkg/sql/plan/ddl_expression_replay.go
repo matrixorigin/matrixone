@@ -29,6 +29,14 @@ import (
 )
 
 type persistedDDLReplayKey struct{}
+type legacyTableExpressionReplayKey struct{}
+
+// WithLegacyTableExpressionReplay permits historical RANDOM_BYTES in
+// generated columns and CHECK constraints while a persisted definition is
+// replayed or verified.
+func WithLegacyTableExpressionReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, true)
+}
 
 // persistedDDLReplay carries the already-bound expressions of an existing
 // table through SQL reconstruction. New declarations and physical type changes
@@ -98,8 +106,7 @@ func checkReferencesPreservedByColID(expr *planpb.Expr, originalCols []*planpb.C
 }
 
 // WithPersistedDDLReplay scopes expression preservation to one reconstructed
-// CREATE, used by COPY ALTER and CREATE TABLE LIKE. It does not change the
-// ordinary CREATE path.
+// CREATE used by COPY ALTER, CREATE TABLE LIKE, and TRUNCATE.
 func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableDef) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"context"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -42,16 +41,19 @@ func TestTableDumpRebindsLegacyRandomBytes(t *testing.T) {
 
 			proc := compiler.GetProcess()
 			originalCtx := proc.Ctx
-			proc.Ctx = context.WithValue(originalCtx, tableDumpLegacyRandomBytesKey{}, true)
+			proc.Ctx = WithLegacyTableExpressionReplay(originalCtx)
 			legacy, err := BuildPlan(tableDumpBindContext{
 				CompilerContext: compiler,
-				ctx:             context.WithValue(compiler.GetContext(), tableDumpLegacyRandomBytesKey{}, true),
+				ctx:             WithLegacyTableExpressionReplay(compiler.GetContext()),
 				increment:       4,
 			}, stmt, false, nil)
 			proc.Ctx = originalCtx
 			require.NoError(t, err)
 			def := legacy.GetDdl().GetCreateTable().GetTableDef()
 			require.NotNil(t, def)
+			require.ErrorContains(t, checkExprForVolatileFunc(
+				WithLegacyTableExpressionReplay(t.Context()), tableDumpExpressions(def)[0].expr,
+			), "non-deterministic function 'random_bytes'")
 			_, err = AnalyzeTableDumpBindings(compiler, def, def)
 			require.NoError(t, err)
 			_, _, err = RecoverTableDumpV1Bindings(compiler, def)

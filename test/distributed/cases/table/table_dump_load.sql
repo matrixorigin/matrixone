@@ -183,6 +183,24 @@ select id,data,a,b,j,g,h,j is null,hex(j) from table_dump_load_nn_restore_bvt.bi
 select id,data,a,b,j,g,h,j is null,hex(j) from binding_nn_src order by id;
 drop database table_dump_load_nn_restore_bvt;
 
+-- Recreate a missing target from an archive produced by the released writer.
+create stage table_dump_legacy_random_stage url = 'file://$resources/table_dump_random_bytes_v429/';
+begin;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+rollback;
+select count(*) as restored_tables from information_schema.tables
+where table_schema = 'table_dump_load_bvt' and table_name = 'restored_random_bytes';
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select id,n,hex(fingerprint) from restored_random_bytes order by id;
+insert into restored_random_bytes(id,n) values (3,8);
+select length(fingerprint) as bytes from restored_random_bytes where id=3;
+insert into restored_random_bytes(id,n) values (-1,4);
+create table new_random_check (n int, check(length(random_bytes(n)) = n));
+truncate table restored_random_bytes;
+load table restored_random_bytes from 'stage://table_dump_legacy_random_stage/';
+select count(*) as restored_rows from restored_random_bytes;
+drop stage table_dump_legacy_random_stage;
+
 drop database table_dump_load_bvt;
 remove files from stage if exists 'stage://table_dump_load_stage/full/*';
 remove files from stage if exists 'stage://table_dump_load_stage/full/objects/*';

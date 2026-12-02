@@ -4992,7 +4992,7 @@ func appendCheckDef(
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
-			if err := validateCheckExpr(ctx.GetContext(), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
@@ -5255,10 +5255,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		// CHECK binding wraps each ENUM/SET column reference with the
-		// deterministic display conversions; exactly those wrapper nodes pass
-		// the gate while every other volatile function keeps its rejection.
-		if err := checkExprForVolatileFuncWithDisplayConversions(ctx, expr, true); err != nil {
+		if err := checkSchemaExprForVolatileFunc(ctx, expr, true); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",
