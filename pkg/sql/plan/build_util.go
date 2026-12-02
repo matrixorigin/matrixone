@@ -1552,10 +1552,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		return nil, err
 	}
 
-	// Validate: generated column expression cannot contain non-deterministic functions.
-	// Binding injected the ENUM/SET display wrappers, so this path accepts exactly
-	// those while still rejecting every other volatile function.
-	if err := checkExprForVolatileFuncWithDisplayConversions(bindCtx, planExpr, true); err != nil {
+	if err := checkSchemaExprForVolatileFunc(bindCtx, planExpr, true); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExprReferences(bindCtx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -1849,41 +1846,36 @@ func checkGeneratedExprReferences(ctx context.Context, expr *plan.Expr, currentC
 // if any function call is volatile or real-time related, which is not allowed
 // in generated column expressions.
 func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
-	return checkExprForVolatileFuncWithDisplayConversions(ctx, expr, false)
+	return checkSchemaExprForVolatileFunc(ctx, expr, false)
 }
 
-// checkExprForVolatileFuncWithDisplayConversions applies the same determinism
-// gate as checkExprForVolatileFunc. CHECK constraints and generated columns
-// pass allowInjectedDisplay because binding wraps each ENUM/SET column
-// reference with the deterministic display conversion
-// cast_index_to_value / cast_index_to_set_value; exactly the wrapper shape
-// binding itself synthesizes - the conversion carrying the column's own
-// member declaration over one raw stored reference - passes while its
-// arguments still recurse. Explicitly authored conversions keep the exact
-// legacy rejection here as everywhere else, including the reverse member-list
-// converters, and callers that do not opt in (functional index validation)
-// keep the default rejection and diagnostics.
-func checkExprForVolatileFuncWithDisplayConversions(ctx context.Context, expr *plan.Expr, allowInjectedDisplay bool) error {
+// Generated and CHECK expressions permit the ENUM/SET display conversions
+// synthesized by their binders. Persisted replay also permits the historical
+// RANDOM_BYTES declarations in those two expression kinds.
+func checkSchemaExprForVolatileFunc(ctx context.Context, expr *plan.Expr, generatedOrCheck bool) error {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(allowInjectedDisplay && injected) {
+		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(generatedOrCheck && injected) {
 			ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
 			if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
-				return moerr.NewInvalidInputf(ctx,
-					"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				id, _ := function.DecodeOverloadID(e.F.Func.Obj)
+				if !generatedOrCheck || id != function.RANDOM_BYTES || ctx.Value(legacyTableExpressionReplayKey{}) == nil {
+					return moerr.NewInvalidInputf(ctx,
+						"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				}
 			}
 		}
 		for _, arg := range e.F.Args {
-			if err := checkExprForVolatileFuncWithDisplayConversions(ctx, arg, allowInjectedDisplay); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, arg, generatedOrCheck); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range e.List.List {
-			if err := checkExprForVolatileFuncWithDisplayConversions(ctx, item, allowInjectedDisplay); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, item, generatedOrCheck); err != nil {
 				return err
 			}
 		}

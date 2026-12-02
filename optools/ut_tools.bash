@@ -123,7 +123,7 @@ function install_go_ut_analysis() {
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3
-    local name escaped meta index=0 group width duplicates priority hint
+    local name escaped meta index=0 group width duplicates priority hint alternatives
     local -a names=() ranked_names=()
 
     shard_patterns=()
@@ -173,7 +173,7 @@ function partition_race_test_inventory() {
 
     width=$(( (${#names[@]} + groups - 1) / groups ))
     for (( group=0; group<groups; group++ )); do
-        shard_patterns[group]='^('
+        shard_patterns[group]=''
         shard_counts[group]=0
     done
     for name in "${names[@]}"; do
@@ -184,12 +184,20 @@ function partition_race_test_inventory() {
         for meta in '.' '[' ']' '(' ')' '{' '}' '*' '+' '?' '^' '$' '|'; do
             escaped=${escaped//"${meta}"/\\"${meta}"}
         done
-        if (( shard_counts[group] > 0 )); then shard_patterns[group]+='|'; fi
+        if (( shard_counts[group] > 0 )); then shard_patterns[group]+=$'\n'; fi
         shard_patterns[group]+="${escaped}"
         shard_counts[group]=$(( shard_counts[group] + 1 ))
         index=$((index + 1))
     done
-    for (( group=0; group<groups; group++ )); do shard_patterns[group]+=')$'; done
+    for (( group=0; group<groups; group++ )); do
+        # Go's regexp compiler factors adjacent common prefixes. Sort within
+        # the assigned shard so large planner filters match subtests cheaply.
+        alternatives=${shard_patterns[group]}
+        if (( shard_counts[group] > 1 )); then
+            alternatives=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+        fi
+        shard_patterns[group]="^(${alternatives//$'\n'/|})$"
+    done
     test_count=${#names[@]}
 }
 

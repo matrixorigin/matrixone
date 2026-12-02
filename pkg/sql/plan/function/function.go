@@ -689,6 +689,11 @@ func getFunctionByName(
 	}
 
 	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	releasedRandomBytes := r.fid == RANDOM_BYTES && ReleasedRandomBytesForTableDump(ctx)
+	if releasedRandomBytes {
+		// v4.2 bound the signed and unsigned overloads with ordinary casts.
+		check = fixedTypeMatch(f.Overloads[:2], args)
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
@@ -775,6 +780,9 @@ func getFunctionByName(
 		err = moerr.NewInvalidArg(ctx, fmt.Sprintf("too many overloads matched %s", name), args)
 	}
 	if err == nil {
+		if releasedRandomBytes {
+			r.retType.Charset = types.CharsetLegacy
+		}
 		if LegacyDecimalIntermediatePrecision(ctx) {
 			r.applyLegacyDecimalArithmeticReturnType(args)
 		}

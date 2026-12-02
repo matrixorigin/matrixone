@@ -227,25 +227,27 @@ func TestVolatileGateScopesDisplayConversionExemption(t *testing.T) {
 	colTypes := []planpb.Type{enumT, setT}
 
 	wrappedEnum := bindGeneratedColExprForTest(t, proc, names, colTypes, "select e = 'a'", true)
-	require.NoError(t, checkExprForVolatileFuncWithDisplayConversions(proc.Ctx, wrappedEnum, true),
+	require.NoError(t, checkSchemaExprForVolatileFunc(proc.Ctx, wrappedEnum, true),
 		"CHECK/generated-column mode accepts the binder's own wrapper")
 	require.ErrorContains(t, checkExprForVolatileFunc(proc.Ctx, wrappedEnum),
 		"expression of generated column cannot refer to a non-deterministic function 'cast_index_to_value'",
 		"default mode is unchanged")
 
 	wrappedSet := bindGeneratedColExprForTest(t, proc, names, colTypes, "select s = 'a'", true)
-	require.NoError(t, checkExprForVolatileFuncWithDisplayConversions(proc.Ctx, wrappedSet, true))
+	require.NoError(t, checkSchemaExprForVolatileFunc(proc.Ctx, wrappedSet, true))
 
 	volatile := bindGeneratedColExprForTest(t, proc, names, colTypes, "select cast(e as char) = rand()", true)
-	require.ErrorContains(t, checkExprForVolatileFuncWithDisplayConversions(proc.Ctx, volatile, true),
+	require.ErrorContains(t, checkSchemaExprForVolatileFunc(proc.Ctx, volatile, true),
 		"non-deterministic", "true volatile functions still reject in scoped mode")
+	require.ErrorContains(t, checkSchemaExprForVolatileFunc(WithLegacyTableExpressionReplay(proc.Ctx), volatile, true),
+		"non-deterministic", "dump replay keeps other volatile functions restricted")
 	pureVolatile := bindGeneratedColExprForTest(t, proc, names, colTypes, "select 1 = rand()", false)
 	require.ErrorContains(t, checkExprForVolatileFunc(proc.Ctx, pureVolatile), "non-deterministic")
 
 	// the family is narrowed to the two display wrappers binding injects: a
 	// hand-authored reverse converter stays rejected even in scoped mode
 	authoredReverse := bindGeneratedColExprForTest(t, proc, names, colTypes, "select cast_value_to_index('a,b', 'b') = e", false)
-	require.ErrorContains(t, checkExprForVolatileFuncWithDisplayConversions(proc.Ctx, authoredReverse, true),
+	require.ErrorContains(t, checkSchemaExprForVolatileFunc(proc.Ctx, authoredReverse, true),
 		"expression of generated column cannot refer to a non-deterministic function 'cast_value_to_index'")
 
 	// an explicitly authored display converter cannot bind in the opt-in paths:
