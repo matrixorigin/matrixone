@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "source_database": "source33552",
+  "source_table": "historical_index",
+  "create_sql": "create table `historical_index` (`id` int primary key, `n` int not null, `fingerprint` varbinary(16) generated always as (random_bytes(`n`)) stored, constraint historical_index_valid check (`id` > 0 and length(random_bytes(`n`)) = `n`) enforced, KEY ix_legacy_n (n))",
+  "schema_hash": "8156d6ed6dbd8eb3b8dbf4bddb2d19fac0eb19daed946448ad68bcbe200aab73",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "historical_index",
+      "schema_hash": "8156d6ed6dbd8eb3b8dbf4bddb2d19fac0eb19daed946448ad68bcbe200aab73",
+      "objects": [
+        {
+          "name": "01a230c8-ca39-779b-89aa-23c0c4f3f9ea_00000",
+          "stats": "AaIwyMo5d5uJqiPAxPP56gAAMDFhMjMwYzgtY2EzOS03NzliLTg5YWEtMjNjMGM0ZjNmOWVhXzAwMDAwAeUBAAB5AQAALwYAAAIAAAABAAAAAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAABAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/Fp4DAAADCQAAAg==",
+          "tombstone": false,
+          "size": 926,
+          "sha256": "35f45e97cd86c634438abfbc2a8c70c6d272539e0fe0ad86ba7d413c4677da1a",
+          "fixture_path": "objects/01a230c8-ca39-779b-89aa-23c0c4f3f9ea_00000"
+        }
+      ]
+    },
+    {
+      "role": "index",
+      "index_name": "ix_legacy_n",
+      "source_table": "__mo_index_secondary_01a230c8-c9ff-7e72-b24a-4aba9d1c5d1d",
+      "schema_hash": "cc4b228fb63d97cae51f5628c4a3c08c6fe9c2a72ac24e710107597fc834208e",
+      "objects": [
+        {
+          "name": "01a230c8-cd38-7914-90be-c63e175c5bb1_00000",
+          "stats": "AaIwyM04eRSQvsY+F1xbsQAAMDFhMjMwYzgtY2QzOC03OTE0LTkwYmUtYzYzZTE3NWM1YmIxXzAwMDAwAaoBAABVAQAANwUAAAIAAAABAAAAOhUEOhUBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABjoVBToVAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAPT8DAACdBwAAAg==",
+          "tombstone": false,
+          "size": 831,
+          "sha256": "53cd8130774c27ae20eb6ffc5d65c67171d386a0e449968ca93eeeb0157fe293",
+          "fixture_path": "objects/01a230c8-cd38-7914-90be-c63e175c5bb1_00000"
+        }
+      ]
+    }
+  ]
+}

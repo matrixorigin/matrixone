@@ -41,8 +41,8 @@ func (node *DumpTable) TypeName() string         { return "tree.DumpTable" }
 func (node *DumpTable) Free()                    {}
 func (node *DumpTable) String() string           { return node.GetStatementType() }
 
-// LoadTable attaches immutable objects exported by DumpTable to an existing,
-// empty table.
+// LoadTable attaches exported objects to an empty table or recreates a missing
+// table from the dump definition in the same transaction.
 type LoadTable struct {
 	statementImpl
 	Table *TableName

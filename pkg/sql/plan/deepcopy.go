@@ -753,6 +753,16 @@ func CloneTableDefForPlan(table *plan.TableDef, withCols bool) *plan.TableDef {
 	return &cloned
 }
 
+func deepCopyCheckDef(check *plan.CheckDef) *plan.CheckDef {
+	if check == nil {
+		return nil
+	}
+	copy := *check
+	copy.Check = DeepCopyExpr(check.Check)
+	copy.XXX_unrecognized = slices.Clone(check.XXX_unrecognized)
+	return &copy
+}
+
 func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 	if table == nil {
 		return nil
@@ -796,12 +806,8 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		newTable.Fkeys[idx] = DeepCopyFkey(fkey)
 	}
 
-	for idx, col := range table.Checks {
-		newTable.Checks[idx] = &plan.CheckDef{
-			Name:      col.Name,
-			Check:     DeepCopyExpr(col.Check),
-			OriginSql: col.OriginSql,
-		}
+	for idx, check := range table.Checks {
+		newTable.Checks[idx] = deepCopyCheckDef(check)
 	}
 
 	for idx, prop := range table.Props {
