@@ -44,7 +44,7 @@ func TestPrefixFrequenciesPartialMerge(t *testing.T) {
 	require.NoError(t, left.BulkFill(0, []*vector.Vector{hot}))
 	cold := vector.NewVec(typ)
 	defer cold.Free(mp)
-	for i := range 100 {
+	for i := range 200 {
 		require.NoError(t, vector.AppendBytes(cold, []byte{byte(i)}, false, mp))
 	}
 	require.NoError(t, vector.AppendBytes(cold, nil, true, mp))
@@ -62,12 +62,15 @@ func TestPrefixFrequenciesPartialMerge(t *testing.T) {
 	defer result[0].Free(mp)
 	var s pb.IndexPrefixStats
 	require.NoError(t, s.Unmarshal(result[0].GetBytesAt(0)))
-	require.EqualValues(t, 1000, s.Rows)
+	require.EqualValues(t, 1100, s.Rows)
 	require.LessOrEqual(t, len(s.Frequent), pb.MaxFrequentKeys)
 	require.True(t, s.ValidFrequencies())
-	s.Finalize(101)
-	require.InDelta(t, 900, s.Estimate(xxhash.Sum64String("hot")), 1000.0/(pb.MaxFrequentKeys+1))
-	require.InDelta(t, 1, s.Estimate(xxhash.Sum64String("other")), 1)
+	require.Positive(t, s.MaxError, "cancellation must survive the intermediate wire format")
+	for key, count := range map[string]uint64{"hot": 900, "\x00": 1, "missing": 0} {
+		lower, upper := s.Bounds(xxhash.Sum64String(key))
+		require.LessOrEqual(t, lower, count)
+		require.GreaterOrEqual(t, upper, count)
+	}
 	require.Empty(t, result[0].GetBytesAt(1))
 
 	var invalid prefixFrequencyState
@@ -76,4 +79,34 @@ func TestPrefixFrequenciesPartialMerge(t *testing.T) {
 	data, err := bad.Marshal()
 	require.NoError(t, err)
 	require.Error(t, invalid.UnmarshalBinary(data))
+}
+
+func TestPrefixFrequencyBoundsAfterMerge(t *testing.T) {
+	var partials [3]pb.IndexPrefixStats
+	exact := make(map[uint64]uint64)
+	for i := range partials {
+		p := &partials[i]
+		p.Frequent = make(map[uint64]uint64)
+		p.AddFrequency(0, 300)
+		exact[0] += 300
+		for j := 1; j < pb.MaxFrequentKeys; j++ {
+			key := uint64(i*pb.MaxFrequentKeys + j)
+			weight := uint64(1 + j%7)
+			p.AddFrequency(key, weight)
+			exact[key] += weight
+		}
+	}
+	for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}} {
+		merged := pb.IndexPrefixStats{Frequent: make(map[uint64]uint64)}
+		for _, i := range order {
+			merged.MergeFrequencies(&partials[i])
+		}
+		require.True(t, merged.ValidFrequencies())
+		require.Positive(t, merged.MaxError)
+		for key, want := range exact {
+			lower, upper := merged.Bounds(key)
+			require.LessOrEqual(t, lower, want)
+			require.GreaterOrEqual(t, upper, want)
+		}
+	}
 }

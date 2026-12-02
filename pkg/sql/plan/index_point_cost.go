@@ -48,9 +48,8 @@ func pointSampleInterval(matches, missing, candidates int) indexPointInterval {
 
 // AnalyzeIndexPrefix describes one distinct user-key prefix collected by a full ANALYZE.
 type AnalyzeIndexPrefix struct {
-	Columns   []*plan.ColDef
-	Key       string
-	NDVColumn int // visible ANALYZE result, or -1 for a joint/nullable key
+	Columns []*plan.ColDef
+	Key     string
 }
 
 func AnalyzeIndexPrefixes(table *plan.TableDef) []AnalyzeIndexPrefix {
@@ -58,12 +57,10 @@ func AnalyzeIndexPrefixes(table *plan.TableDef) []AnalyzeIndexPrefix {
 		table.Partition != nil || catalog.IsSystemTable(table.TblId) {
 		return nil
 	}
-	visible := make(map[string]int)
-	for _, c := range table.Cols {
-		if !c.Hidden {
-			visible[c.Name] = len(visible)
-		}
-	}
+	// Limit total column encodings per input row, including overlapping key
+	// lengths. Skip optional statistics as a group if their cost is too high.
+	const maxKeyComponents = 2 * engine.MaxPointSampleColumns
+	components := 0
 	seen := make(map[string]bool)
 	var result []AnalyzeIndexPrefix
 	eligible := 0
@@ -93,12 +90,12 @@ func AnalyzeIndexPrefixes(table *plan.TableDef) []AnalyzeIndexPrefix {
 			if seen[key] {
 				continue
 			}
-			seen[key] = true
-			ndvCol := -1
-			if len(cols) == 1 && col.NotNull {
-				ndvCol = visible[name]
+			components += len(cols)
+			if components > maxKeyComponents {
+				return nil
 			}
-			result = append(result, AnalyzeIndexPrefix{Columns: cols, Key: key, NDVColumn: ndvCol})
+			seen[key] = true
+			result = append(result, AnalyzeIndexPrefix{Columns: cols, Key: key})
 		}
 		if len(cols) > 0 {
 			eligible++
@@ -228,7 +225,7 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 		}
 		result[i] = pointSampleInterval(matches, engine.PointSampleRows-sample.Observed, len(group))
 	}
-	return separatedPointSampleWinner(result[:len(group)])
+	return separatedPointWinner(result[:len(group)])
 }
 
 // Rank only a complete set of measurements from the same ANALYZE. Encode
@@ -236,7 +233,7 @@ func (builder *QueryBuilder) preferredPointIndex(node *plan.Node, indexes []*Ind
 func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexPointAccess, names [engine.MaxPointSampleColumns]string, stats map[string]*statsinfo.IndexPrefixStats) int {
 	var args [engine.MaxPointSampleColumns]*plan.Expr
 	var cols [engine.MaxPointSampleColumns]string
-	best, least := -1, math.Inf(1)
+	var intervals [engine.MaxPointSampleCandidates]indexPointInterval
 	for i, access := range group {
 		n := len(access.filters)
 		for j, pos := range access.filters {
@@ -244,7 +241,7 @@ func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexP
 			args[j] = node.FilterList[pos].GetF().Args[1]
 		}
 		dist := stats[strings.Join(cols[:n], "\x00")]
-		if dist == nil || dist.Distinct == 0 || float64(dist.Rows) != node.Stats.TableCnt {
+		if dist == nil || float64(dist.Rows) != node.Stats.TableCnt {
 			return -1
 		}
 		var hash uint64
@@ -259,19 +256,15 @@ func (builder *QueryBuilder) analyzedPointWinner(node *plan.Node, group []indexP
 			}
 			hash = xxhash.Sum64String(packed.Sval)
 		}
-		rows := dist.Estimate(hash)
-		if rows < least {
-			best, least = i, rows
-		} else if rows == least {
-			best = -1
-		}
+		lower, upper := dist.Bounds(hash)
+		intervals[i] = indexPointInterval{float64(lower), float64(upper)}
 	}
-	return best
+	return separatedPointWinner(intervals[:len(group)])
 }
 
 // Choose a strict separation from every other admitted candidate. Falling
 // back on overlapping intervals preserves the native ranking and its ties.
-func separatedPointSampleWinner(intervals []indexPointInterval) int {
+func separatedPointWinner(intervals []indexPointInterval) int {
 	best := 0
 	for i := 1; i < len(intervals); i++ {
 		if intervals[i].upper < intervals[best].upper {

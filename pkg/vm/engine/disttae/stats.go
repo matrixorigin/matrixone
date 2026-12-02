@@ -339,7 +339,7 @@ func (e *Engine) SetIndexPrefixStats(key pb.StatsInfoKey, expected *pb.StatsInfo
 		return nil
 	}
 	for _, dist := range prefixes {
-		if dist.Distinct == 0 || float64(dist.Rows) != expected.TableCnt {
+		if dist.GetRows() == 0 || float64(dist.Rows) != expected.TableCnt {
 			return nil
 		}
 	}

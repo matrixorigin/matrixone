@@ -1366,7 +1366,7 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			return err
 		}
 		if len(prefixes) > 0 {
-			if err := publishAnalyzePrefixes(ses, execCtx.reqCtx, table, cols, prefixes, result); err != nil {
+			if err := publishAnalyzePrefixes(ses, execCtx.reqCtx, table, len(cols), prefixes, result); err != nil {
 				return err
 			}
 		}
@@ -1500,20 +1500,14 @@ func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierL
 		ctx.WriteByte(')')
 	}
 	for _, prefix := range prefixes {
-		tuple := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteIdentifier())
-		tuple.WriteString("serial_full(")
+		ctx.WriteString(",_index_prefix_frequencies(serial_full(")
 		for i, col := range prefix.Columns {
 			if i > 0 {
-				tuple.WriteByte(',')
+				ctx.WriteByte(',')
 			}
-			tuple.WriteIdentifier(tree.Identifier(col.GetOriginCaseName()))
+			ctx.WriteIdentifier(tree.Identifier(col.GetOriginCaseName()))
 		}
-		tuple.WriteByte(')')
-		key := tuple.String()
-		ctx.WriteString(",_index_prefix_frequencies(" + key + ")")
-		if prefix.NDVColumn < 0 {
-			ctx.WriteString(",approx_count_distinct(" + key + ")")
-		}
+		ctx.WriteString("))")
 	}
 	ctx.WriteString(" from ")
 	entry.Table.Format(ctx)

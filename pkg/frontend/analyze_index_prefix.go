@@ -21,32 +21,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-func publishAnalyzePrefixes(ses *Session, ctx context.Context, table *plan.TableDef, cols tree.IdentifierList, prefixes []plan2.AnalyzeIndexPrefix, result *MysqlResultSet) error {
+func publishAnalyzePrefixes(ses *Session, ctx context.Context, table *plan.TableDef, visible int, prefixes []plan2.AnalyzeIndexPrefix, result *MysqlResultSet) error {
 	if result == nil || len(result.Data) != 1 {
 		return moerr.NewInternalError(ctx, "missing ANALYZE aggregate result")
 	}
-	if len(result.Columns) != len(result.Data[0]) {
+	if len(result.Columns) != visible+len(prefixes) || len(result.Data[0]) != len(result.Columns) {
 		return moerr.NewInternalError(ctx, "unexpected ANALYZE result shape")
 	}
-	next := len(cols)
 	measured := make(map[string]*pb.IndexPrefixStats, len(prefixes))
-	for _, p := range prefixes {
-		raw, err := result.GetString(ctx, 0, uint64(next))
-		if err != nil {
-			return err
-		}
-		next++
-		ndvCol := p.NDVColumn
-		if ndvCol < 0 {
-			ndvCol = next
-			next++
-		}
-		ndv, err := result.GetUint64(ctx, 0, uint64(ndvCol))
+	for i, p := range prefixes {
+		raw, err := result.GetString(ctx, 0, uint64(visible+i))
 		if err != nil {
 			return err
 		}
@@ -57,15 +45,11 @@ func publishAnalyzePrefixes(ses *Session, ctx context.Context, table *plan.Table
 		if !dist.ValidFrequencies() {
 			return moerr.NewInternalError(ctx, "invalid ANALYZE frequency result")
 		}
-		dist.Finalize(ndv)
 		measured[p.Key] = &dist
 	}
-	if len(result.Columns) != next {
-		return moerr.NewInternalError(ctx, "unexpected ANALYZE result shape")
-	}
-	result.Columns = result.Columns[:len(cols)]
-	clear(result.Data[0][len(cols):])
-	result.Data[0] = result.Data[0][:len(cols)]
+	result.Columns = result.Columns[:visible]
+	clear(result.Data[0][visible:])
+	result.Data[0] = result.Data[0][:visible]
 	store := ses.GetTxnHandler().GetStorage()
 	if wrapped, ok := store.(*engine.EntireEngine); ok {
 		store = wrapped.Engine

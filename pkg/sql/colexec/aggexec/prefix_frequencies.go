@@ -81,7 +81,6 @@ func (e *prefixFrequenciesExec) Fill(group, row int, vs []*vector.Vector) error 
 	}
 	if !v.IsNull(uint64(row)) {
 		s := e.sketch(uint64(group))
-		s.Rows++
 		s.AddFrequency(xxhash.Sum64(v.GetBytesAt(row)), 1)
 	}
 	return nil
@@ -92,14 +91,12 @@ func (e *prefixFrequenciesExec) BulkFill(group int, vs []*vector.Vector) error {
 	if v.IsConst() {
 		if !v.IsConstNull() && v.Length() > 0 {
 			n := uint64(v.Length())
-			s.Rows += n
 			s.AddFrequency(xxhash.Sum64(v.GetBytesAt(0)), n)
 		}
 		return nil
 	}
 	for i := 0; i < v.Length(); i++ {
 		if !v.IsNull(uint64(i)) {
-			s.Rows++
 			s.AddFrequency(xxhash.Sum64(v.GetBytesAt(i)), 1)
 		}
 	}

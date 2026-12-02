@@ -88,7 +88,7 @@ func testPointIndexSelectionAfterAnalyze(t *testing.T, cn embed.ServiceOperator)
 
 // Both b and d have 100 distinct values, but only d is determined by a.
 // Above the cache sampling budget, a fresh reader must still distinguish
-// 30, 300 and 3,000 backfill rows using the statistics collected by ANALYZE.
+// 30, 300, 3,000 and 12,000 candidate rows using the statistics collected by ANALYZE.
 func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	ctx := t.Context()
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -100,7 +100,7 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	for _, q := range []string{
 		"create database point_correlation",
 		"create table point_correlation.t (id bigint primary key,a int not null,b int not null,d smallint not null,c bigint not null,payload bigint not null,index ix_ab(a,b),index ix_ad(a,d),index ix_c(c))",
-		"insert into point_correlation.t select result,(result-1)%100,floor((result-1)/100)%100,(result-1)%100,(result-1)%1000,result*7 from generate_series(1,300000)g",
+		"insert into point_correlation.t select result,(result-1)%100,floor((result-1)/100)%100,(result-1)%100,if((result-1)%25=0,9999,(result-1)%1000),result*7 from generate_series(1,300000)g",
 	} {
 		_, err = writer.ExecContext(ctx, q)
 		require.NoError(t, err, q)
@@ -124,8 +124,12 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	for _, tc := range []struct {
 		pred, idx string
 		hits      int
-	}{{"b=1", "ix_ab", 30}, {"d=1", "ix_c", 300}} {
-		q := " from point_correlation.t where a=1 and " + tc.pred + " and c=101"
+	}{
+		{"a=1 and b=1 and c=101", "ix_ab", 30},
+		{"a=1 and d=1 and c=101", "ix_c", 300},
+		{"a=0 and d=0 and c=9999", "ix_ad", 3000},
+	} {
+		q := " from point_correlation.t where " + tc.pred
 		got, err := testutils.QueryText(ctx, reader, "explain analyze select *"+q+" order by payload,id limit 1")
 		require.NoError(t, err)
 		// The index scan produces the candidate keys. The base scan can

@@ -2266,7 +2266,7 @@ func TestIndexPrefixStatsPublication(t *testing.T) {
 	gs := &GlobalStats{}
 	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: original}
 	e := &Engine{globalStats: gs}
-	freq := map[string]*statsinfo.IndexPrefixStats{"a": {Rows: 50, Distinct: 8}}
+	freq := map[string]*statsinfo.IndexPrefixStats{"a": {Rows: 50, Frequent: map[uint64]uint64{7: 50}}}
 	next := e.SetIndexPrefixStats(key, original, freq)
 	require.NotNil(t, next)
 	require.Nil(t, original.IndexPrefixes, "an existing planner may hold this snapshot")
