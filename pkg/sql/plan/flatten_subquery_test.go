@@ -79,6 +79,34 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 	require.False(t, scalarProjectionLiftable(&plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{display}}}}))
 }
 
+func TestDirectCorrelatedEnumDisplay(t *testing.T) {
+	domain, encoding, err := types.EncodeEnumMembers([]string{"a,b", ""})
+	require.NoError(t, err)
+	ordinal := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: domain, EnumEncoding: encoding},
+		Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 7, Depth: 1}},
+	}
+	display, err := makeEnumOrSetDisplayValue(t.Context(), ordinal)
+	require.NoError(t, err)
+	require.Same(t, ordinal.GetCorr(), directScalarProjectionCorr(display))
+	require.True(t, paginationExpressionSafe(display))
+	require.True(t, emptyCorrelatedScalarResultSafe(display))
+	require.False(t, detectedExprWhetherTimeRelated(display))
+
+	for _, mutate := range []func(*plan.Expr){
+		func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_INDEX_TO_VALUE, 0) },
+		func(e *plan.Expr) { e.GetF().Args[0].GetLit().Src = DeepCopyExpr(ordinal) },
+		func(e *plan.Expr) { e.GetF().Args[1].GetCorr().Depth = 2 },
+		func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CONCAT, 0) },
+	} {
+		bad := DeepCopyExpr(display)
+		mutate(bad)
+		require.Nil(t, directScalarProjectionCorr(bad))
+		require.False(t, paginationExpressionSafe(bad))
+		require.False(t, emptyCorrelatedScalarResultSafe(bad))
+	}
+}
+
 func TestLiftCorrelatedScalarProjectionReusesInnerColumn(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 	ctx := &BindContext{projectTag: 10}
