@@ -58,6 +58,22 @@ test('test dependencies preserve variant identity through the reverse closure', 
   assert.deepEqual(selectPackages([file('pkg/b/b.go')], [...variantGraph, bVariant, aTest], root), ['./pkg/a', './pkg/b']);
 });
 
+test('race runner edits select optools and preserve other package closures', () => {
+  const graph = [...records, { id: 'example.org/project/optools', dir: root + '/optools', imports: [] }];
+  const runner = ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_inventory_test.go'].map(name => file(name));
+  assert.deepEqual(selectPackages(runner, graph, root), ['./optools']);
+  for (const script of ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_process.bash', 'optools/ut_link_gate.sh']) {
+    assert.deepEqual(selectPackages([file(script)], graph, root), ['./optools']);
+  }
+  assert.deepEqual(selectPackages([...runner, file('pkg/a/a.go')], graph, root),
+    ['./optools', './pkg/a', './pkg/b', './pkg/c']);
+  for (const other of [file('optools/utilities.sh'), file('optools/testdata/x_test.go'),
+    file('optools/run_ut.sh', 'A'), file('optools/run_ut.sh', 'T'), file('optools/run_ut.sh', 'D'), file('Makefile')]) {
+    assert.deepEqual(selectPackages([file('optools/ut_inventory_test.go'), other], graph, root), ['./...']);
+  }
+  assert.deepEqual(selectPackages(runner, records, root), ['./...']);
+});
+
 test('uncertain inputs and broad changes retain full analysis', () => {
   for (const files of [null, [], [file('README.md')], [file('go.mod')], [file('cgo/x.c')],
     [file('.golangci.yml')], [file('pkg/a/testdata/input.go')], [file('pkg/gone/x.go', 'D')],
