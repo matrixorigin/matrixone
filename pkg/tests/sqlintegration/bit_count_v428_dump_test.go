@@ -228,6 +228,35 @@ func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	})
 }
 
+func TestLoadV428BitCountCompoundCheckArchive(t *testing.T) {
+	const checksum = "fa7928d9a340e9046b4bc6c20a3e533906397a71ca1c6bd03cade56ea98f7fe3"
+	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "compound_check"))
+	require.NoError(t, err)
+	manifest := readBitCountArchive(t, archive, checksum)
+
+	withBitCountDumpSession(t, "bit_count_v428_compound_check", func(s bitCountDumpSession) {
+		s.exec(manifest.CreateSQL)
+		_, err := s.conn.ExecContext(s.ctx, "insert into compound values (9,3.9)")
+		require.ErrorContains(t, err, "Check constraint 'compound_and' is violated")
+		s.exec("insert into compound values (9,2.9)")
+		s.exec("truncate table compound")
+		load := "load table compound from '" + archive + "'"
+		_, err = s.conn.ExecContext(s.ctx, load)
+		require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+		s.scalar("select count(*) from compound", "0")
+
+		s.exec(load + " with release 'v4.2.8' checksum '" + checksum + "'")
+		s.scalar("select count(*) from compound where (id=1 and d=3.9) or (id=2 and d=1.0) or (id=3 and d is null) or (id=4 and d=0)", "4")
+		s.exec("insert into compound values (5,3.9),(6,null)")
+		_, err = s.conn.ExecContext(s.ctx, "insert into compound values (7,2.9)")
+		require.ErrorContains(t, err, "Check constraint 'compound_and' is violated")
+		_, err = s.conn.ExecContext(s.ctx, "update compound set d=2.9 where id=5")
+		require.ErrorContains(t, err, "Check constraint 'compound_and' is violated")
+		s.scalar("select count(*) from compound where (id=5 and d=3.9) or (id=6 and d is null)", "2")
+		s.scalar("select count(*) from compound", "6")
+	})
+}
+
 func TestLoadV428BitCountSecondaryIndexArchive(t *testing.T) {
 	const checksum = "18d02dcbda4c26152cadfac1d8e074c132ff9285fc4844ccda1ec1c5d82b958e"
 	archive := t.TempDir()

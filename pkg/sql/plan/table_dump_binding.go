@@ -938,16 +938,32 @@ func releasedBitCountExpressionIsBounded(kind string, expr tree.Expr) bool {
 		_, ok := releasedBitCountArithmeticBound(expr)
 		return ok
 	case "check":
-		comparison, ok := unwrapParenExpr(expr).(*tree.ComparisonExpr)
-		if !ok {
-			return false
-		}
-		switch comparison.Op {
+		return releasedBitCountCheckIsBounded(expr)
+	default:
+		return false
+	}
+}
+
+// A boolean combination is provable only when every operand is provable.
+// The recovered CHECK still binds the complete tree, including SQL NULLs.
+func releasedBitCountCheckIsBounded(expr tree.Expr) bool {
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.AndExpr:
+		return releasedBitCountCheckIsBounded(e.Left) && releasedBitCountCheckIsBounded(e.Right)
+	case *tree.OrExpr:
+		return releasedBitCountCheckIsBounded(e.Left) && releasedBitCountCheckIsBounded(e.Right)
+	case *tree.XorExpr:
+		return releasedBitCountCheckIsBounded(e.Left) && releasedBitCountCheckIsBounded(e.Right)
+	case *tree.NotExpr:
+		return releasedBitCountCheckIsBounded(e.Expr)
+	case *tree.NumVal:
+		return e.ValType == tree.P_bool || e.ValType == tree.P_null
+	case *tree.ComparisonExpr:
+		switch e.Op {
 		case tree.EQUAL, tree.NOT_EQUAL, tree.LESS_THAN, tree.LESS_THAN_EQUAL,
 			tree.GREAT_THAN, tree.GREAT_THAN_EQUAL, tree.NULL_SAFE_EQUAL:
-			// Both operands must have exact, mode-independent numeric values.
-			_, leftOK := releasedBitCountArithmeticBound(comparison.Left)
-			_, rightOK := releasedBitCountArithmeticBound(comparison.Right)
+			_, leftOK := releasedBitCountArithmeticBound(e.Left)
+			_, rightOK := releasedBitCountArithmeticBound(e.Right)
 			return leftOK && rightOK
 		}
 	}

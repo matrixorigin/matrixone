@@ -190,13 +190,21 @@ func TestRecoverVerifiedBitCountRejectsUnprovedArithmetic(t *testing.T) {
 }
 
 func TestRecoverVerifiedBitCountRejectsUnprovedCheck(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
-		"create table t(d double, constraint ck check(bit_count(cast(d as double)) + cast(d as decimal(20,4)) / 3 < 2))"))
-	restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
-	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
-	require.Nil(t, restored)
-	require.False(t, releasedPower)
+	for _, expr := range []string{
+		"bit_count(cast(d as double)) + cast(d as decimal(20,4)) / 3 < 2",
+		"bit_count(cast(d as double)) < 2 and cast(d as decimal(20,4)) / 3 < 2",
+		"not (cast(d as decimal(20,4)) / 3 < 2 or bit_count(cast(d as double)) < 2)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			target := tableDumpDDLCatalog(tableDumpDDLCreate(t, compiler,
+				"create table t(d double, constraint ck check("+expr+"))"))
+			restored, releasedPower, err := RecoverTableDumpV1Bindings(compiler, target, true)
+			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+			require.Nil(t, restored)
+			require.False(t, releasedPower)
+		})
+	}
 }
 
 func TestRecoverVerifiedBitCountChecksEnclosingExpression(t *testing.T) {
