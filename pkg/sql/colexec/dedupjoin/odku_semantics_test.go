@@ -25,13 +25,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestODKUAffectedRowsRules(t *testing.T) {
-	require.EqualValues(t, 2, odkuAffectedRows(true, false))
-	require.EqualValues(t, 0, odkuAffectedRows(false, false))
-	require.EqualValues(t, 1, odkuAffectedRows(false, true))
+	require.EqualValues(t, 2, updateChanged.affectedRows(false))
+	require.EqualValues(t, 0, updateUnchanged.affectedRows(false))
+	require.EqualValues(t, 1, updateUnchanged.affectedRows(true))
+	require.EqualValues(t, 0, updateRejected.affectedRows(true))
 }
 
 func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
@@ -62,9 +64,11 @@ func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
 		ODKUTargetAutoIncrementCol:    0,
 	}
 	ctr := &container{}
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateRejected, proc)
+	require.Equal(t, process.ODKUResultSummary{}, ctr.odkuSummary)
 	ctr.recordODKUGenerated(ap, input, 0, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, true, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, false, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateChanged, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateUnchanged, proc)
 	ctr.flushODKUResult(proc)
 
 	summary := proc.GetODKUResultSummary()
@@ -408,7 +412,7 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 			defer ctr.cleanStableUpdateVecs(proc)
 			changed, err := ctr.applyUpdateExpressions(proc, []int32{0, 1}, []int32{0})
 			require.NoError(t, err)
-			require.Equal(t, tc.changed, changed)
+			require.Equal(t, tc.changed, changed == updateChanged)
 			if !tc.changed {
 				require.Same(t, storedValue, ctr.joinBat1.Vecs[0])
 				require.Same(t, storedTimestamp, ctr.joinBat1.Vecs[1], "no-op must restore implicit values immediately")
@@ -589,7 +593,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 
 	changed, err := ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 	require.NotSame(t, rightValue, ctr.joinBat1.Vecs[0],
 		"the current row must not alias the next incoming VALUES vector")
@@ -600,7 +604,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		"advancing the probe row must not mutate the prior logical result")
 	changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(12), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 
 	for value := int32(13); value < 100; value++ {
@@ -608,7 +612,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(rightValue, value, false, proc.Mp()))
 		changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 		require.NoError(t, err)
-		require.True(t, changed)
+		require.Equal(t, updateChanged, changed)
 	}
 	require.LessOrEqual(t, len(ctr.stableUpdateVecs[0]), 2,
 		"replaying an arbitrarily long duplicate group must use bounded scratch vectors")

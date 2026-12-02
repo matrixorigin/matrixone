@@ -19,7 +19,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,18 +34,18 @@ func TestARTIndexNumeric(t *testing.T) {
 	_, err = idx.Search(types.EncodeInt32(&val))
 	require.Error(t, err)
 
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	for i := 0; i < 10; i++ {
-		vec := containers.MockVector2(typ, 100, i*100)
+		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
-		defer vec.Close()
+		defer vector.ReleaseVector(vec)
 	}
 
 	val = int32(55)
 	_, err = idx.Search(types.EncodeInt32(&val))
 	require.Error(t, err)
 
-	err = idx.BatchInsert(vecs[0].GetDownstreamVector(), 0, 100, uint32(0))
+	err = idx.BatchInsert(vecs[0], 0, 100, uint32(0))
 	require.NoError(t, err)
 
 	val = int32(55)
@@ -56,10 +57,10 @@ func TestARTIndexNumeric(t *testing.T) {
 	_, err = idx.Search(types.EncodeInt32(&val))
 	require.ErrorIs(t, err, ErrNotFound)
 
-	err = idx.BatchInsert(vecs[0].GetDownstreamVector(), 0, 100, uint32(100))
+	err = idx.BatchInsert(vecs[0], 0, 100, uint32(100))
 	require.NoError(t, err)
 
-	err = idx.BatchInsert(vecs[1].GetDownstreamVector(), 0, 100, uint32(100))
+	err = idx.BatchInsert(vecs[1], 0, 100, uint32(100))
 	require.NoError(t, err)
 
 	val = int32(123)
@@ -94,17 +95,17 @@ func TestArtIndexString(t *testing.T) {
 	_, err = idx.Search([]byte(strconv.Itoa(0)))
 	require.Error(t, err)
 
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	for i := 0; i < 10; i++ {
-		vec := containers.MockVector2(typ, 100, i*100)
+		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
-		defer vec.Close()
+		defer vector.ReleaseVector(vec)
 	}
 
 	_, err = idx.Search([]byte(strconv.Itoa(55)))
 	require.ErrorIs(t, err, ErrNotFound)
 
-	err = idx.BatchInsert(vecs[0].GetDownstreamVector(), 0, 100, uint32(0))
+	err = idx.BatchInsert(vecs[0], 0, 100, uint32(0))
 	require.NoError(t, err)
 	t.Log(idx.String())
 
@@ -115,10 +116,10 @@ func TestArtIndexString(t *testing.T) {
 	_, err = idx.Search([]byte(strconv.Itoa(100)))
 	require.ErrorIs(t, err, ErrNotFound)
 
-	err = idx.BatchInsert(vecs[0].GetDownstreamVector(), 0, 100, uint32(100))
+	err = idx.BatchInsert(vecs[0], 0, 100, uint32(100))
 	require.NoError(t, err)
 
-	err = idx.BatchInsert(vecs[1].GetDownstreamVector(), 0, 100, uint32(100))
+	err = idx.BatchInsert(vecs[1], 0, 100, uint32(100))
 	require.NoError(t, err)
 
 	rows, err = idx.Search([]byte(strconv.Itoa(123)))

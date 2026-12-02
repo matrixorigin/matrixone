@@ -281,13 +281,10 @@ func isSupportedDDLTargetJSONCast(source types.T) bool {
 // checkColumnForeignkeyConstraint check for table column foreign key dependencies, including
 // the foreign keys of the table itself and being dependent on foreign keys of other tables
 func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, originalCol, newCol *ColDef) error {
-	if newCol.Typ.GetId() == originalCol.Typ.GetId() &&
-		newCol.Typ.GetWidth() == originalCol.Typ.GetWidth() &&
-		newCol.Typ.GetScale() == originalCol.Typ.GetScale() &&
-		newCol.Typ.GetEnumvalues() == originalCol.Typ.GetEnumvalues() &&
+	keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, newCol.Typ)
+	if !keyValuesMayChange && newCol.Typ.Width == originalCol.Typ.Width &&
 		newCol.Typ.SameCollation(originalCol.Typ) &&
-		newCol.Typ.GetPadSpace() == originalCol.Typ.GetPadSpace() &&
-		newCol.Typ.GetAutoIncr() == originalCol.Typ.GetAutoIncr() {
+		newCol.Typ.AutoIncr == originalCol.Typ.AutoIncr {
 		return nil
 	}
 
@@ -301,9 +298,7 @@ func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, orig
 		}
 		for i, colId := range fkInfo.Cols {
 			if colId == originalCol.ColId {
-				if alterCopyForeignKeyColumnMayChangeValues(
-					originalCol.Typ, newCol.Typ,
-				) {
+				if keyValuesMayChange {
 					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
 				}
 				// A zero foreign-table ID is the durable self-reference marker.

@@ -30,6 +30,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIndexTableIDRejectsStalePartition(t *testing.T) {
+	parent := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{{IndexName: "ix", Parts: []string{"a"}}}}
+	child := &plan.TableDef{Name: "p1"}
+	// A partition created from the original CREATE can have no index at this
+	// slot, or an obsolete index with the same name on a different column.
+	_, err := IndexTableID(t.Context(), parent, child, nil, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes = []*plan.IndexDef{{IndexName: "ix", Parts: []string{"b"}}}
+	_, err = IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes[0].Parts = []string{"a"}
+	parent.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:5"}`
+	child.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:2"}`
+	_, err = IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes[0].IndexAlgoParams = parent.Indexes[0].IndexAlgoParams
+	id, err := IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(71), id)
+}
+
 type memStorage struct {
 	sync.RWMutex
 	id          uint64

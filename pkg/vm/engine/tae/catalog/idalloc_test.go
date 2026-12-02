@@ -32,7 +32,6 @@ func TestReplayIDAllocatorMonotonic(t *testing.T) {
 		{"database", allocator.OnReplayDBID, allocator.CurrDB, allocator.NextDB},
 		{"table", allocator.OnReplayTableID, allocator.CurrTable, allocator.NextTable},
 		{"object", allocator.OnReplayObjectID, allocator.CurrObject, allocator.NextObject},
-		{"block", allocator.OnReplayBlockID, allocator.CurrBlock, allocator.NextBlock},
 	} {
 		t.Run(field.name, func(t *testing.T) {
 			// Different replay workers can observe the same old watermark. The

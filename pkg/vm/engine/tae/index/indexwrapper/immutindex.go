@@ -21,8 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -47,7 +47,7 @@ func NewImmutIndex(
 
 func (idx ImmutIndex) BatchDedup(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	rt *dbutils.Runtime,
 	isTombstone bool,
@@ -61,7 +61,7 @@ func (idx ImmutIndex) BatchDedup(
 			return
 		}
 	} else {
-		if exist = idx.zm.FastContainsAny(keys.GetDownstreamVector()); !exist {
+		if exist = idx.zm.FastContainsAny(keys); !exist {
 			// all keys are not in [min, max]. definitely not
 			return
 		}

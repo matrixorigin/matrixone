@@ -51,6 +51,8 @@ var (
 	// waiter. Such an entry can be left behind by a failed waiter cleanup, but
 	// it must never be treated as a live lock or cause a panic.
 	errEmptyLock = moerr.NewInvalidStateNoCtx("empty lock")
+	// Strict exact-row requests cannot reuse a covering range already held by the transaction.
+	errExactRowsOwnedRange = moerr.NewInvalidStateNoCtx("exact row locking cannot reuse a held range")
 )
 
 // Option lockservice option

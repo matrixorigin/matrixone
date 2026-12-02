@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -35,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -786,7 +786,7 @@ func TestReadMetaWithTableIDFailureCleanup(t *testing.T) {
 }
 
 func BenchmarkReadMetaWithTableID(b *testing.B) {
-	for _, rows := range []int{4096, 32768, 131072} {
+	for _, rows := range []int{64, 4096, 32768, 131072} {
 		b.Run(fmt.Sprint(rows), func(b *testing.B) {
 			ranges := make([]ckputil.TableRange, rows)
 			for i := range ranges {
@@ -835,19 +835,15 @@ func TestCompatibilityForV12PropagatesAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
-		[]types.Type{
-			types.T_int8.ToType(),
-			types.T_int8.ToType(),
-			types.T_char.ToType(),
-			types.T_uint64.ToType(),
-			types.T_uint64.ToType(),
-			types.T_TS.ToType(),
-			types.T_TS.ToType(),
-		},
-		containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(),
+		types.T_int8.ToType(),
+		types.T_char.ToType(),
+		types.T_uint64.ToType(),
+		types.T_uint64.ToType(),
+		types.T_TS.ToType(),
+		types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
@@ -855,21 +851,21 @@ func TestCompatibilityForV12PropagatesAppendError(t *testing.T) {
 	require.NoError(t, objectio.SetObjectStatsObjectName(stats, name))
 	require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
 	require.NoError(t, vector.AppendFixed(
-		source.Vecs[0].GetDownstreamVector(), int8(0), false, sourceMP))
+		source.Vecs[0], int8(0), false, sourceMP))
 	require.NoError(t, vector.AppendBytes(
-		source.Vecs[ObjectInfo_ObjectStats_Idx+2].GetDownstreamVector(),
+		source.Vecs[ObjectInfo_ObjectStats_Idx+2],
 		stats[:], false, sourceMP))
 	require.NoError(t, vector.AppendFixed(
-		source.Vecs[ObjectInfo_DBID_Idx+2].GetDownstreamVector(),
+		source.Vecs[ObjectInfo_DBID_Idx+2],
 		uint64(1), false, sourceMP))
 	require.NoError(t, vector.AppendFixed(
-		source.Vecs[ObjectInfo_TID_Idx+2].GetDownstreamVector(),
+		source.Vecs[ObjectInfo_TID_Idx+2],
 		uint64(1), false, sourceMP))
 	now := types.NextGlobalTsForTest()
 	require.NoError(t, vector.AppendFixed(
-		source.Vecs[ObjectInfo_CreateAt_Idx+2].GetDownstreamVector(), now, false, sourceMP))
+		source.Vecs[ObjectInfo_CreateAt_Idx+2], now, false, sourceMP))
 	require.NoError(t, vector.AppendFixed(
-		source.Vecs[ObjectInfo_DeleteAt_Idx+2].GetDownstreamVector(), now, false, sourceMP))
+		source.Vecs[ObjectInfo_DeleteAt_Idx+2], now, false, sourceMP))
 
 	destMP, err := mpool.NewMPool("v12-compatibility-error", 1<<20, mpool.NoFixed)
 	require.NoError(t, err)
@@ -935,26 +931,23 @@ func TestCompatibilityForV12PropagatesEveryAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
-		[]types.Type{
-			types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
-			types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
-		}, containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
+		types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
 	name := objectio.MockObjectName()
 	require.NoError(t, objectio.SetObjectStatsObjectName(stats, name))
 	require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
-	require.NoError(t, vector.AppendFixed(source.Vecs[0].GetDownstreamVector(), int8(0), false, sourceMP))
-	require.NoError(t, vector.AppendBytes(source.Vecs[ObjectInfo_ObjectStats_Idx+2].GetDownstreamVector(), stats[:], false, sourceMP))
-	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_DBID_Idx+2].GetDownstreamVector(), uint64(1), false, sourceMP))
-	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_TID_Idx+2].GetDownstreamVector(), uint64(1), false, sourceMP))
+	require.NoError(t, vector.AppendFixed(source.Vecs[0], int8(0), false, sourceMP))
+	require.NoError(t, vector.AppendBytes(source.Vecs[ObjectInfo_ObjectStats_Idx+2], stats[:], false, sourceMP))
+	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_DBID_Idx+2], uint64(1), false, sourceMP))
+	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_TID_Idx+2], uint64(1), false, sourceMP))
 	now := types.NextGlobalTsForTest()
-	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_CreateAt_Idx+2].GetDownstreamVector(), now, false, sourceMP))
-	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_DeleteAt_Idx+2].GetDownstreamVector(), now, false, sourceMP))
+	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_CreateAt_Idx+2], now, false, sourceMP))
+	require.NoError(t, vector.AppendFixed(source.Vecs[ObjectInfo_DeleteAt_Idx+2], now, false, sourceMP))
 
 	const capacity = 1 << 20
 	for _, test := range []struct {
@@ -1053,7 +1046,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 			dataType = TombstoneObjectInfoIDX
 		}
 		_, _, err = writer.WriteSubBatch(
-			containers.ToCNBatch(bat),
+			bat.AsBatch(),
 			objectio.ConvertToSchemaType(uint16(dataType)),
 		)
 		require.NoError(t, err)
@@ -1065,7 +1058,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 	return objectio.BuildLocation(name, extent, 0, blocks[0].GetID())
 }
 
-func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *containers.Batch {
+func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *batch.BatchWithDeletes {
 	t.Helper()
 	bat := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	stats := objectio.NewObjectStats()
@@ -1073,15 +1066,15 @@ func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *container
 	require.NoError(t, objectio.SetObjectStatsObjectName(stats, name))
 	require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
 
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0].GetDownstreamVector(), types.Rowid{}, false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[1].GetDownstreamVector(), types.TS{}, false, mp))
-	require.NoError(t, vector.AppendBytes(bat.Vecs[2].GetDownstreamVector(), stats[:], false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[3].GetDownstreamVector(), uint64(1), false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[4].GetDownstreamVector(), uint64(1), false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[5].GetDownstreamVector(), types.TS{}, false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[6].GetDownstreamVector(), types.TS{}, false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[7].GetDownstreamVector(), types.TS{}, false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[8].GetDownstreamVector(), types.TS{}, false, mp))
-	require.NoError(t, vector.AppendFixed(bat.Vecs[9].GetDownstreamVector(), types.TS{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.Rowid{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.TS{}, false, mp))
+	require.NoError(t, vector.AppendBytes(bat.Vecs[2], stats[:], false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[3], uint64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[4], uint64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[5], types.TS{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[6], types.TS{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[7], types.TS{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[8], types.TS{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[9], types.TS{}, false, mp))
 	return bat
 }

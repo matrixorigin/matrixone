@@ -15,11 +15,13 @@
 package preinsertunique
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -41,7 +43,12 @@ const (
 )
 
 type container struct {
-	buf             *batch.Batch
+	buf          *batch.Batch
+	parentChecks []fklookup.Membership
+	// sels holds the input rows of the current batch that are emitted; it is
+	// allocated from the process pool on first use and freed with the
+	// accepted state.
+	sels            bitmap.Bitmap
 	acceptedMaps    []*hashmap.StrHashMap
 	acceptedIters   []hashmap.Iterator
 	acceptedKeyVecs [][]*vector.Vector
@@ -70,6 +77,7 @@ type container struct {
 type PreInsertUnique struct {
 	ctr          container
 	PreInsertCtx *plan.PreInsertUkCtx
+	Parents      []fklookup.Constraint
 	// warningKeyMetadata is immutable for one prepared plan.  Build it lazily
 	// on the first warning-producing batch so ordinary INSERT IGNORE keeps the
 	// existing no-diagnostic fast path, while INSERT ... SELECT does not copy
@@ -106,7 +114,7 @@ func (preInsertUnique *PreInsertUnique) SetAllocationAccount(
 		}
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if len(preInsertUnique.ctr.acceptedMaps) != 0 ||
+	if len(preInsertUnique.ctr.parentChecks) != 0 || len(preInsertUnique.ctr.acceptedMaps) != 0 ||
 		preInsertUnique.ctr.acceptedTarget != nil || len(preInsertUnique.ctr.acceptedRows) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -142,7 +150,7 @@ func (preInsertUnique *PreInsertUnique) ClearAllocationAccount(
 	if preInsertUnique.allocationAccount != account {
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if len(preInsertUnique.ctr.acceptedMaps) != 0 ||
+	if len(preInsertUnique.ctr.parentChecks) != 0 || len(preInsertUnique.ctr.acceptedMaps) != 0 ||
 		preInsertUnique.ctr.acceptedTarget != nil || len(preInsertUnique.ctr.acceptedRows) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -205,6 +213,11 @@ func (preInsertUnique *PreInsertUnique) Free(proc *process.Process, pipelineFail
 }
 
 func (preInsertUnique *PreInsertUnique) freeAcceptedState(proc *process.Process) {
+	for i := range preInsertUnique.ctr.parentChecks {
+		preInsertUnique.ctr.parentChecks[i].Free()
+	}
+	preInsertUnique.ctr.parentChecks = nil
+	preInsertUnique.ctr.sels.Free()
 	for i := range preInsertUnique.ctr.acceptedMaps {
 		if preInsertUnique.ctr.acceptedMaps[i] != nil {
 			preInsertUnique.ctr.acceptedMaps[i].Free()

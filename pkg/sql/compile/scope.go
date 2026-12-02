@@ -414,7 +414,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 
 				s.DataSource.R = readers[0]
 				s.DataSource.R.SetOrderBy(s.DataSource.OrderBy)
-				s.DataSource.R.SetIndexParam(s.DataSource.IndexReaderParam)
+				s.DataSource.R.SetIndexParam(s.DataSource.readerIndexParam())
 			}
 
 			var tag int32
@@ -1195,7 +1195,7 @@ func buildScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
 	orderedReaders := cutoffDataSupported && len(readers) != 0 && len(s.DataSource.RecvMsgList) == 1 && len(s.DataSource.OrderBy) == 1
 	for _, reader := range readers {
 		reader.SetOrderBy(s.DataSource.OrderBy)
-		reader.SetIndexParam(s.DataSource.IndexReaderParam)
+		reader.SetIndexParam(s.DataSource.readerIndexParam())
 		if orderedReaders && !readutil.SupportsScanCutoff(reader) {
 			orderedReaders = false
 		}
@@ -1936,6 +1936,7 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 			if err != nil {
 				return err
 			}
+			readSpec := objectio.NewColumnReadSpecFromTableDef(node.TableDef)
 			if err = engine.ForRangeBlockInfo(1, s.NodeInfo.Data.DataCnt(), s.NodeInfo.Data, func(blk *objectio.BlockInfo) (bool, error) {
 				if hasTombstone, err2 = tombstones.HasBlockTombstone(
 					ctx, &blk.BlockID, fs,
@@ -1945,7 +1946,7 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 					newRelData.AppendBlockInfo(blk)
 					return true, nil
 				}
-				if c.evalAggOptimize(node, blk, partialResults, partialResultTypes, columnMap) != nil {
+				if c.evalAggOptimize(node, blk, partialResults, partialResultTypes, columnMap, readSpec) != nil {
 					partialResults = nil
 					return false, nil
 				}

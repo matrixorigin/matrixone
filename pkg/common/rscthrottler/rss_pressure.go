@@ -23,11 +23,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -344,9 +344,9 @@ func (c *rssPressureController) runEvictions() {
 func logRSSPressure(rss, limit, visible, target int64, free, evict bool, previous, current rssPressureState) {
 	metric.FSCachePressureTriggerCounter.Inc()
 	logutil.Info(MemoryThrottlerLogHeader+"-RSSScavenge",
-		zap.String("rss", common.HumanReadableBytes(int(rss))),
-		zap.String("actual-total-memory", common.HumanReadableBytes(int(limit))),
-		zap.String("visible", common.HumanReadableBytes(int(visible))),
+		zap.String("rss", units.BytesSize(float64(rss))),
+		zap.String("actual-total-memory", units.BytesSize(float64(limit))),
+		zap.String("visible", units.BytesSize(float64(visible))),
 		zap.Bool("free-os-memory", free),
 		zap.Bool("evict-cache", evict),
 		zap.Bool("clear-cache-target", current == rssPressureNone),

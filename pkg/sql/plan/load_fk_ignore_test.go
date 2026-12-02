@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -136,6 +137,13 @@ func TestLoadForeignKeyIgnoreProtocolGate(t *testing.T) {
 			features, err := pb.RequiredRemoteExpressionFeatures(&decoded)
 			require.NoError(t, err)
 			require.True(t, features.LoadFKIgnoreCheck)
+			t.Run("received LOAD plan checks the local version", func(t *testing.T) {
+				setPlanTestGlobalVariable(t, service, runtime.MOProtocolVersion, int64(defines.MORPCVersion124))
+				check := findPlanFunctionExpr(&decoded, "_load_fk_ignore_check")
+				require.NotNil(t, check)
+				_, err := colexec.NewExpressionExecutor(mock.ctxt.GetProcess(), check)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
+			})
 		}
 		// Ordinary FK LOAD has no new diagnostic identity, even on main's
 		// immediate predecessor epoch. Its assertion semantics are unchanged.
@@ -144,6 +152,35 @@ func TestLoadForeignKeyIgnoreProtocolGate(t *testing.T) {
 		features, err := pb.RequiredRemoteExpressionFeatures(ordinary)
 		require.NoError(t, err)
 		require.False(t, features.LoadFKIgnoreCheck)
+	}
+}
+
+func TestInsertIgnoreForeignKeyBelowLoadProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		sql         string
+		generatedID bool
+	}{
+		{"filter", "insert ignore into replace_fk_c values (1, 2)", false},
+		{"generated ID admission", "insert ignore into replace_fk_c (pid) values (2)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			mock := NewMockOptimizer(true, proc)
+			mock.ctxt.tables["replace_fk_c"].Cols[0].Typ.AutoIncr = tc.generatedID
+			setPlanTestGlobalVariable(t, proc.GetService(), runtime.MOProtocolVersion, int64(defines.MORPCVersion124))
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			features, err := pb.RequiredRemoteExpressionFeatures(p)
+			require.NoError(t, err)
+			require.False(t, features.LoadFKIgnoreCheck)
+
+			check := findPlanFunctionExpr(p, "_fk_ignore_check")
+			require.NotNil(t, check)
+			executor, err := colexec.NewExpressionExecutor(proc, check)
+			require.NoError(t, err)
+			executor.Free()
+		})
 	}
 }
 

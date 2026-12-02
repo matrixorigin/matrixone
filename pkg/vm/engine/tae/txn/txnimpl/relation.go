@@ -20,17 +20,19 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -39,7 +41,7 @@ var _ handle.RelationIt = (*txnRelationIt)(nil)
 type txnRelationIt struct {
 	*sync.RWMutex
 	txnDB  *txnDB
-	linkIt *common.GenericSortedDListIt[*catalog.TableEntry]
+	linkIt *linkedlist.GenericSortedDListIt[*catalog.TableEntry]
 	itered bool // linkIt has no dummy head, use this to avoid duplicate filter logic for the very first entry
 	curr   *catalog.TableEntry
 	err    error
@@ -132,9 +134,9 @@ func newRelation(table *txnTable) *txnRelation {
 
 func (h *txnRelation) ID() uint64     { return h.table.entry.GetID() }
 func (h *txnRelation) String() string { return h.table.entry.String() }
-func (h *txnRelation) SimplePPString(level common.PPLevel) string {
+func (h *txnRelation) SimplePPString(level model.PPLevel) string {
 	s := h.table.entry.String()
-	if level < common.PPL1 {
+	if level < model.PPL1 {
 		return s
 	}
 	it := h.MakeObjectIt(false)
@@ -159,18 +161,18 @@ func (h *txnRelation) GetMeta() any { return h.table.entry }
 // Schema return schema in txnTable, not the lastest schema in TableEntry
 func (h *txnRelation) Schema(isTombstone bool) any { return h.table.GetLocalSchema(isTombstone) }
 
-func (h *txnRelation) BatchDedup(col containers.Vector) error {
+func (h *txnRelation) BatchDedup(col *vector.Vector) error {
 	return h.Txn.GetStore().BatchDedup(h.table.entry.GetDB().ID, h.table.entry.GetID(), col)
 }
 
-func (h *txnRelation) Append(ctx context.Context, data *containers.Batch) error {
+func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithDeletes) error {
 	if !h.table.GetLocalSchema(false).IsSameColumns(h.table.GetMeta().GetLastestSchemaLocked(false)) {
 		return moerr.NewInternalErrorNoCtx("schema changed, please rollback and retry")
 	}
 	return h.Txn.GetStore().Append(ctx, h.table.entry.GetDB().ID, h.table.entry.GetID(), data)
 }
 
-func (h *txnRelation) AddDataFiles(ctx context.Context, stats containers.Vector) error {
+func (h *txnRelation) AddDataFiles(ctx context.Context, stats *vector.Vector) error {
 	return h.Txn.GetStore().AddDataFiles(
 		ctx,
 		h.table.entry.GetDB().ID,
@@ -228,7 +230,7 @@ func (h *txnRelation) MakeObjectIt(isTombstone bool) handle.ObjectIt {
 
 func (h *txnRelation) GetByFilter(
 	ctx context.Context, filter *handle.Filter,
-) (*common.ID, uint32, error) {
+) (*model.ID, uint32, error) {
 	return h.Txn.GetStore().GetByFilter(ctx, h.table.entry.GetDB().ID, h.table.entry.GetID(), filter)
 }
 
@@ -254,13 +256,15 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := makeWorkspaceVector(pkDef.Type)
-	defer pkVec.Close()
+	defer vector.ReleaseVector(pkVec)
 	pkVal, _, err := h.table.GetValue(ctx, id, row, uint16(pkDef.Idx), true)
 	if err != nil {
 		return err
 	}
-	pkVec.Append(pkVal, false)
-	bat := containers.NewBatch()
+	if err = vector.AppendAny(pkVec, pkVal, false, pkVec.MPool()); err != nil {
+		return err
+	}
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 	for _, def := range schema.ColDefs {
 		if def.IsPhyAddr() {
@@ -278,8 +282,10 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 			}
 		}
 		vec := makeWorkspaceVector(def.Type)
-		vec.Append(colVal, colValIsNull)
-		bat.AddVector(def.Name, vec)
+		bat.AddVector(vec)
+		if err = vector.AppendAny(vec, colVal, colValIsNull, vec.MPool()); err != nil {
+			return err
+		}
 	}
 	if err = h.table.RangeDelete(id, row, row, pkVec, handle.DT_Normal); err != nil {
 		return
@@ -300,7 +306,7 @@ func (h *txnRelation) DeleteByFilter(ctx context.Context, filter *handle.Filter)
 	return h.RangeDelete(id, row, row, handle.DT_Normal)
 }
 
-func (h *txnRelation) DeleteByPhyAddrKeys(keys containers.Vector, pkVec containers.Vector, dt handle.DeleteType) (err error) {
+func (h *txnRelation) DeleteByPhyAddrKeys(keys *vector.Vector, pkVec *vector.Vector, dt handle.DeleteType) (err error) {
 	if err := h.Txn.GetStore().WantWrite("DeleteByPhyAddrKeys"); err != nil {
 		return err
 	}
@@ -325,29 +331,33 @@ func (h *txnRelation) DeleteByPhyAddrKey(key any) error {
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := makeWorkspaceVector(pkDef.Type)
-	defer pkVec.Close()
+	defer vector.ReleaseVector(pkVec)
 	val, _, err := h.table.GetValue(h.table.store.ctx, id, row, uint16(pkDef.Idx), true)
 	if err != nil {
 		return err
 	}
-	pkVec.Append(val, false)
+	if err = vector.AppendAny(pkVec, val, false, pkVec.MPool()); err != nil {
+		return err
+	}
 	return h.Txn.GetStore().RangeDelete(id, row, row, pkVec, handle.DT_Normal)
 }
 
-func (h *txnRelation) RangeDelete(id *common.ID, start, end uint32, dt handle.DeleteType) error {
+func (h *txnRelation) RangeDelete(id *model.ID, start, end uint32, dt handle.DeleteType) error {
 	if err := h.Txn.GetStore().WantWrite("RangeDelete"); err != nil {
 		return err
 	}
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := h.table.store.rt.VectorPool.Small.GetVector(&pkDef.Type)
-	defer pkVec.Close()
+	defer vector.ReleaseVector(pkVec)
 	for row := start; row <= end; row++ {
 		pkVal, _, err := h.table.GetValue(h.table.store.GetContext(), id, row, uint16(pkDef.Idx), true)
 		if err != nil {
 			return err
 		}
-		pkVec.Append(pkVal, false)
+		if err = vector.AppendAny(pkVec, pkVal, false, pkVec.MPool()); err != nil {
+			return err
+		}
 	}
 	return h.Txn.GetStore().RangeDelete(id, start, end, pkVec, dt)
 }
@@ -356,7 +366,7 @@ func (h *txnRelation) RangeDelete(id *common.ID, start, end uint32, dt handle.De
 //	return h.Txn.GetStore().TryDeleteByDeltaloc(id, deltaloc)
 //}
 
-func (h *txnRelation) AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error) {
+func (h *txnRelation) AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error) {
 	return h.Txn.GetStore().AddPersistedTombstoneFile(id, stats)
 }
 
@@ -369,11 +379,11 @@ func (h *txnRelation) GetValueByPhyAddrKey(key any, col int) (any, bool, error) 
 	return h.Txn.GetStore().GetValue(id, row, uint16(col), false)
 }
 
-func (h *txnRelation) GetValue(id *common.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error) {
+func (h *txnRelation) GetValue(id *model.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error) {
 	return h.Txn.GetStore().GetValue(id, row, col, skipCheckDelete)
 }
 
-func (h *txnRelation) LogTxnEntry(entry txnif.TxnEntry, readedObject, readedTombstone []*common.ID) (err error) {
+func (h *txnRelation) LogTxnEntry(entry txnif.TxnEntry, readedObject, readedTombstone []*model.ID) (err error) {
 	return h.Txn.GetStore().LogTxnEntry(h.table.entry.GetDB().ID, h.table.entry.GetID(), entry, readedObject, readedTombstone)
 }
 

@@ -266,3 +266,35 @@ func MakeAppendBytesFunc(vec *Vector) func([]byte, bool, *mpool.MPool) error {
 	}
 	return ops.appendBytes(vec)
 }
+
+// fixedAtUnchecked returns row r of w's data as a T, without a bounds check:
+// it is the inner read of the many-source gather. The caller has checked r
+// against w's length and that T is w's payload width.
+func fixedAtUnchecked[T any](w *Vector, r int64) T {
+	var zero T
+	return *(*T)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(w.data)), uintptr(r)*unsafe.Sizeof(zero)))
+}
+
+// fixedElem returns element i of data as a T. It panics when data does not hold
+// it.
+func fixedElem[T any](data []byte, i int64) T {
+	var zero T
+	size := unsafe.Sizeof(zero)
+	offset := uintptr(i) * size
+	_ = data[offset+size-1]
+	return *(*T)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(data)), offset))
+}
+
+// varlenaElem returns the header of element i of data. It panics when data does
+// not hold it.
+func varlenaElem(data []byte, i int64) *types.Varlena {
+	offset := uintptr(i) * types.VarlenaSize
+	_ = data[offset+types.VarlenaSize-1]
+	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(data)), offset))
+}
+
+// varlenaAtUnchecked returns the header of row r of w, a varlena vector,
+// without a bounds check. The caller has checked r against w's length.
+func varlenaAtUnchecked(w *Vector, r int64) *types.Varlena {
+	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(w.data)), uintptr(r)*types.VarlenaSize))
+}

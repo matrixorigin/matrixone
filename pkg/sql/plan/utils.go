@@ -47,7 +47,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
@@ -464,6 +463,17 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 	}
 
 	return exprs, nil
+}
+
+// PredicateExpr returns the bound condition expr as the BOOL predicate a
+// WHERE clause evaluates, for callers that bind a condition outside a query
+// (the SHOW ... WHERE filters): a non-boolean condition, such as an untyped
+// NULL or a number, is cast to BOOL with MySQL truth semantics.
+func PredicateExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if err := rejectStandaloneIntervalExpr(ctx, expr, "predicate"); err != nil {
+		return nil, err
+	}
+	return makePlan2CastExpr(ctx, expr, plan.Type{Id: int32(types.T_bool)})
 }
 
 // splitAstConjunction split a expression to a list of AND conditions.
@@ -2038,6 +2048,11 @@ func constantFoldWithPreparedExactSource(
 	if fn == nil || proc == nil {
 		return expr, nil
 	}
+	// Typed external routines are execute-time calls. Do not let statistics or
+	// binder-side folding execute or replace a captured FunctionRef/revision.
+	if fn.RoutineCall != nil {
+		return expr, nil
+	}
 
 	overloadID := fn.Func.GetObj()
 	functionID, _ := function.DecodeOverloadID(overloadID)
@@ -2161,7 +2176,14 @@ func constantFoldWithPreparedExactSource(
 			},
 		}, nil
 	}
-	c := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(expr, proc))
+	source := rule.ExprStringSource(expr, proc)
+	if function.LegacyPowerForTableDump(proc.Ctx) {
+		// The released DEFAULT folder did not annotate computed scalar
+		// literals with string-source provenance. Reproduce that encoding
+		// when proving its POW binding, leaving current folding unchanged.
+		source = types.StringSourceLiteral
+	}
+	c := rule.GetConstantValue(vec, false, 0, source)
 	if c == nil {
 		constant, err := rule.MaterializeDecimal256Constant(proc, expr, vec)
 		if err != nil {
@@ -3492,7 +3514,7 @@ func doFormatExprInConsole(expr *plan.Expr, out *bytes.Buffer, depth int, option
 			if err := vec.UnmarshalBinary(t.Vec.Data); err != nil {
 				vecStr = fmt.Sprintf("error: %s", err.Error())
 			} else {
-				vecStr = common.MoVectorToString(&vec, expandVecMaxLen)
+				vecStr = vector.MoVectorToString(&vec, expandVecMaxLen)
 			}
 			out.WriteString(fmt.Sprintf("%sExpr_Vec(%s)", prefix, vecStr))
 		} else {
@@ -4150,6 +4172,237 @@ func MakeInExpr(ctx context.Context, left *Expr, length int32, data []byte, matc
 func FillValuesOfParamsInPlan(ctx context.Context, preparePlan *Plan, paramVals []any) (*Plan, error) {
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(ctx, preparePlan, paramVals)
 	return filled, err
+}
+
+// FillValuesOfParamsInExpr applies the execute-time constant specialization
+// that a plan-level fill applies to one free-standing bound predicate, but
+// only where the runtime contract needs a constant argument: the LIKE/ILIKE
+// ESCAPE operand. That marker becomes this execution's materialized constant
+// with the same NULL, typed-runtime and string-domain rules as the plan-level
+// fill. Every other marker keeps the typed ParamRef execution whose overload
+// and slot contract binding already selected, so a strongly typed SQL
+// EXECUTE user variable still reaches scalar functions and arithmetic with
+// its bound scalar type on both protocols. The expression is freshly bound
+// per execution and owned by its caller, so the rewrite never aliases a
+// cached plan.
+func FillValuesOfParamsInExpr(ctx context.Context, expr *Expr, paramVals []any) (*Expr, error) {
+	if expr == nil || len(paramVals) == 0 {
+		return expr, nil
+	}
+	params := make([]*Expr, len(paramVals))
+	for i, val := range paramVals {
+		isBin := false
+		runtimeType := types.T_text.ToType()
+		hasRuntimeType := false
+		stringDomainType := types.Type{}
+		hasStringDomainType := false
+		runtimeStringDomain := types.RuntimeStringInherit
+		sourceType := types.Type{}
+		hasSourceType := false
+		if param, ok := AsParamValue(val); ok {
+			val = param.Value
+			isBin = param.IsBin
+			runtimeType = param.RuntimeType
+			hasRuntimeType = param.HasRuntimeType
+			runtimeStringDomain = param.RuntimeStringDomain
+			if param.HasSourceType {
+				sourceType = param.SourceType
+				hasSourceType = true
+			}
+			switch {
+			case param.HasSourceType &&
+				types.StaticStringDomain(param.SourceType) == types.StringDomainBinary:
+				stringDomainType = param.SourceType
+				hasStringDomainType = true
+			case param.Value != nil &&
+				(param.IsBinaryString || param.RuntimeStringDomain == types.RuntimeStringBinary):
+				stringDomainType = types.T_varbinary.ToType()
+				hasStringDomainType = true
+			}
+		}
+		paramType := plan.Type{Id: int32(types.T_text)}
+		if hasRuntimeType {
+			paramType = makePlan2Type(&runtimeType)
+		} else if hasSourceType && sourceType.Oid != 0 && sourceType.Oid != types.T_any {
+			paramType = makePlan2Type(&sourceType)
+		} else if hasStringDomainType {
+			paramType = makePlan2Type(&stringDomainType)
+		}
+		if val == nil {
+			params[i] = &plan.Expr{
+				Typ: paramType,
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+					Isnull: true, Value: &plan.Literal_Sval{Sval: ""}}},
+			}
+		} else if hasRuntimeType || hasSourceType && sourceType.Oid != 0 && sourceType.Oid != types.T_any {
+			// Bind the slot's own source type, matching what
+			// preparedExecutionBindingsInto and bindPreparedSource installed,
+			// so the surrounding function's already chosen overload and any
+			// consumed cast stay valid for the folded constant.
+			typ := runtimeType
+			if !hasRuntimeType {
+				typ = sourceType
+			}
+			materialized, err := preparedRuntimeParamExpr(ctx, val, isBin, typ)
+			if err != nil {
+				return nil, err
+			}
+			params[i] = materialized
+		} else {
+			// Keep source bytes verbatim for every carried spelling, so a
+			// binary-domain value materializes the value itself and never a
+			// formatted slice.
+			spelling := ""
+			switch v := val.(type) {
+			case string:
+				spelling = v
+			case []byte:
+				spelling = string(v)
+			default:
+				spelling = fmt.Sprintf("%v", v)
+			}
+			params[i] = &plan.Expr{
+				Typ: paramType,
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+					IsBin: isBin, Value: &plan.Literal_Sval{Sval: spelling}}},
+			}
+		}
+		setPreparedRuntimeStringDomain(params[i], runtimeStringDomain)
+	}
+	return fillValuesOfParamsInExpr(expr, params), nil
+}
+
+// fillValuesOfParamsInExpr specializes only the constant-required ESCAPE
+// operand of a like/ilike call: that marker loses its ParamRef in favor of
+// this execution's materialized constant, while every other marker keeps the
+// typed ParamRef execution binding selected, including its scalar overload.
+func fillValuesOfParamsInExpr(e *Expr, params []*Expr) *Expr {
+	if e == nil {
+		return nil
+	}
+	switch impl := e.Expr.(type) {
+	case *plan.Expr_F:
+		if impl.F == nil {
+			return e
+		}
+		name := ""
+		if impl.F.Func != nil {
+			name = impl.F.Func.GetObjName()
+		}
+		if len(impl.F.Args) == 3 &&
+			(strings.EqualFold(name, "like") || strings.EqualFold(name, "ilike")) {
+			escape := fillValuesOfParamsInEscapeSubtree(impl.F.Args[2], params)
+			// Keep walking the value and pattern arguments as well: a nested
+			// LIKE with its own ESCAPE operand under them still specializes.
+			operands := []*Expr{
+				fillValuesOfParamsInExpr(impl.F.Args[0], params),
+				fillValuesOfParamsInExpr(impl.F.Args[1], params),
+			}
+			if escape == impl.F.Args[2] && operands[0] == impl.F.Args[0] &&
+				operands[1] == impl.F.Args[1] {
+				return e
+			}
+			fn := *impl.F
+			fn.Args = append([]*Expr(nil), impl.F.Args...)
+			fn.Args[0] = operands[0]
+			fn.Args[1] = operands[1]
+			fn.Args[2] = escape
+			rewritten := *e
+			rewritten.Expr = &plan.Expr_F{F: &fn}
+			return &rewritten
+		}
+		changed := false
+		args := make([]*Expr, len(impl.F.Args))
+		for i, arg := range impl.F.Args {
+			args[i] = fillValuesOfParamsInExpr(arg, params)
+			changed = changed || args[i] != arg
+		}
+		if !changed {
+			return e
+		}
+		fn := *impl.F
+		fn.Args = args
+		rewritten := *e
+		rewritten.Expr = &plan.Expr_F{F: &fn}
+		return &rewritten
+	case *plan.Expr_List:
+		if impl.List == nil {
+			return e
+		}
+		changed := false
+		entries := make([]*Expr, len(impl.List.List))
+		for i, arg := range impl.List.List {
+			entries[i] = fillValuesOfParamsInExpr(arg, params)
+			changed = changed || entries[i] != arg
+		}
+		if !changed {
+			return e
+		}
+		list := *impl.List
+		list.List = entries
+		rewritten := *e
+		rewritten.Expr = &plan.Expr_List{List: &list}
+		return &rewritten
+	default:
+		return e
+	}
+}
+
+// fillValuesOfParamsInEscapeSubtree replaces every marker in a like/ilike
+// ESCAPE operand's subtree -- the escape marker may sit behind the coercion
+// the function argument contract inserted -- with this execution's
+// materialized constants. Nothing outside the ESCAPE operand is touched, so
+// scalar operands keep their bound typed ParamRef execution.
+func fillValuesOfParamsInEscapeSubtree(e *Expr, params []*Expr) *Expr {
+	if e == nil {
+		return nil
+	}
+	switch impl := e.Expr.(type) {
+	case *plan.Expr_P:
+		if impl.P == nil || impl.P.Pos < 0 || int(impl.P.Pos) >= len(params) ||
+			params[impl.P.Pos] == nil {
+			return e
+		}
+		return params[impl.P.Pos]
+	case *plan.Expr_F:
+		if impl.F == nil {
+			return e
+		}
+		changed := false
+		args := make([]*Expr, len(impl.F.Args))
+		for i, arg := range impl.F.Args {
+			args[i] = fillValuesOfParamsInEscapeSubtree(arg, params)
+			changed = changed || args[i] != arg
+		}
+		if !changed {
+			return e
+		}
+		fn := *impl.F
+		fn.Args = args
+		rewritten := *e
+		rewritten.Expr = &plan.Expr_F{F: &fn}
+		return &rewritten
+	case *plan.Expr_List:
+		if impl.List == nil {
+			return e
+		}
+		changed := false
+		entries := make([]*Expr, len(impl.List.List))
+		for i, arg := range impl.List.List {
+			entries[i] = fillValuesOfParamsInEscapeSubtree(arg, params)
+			changed = changed || entries[i] != arg
+		}
+		if !changed {
+			return e
+		}
+		list := *impl.List
+		list.List = entries
+		rewritten := *e
+		rewritten.Expr = &plan.Expr_List{List: &list}
+		return &rewritten
+	default:
+		return e
+	}
 }
 
 // ValidatePreparedWindowParams validates LAG/LEAD/NTH_VALUE markers before the
@@ -6481,6 +6734,15 @@ func preparedSQLExecuteNumericParamExpr(
 
 func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtimeType types.Type) (*Expr, error) {
 	rawText := fmt.Sprintf("%v", value)
+	if rawBytes, ok := value.([]byte); ok {
+		// SELECT ... INTO loads the user variable with the source column's
+		// bytes ([]byte with a source type): formatting the slice would
+		// replace the payload with its %v form ("[33]") and break every
+		// contract that needs the carried bytes, the LIKE ESCAPE operand
+		// first among them. Keep the source bytes verbatim, the same rule
+		// the plain-spelling materialization branch already applies.
+		rawText = string(rawBytes)
+	}
 	text := strings.TrimSpace(rawText)
 	paramType := makePlan2Type(&runtimeType)
 	makeLiteral := func(literal any) *Expr {

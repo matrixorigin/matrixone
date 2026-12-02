@@ -1,0 +1,31 @@
+drop database if exists fk_issue_33437;
+create database fk_issue_33437;
+use fk_issue_33437;
+create table parent (id varchar(16) primary key, version int);
+create table child (p varchar(16), id varchar(16) primary key, foreign key (p) references parent(id) on delete cascade);
+create table grandchild (id varchar(16) primary key, payload int, c varchar(16), foreign key (c) references child(id) on delete cascade);
+insert into parent values ('a', 1), ('b', 1);
+insert into child values ('a', 'x'), ('a', 'y'), ('b', 'z'), (null, 'w');
+insert into grandchild values ('g1', 10, 'x'), ('g2', 20, 'y'), ('g3', 30, 'z'), ('g4', 40, 'w');
+begin;
+replace into parent values ('a', 2);
+rollback;
+select parent.version, child.id as child_id, grandchild.id as grandchild_id from parent join child on child.p = parent.id join grandchild on grandchild.c = child.id where parent.id = 'a' order by child.id;
+version	child_id	grandchild_id
+1	x	g1
+1	y	g2
+replace into parent values ('a', 2), ('new', 1);
+select id, version from parent order by id;
+id	version
+a	2
+b	1
+new	1
+select id, p from child order by id;
+id	p
+w	NULL
+z	b
+select id, payload, c from grandchild order by id;
+id	payload	c
+g3	30	z
+g4	40	w
+drop database fk_issue_33437;

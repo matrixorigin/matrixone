@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -282,10 +283,9 @@ func TestTopMultiKeyThresholdAndReset(t *testing.T) {
 								require.True(t, ctr.spilling)
 								require.Positive(t, ctr.spillOffset)
 								// The secondary-key replacement happened after migration.
-								// Both copies of the repeated key must own fresh bindings.
-								for key, cmp := range ctr.cmps {
-									require.Same(t, ctr.bat.Vecs[key], cmp.Vector())
-								}
+								// The retained batch now holds one column per key.
+								require.Len(t, ctr.bat.Vecs, len(ctr.poses))
+								require.Equal(t, keyPositions(len(ctr.poses)), ctr.batPoses)
 							}
 						})
 						var keys, secondary []int64
@@ -467,11 +467,11 @@ func TestTopFreesExecutorsAfterPartialOrderEvalError(t *testing.T) {
 
 type topErrorExpressionExecutor struct{ err error }
 
-func (e topErrorExpressionExecutor) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (e topErrorExpressionExecutor) Eval(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, e.err
 }
 
-func (e topErrorExpressionExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (e topErrorExpressionExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, e.err
 }
 
@@ -1415,4 +1415,42 @@ func resetChildren(arg *Top, bats []*batch.Batch) *colexec.MockOperator {
 	arg.Children = nil
 	arg.AppendChild(op)
 	return op
+}
+
+// A column that is not a key needs no order: GEOMETRY32 payloads and keys work.
+func TestTopGeometry32(t *testing.T) {
+	typs := []types.Type{types.T_int64.ToType(), types.T_geometry32.ToType()}
+	for _, key := range []int32{0, 1} {
+		mp := mpool.MustNewZero()
+		expr := newExpression(key)
+		expr.Typ = plan.Type{Id: int32(typs[key].Oid), NotNullable: true}
+		tc := newTestCase(t, mp, typs, 2, []*plan.OrderBySpec{{Expr: expr}})
+		child := colexec.NewMockOperator()
+		tc.arg.Children = nil
+		tc.arg.AppendChild(child)
+		for _, row := range []int64{3, 1, 2} {
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(typs[0], tc.proc.Mp())
+			bat.Vecs[1] = vector.NewVec(typs[1], tc.proc.Mp())
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], row, false, tc.proc.Mp()))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], bytes.Repeat([]byte{byte(row)}, 40), false, tc.proc.Mp()))
+			bat.SetRowCount(1)
+			child.WithBatchs([]*batch.Batch{bat})
+		}
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		var got []int64
+		for {
+			result, err := vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			if result.Batch == nil {
+				break
+			}
+			got = append(got, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])...)
+		}
+		require.Equal(t, []int64{1, 2}, got)
+		tc.arg.Free(tc.proc, false, nil)
+		child.Free(tc.proc, false, nil)
+		tc.proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}
 }

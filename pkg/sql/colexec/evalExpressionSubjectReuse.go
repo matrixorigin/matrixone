@@ -16,6 +16,7 @@ package colexec
 
 import (
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -68,7 +69,7 @@ func reuseORLikeSubjects(expression *plan.Expr, executor ExpressionExecutor) Exp
 	// Prepare every replacement before mutating or freeing any original node.
 	for i := range discovery.groups {
 		group := &discovery.groups[i]
-		state := &memoExpressionState{executor: *group.subjects[0], refs: len(group.subjects)}
+		state := &memoExpressionState{executor: *group.subjects[0], refs: refs.LockedCount(len(group.subjects))}
 		group.wrapper = &memoRootExpressionExecutor{
 			executor: group.original,
 			states:   []*memoExpressionState{state},

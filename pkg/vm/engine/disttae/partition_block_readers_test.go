@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -178,9 +179,9 @@ type partitionSnapshotTombstones struct {
 }
 
 func (t *partitionSnapshotTombstones) HasAnyTombstoneFile() bool { return true }
-func (t *partitionSnapshotTombstones) ApplyPersistedTombstones(_ context.Context, _ fileservice.FileService, ts *types.TS, _ *objectio.Blockid, rows []int64, _ *objectio.Bitmap) ([]int64, error) {
+func (t *partitionSnapshotTombstones) ApplyPersistedTombstones(_ context.Context, _ fileservice.FileService, ts *types.TS, _ *objectio.Blockid, _ *bitmap.Bitmap, _ *objectio.Bitmap) error {
 	t.seen = append(t.seen, *ts)
-	return rows, nil
+	return nil
 }
 
 func TestPartitionRemoteTombstoneAndSnapshotContract(t *testing.T) {
@@ -202,9 +203,9 @@ func TestPartitionRemoteTombstoneAndSnapshotContract(t *testing.T) {
 		block := data.GetBlockInfo(0)
 		source := readutil.NewRemoteDataSource(ctx, nil, ts, data)
 		defer source.Close()
-		left, err := source.ApplyTombstones(ctx, &block.BlockID, []int64{2, 3}, 0)
-		require.NoError(t, err)
-		require.Equal(t, []int64{int64(3 - calls)}, left)
+		rows := rowsMask(t, []int64{2, 3}, 0)
+		require.NoError(t, source.ApplyTombstones(ctx, &block.BlockID, rows, 0))
+		require.Equal(t, []int64{int64(3 - calls)}, maskRows(rows))
 		mask, err := source.GetTombstones(ctx, &block.BlockID)
 		require.NoError(t, err)
 		defer mask.Release()

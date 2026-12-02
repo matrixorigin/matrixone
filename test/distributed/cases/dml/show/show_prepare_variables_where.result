@@ -1,0 +1,123 @@
+set @p = 'autocommit';
+show variables where Variable_name = 'autocommit';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+show variables where Variable_name between 'autocommit' and 'autocommit';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+prepare pv from 'show variables where Variable_name = ?';
+execute pv using @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+set @p = 'no_such_variable_zz9';
+execute pv using @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+set @p = NULL;
+execute pv using @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+set @p = 'autocommit';
+execute pv;
+Incorrect arguments to EXECUTE
+execute pv using @p, @p;
+Incorrect arguments to EXECUTE
+execute pv using @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+prepare pv_range from 'show variables where Variable_name between ? and ?';
+execute pv_range using @p, @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+execute pv_range using @p, @p;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+deallocate prepare pv_range;
+deallocate prepare pv;
+execute pv using @p;
+invalid state prepared statement 'pv' does not exist
+prepare pv_bad_like from 'show variables like ?';
+invalid input: SHOW VARIABLES parameter markers are supported only in the WHERE clause
+prepare pc_bad_like from 'show collation like ?';
+invalid input: SHOW COLLATION filters do not support parameter markers
+show collation like 'utf8mb4_general_ci';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE
+prepare pc from 'show collation like ''utf8mb4_general_ci''';
+execute pc;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE
+execute pc;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE
+prepare pc_nm from 'show collation like ''nonsense_zz9''';
+execute pc_nm;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+deallocate prepare pc;
+deallocate prepare pc_nm;
+show variables where Variable_name like 'max!_allowed!_packet' escape '!';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+show variables where Variable_name like 'max!_allowed!_packet' escape '/';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+prepare pv_esc from 'show variables where Variable_name like ''max!_allowed!_packet'' escape ?';
+set @e = '##';
+execute pv_esc using @e;
+invalid input: Incorrect arguments to ESCAPE
+set @e = '!';
+execute pv_esc using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+set @e = '/';
+execute pv_esc using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+set @e = '!';
+execute pv_esc using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+deallocate prepare pv_esc;
+set @n = cast(-7 as signed);
+show variables where Variable_name = 'autocommit' and abs(-7) = 7;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+prepare pv_absm from 'show variables where Variable_name = ''autocommit'' and abs(?) = 7';
+execute pv_absm using @n;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+show variables where Variable_name = 'autocommit' and (-7 + 1) = -6;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+prepare pv_addm from 'show variables where Variable_name = ''autocommit'' and (? + 1) = -6';
+execute pv_addm using @n;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+autocommit  ¦  on
+deallocate prepare pv_absm;
+deallocate prepare pv_addm;
+set @n2 = cast(-1 as signed);
+show variables where Variable_name like 'max!_allowed!_packet' escape substring('!/', abs(-1), 1);
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+prepare pv_escneg from 'show variables where Variable_name like ''max!_allowed!_packet'' escape substring(''!/'', abs(?), 1)';
+execute pv_escneg using @n2;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+deallocate prepare pv_escneg;
+prepare pv_intoe from 'show variables where Variable_name like ''max!_allowed!_packet'' escape ?';
+set @e = '!';
+execute pv_intoe using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+select '!' into @e;
+execute pv_intoe using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+select '/' into @e;
+execute pv_intoe using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+select '!' into @e;
+execute pv_intoe using @e;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+select _binary'!' into @be;
+execute pv_intoe using @be;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+max_allowed_packet  ¦  67108864
+deallocate prepare pv_intoe;

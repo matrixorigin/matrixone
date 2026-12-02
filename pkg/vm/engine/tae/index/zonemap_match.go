@@ -15,6 +15,7 @@
 package index
 
 import (
+	"bytes"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -38,6 +39,9 @@ func MakeScalarZoneMapMatcher(columnType types.Type, value []byte, valueType typ
 		kind.FixedLength() > 0 && len(value) != kind.FixedLength() {
 		return nil, nil, false
 	}
+	if kind == types.T_varbinary && valueType.Oid == kind {
+		return func(zm ZM) ZoneMapMatch { return matchVarbinaryScalar(zm, value, op) }, nil, true
+	}
 	var bound ZM
 	if kind.IsDecimal() {
 		bound = NewZM(kind, valueType.Scale)
@@ -45,16 +49,6 @@ func MakeScalarZoneMapMatcher(columnType types.Type, value []byte, valueType typ
 	}
 	switch op {
 	case types.ComparisonEqual:
-		if kind == types.T_varbinary && valueType.Oid == kind {
-			// Both operands use byte equality, so the stored minimum remains
-			// useful even if the maximum cannot exclude a value.
-			return func(zm ZM) ZoneMapMatch {
-				if !RawZoneMapComparable(zm, kind) {
-					return ZoneMapMatch{}
-				}
-				return ZoneMapMatch{Match: zm.containsString(value, true), Known: true}
-			}, bound, true
-		}
 		return func(zm ZM) ZoneMapMatch { return IntersectsBound(zm, value, bound, kind) }, bound, true
 	case types.ComparisonLess:
 		return func(zm ZM) ZoneMapMatch { return AnyLTByBound(zm, value, bound, kind) }, bound, true
@@ -65,6 +59,29 @@ func MakeScalarZoneMapMatcher(columnType types.Type, value []byte, valueType typ
 	default: // ComparisonGreaterEqual; invalid operators were rejected above.
 		return func(zm ZM) ZoneMapMatch { return AnyGEByBound(zm, value, bound, kind) }, bound, true
 	}
+}
+
+// Both operands use byte ordering. Compare the complete scalar with the
+// conservative stored endpoints; rounding the scalar loses exclusion proofs.
+func matchVarbinaryScalar(zm ZM, value []byte, op types.ComparisonOp) ZoneMapMatch {
+	if !RawZoneMapComparable(zm, types.T_varbinary) {
+		return ZoneMapMatch{}
+	}
+	var match bool
+	switch op {
+	case types.ComparisonEqual:
+		match = zm.containsString(value, true)
+	case types.ComparisonLess, types.ComparisonLessEqual:
+		cmp := bytes.Compare(zm.GetMinBuf(), value)
+		match = cmp < 0 || (cmp == 0 && op == types.ComparisonLessEqual)
+	case types.ComparisonGreater, types.ComparisonGreaterEqual:
+		if zm.MayHaveUnboundedByteMax() {
+			return ZoneMapMatch{Match: true, Known: true}
+		}
+		cmp := bytes.Compare(zm.GetMaxBuf(), value)
+		match = cmp > 0 || (cmp == 0 && op == types.ComparisonGreaterEqual)
+	}
+	return ZoneMapMatch{Match: match, Known: true}
 }
 
 // RawScalarZoneMapTypesCompatible identifies byte-compatible scalar carriers.

@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const DefaultInMemoryStagedSize = mpool.MB * 16
@@ -86,13 +85,7 @@ func WithBoundedRuns() SinkerOption {
 	return func(sinker *Sinker) { sinker.config.boundedRuns = true }
 }
 
-func WithOffHeap() SinkerOption {
-	return func(sinker *Sinker) {
-		sinker.config.offHeap = true
-	}
-}
-
-func WithBuffer(buffer containers.IBatchBuffer, isOwner bool) SinkerOption {
+func WithBuffer(buffer *batch.FreeList, isOwner bool) SinkerOption {
 	return func(sinker *Sinker) {
 		sinker.buf.isOwner = isOwner
 		sinker.buf.buffers = buffer
@@ -420,7 +413,6 @@ type Sinker struct {
 		allMergeSorted      bool
 		dedupAll            bool
 		tailSizeCap         int
-		offHeap             bool
 		boundedRuns         bool
 		chunkedColumnPolicy objectio.ChunkedColumnPolicy
 		// capacityHook gates each object right before it persists; nil
@@ -449,9 +441,12 @@ type Sinker struct {
 	}
 
 	buf struct {
-		isOwner  bool
-		bufStats sinkerStats
-		buffers  containers.IBatchBuffer
+		isOwner bool
+		buffers *batch.FreeList
+		// onGet replaces buffers.Get, and onPut runs after buffers.Put, where
+		// tests inject failures. Both are nil outside tests.
+		onGet func() *batch.Batch
+		onPut func()
 	}
 
 	pipe struct {
@@ -494,14 +489,10 @@ func (sinker *Sinker) fillDefaults() {
 	}
 
 	sinker.staged.inMemStats.Name = "staged inmem stats"
-	sinker.buf.bufStats.Name = "buffer stats"
 
 	if sinker.buf.buffers == nil {
 		sinker.buf.isOwner = true
-		sinker.buf.buffers = containers.NewBatchFreeList(
-			sinker.schema.attrTypes,
-			sinker.config.offHeap,
-		)
+		sinker.buf.buffers = batch.NewFreeList()
 	}
 }
 
@@ -814,15 +805,12 @@ func (sinker *Sinker) cleanupRunOnFailure(ctx context.Context, operationErr *err
 }
 
 func (sinker *Sinker) fetchBuffer() (*batch.Batch, error) {
-	x := sinker.buf.buffers.Len()
-	bat := sinker.buf.buffers.FetchWithTypes(sinker.schema.attrTypes, sinker.mp)
-	y := sinker.buf.buffers.Len()
-
-	if x < y {
-		sinker.buf.bufStats.updateCount(-1)
-		sinker.buf.bufStats.updateBytes(-bat.Size())
+	var bat *batch.Batch
+	if sinker.buf.onGet != nil {
+		bat = sinker.buf.onGet()
+	} else {
+		bat = sinker.buf.buffers.Get(sinker.schema.attrTypes, sinker.mp)
 	}
-
 	if err := bat.PreExtend(sinker.mp, objectio.BlockMaxRows); err != nil {
 		// Earlier vectors may already have allocated before a later one failed.
 		// The fetched batch is no longer owned by the freelist, so release it.
@@ -837,13 +825,9 @@ func (sinker *Sinker) putBackBuffer(bat *batch.Batch) {
 		bat.Clean(sinker.mp)
 		return
 	}
-	x := sinker.buf.buffers.Len()
-	sinker.buf.buffers.Putback(bat, sinker.mp)
-	y := sinker.buf.buffers.Len()
-
-	if x > y {
-		sinker.buf.bufStats.updateCount(1)
-		sinker.buf.bufStats.updateBytes(bat.Size())
+	sinker.buf.buffers.Put(bat, sinker.mp)
+	if sinker.buf.onPut != nil {
+		sinker.buf.onPut()
 	}
 }
 
@@ -1223,6 +1207,11 @@ func (sinker *Sinker) trySpillMergeSortStreaming(
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if buffer != nil {
+			sinker.putBackBuffer(buffer)
+		}
+	}()
 	streamSinker := func(data *batch.Batch) (*batch.Batch, error) {
 		sinkStart := time.Now()
 		if err := fSinker.Sink(ctx, data); err != nil {
@@ -1241,7 +1230,6 @@ func (sinker *Sinker) trySpillMergeSortStreaming(
 		sinker.mp,
 		sinker.putBackOneInMemory,
 	)
-	sinker.putBackBuffer(buffer)
 	return err
 }
 
@@ -1251,9 +1239,13 @@ func (sinker *Sinker) trySpillMergeSortAccumulate(
 	ctx context.Context, fSinker FileSinker,
 ) error {
 	var sorted []*batch.Batch
+	var buffer *batch.Batch
 	innersinker := func(data *batch.Batch) (*batch.Batch, error) {
 		sorted = append(sorted, data)
-		return sinker.fetchBuffer()
+		buffer = nil // sorted owns data now.
+		var err error
+		buffer, err = sinker.fetchBuffer()
+		return buffer, err
 	}
 	defer func() {
 		for i, bat := range sorted {
@@ -1263,10 +1255,16 @@ func (sinker *Sinker) trySpillMergeSortAccumulate(
 		sorted = sorted[:0]
 	}()
 
-	buffer, err := sinker.fetchBuffer()
+	var err error
+	buffer, err = sinker.fetchBuffer()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if buffer != nil {
+			sinker.putBackBuffer(buffer)
+		}
+	}()
 	buffer, err = mergeutil.MergeSortBatches(
 		sinker.staged.inMemory,
 		sinker.schema.sortKeyIdx,
@@ -1275,13 +1273,16 @@ func (sinker *Sinker) trySpillMergeSortAccumulate(
 		sinker.mp,
 		sinker.putBackOneInMemory,
 	)
-	sinker.putBackBuffer(buffer)
+	if buffer != nil {
+		sinker.putBackBuffer(buffer)
+		buffer = nil
+	}
 	if err != nil {
 		return err
 	}
 
 	// dedup
-	if err := containers.DedupSortedBatches(
+	if err := batch.DedupSorted(
 		sinker.schema.sortKeyIdx,
 		sorted,
 		sinker.mp,
@@ -1314,6 +1315,7 @@ func (sinker *Sinker) trySpillMergeSortPipeline(ctx context.Context) (err error)
 	var (
 		pending     []*batch.Batch
 		pendingSize int
+		buffer      *batch.Batch
 	)
 	cleanupPending := func() {
 		for _, bat := range pending {
@@ -1324,11 +1326,7 @@ func (sinker *Sinker) trySpillMergeSortPipeline(ctx context.Context) (err error)
 		pending = nil
 		pendingSize = 0
 	}
-	defer func() {
-		if err != nil {
-			cleanupPending()
-		}
-	}()
+	defer cleanupPending()
 
 	submitPending := func() error {
 		if len(pending) == 0 {
@@ -1342,19 +1340,26 @@ func (sinker *Sinker) trySpillMergeSortPipeline(ctx context.Context) (err error)
 
 	streamSubmit := func(data *batch.Batch) (*batch.Batch, error) {
 		pending = append(pending, data)
+		buffer = nil // pending owns data now.
 		pendingSize += data.Size()
 		if pendingSize >= submitThreshold {
 			if err := submitPending(); err != nil {
 				return nil, err
 			}
 		}
-		return sinker.fetchBuffer()
+		buffer, err = sinker.fetchBuffer()
+		return buffer, err
 	}
 
-	buffer, err := sinker.fetchBuffer()
+	buffer, err = sinker.fetchBuffer()
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if buffer != nil {
+			sinker.putBackBuffer(buffer)
+		}
+	}()
 	buffer, err = mergeutil.MergeSortBatches(
 		sinker.staged.inMemory,
 		sinker.schema.sortKeyIdx,
@@ -1365,6 +1370,7 @@ func (sinker *Sinker) trySpillMergeSortPipeline(ctx context.Context) (err error)
 	)
 	if buffer != nil {
 		sinker.putBackBuffer(buffer)
+		buffer = nil
 	}
 	if err != nil {
 		return err
@@ -1667,7 +1673,7 @@ func (sinker *Sinker) sync(ctx context.Context) error {
 			return err
 		}
 		if sinker.config.dedupAll {
-			if err := containers.DedupSortedBatches(
+			if err := batch.DedupSorted(
 				sinker.schema.sortKeyIdx,
 				sinker.staged.inMemory,
 				sinker.mp,

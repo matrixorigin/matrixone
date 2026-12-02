@@ -47,7 +47,7 @@ func TestOversizeWALAfterApplyAppendRollsBack(t *testing.T) {
 	tableEntry := rel.GetMeta().(*catalog.TableEntry)
 	require.NoError(t, setup.Commit(ctx))
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	t.Cleanup(bat.Close)
 	appendRow := func(limit int) error {
 		txn, err := mgr.StartTxn(nil)
@@ -91,7 +91,7 @@ func TestOversizeWALAfterApplyAppendRollsBack(t *testing.T) {
 	readRel, err := readDB.GetRelationByName(schema.Name)
 	require.NoError(t, err)
 	pkIdx := schema.GetSingleSortKeyIdx()
-	pk := bat.Vecs[pkIdx].Get(0)
+	pk := bat.Vecs[pkIdx].GetValue(0)
 	value, isNull, err := readRel.GetValueByFilter(ctx, handle.NewEQFilter(pk), pkIdx)
 	require.NoError(t, err)
 	require.False(t, isNull)

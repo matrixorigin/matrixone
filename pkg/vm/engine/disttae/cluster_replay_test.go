@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -305,6 +306,7 @@ func readClusterReplay(
 	defer closeTxn()
 
 	ls := &LocalDisttaeDataSource{
+		mp:  mp,
 		ctx: qryCtx,
 		table: &txnTable{
 			db:       &txnDatabase{databaseId: 11, op: txnOp},
@@ -944,6 +946,7 @@ func TestClusterOneReplayMatchNeverArmsExactHit(t *testing.T) {
 	filter := &readutil.MemPKFilter{}
 	filter.SetClusterKeyFilter(&clusterFilter)
 	ls := &LocalDisttaeDataSource{
+		mp:  mp,
 		ctx: ctx,
 		table: &txnTable{
 			db: &txnDatabase{databaseId: 11, op: func() client.TxnOperator {
@@ -1027,24 +1030,23 @@ func (f *perBlockTombstoner) PrefetchTombstones(
 ) {
 }
 func (f *perBlockTombstoner) ApplyInMemTombstones(
-	*types.Blockid, []int64, *objectio.Bitmap,
-) (left []int64) {
-	return nil
+	*types.Blockid, *bitmap.Bitmap, *objectio.Bitmap,
+) {
 }
 func (f *perBlockTombstoner) ApplyPersistedTombstones(
 	_ context.Context,
 	_ fileservice.FileService,
 	_ *types.TS,
 	bid *types.Blockid,
-	_ []int64,
+	_ *bitmap.Bitmap,
 	_ *objectio.Bitmap,
-) ([]int64, error) {
+) error {
 	copied := *bid
 	f.asked = append(f.asked, &copied)
 	if len(f.asked) > f.failAfter {
-		return nil, moerr.NewInternalErrorNoCtx("injected tombstone read failure")
+		return moerr.NewInternalErrorNoCtx("injected tombstone read failure")
 	}
-	return nil, nil
+	return nil
 }
 
 // TestMaterializedSnapshotTombstoneErrorCleansUp drives the materialized

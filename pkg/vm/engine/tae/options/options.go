@@ -165,10 +165,6 @@ func (o *Options) FillDefaults(dirname string) *Options {
 		o.CheckpointCfg.GCCheckpointInterval = DefaultGCCheckpointInterval
 	}
 
-	if o.MergeCfg == nil {
-		o.MergeCfg = new(MergeConfig)
-	}
-
 	if o.CatalogCfg == nil {
 		o.CatalogCfg = new(CatalogCfg)
 	}

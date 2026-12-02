@@ -19,7 +19,6 @@ import (
 	"context"
 	"math/rand"
 	"slices"
-	"strconv"
 	"testing"
 	"time"
 
@@ -27,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
@@ -39,68 +38,68 @@ func TestSort1(t *testing.T) {
 
 	// sort not null
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10, false, nil)
-		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
+		vec := testutils.MockVector(vecType, 10, false, nil)
+		vec2 := vector.NewVec(vecType, engine.DefaultAllocator)
 		for i := 0; i < 10; i++ {
-			vec2.Append(vec.Get(i), vec.IsNull(i))
+			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 		_, _ = SortBlockColumns(vecs, 0, pool)
-		require.True(t, vecs[0].Equals(vecs[1]), vecType)
-		vec.Close()
-		vec2.Close()
+		require.True(t, vecs[0].Equal(vecs[1]), vecType)
+		vector.ReleaseVector(vec)
+		vector.ReleaseVector(vec2)
 	}
 
 	// sort null
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10, false, nil)
-		vec.Update(rand.Intn(10), nil, true)
-		vec.Update(rand.Intn(10), nil, true)
-		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
+		vec := testutils.MockVector(vecType, 10, false, nil)
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(10), nil, true, vec.MPool()))
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(10), nil, true, vec.MPool()))
+		vec2 := vector.NewVec(vecType, engine.DefaultAllocator)
 		for i := 0; i < 10; i++ {
-			vec2.Append(vec.Get(i), vec.IsNull(i))
+			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
-		require.True(t, vecs[0].Equals(vecs[1]), vecType)
-		vec.Close()
-		vec2.Close()
+		require.True(t, vecs[0].Equal(vecs[1]), vecType)
+		vector.ReleaseVector(vec)
+		vector.ReleaseVector(vec2)
 	}
 }
 func TestSort2(t *testing.T) {
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10000, false, nil)
+		vec := testutils.MockVector(vecType, 10000, false, nil)
 		t0 := time.Now()
-		vecs := []containers.Vector{vec}
+		vecs := []*vector.Vector{vec}
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
 		t.Logf("%-20v takes %v", vecType.String(), time.Since(t0))
-		vec.Close()
+		vector.ReleaseVector(vec)
 	}
 }
 
 func TestSortBlockColumns(t *testing.T) {
-	vec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	vec.Append([]byte("b"), false)
-	vec.Append([]byte("c"), false)
-	vec.Append([]byte("a"), false)
-	vecSlice := []containers.Vector{vec}
+	vec := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
+	vec.MustAppendValue([]byte("b"), false)
+	vec.MustAppendValue([]byte("c"), false)
+	vec.MustAppendValue([]byte("a"), false)
+	vecSlice := []*vector.Vector{vec}
 
 	columns, err := SortBlockColumns(vecSlice, 0, mocks.GetTestVectorPool())
 	require.NoError(t, err)
 	require.Equal(t, []int64{2, 0, 1}, columns)
-	require.Equal(t, []string{"a", "b", "c"}, vector.InefficientMustStrCol(vec.GetDownstreamVector()))
+	require.Equal(t, []string{"a", "b", "c"}, vector.InefficientMustStrCol(vec))
 
-	vecWithNull := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
-	vecWithNull.Append(int32(1), false)
-	vecWithNull.Append(int32(2), true)
-	vecWithNull.Append(int32(3), false)
+	vecWithNull := vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
+	vecWithNull.MustAppendValue(int32(1), false)
+	vecWithNull.MustAppendValue(int32(2), true)
+	vecWithNull.MustAppendValue(int32(3), false)
 
-	vecSlice = []containers.Vector{vecWithNull}
+	vecSlice = []*vector.Vector{vecWithNull}
 	columns, err = SortBlockColumns(vecSlice, 0, mocks.GetTestVectorPool())
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 0, 2}, columns)
-	require.Equal(t, []int32{0, 1, 3}, vector.MustFixedColWithTypeCheck[int32](vecWithNull.GetDownstreamVector()))
+	require.Equal(t, []int32{0, 1, 3}, vector.MustFixedColWithTypeCheck[int32](vecWithNull))
 }
 
 func TestJSONClusterKeyPreservesPhysicalOrderThroughWriteAndMerge(t *testing.T) {
@@ -113,38 +112,38 @@ func TestJSONClusterKeyPreservesPhysicalOrderThroughWriteAndMerge(t *testing.T) 
 		return encoded
 	}
 
-	input := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	input := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
 	for _, value := range []string{"0", "1", "false", "true"} {
-		input.Append(rawJSON(value), false)
+		input.MustAppendValue(rawJSON(value), false)
 	}
-	columns, err := SortBlockColumns([]containers.Vector{input}, 0, pool)
+	columns, err := SortBlockColumns([]*vector.Vector{input}, 0, pool)
 	require.NoError(t, err)
 	require.Equal(t, []int64{3, 2, 0, 1}, columns)
 	require.Equal(t,
 		[][]byte{rawJSON("true"), rawJSON("false"), rawJSON("0"), rawJSON("1")},
-		vector.InefficientMustBytesCol(input.GetDownstreamVector()))
-	input.Close()
+		vector.InefficientMustBytesCol(input))
+	vector.ReleaseVector(input)
 
-	oldObject := containers.NewBatch()
-	oldVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	oldVector.Append(rawJSON("true"), false)
-	oldVector.Append(rawJSON("0"), false)
-	oldObject.AddVector("j", oldVector)
+	oldObject := batch.NewBatchWithDeletes(0)
+	oldVector := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	oldVector.MustAppendValue(rawJSON("true"), false)
+	oldVector.MustAppendValue(rawJSON("0"), false)
+	oldObject.AddVector(oldVector)
 
-	newObject := containers.NewBatch()
-	newVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	newVector.Append(rawJSON("false"), false)
-	newVector.Append(rawJSON("1"), false)
-	newObject.AddVector("j", newVector)
+	newObject := batch.NewBatchWithDeletes(0)
+	newVector := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	newVector.MustAppendValue(rawJSON("false"), false)
+	newVector.MustAppendValue(rawJSON("1"), false)
+	newObject.AddVector(newVector)
 	defer oldObject.Close()
 	defer newObject.Close()
 
 	mergerPool := &testPool{pool: pool}
 	merged, release, mapping, err := MergeAObj(
-		context.Background(), mergerPool, []*containers.Batch{oldObject, newObject}, 0, []uint32{4})
+		context.Background(), mergerPool, []*batch.BatchWithDeletes{oldObject, newObject}, 0, []uint32{4})
 	require.NoError(t, err)
 	defer release()
-	require.Equal(t, []int{0, 2, 1, 3}, mapping)
+	require.Equal(t, []int64{0, 2, 1, 3}, mapping)
 	require.Equal(t,
 		[][]byte{rawJSON("true"), rawJSON("false"), rawJSON("0"), rawJSON("1")},
 		vector.InefficientMustBytesCol(merged[0].Vecs[0]))
@@ -169,31 +168,31 @@ func TestJSONClusterKeyPreservesDivergentLegacyArrayOrderThroughWriteAndMerge(t 
 		0,
 	)
 
-	newInput := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	newInput.Append(hundred, false)
-	newInput.Append(zeroZero, false)
-	columns, err := SortBlockColumns([]containers.Vector{newInput}, 0, pool)
+	newInput := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	newInput.MustAppendValue(hundred, false)
+	newInput.MustAppendValue(zeroZero, false)
+	columns, err := SortBlockColumns([]*vector.Vector{newInput}, 0, pool)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 0}, columns)
 	require.Equal(t, [][]byte{zeroZero, hundred},
-		vector.InefficientMustBytesCol(newInput.GetDownstreamVector()))
+		vector.InefficientMustBytesCol(newInput))
 
-	oldObject := containers.NewBatch()
-	oldVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	oldVector.Append(zeroZero, false)
-	oldObject.AddVector("j", oldVector)
+	oldObject := batch.NewBatchWithDeletes(0)
+	oldVector := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	oldVector.MustAppendValue(zeroZero, false)
+	oldObject.AddVector(oldVector)
 
-	newObject := containers.NewBatch()
-	newObject.AddVector("j", newInput)
+	newObject := batch.NewBatchWithDeletes(0)
+	newObject.AddVector(newInput)
 	defer oldObject.Close()
 	defer newObject.Close()
 
 	mergerPool := &testPool{pool: pool}
 	merged, release, mapping, err := MergeAObj(
-		context.Background(), mergerPool, []*containers.Batch{oldObject, newObject}, 0, []uint32{3})
+		context.Background(), mergerPool, []*batch.BatchWithDeletes{oldObject, newObject}, 0, []uint32{3})
 	require.NoError(t, err)
 	defer release()
-	require.Equal(t, []int{0, 1, 2}, mapping)
+	require.Equal(t, []int64{0, 1, 2}, mapping)
 	require.Equal(t, [][]byte{zeroZero, zeroZero, hundred},
 		vector.InefficientMustBytesCol(merged[0].Vecs[0]))
 }
@@ -218,23 +217,23 @@ func TestJSONClusterKeyRejectsLegacyRawMergedRunReinterpretation(t *testing.T) {
 		0,
 	)
 
-	legacyRun := containers.NewBatch()
-	legacyVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	legacyVector.Append(hundred, false)
-	legacyVector.Append(zeroZero, false)
-	legacyRun.AddVector("j", legacyVector)
-	newRun := containers.NewBatch()
-	newVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
-	newVector.Append(threeZeros, false)
-	newRun.AddVector("j", newVector)
+	legacyRun := batch.NewBatchWithDeletes(0)
+	legacyVector := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	legacyVector.MustAppendValue(hundred, false)
+	legacyVector.MustAppendValue(zeroZero, false)
+	legacyRun.AddVector(legacyVector)
+	newRun := batch.NewBatchWithDeletes(0)
+	newVector := vector.NewVec(types.T_json.ToType(), engine.DefaultAllocator)
+	newVector.MustAppendValue(threeZeros, false)
+	newRun.AddVector(newVector)
 	defer legacyRun.Close()
 	defer newRun.Close()
 
 	merged, release, mapping, err := MergeAObj(
-		context.Background(), &testPool{pool: pool}, []*containers.Batch{legacyRun, newRun}, 0, []uint32{3})
+		context.Background(), &testPool{pool: pool}, []*batch.BatchWithDeletes{legacyRun, newRun}, 0, []uint32{3})
 	require.NoError(t, err)
 	defer release()
-	require.Equal(t, []int{0, 1, 2}, mapping)
+	require.Equal(t, []int64{0, 1, 2}, mapping)
 	require.Equal(t,
 		[][]byte{hundred, zeroZero, threeZeros},
 		vector.InefficientMustBytesCol(merged[0].Vecs[0]),
@@ -246,10 +245,10 @@ func BenchmarkSortBlockColumns(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		var vecs []containers.Vector
+		var vecs []*vector.Vector
 		for _, vecType := range vecTypes {
-			vec := containers.MockVector(vecType, 10000, false, nil)
-			vecs = []containers.Vector{vec}
+			vec := testutils.MockVector(vecType, 10000, false, nil)
+			vecs = []*vector.Vector{vec}
 		}
 		b.StartTimer()
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
@@ -263,16 +262,16 @@ func TestAObjMerge(t *testing.T) {
 	vecCnt := 2
 	rowCnt := 100
 	toLayout := []uint32{100, 100, 100, 100}
-	batches := make([]*containers.Batch, batCnt)
+	batches := make([]*batch.BatchWithDeletes, batCnt)
 
 	for i := 0; i < batCnt; i++ {
-		batches[i] = containers.NewBatch()
+		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < vecCnt; j++ {
-			vec := containers.NewVector(vecType.ToType())
+			vec := vector.NewVec(vecType.ToType(), engine.DefaultAllocator)
 			for k := 0; k < rowCnt; k++ {
-				vec.Append(int32(i*rowCnt+k), false)
+				vec.MustAppendValue(int32(i*rowCnt+k), false)
 			}
-			batches[i].AddVector(strconv.Itoa(j), vec)
+			batches[i].AddVector(vec)
 		}
 	}
 	ret, releaseF, mapping, err := MergeAObj(context.Background(), testPool, batches, 0, toLayout)
@@ -294,20 +293,20 @@ func TestAObjMergeContainsNull(t *testing.T) {
 	vecCnt := 2
 	rowCnt := 100
 	toLayout := []uint32{100, 100, 100, 100}
-	batches := make([]*containers.Batch, batCnt)
+	batches := make([]*batch.BatchWithDeletes, batCnt)
 
 	for i := 0; i < batCnt; i++ {
-		batches[i] = containers.NewBatch()
+		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < vecCnt; j++ {
-			vec := containers.NewVector(vecType.ToType())
+			vec := vector.NewVec(vecType.ToType(), engine.DefaultAllocator)
 			for k := 0; k < rowCnt; k++ {
 				if k < 10 {
-					vec.Append(0, true)
+					vec.MustAppendValue(0, true)
 				} else {
-					vec.Append(int32(i*rowCnt+k), false)
+					vec.MustAppendValue(int32(i*rowCnt+k), false)
 				}
 			}
-			batches[i].AddVector(strconv.Itoa(j), vec)
+			batches[i].AddVector(vec)
 		}
 	}
 
@@ -332,7 +331,7 @@ func TestAObjMergeContainsNull(t *testing.T) {
 func TestAObjMergeDecimal256(t *testing.T) {
 	testPool := &testPool{pool: mocks.GetTestVectorPool()}
 	decimalTyp := types.New(types.T_decimal256, 39, 4)
-	batches := []*containers.Batch{
+	batches := []*batch.BatchWithDeletes{
 		newDecimal256AObjBatch(t, decimalTyp, []string{
 			"-2.0000",
 			"1234567890123456789012345678901234.5678",
@@ -350,7 +349,7 @@ func TestAObjMergeDecimal256(t *testing.T) {
 	ret, releaseF, mapping, err := MergeAObj(context.Background(), testPool, batches, 0, []uint32{3, 2})
 	require.NoError(t, err)
 	defer releaseF()
-	require.Equal(t, []int{0, 3, 4, 1, 2}, mapping)
+	require.Equal(t, []int64{0, 3, 4, 1, 2}, mapping)
 	require.Equal(t, []string{
 		"-2.0000",
 		"0.0001",
@@ -364,14 +363,14 @@ func TestAObjMergeAllTypes(t *testing.T) {
 	vecTypes := types.MockColTypes()
 	testPool := &testPool{pool: mocks.GetTestVectorPool()}
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 50000, false, nil)
-		vec2 := containers.MockVector(vecType, 50000, false, nil)
+		vec := testutils.MockVector(vecType, 50000, false, nil)
+		vec2 := testutils.MockVector(vecType, 50000, false, nil)
 		t0 := time.Now()
-		batches := make([]*containers.Batch, 2)
-		batches[0] = containers.NewBatch()
-		batches[0].AddVector("", vec)
-		batches[1] = containers.NewBatch()
-		batches[1].AddVector("", vec2)
+		batches := make([]*batch.BatchWithDeletes, 2)
+		batches[0] = batch.NewBatchWithDeletes(0)
+		batches[0].AddVector(vec)
+		batches[1] = batch.NewBatchWithDeletes(0)
+		batches[1].AddVector(vec2)
 		_, releaseF, _, err := MergeAObj(context.Background(), testPool, batches, 0, []uint32{50000, 50000})
 		require.NoError(t, err)
 		t.Logf("%-20v takes %v", vecType, time.Since(t0))
@@ -379,17 +378,17 @@ func TestAObjMergeAllTypes(t *testing.T) {
 	}
 }
 
-func newDecimal256AObjBatch(t *testing.T, decimalTyp types.Type, values []string) *containers.Batch {
+func newDecimal256AObjBatch(t *testing.T, decimalTyp types.Type, values []string) *batch.BatchWithDeletes {
 	t.Helper()
 
-	bat := containers.NewBatch()
-	vec := containers.NewVector(decimalTyp)
+	bat := batch.NewBatchWithDeletes(0)
+	vec := vector.NewVec(decimalTyp, engine.DefaultAllocator)
 	for _, value := range values {
 		decimalValue, err := types.ParseDecimal256(value, decimalTyp.Width, decimalTyp.Scale)
 		require.NoError(t, err)
-		vec.Append(decimalValue, false)
+		vec.MustAppendValue(decimalValue, false)
 	}
-	bat.AddVector("", vec)
+	bat.AddVector(vec)
 	return bat
 }
 
@@ -408,19 +407,18 @@ func TestReshapeBatches1(t *testing.T) {
 	pool := &testPool{pool: mocks.GetTestVectorPool()}
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 4, false, nil)
-		vec.Update(rand.Intn(4), nil, true)
-		vec2 := containers.MockVector(vecType, 6, false, nil)
-		vec2.Update(rand.Intn(6), nil, true)
+		vec := testutils.MockVector(vecType, 4, false, nil)
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(4), nil, true, vec.MPool()))
+		vec2 := testutils.MockVector(vecType, 6, false, nil)
+		require.NoError(t, vector.UpdateAny(vec2, rand.Intn(6), nil, true, vec2.MPool()))
 		t.Log(vec)
 		t.Log(vec2)
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 
-		inputBatches := make([]*containers.Batch, 2)
+		inputBatches := make([]*batch.BatchWithDeletes, 2)
 		for i := range inputBatches {
-			bat := containers.NewBatch()
+			bat := batch.NewBatchWithDeletes(0)
 			bat.Vecs = append(bat.Vecs, vecs[i])
-			bat.Attrs = append(bat.Attrs, "")
 			inputBatches[i] = bat
 		}
 		retBatches, releaseF, _, err := ReshapeBatches(inputBatches, []uint32{5, 5}, pool)
@@ -437,14 +435,13 @@ func TestReshapeBatches3(t *testing.T) {
 	pool := &testPool{pool: mocks.GetTestVectorPool()}
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 50000, false, nil)
-		vec2 := containers.MockVector(vecType, 50000, false, nil)
-		vecs := []containers.Vector{vec, vec2}
-		inputBatches := make([]*containers.Batch, 2)
+		vec := testutils.MockVector(vecType, 50000, false, nil)
+		vec2 := testutils.MockVector(vecType, 50000, false, nil)
+		vecs := []*vector.Vector{vec, vec2}
+		inputBatches := make([]*batch.BatchWithDeletes, 2)
 		for i := range inputBatches {
-			bat := containers.NewBatch()
+			bat := batch.NewBatchWithDeletes(0)
 			bat.Vecs = append(bat.Vecs, vecs[i])
-			bat.Attrs = append(bat.Attrs, "")
 			inputBatches[i] = bat
 		}
 		t0 := time.Now()
@@ -462,25 +459,25 @@ func TestAObjMergeLowPrecisionSortKey(t *testing.T) {
 	testPool := &testPool{pool: mocks.GetTestVectorPool()}
 	runs := [][]float32{{-6, -1, 0, 0.5, 2, 4}, {-3, -0.5, 1, 1.5, 3, 6}}
 	for _, oid := range []types.T{types.T_bf16, types.T_float16, types.T_float8, types.T_float4} {
-		batches := make([]*containers.Batch, len(runs))
+		batches := make([]*batch.BatchWithDeletes, len(runs))
 		var want []float32
 		for i, run := range runs {
-			vec := containers.NewVector(oid.ToType())
+			vec := vector.NewVec(oid.ToType(), engine.DefaultAllocator)
 			for _, x := range run {
 				switch oid {
 				case types.T_bf16:
-					vec.Append(types.BF16FromFloat32(x), false)
+					vec.MustAppendValue(types.BF16FromFloat32(x), false)
 				case types.T_float16:
-					vec.Append(types.Float16FromFloat32(x), false)
+					vec.MustAppendValue(types.Float16FromFloat32(x), false)
 				case types.T_float8:
-					vec.Append(types.Float8FromFloat32(x), false)
+					vec.MustAppendValue(types.Float8FromFloat32(x), false)
 				case types.T_float4:
-					vec.Append(types.Float4FromFloat32(x), false)
+					vec.MustAppendValue(types.Float4FromFloat32(x), false)
 				}
 				want = append(want, x)
 			}
-			batches[i] = containers.NewBatch()
-			batches[i].AddVector("", vec)
+			batches[i] = batch.NewBatchWithDeletes(0)
+			batches[i].AddVector(vec)
 		}
 		slices.Sort(want)
 		merged, releaseF, _, err := MergeAObj(context.Background(), testPool, batches, 0, []uint32{uint32(len(want))})

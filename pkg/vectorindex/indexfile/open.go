@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -311,7 +312,7 @@ type keyedLocks struct {
 
 type keyedLock struct {
 	sem  chan struct{}
-	refs int
+	refs refs.LockedCount
 }
 
 // lock serializes callers by key until ctx is done. Entries are removed when unused.
@@ -322,13 +323,12 @@ func (k *keyedLocks) lock(ctx context.Context, key string) (unlock func(), err e
 		l = &keyedLock{sem: make(chan struct{}, 1)}
 		k.m[key] = l
 	}
-	l.refs++
+	l.refs.Retain()
 	k.mu.Unlock()
 
 	release := func() {
 		k.mu.Lock()
-		l.refs--
-		if l.refs == 0 {
+		if l.refs.TryRelease() {
 			delete(k.m, key)
 		}
 		k.mu.Unlock()

@@ -26,8 +26,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 
@@ -71,11 +71,11 @@ type countingColumnExecutor struct {
 	calls    int
 }
 
-func (e *countingColumnExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *countingColumnExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.EvalWithoutResultReusing(nil, batches, nil)
 }
 
-func (e *countingColumnExecutor) EvalWithoutResultReusing(_ *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *countingColumnExecutor) EvalWithoutResultReusing(_ *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	e.calls++
 	if e.calls > e.maxCalls {
 		return nil, moerr.NewInternalErrorNoCtx("order executor reevaluated spilled keys")
@@ -93,11 +93,11 @@ type negatingInt8Executor struct {
 	calls int
 }
 
-func (e *negatingInt8Executor) Eval(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *negatingInt8Executor) Eval(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.EvalWithoutResultReusing(proc, batches, nil)
 }
 
-func (e *negatingInt8Executor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *negatingInt8Executor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	e.calls++
 	src := vector.MustFixedColWithTypeCheck[int8](batches[0].Vecs[e.col])
 	values := make([]int8, len(src))
@@ -116,11 +116,11 @@ type resetTrackingExecutor struct {
 	resetCalls int
 }
 
-func (e *resetTrackingExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *resetTrackingExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, nil
 }
 
-func (e *resetTrackingExecutor) EvalWithoutResultReusing(_ *process.Process, _ []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *resetTrackingExecutor) EvalWithoutResultReusing(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, nil
 }
 
@@ -131,11 +131,11 @@ func (e *resetTrackingExecutor) TypeName() string   { return "resetTrackingExecu
 
 type failingExecutor struct{}
 
-func (e *failingExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *failingExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, moerr.NewInternalErrorNoCtx("test executor failure")
 }
 
-func (e *failingExecutor) EvalWithoutResultReusing(_ *process.Process, _ []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *failingExecutor) EvalWithoutResultReusing(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, moerr.NewInternalErrorNoCtx("test executor failure")
 }
 
@@ -260,6 +260,12 @@ func makeTestCases(t *testing.T) []orderTestCase {
 		newTestCase(t, []types.Type{types.T_int8.ToType(), types.T_int64.ToType()}, []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8), Flag: 2}}),
 		newTestCase(t, []types.Type{types.T_int8.ToType(), types.T_int64.ToType()}, []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8), Flag: 2}, {Expr: newExpression(1, types.T_int64), Flag: 0}}),
 	}
+}
+
+func int8Compares(t testing.TB) vector.SQLCompares {
+	compare, err := vector.NewSQLCompare(types.T_int8.ToType(), false, false)
+	require.NoError(t, err)
+	return vector.SQLCompares{compare}
 }
 
 func TestString(t *testing.T) {
@@ -671,7 +677,7 @@ func TestMergeRunsToSpillCancellationCheckpoints(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			ctr := &container{
-				compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+				compares:        int8Compares(t),
 				executors:       make([]colexec.ExpressionExecutor, 1),
 				spillColPos:     []int32{-1},
 				spillKeyIndexes: []int{0},
@@ -709,7 +715,7 @@ func TestMergeRunsToSpillStopsAtChunkBoundary(t *testing.T) {
 	require.NoError(t, err)
 	trackingFS := &trackingMutableFileService{MutableFileService: baseFS}
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -752,7 +758,7 @@ func TestMergeRunsToSpillStopsAtChunkBoundary(t *testing.T) {
 func TestOpenSpillReadersCancellationPreservesOwnership(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -808,7 +814,7 @@ func TestSpillReaderRolloverCancellationBoundaries(t *testing.T) {
 			64<<20,
 		)
 		ctr := &container{
-			compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+			compares:        int8Compares(t),
 			executors:       make([]colexec.ExpressionExecutor, 1),
 			spillColPos:     []int32{-1},
 			spillKeyIndexes: []int{0},
@@ -923,7 +929,7 @@ func TestReduceSpillRunsCleansCompletedRuns(t *testing.T) {
 			require.NoError(t, err)
 			trackingFS := &trackingMutableFileService{MutableFileService: baseFS}
 			ctr := &container{
-				compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+				compares:        int8Compares(t),
 				executors:       make([]colexec.ExpressionExecutor, 1),
 				spillColPos:     []int32{-1},
 				spillKeyIndexes: []int{0},
@@ -984,7 +990,7 @@ func TestReduceSpillRunsCleansCompletedRuns(t *testing.T) {
 func TestSendSpillResultHonorsCancellationBeforePublish(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -1032,17 +1038,17 @@ func TestSendSpillResultStopsAtChunkBoundary(t *testing.T) {
 	firstReader := &spillRunReader{
 		reader:    &testSpillReader{Reader: bufio.NewReader(firstEOF)},
 		batch:     firstBatch,
-		orderCols: []*vector.Vector{firstBatch.Vecs[0]},
+		orderCols: []*vector.Vector{firstBatch.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, firstBatch.Vecs[0]),
 	}
 	secondReader := &spillRunReader{
 		reader:    &testSpillReader{Reader: bufio.NewReader(secondEOF)},
 		batch:     secondBatch,
-		orderCols: []*vector.Vector{secondBatch.Vecs[0]},
+		orderCols: []*vector.Vector{secondBatch.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, secondBatch.Vecs[0]),
 	}
 	firstReader.refreshDrainProfile()
 	secondReader.refreshDrainProfile()
 	ctr := &container{
-		compares:     []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:     int8Compares(t),
 		spillReaders: []*spillRunReader{firstReader, secondReader},
 	}
 	heap.Init(ctr)
@@ -1304,7 +1310,7 @@ func TestSpillAppendPolicy(t *testing.T) {
 func TestCanAppendToActiveRun(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		executors: make([]colexec.ExpressionExecutor, 1),
 	}
 	defer func() {
@@ -1393,7 +1399,7 @@ func TestComputeWinnerChunkDominant(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1401,8 +1407,8 @@ func TestComputeWinnerChunkDominant(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 3, ctr.computeWinnerChunk(root, second, 4))
 }
 
@@ -1419,7 +1425,7 @@ func TestComputeWinnerChunkBudgetLimited(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1427,8 +1433,8 @@ func TestComputeWinnerChunkBudgetLimited(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 2, ctr.computeWinnerChunk(root, second, 2))
 }
 
@@ -1445,7 +1451,7 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1453,8 +1459,8 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 1, ctr.computeWinnerChunk(root, second, 3))
 }
 
@@ -1520,9 +1526,10 @@ func TestComputeInMemoryWinnerChunkThreeRuns(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, mid.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0, 0},
 	}
 	require.Equal(t, 2, ctr.computeInMemoryWinnerChunk(0, 1, 3))
@@ -1545,9 +1552,10 @@ func TestComputeInMemoryWinnerChunkDominant(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0},
 	}
 	require.Equal(t, 3, ctr.computeInMemoryWinnerChunk(0, 1, 4))
@@ -1571,9 +1579,10 @@ func TestComputeInMemoryWinnerChunkFallbackToOne(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0},
 	}
 	require.Equal(t, 1, ctr.computeInMemoryWinnerChunk(0, 1, 3))
@@ -1600,9 +1609,10 @@ func TestInMemoryHeapAdvance(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, mid.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0, 0},
 	}
 	ctr.initInMemoryHeap()
@@ -1622,8 +1632,9 @@ func TestPickAndSendAfterFirstBatchReleased(t *testing.T) {
 	ctr := &container{
 		batchList:       []*batch.Batch{nil, remaining},
 		orderCols:       [][]*vector.Vector{nil, {remaining.Vecs[0]}},
+		orderKeys:       make([][]vector.SQLColumn, 2),
 		indexList:       []int64{-1, 0},
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		buf:             output,
 		bufMP:           proc.Mp(),
 		inMemoryHeapPos: []int{-1, 0},
@@ -1673,7 +1684,7 @@ func TestSpillAppendPathAndSendResult(t *testing.T) {
 	}()
 
 	ctr := &container{
-		compares:           []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:           int8Compares(t),
 		executors:          make([]colexec.ExpressionExecutor, 1),
 		spillColPos:        []int32{0},
 		spillAppendEnabled: true,
@@ -1724,7 +1735,7 @@ func TestMergeRunsToSpillWithStoredKeys(t *testing.T) {
 	}()
 
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -1818,10 +1829,10 @@ func TestFixSpillHeapAfterAdvanceTwoReaders(t *testing.T) {
 	defer left.Clean(proc.Mp())
 	defer right.Clean(proc.Mp())
 
-	leftReader := &spillRunReader{batch: left, orderCols: []*vector.Vector{left.Vecs[0]}}
-	rightReader := &spillRunReader{batch: right, orderCols: []*vector.Vector{right.Vecs[0]}}
+	leftReader := &spillRunReader{batch: left, orderCols: []*vector.Vector{left.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, left.Vecs[0])}
+	rightReader := &spillRunReader{batch: right, orderCols: []*vector.Vector{right.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, right.Vecs[0])}
 	ctr := &container{
-		compares:     []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:     int8Compares(t),
 		spillReaders: []*spillRunReader{leftReader, rightReader},
 	}
 
@@ -1927,6 +1938,7 @@ func TestRemoveInMemoryBatchReleasesAccountedBatch(t *testing.T) {
 	ctr := container{
 		batchList:          []*batch.Batch{input},
 		orderCols:          [][]*vector.Vector{{input.Vecs[0]}},
+		orderKeys:          [][]vector.SQLColumn{vector.AppendSQLColumns(nil, input.Vecs[0])},
 		indexList:          []int64{17},
 		spillMemUsage:      int64(input.Allocated()),
 		retainedAllocation: view,
@@ -2201,6 +2213,7 @@ func TestPrepareInMemoryMergeAndHeapEdgeBranches(t *testing.T) {
 
 	ctr2 := &container{
 		batchList: []*batch.Batch{b1, nil},
+		orderCols: [][]*vector.Vector{{b1.Vecs[0]}, nil},
 	}
 	ctr2.initInMemoryHeap()
 	require.NotNil(t, ctr2.inMemoryHeap)

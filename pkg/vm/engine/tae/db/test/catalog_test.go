@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 
@@ -51,9 +51,9 @@ func TestCatalog1(t *testing.T) {
 	assert.Nil(t, err)
 	t.Log(sobj.String())
 
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 	assert.Nil(t, txn.Commit(context.Background()))
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	{
 		_, rel = testutil.GetDefaultRelation(t, db, schema.Name)
@@ -92,7 +92,7 @@ func TestShowDatabaseNames(t *testing.T) {
 		_, err := txn.CreateDatabase("db2", "", "")
 		assert.Nil(t, err)
 		names = txn.DatabaseNames()
-		t.Log(tae.Catalog.SimplePPString(common.PPL1))
+		t.Log(tae.Catalog.SimplePPString(model.PPL1))
 		assert.Equal(t, 3, len(names))
 		assert.Equal(t, "db1", names[1])
 		assert.Equal(t, "db2", names[2])
@@ -124,7 +124,7 @@ func TestShowDatabaseNames(t *testing.T) {
 			_, err := txn.DropDatabase("db1")
 			assert.Nil(t, err)
 			names = txn.DatabaseNames()
-			t.Log(tae.Catalog.SimplePPString(common.PPL1))
+			t.Log(tae.Catalog.SimplePPString(model.PPL1))
 			t.Log(names)
 			assert.Equal(t, 2, len(names))
 			assert.Equal(t, "db3", names[1])
@@ -154,7 +154,7 @@ func TestCheckpointCatalog2(t *testing.T) {
 	assert.Nil(t, err)
 	schema.Extra.BlockMaxRows = 10
 	batchCnt := 10
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
 	bats := bat.Split(batchCnt)
 
 	pool, _ := ants.NewPool(20)

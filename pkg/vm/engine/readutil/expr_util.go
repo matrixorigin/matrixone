@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 func candidateColumnDefinition(expr *plan.Expr, table *plan.TableDef) *plan.ColDef {
@@ -204,7 +203,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 	} else {
 		pos = tableDef.Name2ColIndex[name]
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		// ColPos is local to the scan (and can be a metadata-only slot),
 		// while tableDef is the full relation schema. Validate the name used
 		// for resolution instead of indexing this schema with ColPos.
@@ -252,7 +251,7 @@ func evalValue(
 
 	colName := col.Col.Name
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colName == "" {
 			logutil.Error(
 				"Bad-ColExpr",
@@ -276,7 +275,7 @@ func evalValue(
 		colPos = tblDef.Name2ColIndex[colName[idx+1:]]
 	}
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colPos != col.Col.ColPos {
 			logutil.Error(
 				"Bad-ColExpr",

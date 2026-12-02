@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/fagongzi/goetty/v2/buf"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -1302,16 +1304,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	}
 
 	e := tbl.origin.db.getEng()
-	idx := -1
-	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {
-		if indexID == tbl.origin.tableId {
-			idx = i
-			break
-		}
+	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
+	if idx < 0 {
+		return nil, moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", tbl.origin.tableId, tbl.parent.GetTableName())
 	}
-	if idx == -1 {
-		panic("BUG: index table not found in main table")
-	}
+	parent := tbl.parent.GetTableDef(proc.Ctx)
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
@@ -1324,11 +1321,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
-		_, _, r, err = e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
-			r.GetExtraInfo().IndexTables[idx],
-		)
+		id, err := partitionservice.IndexTableID(proc.Ctx, parent, r.GetTableDef(proc.Ctx), r.GetExtraInfo().GetIndexTables(), idx)
+		if err != nil {
+			return nil, err
+		}
+		_, _, r, err = e.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
 		if err != nil {
 			return nil, err
 		}

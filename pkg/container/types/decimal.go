@@ -274,6 +274,31 @@ func CompareDecimal256(x Decimal256, y Decimal256) int {
 	return x.Compare(y)
 }
 
+// CompareDecimal256WithScale compares x at scale1 with y at scale2. A value too
+// large for the other's scale is further from zero than it.
+func CompareDecimal256WithScale(x, y Decimal256, scale1, scale2 int32) int {
+	if scale1 == scale2 {
+		return x.Compare(y)
+	}
+	if x.Sign() != y.Sign() {
+		if x.Sign() {
+			return -1
+		}
+		return 1
+	}
+	if scale1 < scale2 {
+		scaled, err := x.Scale(scale2 - scale1)
+		if err != nil {
+			if x.Sign() {
+				return -1
+			}
+			return 1
+		}
+		return scaled.Compare(y)
+	}
+	return -CompareDecimal256WithScale(y, x, scale2, scale1)
+}
+
 func (x Decimal64) Lt(y Decimal64) bool {
 	return x.Less(y)
 }

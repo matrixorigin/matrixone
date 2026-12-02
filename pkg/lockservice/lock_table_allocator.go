@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -1908,7 +1909,7 @@ type commitCtl struct {
 
 type commitState struct {
 	state      ctlState
-	inflight   uint32
+	inflight   refs.LockedCount
 	generation uint64
 }
 
@@ -1951,9 +1952,7 @@ func (c *commitCtl) beginCommit(
 		return cannotCommitState
 	}
 	state.state = committingState
-	if state.inflight < math.MaxUint32 {
-		state.inflight++
-	}
+	state.inflight.Retain()
 	state.generation = c.nextGenerationLocked()
 	c.states[txnID] = state
 	return committingState
@@ -1967,8 +1966,7 @@ func (c *commitCtl) finishCommit(txnID string) bool {
 	if !ok || state.state != committingState || state.inflight == 0 {
 		return false
 	}
-	state.inflight--
-	if state.inflight == 0 {
+	if state.inflight.Release() {
 		delete(c.states, txnID)
 		return true
 	}
