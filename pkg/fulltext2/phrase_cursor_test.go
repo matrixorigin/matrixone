@@ -98,9 +98,8 @@ func TestPhraseCursorDefersPositionsUntilRequested(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loaded.dict.Close() })
 
-	tp, ok := loaded.lookup("alpha")
-	require.True(t, ok)
-	c := newPhraseCursor(tp, 0)
+	c := loaded.newPhraseCursor("alpha")
+	require.NotNil(t, c)
 	defer releasePhraseCursors([]*phraseCursor{c})
 
 	require.Equal(t, -1, c.curDocBlk)
@@ -297,9 +296,12 @@ func TestPhraseCursorDefersPositionsAcrossBlocks(t *testing.T) {
 		{name: "loaded", seg: loaded},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
-			tp, ok := variant.seg.lookup("alpha")
-			require.True(t, ok)
-			c := newPhraseCursor(tp, 0)
+			if variant.seg.dict != nil {
+				// Never write into a shared or mmap-backed position section.
+				variant.seg.positions = append([]byte(nil), variant.seg.positions...)
+			}
+			c := variant.seg.newPhraseCursor("alpha")
+			require.NotNil(t, c)
 			defer releasePhraseCursors([]*phraseCursor{c})
 
 			require.Equal(t, int64(0), c.doc())
@@ -316,15 +318,11 @@ func TestPhraseCursorDefersPositionsAcrossBlocks(t *testing.T) {
 			// Corrupt the source for the current block after the first
 			// decode. A second positions() call must still return the
 			// cached data; if it decodes again, this becomes empty.
-			if tp.positions != nil {
-				tp.positions[BlockSize] = nil
+			if c.tp != nil {
+				c.tp.positions[BlockSize] = nil
 			} else {
-				off := tp.blockPosOff[1]
-				require.Less(t, int(off), len(tp.posRaw))
-				// A loaded segment's posRaw is a read-only mmap. Replace
-				// the view with a private copy before corrupting it.
-				tp.posRaw = append([]byte(nil), tp.posRaw...)
-				tp.posRaw[off] = 0
+				require.NotEmpty(t, c.block.positions)
+				c.block.positions[0] = 0
 			}
 			require.Equal(t, first, c.positions(), "repeated positions must reuse the decoded block")
 

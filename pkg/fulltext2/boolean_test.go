@@ -16,6 +16,9 @@ package fulltext2
 
 import (
 	"bytes"
+	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -237,4 +240,73 @@ func TestSingleMustPhraseTopK(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSingleMustPhrasePreservesUncappedTermFrequency(t *testing.T) {
+	const repeats = 16384
+	seg, err := BuildSegmentFromDocsParser("single-slot", int32(types.T_int64), []Doc{
+		{int64(1), []byte(strings.Repeat("共和国", repeats))},
+		{int64(2), []byte("其他内容")},
+	}, ParserNgram)
+	require.NoError(t, err)
+	idx := NewIndex([]*Segment{seg}, nil)
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		hits, err := idx.SearchQuery([]byte("+共和国"), true, ParserNgram, algo, 1, nil)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(1)}, pkslice(hits))
+		want := seg.scoreTerm(algo, repeats, idfSquared(2, 1), 0, idx.globalAvgDocLen)
+		require.Equal(t, math.Float32bits(want), math.Float32bits(hits[0].Score))
+	}
+}
+
+func fixedMatchPhraseIndex(t testing.TB, n int) *Index {
+	t.Helper()
+	docs := make([]Doc, n)
+	for i := range docs {
+		docs[i] = Doc{int64(i), []byte("中华人")}
+	}
+	docs[0].Text = []byte("中华人民共和国")
+	seg, err := BuildSegmentFromDocsParser("build", int32(types.T_int64), docs, ParserNgram)
+	require.NoError(t, err)
+	encoded, err := seg.Serialize()
+	require.NoError(t, err)
+	loaded, err := Deserialize("loaded", bytes.NewReader(encoded))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, loaded.dict.Close()) })
+	return NewIndex([]*Segment{loaded}, nil)
+}
+
+func benchmarkFixedMatchPhrase(b *testing.B, index *Index) {
+	b.ReportAllocs()
+	query := []byte("+中华人民共和国")
+	for b.Loop() {
+		hits, err := index.SearchQuery(query, true, ParserNgram, BM25, 1, nil)
+		if err != nil || len(hits) != 1 || hits[0].Pk != int64(0) {
+			b.Fatalf("expected the only matching row (PK 0), got %v, error %v", hits, err)
+		}
+	}
+}
+
+func BenchmarkSingleMustPhraseFixedMatches(b *testing.B) {
+	for _, size := range []int{1024, 8192, 32768} {
+		index := fixedMatchPhraseIndex(b, size)
+		b.Run(strconv.Itoa(size), func(b *testing.B) { benchmarkFixedMatchPhrase(b, index) })
+	}
+}
+
+func TestSingleMustPhraseAllocationDoesNotScaleWithLoadedPostings(t *testing.T) {
+	measure := func(size int) int64 {
+		index := fixedMatchPhraseIndex(t, size)
+		passed := false
+		result := testing.Benchmark(func(b *testing.B) {
+			benchmarkFixedMatchPhrase(b, index)
+			passed = true
+		})
+		require.True(t, passed, "allocation probe must return the expected row")
+		return result.AllocedBytesPerOp()
+	}
+	small, large := measure(1024), measure(32768)
+	// K, the term count and the one matching document are fixed. Allow for
+	// pool warmup and allocator variation, but reject a per-block directory.
+	require.LessOrEqual(t, large, small+2048, "bytes/query grew from %d to %d", small, large)
 }

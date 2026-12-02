@@ -553,110 +553,109 @@ func (s *Segment) decodePostings(ranking, blocks, positions []byte) error {
 	return nil
 }
 
-// decodeTermEntry lazily decodes ONE term's self-contained directory entry at byte
-// offset `off` in s.ranking (the FST value) into a transient termPostings whose
-// blockData/posRaw are views into s.blocks/s.positions. Query callers hold this
-// transient metadata (WAND/phrase cursors, evalClause); it is not retained by the
-// segment. Resident directory heap is O(query), not O(vocab).
-// Returns (nil,false) on a corrupt/out-of-bounds entry (defense-in-depth on already-CRC'd
-// data).
+// termDirectoryReader advances through the existing encoded directory. Its
+// offsets are represented by slices of the unread block and position sections.
+type termDirectoryReader struct {
+	ranking, blocks, positions []byte
+	df, blockCount             int
+	maxTf                      uint8
+	minDocLen                  int32
+	lastDoc                    int64
+}
+
+type termDirectoryBlock struct {
+	prevDoc, lastDoc int64
+	maxTf            uint8
+	minDocLen        int32
+	docs, positions  []byte
+}
+
+func (r *termDirectoryReader) uvarint() (uint64, bool) {
+	v, n := binary.Uvarint(r.ranking)
+	if n <= 0 {
+		return 0, false
+	}
+	r.ranking = r.ranking[n:]
+	return v, true
+}
+
+func (s *Segment) readTermDirectory(off int) (termDirectoryReader, bool) {
+	if off < 0 || off >= len(s.ranking) {
+		return termDirectoryReader{}, false
+	}
+	r := termDirectoryReader{ranking: s.ranking[off:]}
+	df, okDF := r.uvarint()
+	nblk, okCount := r.uvarint()
+	baseB, okB := r.uvarint()
+	baseP, okP := r.uvarint()
+	if !okDF || !okCount || !okB || !okP || len(r.ranking) == 0 ||
+		df > uint64(len(s.blocks)) || baseB > uint64(len(s.blocks)) || baseP > uint64(len(s.positions)) {
+		return termDirectoryReader{}, false
+	}
+	r.maxTf, r.ranking = r.ranking[0], r.ranking[1:]
+	minDL, ok := r.uvarint()
+	// Every encoded block entry contains four varints and one byte.
+	if !ok || nblk != (df+BlockSize-1)/BlockSize || nblk > uint64(len(r.ranking)/5) {
+		return termDirectoryReader{}, false
+	}
+	r.df, r.blockCount, r.minDocLen = int(df), int(nblk), int32(minDL)
+	r.blocks, r.positions = s.blocks[int(baseB):], s.positions[int(baseP):]
+	return r, true
+}
+
+func (r *termDirectoryReader) next() (termDirectoryBlock, bool) {
+	gap, ok := r.uvarint()
+	if !ok || len(r.ranking) == 0 || gap > uint64(math.MaxInt64-r.lastDoc) {
+		return termDirectoryBlock{}, false
+	}
+	maxTf := r.ranking[0]
+	r.ranking = r.ranking[1:]
+	minDL, okMin := r.uvarint()
+	blockLen, okBlock := r.uvarint()
+	posLen, okPos := r.uvarint()
+	if !okMin || !okBlock || !okPos ||
+		blockLen > uint64(len(r.blocks)) || posLen > uint64(len(r.positions)) {
+		return termDirectoryBlock{}, false
+	}
+	lastDoc := r.lastDoc + int64(gap)
+	block := termDirectoryBlock{
+		prevDoc: r.lastDoc, lastDoc: lastDoc, maxTf: maxTf, minDocLen: int32(minDL),
+		docs: r.blocks[:int(blockLen)], positions: r.positions[:int(posLen)],
+	}
+	r.blocks, r.positions = r.blocks[int(blockLen):], r.positions[int(posLen):]
+	r.lastDoc = lastDoc
+	return block, true
+}
+
+// decodeTermEntry materializes the block metadata used by the ranking and
+// fallback paths. Exact phrases read the same directory with a forward cursor.
 func (s *Segment) decodeTermEntry(off int) (*termPostings, bool) {
-	r := s.ranking
-	if off < 0 || off >= len(r) {
-		return nil, false
-	}
-	p := off
-	uv := func() (uint64, bool) {
-		v, n := binary.Uvarint(r[p:])
-		if n <= 0 {
-			return 0, false
-		}
-		p += n
-		return v, true
-	}
-	dfu, ok := uv()
+	r, ok := s.readTermDirectory(off)
 	if !ok {
 		return nil, false
 	}
-	nblku, ok := uv()
-	if !ok {
-		return nil, false
-	}
-	baseB, ok := uv() // blockDataBase: absolute offset into s.blocks
-	if !ok {
-		return nil, false
-	}
-	baseP, ok := uv() // posRawBase: absolute offset into s.positions
-	if !ok {
-		return nil, false
-	}
-	if p >= len(r) {
-		return nil, false
-	}
-	termMaxTf := r[p]
-	p++
-	minDLu, ok := uv()
-	if !ok {
-		return nil, false
-	}
-	// A df/nblk larger than the blocks section is impossible (each posting is >= 1 byte).
-	if dfu > uint64(len(s.blocks)) || nblku > uint64(len(s.blocks)) {
-		return nil, false
-	}
-	df, nblk := int(dfu), int(nblku)
-	tp := &termPostings{ndoc: df, maxTf: termMaxTf, minDocLen: int32(minDLu)}
+	nblk := r.blockCount
+	tp := &termPostings{ndoc: r.df, maxTf: r.maxTf, minDocLen: r.minDocLen}
 	if nblk == 0 {
 		return tp, true
 	}
 	tp.blockLastDoc = make([]int64, nblk)
 	tp.blockMaxTf = make([]uint8, nblk)
 	tp.blockMinDocLn = make([]int32, nblk)
-	tp.blockOff = make([]int64, nblk+1)    // byte offsets RELATIVE to this term's blockData
-	tp.blockPosOff = make([]int64, nblk+1) // byte offsets RELATIVE to this term's posRaw
-	var prevLast int64
-	var cb, cpos uint64
-	for b := 0; b < nblk; b++ {
-		gap, ok := uv()
+	tp.blockOff = make([]int64, nblk+1)
+	tp.blockPosOff = make([]int64, nblk+1)
+	blocks, positions := r.blocks, r.positions
+	for i := 0; i < nblk; i++ {
+		block, ok := r.next()
 		if !ok {
 			return nil, false
 		}
-		prevLast += int64(gap)
-		tp.blockLastDoc[b] = prevLast
-		if p >= len(r) {
-			return nil, false
-		}
-		blockMaxTf := r[p]
-		p++
-		mdl, ok := uv()
-		if !ok {
-			return nil, false
-		}
-		blkLen, ok := uv()
-		if !ok || cb > uint64(len(s.blocks)) || blkLen > uint64(len(s.blocks))-cb {
-			return nil, false
-		}
-		posLen, ok := uv()
-		if !ok || cpos > uint64(len(s.positions)) || posLen > uint64(len(s.positions))-cpos {
-			return nil, false
-		}
-		tp.blockMaxTf[b] = blockMaxTf
-		tp.blockMinDocLn[b] = int32(mdl)
-		tp.blockOff[b] = int64(cb)
-		tp.blockPosOff[b] = int64(cpos)
-		cb += blkLen
-		cpos += posLen
+		tp.blockLastDoc[i], tp.blockMaxTf[i], tp.blockMinDocLn[i] = block.lastDoc, block.maxTf, block.minDocLen
+		tp.blockOff[i+1] = int64(len(blocks) - len(r.blocks))
+		tp.blockPosOff[i+1] = int64(len(positions) - len(r.positions))
 	}
-	// Check unsigned bases before subtraction or conversion. Signed addition can
-	// wrap on malformed varints and incorrectly admit an out-of-bounds slice.
-	if baseB > uint64(len(s.blocks)) || cb > uint64(len(s.blocks))-baseB ||
-		baseP > uint64(len(s.positions)) || cpos > uint64(len(s.positions))-baseP {
-		return nil, false
-	}
-	tp.blockOff[nblk] = int64(cb)
-	tp.blockPosOff[nblk] = int64(cpos)
-	// blockData/posRaw are views into the mmap sections at this term's stored bases.
-	tp.blockData = s.blocks[int(baseB):int(baseB+cb)]
-	tp.posRaw = s.positions[int(baseP):int(baseP+cpos)]
+	tp.blockData = blocks[:tp.blockOff[nblk]]
+	tp.posRaw = positions[:tp.blockPosOff[nblk]]
 	return tp, true
 }
 

@@ -490,13 +490,40 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
+// liveSinglePhraseDF uses term document frequencies for one exact slot. Dirty
+// loaded segments can count live postings from the encoded directory without
+// allocating a directory or decoding positional payloads.
+func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
+	if seg.dict == nil {
+		if p := seg.terms[term]; p != nil {
+			return idx.liveTermDF(si, p)
+		}
+		return 0
+	}
+	if idx.liveOrd[si] == nil {
+		df, _ := seg.lookupLoadedDF(term)
+		return df
+	}
+	c := seg.newPhraseCursor(term)
+	if c == nil {
+		return 0
+	}
+	defer releasePhraseCursors([]*phraseCursor{c})
+	df := 0
+	for !c.atEnd() {
+		ord := c.doc()
+		if ord != math.MaxInt64 && idx.isLive(si, ord) {
+			df++
+		}
+		c.idx++
+	}
+	return df
+}
+
 // phraseDf memoizes the corpus-global LIVE document count for a phrase.
 // Exact slots stream through positional cursors. Prefix slots use the fallback
 // matcher one segment at a time. Both paths exclude superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
-	if len(slots) == 1 && !slots[0].star {
-		return gs.df(slots[0].term)
-	}
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	key := slotsKey(slots)
@@ -506,6 +533,10 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	d := 0
 	exact := exactPhraseSlots(slots)
 	for si, seg := range gs.idx.segments {
+		if exact && len(slots) == 1 {
+			d += gs.idx.liveSinglePhraseDF(si, seg, slots[0].term)
+			continue
+		}
 		count := func(ord int64, _ int) {
 			if gs.idx.isLive(si, ord) {
 				d++
