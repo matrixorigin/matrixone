@@ -1030,8 +1030,10 @@ func rewriteCloneSQLRoutineBody(
 		return "", err
 	}
 	defer freeStatements(stmts)
-	defaultDatabaseKnown := (kind != cloneStarlarkSQLLiteral && lowerCaseTableNames != 2) ||
-		cloneRoutineKeepsDefaultDatabase(stmts, srcDBName, lowerCaseTableNames)
+	// SQL functions expand into the caller's query and do not set its default database.
+	defaultDatabaseKnown := kind != cloneSQLFunctionBody &&
+		((kind == cloneSQLProcedureBody && lowerCaseTableNames != 2) ||
+			cloneRoutineKeepsDefaultDatabase(stmts, srcDBName, lowerCaseTableNames))
 	rewritten, err := rewriteParsedCloneSQLRoutineBody(ctx, stmts, body, sqlMode, srcDBName, dstDBName,
 		lowerCaseTableNames, kind, defaultDatabaseKnown)
 	if err != nil {
