@@ -535,18 +535,25 @@ $$
 rows, err = mo.sql("select n from `clone_销售`.probe")
 out_answer = -1 if err != None else int(rows[0][0])
 $$;
-create database `clone_销售副本` clone `clone_销售`;
-update `clone_销售副本`.probe set n = 9;
-call `clone_销售副本`.p_constant(@unicode_clone_constant);
+create procedure `clone_销售`.p_sql_read() 'begin select n as value_seen from `clone_销售`.probe; end';
+create database `clone-销售副本` clone `clone_销售`;
+update `clone-销售副本`.probe set n = 9;
+call `clone-销售副本`.p_constant(@unicode_clone_constant);
 select @unicode_clone_constant;
 @unicode_clone_constant
 42
 call `clone_销售`.p_read(@unicode_source);
-call `clone_销售副本`.p_read(@unicode_clone);
+call `clone-销售副本`.p_read(@unicode_clone);
 select @unicode_source, @unicode_clone;
 @unicode_source    @unicode_clone
 7    9
-drop database `clone_销售副本`;
+call `clone_销售`.p_sql_read();
+value_seen
+7
+call `clone-销售副本`.p_sql_read();
+value_seen
+9
+drop database `clone-销售副本`;
 drop database `clone_销售`;
 
 create database db_clone_unaudited;
