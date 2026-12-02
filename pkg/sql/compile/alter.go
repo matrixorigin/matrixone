@@ -2135,6 +2135,11 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
+	if !isTemp {
+		if err := c.reconcileQueryPublicationRebuiltColumns(originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap); err != nil {
+			return err
+		}
+	}
 	if !scopedCopy {
 		if err = c.preserveAlterDataBranchLineage(lineagePlan, oldId, newId, dbName, tblName); err != nil {
 			return err

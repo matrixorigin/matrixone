@@ -506,6 +506,9 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return buildShowQueryPublicationTableNumber(ctx, sub)
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 		ctx.SetQueryingSubscription(sub)
@@ -544,6 +547,9 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return buildShowQueryPublicationColumnNumber(ctx, sub, tblName)
+	}
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil, nil)
 	if err != nil {
 		return nil, err
@@ -1511,7 +1517,7 @@ func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx Compiler
 			return nil, err
 		}
 		if sql != "" {
-			return buildShowQueryPublicationCreate(ctx, stmt.Name, sql)
+			return markQueryPublicationMetadata(buildShowQueryPublicationCreate(ctx, stmt.Name, sql))
 		}
 	}
 	ddlType := plan.DataDefinition_SHOW_TARGET
@@ -1521,7 +1527,8 @@ func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx Compiler
 	}
 	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name=%s;", accountId, sqlquote.String(stmt.Name))
 	ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), catalog.System_Account))
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// A missing or table-scoped publication can become query-scoped before EXECUTE.
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
 func buildShowPublicationCoverage(stmt *tree.ShowPublicationCoverage, ctx CompilerContext) (*Plan, error) {

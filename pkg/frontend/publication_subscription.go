@@ -444,16 +444,18 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		var definition *pubsub.QueryPublicationDefinition
 		if len(queryReplay) != 0 {
 			expected := queryReplay[0]
-			current, bindErr := plan2.RebindQueryPublicationDefinition(binding, cp.Query, meta, nil, expected)
-			if bindErr != nil {
-				return bindErr
-			}
-			if !plan2.QueryPublicationContractMatches(expected, current, true) {
-				return moerr.NewInvalidInput(ctx, "restored query publication source changed")
-			}
-			for i, source := range current.Sources {
-				if source.PhysicalID != expected.Sources[i].PhysicalID {
-					return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+			if !expected.Unavailable {
+				current, bindErr := plan2.RebindQueryPublicationDefinition(binding, cp.Query, meta, nil, expected)
+				if bindErr != nil {
+					return bindErr
+				}
+				if !plan2.QueryPublicationContractMatches(expected, current, true) {
+					return moerr.NewInvalidInput(ctx, "restored query publication source changed")
+				}
+				for i, source := range current.Sources {
+					if source.PhysicalID != expected.Sources[i].PhysicalID {
+						return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+					}
 				}
 			}
 			definition = expected
@@ -472,6 +474,9 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 			definition, bindErr = plan2.BuildQueryPublicationDefinition(binding, cp.Query, meta, sessionLowerCaseTableNames, mode, divPrecision)
 			if bindErr != nil {
 				return bindErr
+			}
+			if err = lockQueryPublicationSources(ctx, bh, binding, meta, definition); err != nil {
+				return err
 			}
 		}
 		encoded, encodeErr := json.Marshal(definition)
@@ -1421,7 +1426,7 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 
 			var scope uint64
 			var definition string
-			var invalid bool
+			var invalid, unavailable bool
 			if scopePersisted {
 				scope, err = result.GetUint64(ctx, i, 13)
 				if err != nil {
@@ -1442,8 +1447,11 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 					invalid = !isNull
 				case pubsub.PublicationScopeQuery:
 					all, readErr := result.GetInt64(ctx, i, 12)
-					_, decodeErr := pubsub.DecodeQueryPublication(definition)
+					decoded, decodeErr := pubsub.DecodeQueryPublication(definition)
 					invalid = readErr != nil || all != 0 || tablesStr != "" || dbId == 0 || dbName == pubsub.TableAll || decodeErr != nil
+					if !invalid {
+						unavailable = decoded.Unavailable
+					}
 				default:
 					invalid = true
 				}
@@ -1464,7 +1472,7 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 				Owner:          uint32(owner),
 				Creator:        uint32(creator),
 				Comment:        comment,
-				ScopeKind:      uint8(scope), ScopePersisted: scopePersisted, QueryDefinition: definition, InvalidScope: invalid,
+				ScopeKind:      uint8(scope), ScopePersisted: scopePersisted, QueryDefinition: definition, QueryUnavailable: unavailable, InvalidScope: invalid,
 			})
 		}
 	}
@@ -2246,7 +2254,7 @@ func doShowSubscriptions(ctx context.Context, ses *Session, ss *tree.ShowSubscri
 					if lookupErr != nil {
 						return lookupErr
 					}
-					if pub != nil && pub.IsQuery() && !pub.InvalidScope {
+					if pub != nil && pub.IsQuery() && !pub.InvalidScope && !pub.QueryUnavailable {
 						display = pub.PubName
 					}
 					queryDisplays[key] = display
@@ -3324,7 +3332,7 @@ func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, p
 		return
 	}
 
-	if pubInfo.InvalidScope {
+	if pubInfo.InvalidScope || pubInfo.QueryUnavailable {
 		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pubName)
 	}
 

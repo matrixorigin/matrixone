@@ -64,8 +64,9 @@ type PubInfo struct {
 	Comment        string
 	ScopeKind      uint8
 	// ScopePersisted is false for catalog schemas that precede scope_kind.
-	ScopePersisted  bool
-	QueryDefinition string
+	ScopePersisted   bool
+	QueryDefinition  string
+	QueryUnavailable bool
 	// Invalid scope remains addressable for revoke and DROP.
 	InvalidScope bool
 }
@@ -75,7 +76,7 @@ func (pubInfo *PubInfo) IsQuery() bool {
 }
 
 func (pubInfo *PubInfo) DisplayTables() string {
-	if pubInfo.IsQuery() && !pubInfo.InvalidScope {
+	if pubInfo.IsQuery() && !pubInfo.InvalidScope && !pubInfo.QueryUnavailable {
 		return pubInfo.PubName
 	}
 	return pubInfo.TablesStr

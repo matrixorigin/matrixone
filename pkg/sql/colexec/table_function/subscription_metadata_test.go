@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	executortest "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -928,13 +929,198 @@ func TestQueryPublicationMetadataCatalogReadErrorReleasesResult(t *testing.T) {
 		return result, injected
 	}
 
-	match, err := queryPublicationMetadataMatchesData(
+	matches, err := matchQueryPublicationMetadataPage(
 		sqlexec.NewSqlContext(t.Context(), "", nil, 9, nil),
-		subscriptionCandidate{publisherID: 1, publicationName: "exported"},
+		map[queryPublicationKey]queryPublicationCatalogDefinition{{publisherID: 1, name: "exported"}: {raw: "{}"}},
 	)
 	require.ErrorIs(t, err, injected)
-	require.False(t, match)
+	require.Empty(t, matches)
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctrl := gomock.NewController(t)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	publications := mock_frontend.NewMockRelation(ctrl)
+	dataTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	authorityTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, dataTxn).
+		Do(func(ctx context.Context, _ string, _ client.TxnOperator) {
+			account, err := defines.GetAccountId(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint32(catalog.System_Account), account)
+		}).Return(database, nil)
+	database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(publications, nil)
+	publications.EXPECT().GetTableDef(gomock.Any()).Return(&planpb.TableDef{Cols: []*planpb.ColDef{
+		{Name: "scope_kind"}, {Name: "query_definition"},
+	}})
+
+	def := pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id from t",
+		Sources: []pubsub.QueryPublicationSource{{
+			Name: "t", LogicalID: 2, PhysicalID: 28,
+			Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 2}},
+		}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "id"}},
+	}
+	encodeDefinition := func(update func(*pubsub.QueryPublicationDefinition)) string {
+		updated := def
+		source := def.Sources[0]
+		source.Columns = []pubsub.QueryPublicationColumn{source.Columns[0]}
+		updated.Sources = []pubsub.QueryPublicationSource{source}
+		update(&updated)
+		raw, err := json.Marshal(updated)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	definition := encodeDefinition(func(*pubsub.QueryPublicationDefinition) {})
+	beforeCopy := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
+		old.Sources[0].PhysicalID = 26
+		old.Sources[0].Columns[0].Sequence = 1
+	})
+	recreated := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
+		old.ID = "5576358b-008c-4a6b-93db-7cbf99a04784"
+	})
+	otherLogicalSource := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
+		old.Sources[0].LogicalID = 3
+	})
+	unavailable := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
+		old.Unavailable = true
+	})
+	makeCandidates := func(start uint64, names []string) executor.Result {
+		result := makeSubscriptionCandidateResult(t, mp, start, len(names), "subscriber")
+		b := result.Batches[0]
+		for _, typ := range []types.T{types.T_uint8, types.T_text, types.T_varchar, types.T_bool, types.T_uint64} {
+			b.Vecs = append(b.Vecs, vector.NewVec(typ.ToType(), mp))
+		}
+		for row, name := range names {
+			require.NoError(t, vector.SetBytesAt(b.Vecs[7], row, nil, mp))
+			if name == "denied" {
+				require.NoError(t, vector.SetBytesAt(b.Vecs[8], row, []byte("other"), mp))
+			}
+			values := []any{uint8(pubsub.PublicationScopeQuery), []byte(definition), []byte(name), false, uint64(41)}
+			for col, value := range values {
+				require.NoError(t, vector.AppendAny(b.Vecs[col+10], value, false, mp))
+			}
+		}
+		return result
+	}
+	type dataPublication struct {
+		name, definition string
+		dbID             uint64
+		dbName           string
+	}
+	makeDataResult := func(rows ...dataPublication) executor.Result {
+		b := batch.NewWithTypes([]types.Type{
+			types.T_uint32.ToType(), types.T_varchar.ToType(), types.T_text.ToType(), types.T_uint64.ToType(), types.T_varchar.ToType(),
+		}, mp)
+		for _, row := range rows {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], uint32(22), false, mp))
+			require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(row.name), false, mp))
+			require.NoError(t, vector.AppendBytes(b.Vecs[2], []byte(row.definition), false, mp))
+			require.NoError(t, vector.AppendFixed(b.Vecs[3], row.dbID, false, mp))
+			require.NoError(t, vector.AppendBytes(b.Vecs[4], []byte(row.dbName), false, mp))
+		}
+		b.SetRowCount(len(rows))
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{b}}
+	}
+
+	original := subscriptionMetadataRunSQL
+	t.Cleanup(func() { subscriptionMetadataRunSQL = original })
+	var dataReads []string
+	subscriptionMetadataRunSQL = func(proc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		require.NotNil(t, proc.AccountIDOverride)
+		require.Equal(t, uint32(catalog.System_Account), *proc.AccountIDOverride)
+		switch {
+		case strings.Contains(sql, "FROM mo_catalog.mo_database d JOIN mo_catalog.mo_subs"):
+			require.Same(t, dataTxn, proc.SqlCtx.Txn())
+			if strings.Contains(sql, "d.dat_id > 0") {
+				return makeSubscriptionAliasResult(t, mp, 1, subscriptionCandidatePageSize), nil
+			}
+			require.Contains(t, sql, "d.dat_id > 64")
+			return makeSubscriptionAliasResult(t, mp, 65, 1), nil
+		case strings.Contains(sql, "JOIN mo_catalog.mo_pubs"):
+			require.Same(t, authorityTxn, proc.SqlCtx.Txn())
+			if strings.Contains(sql, "CAST(65 AS BIGINT UNSIGNED)") {
+				return makeCandidates(65, []string{"second_page"}), nil
+			}
+			names := make([]string, subscriptionCandidatePageSize)
+			first := []string{"same", "same", "copied", "changed", "physical", "denied", "recreated", "other_source", "unavailable", "other_db_id", "other_db_name"}
+			copy(names, first)
+			for i := len(first); i < len(names); i++ {
+				names[i] = "missing"
+			}
+			return makeCandidates(1, names), nil
+		default:
+			require.Same(t, dataTxn, proc.SqlCtx.Txn())
+			require.Contains(t, sql, "SELECT CAST(p.account_id AS INT UNSIGNED), p.pub_name, p.query_definition")
+			require.Contains(t, sql, "p.scope_kind = 1 AND p.query_definition IS NOT NULL")
+			dataReads = append(dataReads, sql)
+			if len(dataReads) == 1 {
+				// Physical and missing publications do not match the data SQL predicate.
+				return makeDataResult(
+					dataPublication{"same", definition, 41, "source_db"},
+					dataPublication{"copied", beforeCopy, 41, "source_db"},
+					dataPublication{"changed", "{}", 41, "source_db"},
+					dataPublication{"recreated", recreated, 41, "source_db"},
+					dataPublication{"other_source", otherLogicalSource, 41, "source_db"},
+					dataPublication{"unavailable", unavailable, 41, "source_db"},
+					dataPublication{"other_db_id", definition, 42, "source_db"},
+					dataPublication{"other_db_name", definition, 41, "different_db"},
+				), nil
+			}
+			return makeDataResult(dataPublication{"second_page", definition, 41, "source_db"}), nil
+		}
+	}
+
+	ctx := context.WithValue(t.Context(), defines.EngineKey{}, storage)
+	authority := sqlexec.NewSqlContext(ctx, "", authorityTxn, 7, nil)
+	data := sqlexec.NewSqlContext(ctx, "", dataTxn, 7, nil)
+	stream := make(chan executor.Result, subscriptionCandidatePageSize+1)
+	require.NoError(t, scanSubscriptionMetadata(ctx, authority, data, 7, &subscriptionTablesConfig, stream, mp))
+	close(stream)
+	var visible []string
+	for result := range stream {
+		func() {
+			defer result.Close()
+			visible = append(visible, result.Batches[0].Vecs[3].GetStringAt(0))
+		}()
+	}
+	require.Equal(t, []string{"sub_1", "sub_2", "sub_3", "sub_65"}, visible)
+	require.Len(t, dataReads, 2)
+	require.Equal(t, 1, strings.Count(dataReads[0], "p.pub_name = 'same'"))
+	require.Equal(t, 1, strings.Count(dataReads[0], "p.pub_name = 'missing'"))
+	require.Contains(t, dataReads[0], "p.pub_name = 'physical'")
+	require.NotContains(t, dataReads[0], "p.pub_name = 'denied'")
+	require.NotContains(t, dataReads[0], "p.pub_name = 'second_page'")
+	require.Contains(t, dataReads[1], "p.pub_name = 'second_page'")
+	require.NotContains(t, dataReads[1], "p.pub_name = 'same'")
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestQueryPublicationDataCatalogSupportsHistoricalLayouts(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	publications := mock_frontend.NewMockRelation(ctrl)
+	dataTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx := context.WithValue(t.Context(), defines.EngineKey{}, storage)
+	data := sqlexec.NewSqlContext(ctx, "", dataTxn, 7, nil)
+	for _, colNames := range [][]string{nil, {"scope_kind"}, {"query_definition"}} {
+		def := &planpb.TableDef{}
+		for _, name := range colNames {
+			def.Cols = append(def.Cols, &planpb.ColDef{Name: name})
+		}
+		storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, dataTxn).Return(database, nil)
+		database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(publications, nil)
+		publications.EXPECT().GetTableDef(gomock.Any()).Return(def)
+		hasDefinition, err := queryPublicationDataCatalogHasDefinition(data)
+		require.NoError(t, err)
+		require.False(t, hasDefinition)
+	}
 }
 
 func TestQueryPublicationMetadataBatches(t *testing.T) {
@@ -981,11 +1167,15 @@ func TestQueryPublicationMetadataBatches(t *testing.T) {
 
 func TestQueryPublicationCandidateScopeAdmission(t *testing.T) {
 	mp := mpool.MustNewZero()
-	definition, err := json.Marshal(pubsub.QueryPublicationDefinition{
+	def := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id from t",
 		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 2}},
 		Columns: []pubsub.QueryPublicationColumn{{Name: "id"}},
-	})
+	}
+	definition, err := json.Marshal(def)
+	require.NoError(t, err)
+	def.Unavailable = true
+	staleDefinition, err := json.Marshal(def)
 	require.NoError(t, err)
 	result := executor.NewResult(mp)
 	defer func() {
@@ -996,7 +1186,7 @@ func TestQueryPublicationCandidateScopeAdmission(t *testing.T) {
 		types.T_uint64.ToType(), types.T_varchar.ToType(), types.T_uint32.ToType(), types.T_varchar.ToType(),
 		types.T_uint32.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_text.ToType(),
 		types.T_text.ToType(), types.T_uint32.ToType(), types.T_uint8.ToType(), types.T_text.ToType(),
-		types.T_varchar.ToType(), types.T_bool.ToType(),
+		types.T_varchar.ToType(), types.T_bool.ToType(), types.T_uint64.ToType(),
 	}
 	b := batch.NewWithTypes(expected, mp)
 	result.Batches = []*batch.Batch{b}
@@ -1008,6 +1198,7 @@ func TestQueryPublicationCandidateScopeAdmission(t *testing.T) {
 	}{
 		{0, nil, "*", true},
 		{1, definition, "", false},
+		{1, staleDefinition, "", false},
 		{1, definition, "*", true},
 		{1, nil, "", false},
 		{1, definition, "", nil},
@@ -1021,7 +1212,7 @@ func TestQueryPublicationCandidateScopeAdmission(t *testing.T) {
 		}
 		values := []any{uint64(i + 1), []byte("sub"), uint32(2), []byte("subscriber"), uint32(1),
 			[]byte("publisher"), []byte("db"), []byte(tc.tables), []byte("*"), uint32(1),
-			tc.scope, raw, []byte("publication"), tc.all}
+			tc.scope, raw, []byte("publication"), tc.all, uint64(41)}
 		for j, value := range values {
 			require.NoError(t, vector.AppendAny(b.Vecs[j], value, value == nil, mp))
 		}

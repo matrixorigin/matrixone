@@ -13,6 +13,7 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -199,7 +200,14 @@ type queryPublicationTestContext struct {
 }
 
 func (ctx queryPublicationTestContext) ResolveQueryPublicationSource(meta *SubscriptionMeta, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
-	return ctx.resolve(meta.DbName, name, snapshot)
+	obj, table, err := ctx.resolve(meta.DbName, name, snapshot)
+	if obj == nil {
+		return nil, table, err
+	}
+	obj = DeepCopyObjectRef(obj)
+	obj.SchemaName = meta.DbName
+	obj.PubInfo = &planpb.PubInfo{TenantId: meta.AccountId}
+	return obj, table, err
 }
 
 func TestQueryPublicationRejectsSessionDependentSetTruth(t *testing.T) {
@@ -282,6 +290,12 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 	require.True(t, col.Typ.NotNullable)
 
 	require.Nil(t, findResultColumnSourceAtNode(q, 0, &ColRef{ColPos: 0}, make(map[int32]bool), false))
+	output.ProjectList = append(output.ProjectList, GetColExpr(typ, 0, 1))
+	output.QueryPublicationOutput.ColumnNames = append(output.QueryPublicationOutput.ColumnNames, "")
+	require.Nil(t, resultColumnSourceFromQueryPublication(q, output, output.QueryPublicationOutput, &ColRef{ColPos: 1}, true))
+	require.Equal(t, "exported",
+		resultColumnSourceFromQueryPublication(q, output, output.QueryPublicationOutput, &ColRef{ColPos: 0}, true).columnName)
+
 	ctx := NewMockCompilerContext2(gomock.NewController(t))
 	ctx.EXPECT().GetContext().Return(context.Background()).AnyTimes()
 	b := &QueryBuilder{compCtx: ctx, qry: q, ctxByNode: make([]*BindContext, len(q.Nodes))}
@@ -290,4 +304,197 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 		require.ErrorContains(t, err, "locking reads of a query publication")
 		require.Empty(t, targets)
 	}
+}
+
+func TestQueryPublicationSelectiveFilterAdmission(t *testing.T) {
+	mock, _ := mysqlModeOptimizer(t)
+	ctx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
+	table := mock.ctxt.tables["enum_order_t"]
+	table.DbId = 123
+	table.TableType = catalog.SystemOrdinaryRel
+	table.Cols[0].Typ.Id = int32(types.T_int32)
+	table.Cols[0].Primary = true
+	table.Cols[0].Typ.NotNullable = true
+	table.Cols = append(table.Cols,
+		&ColDef{Name: "batch_key", Typ: Type{Id: int32(types.T_int32)}},
+		&ColDef{Name: "amount", Typ: Type{Id: int32(types.T_int32)}},
+	)
+	table.Pkey = &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}
+	table.Name2ColIndex = map[string]int32{"id": 0, "e": 1, "s": 2, "v": 3, "batch_key": 4, "amount": 5}
+	indexTable := catalog.SecondaryIndexTableNamePrefix + "batch"
+	table.Indexes = []*IndexDef{
+		{IndexName: "by_batch", IndexTableName: indexTable, TableExist: true, Parts: []string{"batch_key", catalog.CreateAlias("id")}},
+		{IndexName: "unrelated", IndexTableName: catalog.SecondaryIndexTableNamePrefix + "other", TableExist: true, Parts: []string{"v"}},
+	}
+	hidden := makeTestIndexTableDef()
+	hidden.Name = indexTable
+	hidden.TblId = 9100
+	hidden.DbId = table.DbId
+	hidden.TableType = catalog.SystemIndexRel
+	hidden.Pkey = &planpb.PrimaryKeyDef{PkeyColName: catalog.IndexTableIndexColName, Names: []string{catalog.IndexTableIndexColName}}
+	hidden.Cols[1].Typ = table.Cols[0].Typ
+	mock.ctxt.tables[indexTable] = hidden
+	mock.ctxt.objects[indexTable] = &ObjectRef{Obj: int64(hidden.TblId), ObjName: indexTable}
+	meta := &SubscriptionMeta{AccountId: 42, DbName: "sales", Name: "export", QueryDatabaseId: table.DbId}
+
+	cases := []struct {
+		name         string
+		publisherSQL string
+		subscriberOp string
+		subscriberAt int32
+		wantIndex    bool
+		wantPushdown bool
+	}{
+		{"publisher secondary index backfill", "select id as event_id, amount from enum_order_t where batch_key = 42", "", 0, true, false},
+		{"publisher and subscriber equality", "select id as event_id from enum_order_t where batch_key = 42", "=", 0, true, true},
+		{"subscriber non-key equality", "select id as event_id, batch_key from enum_order_t", "=", 1, false, false},
+		{"subscriber range", "select id as event_id from enum_order_t", ">", 0, false, false},
+		{"computed publisher projection", "select id as event_id, batch_key + 1 as adjusted from enum_order_t where batch_key = 42", "=", 0, false, false},
+		{"computed publisher predicate", "select id as event_id from enum_order_t where batch_key + 1 = 43", "=", 0, false, false},
+		{"publisher join", "select e.id as event_id from enum_order_t e join enum_order_t t on e.id = t.id", "=", 0, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+			stmts, err := mysql.ParseWithSQLMode(t.Context(), tc.publisherSQL, 1, "")
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			id, _, err := builder.bindQueryPublicationSelect(stmts[0].(*tree.Select), meta, nil, 1, "", 4, 1)
+			require.NoError(t, err)
+			barrier := builder.qry.Nodes[id]
+			require.True(t, barrier.FilterIsBarrier)
+			output := builder.qry.Nodes[barrier.Children[0]]
+			for _, node := range builder.qry.Nodes {
+				if node.NodeType == planpb.Node_TABLE_SCAN {
+					if tc.wantIndex {
+						require.Len(t, node.TableDef.Indexes, 1)
+						require.Equal(t, "by_batch", node.TableDef.Indexes[0].IndexName)
+					} else {
+						require.Empty(t, node.TableDef.Indexes)
+					}
+				}
+			}
+
+			if tc.subscriberOp == "" {
+				pointBudget := uint64(maxCompositePointBytes)
+				root, _, err := builder.optimizeFilters(id, &pointBudget)
+				require.NoError(t, err)
+				refs := make(map[[2]int32]int)
+				builder.countColRefs(root, refs)
+				root, err = builder.applyIndices(root, refs, make(map[[2]int32]*Expr))
+				require.NoError(t, err)
+				project := builder.qry.Nodes[builder.qry.Nodes[root].Children[0]]
+				backfill := builder.qry.Nodes[project.Children[0]]
+				require.Equal(t, planpb.Node_JOIN, backfill.NodeType)
+				require.Equal(t, planpb.Node_INDEX, backfill.JoinType)
+				index := builder.qry.Nodes[backfill.Children[1]]
+				require.Equal(t, "by_batch", index.IndexScanInfo.IndexName)
+				require.NotEmpty(t, index.FilterList)
+				require.Equal(t, uint32(1), index.QueryPublicationRef)
+				require.Equal(t, meta.AccountId, index.ObjRef.GetPubInfo().GetTenantId())
+				require.Equal(t, "sales", index.ObjRef.GetSchemaName())
+				require.Equal(t, indexTable, index.ObjRef.GetObjName())
+				return
+			}
+			arg := GetColExpr(output.ProjectList[tc.subscriberAt].Typ, output.BindingTags[0], tc.subscriberAt)
+			filter, err := BindFuncExprImplByPlanExpr(t.Context(), tc.subscriberOp, []*Expr{arg, MakePlan2Int64ConstExprWithType(42)})
+			require.NoError(t, err)
+			gotID, residual := builder.pushdownFilters(id, []*Expr{filter}, false)
+			require.Equal(t, id, gotID)
+			require.True(t, barrier.FilterIsBarrier)
+			if !tc.wantPushdown {
+				require.Equal(t, []*Expr{filter}, residual)
+				return
+			}
+			require.Empty(t, residual)
+			scan, _ := builder.queryPublicationSimpleSource(output)
+			require.NotNil(t, scan)
+			require.True(t, hasPrimaryKeyEquality(scan))
+		})
+	}
+}
+
+type showCreatePublicationTestContext struct {
+	*MockCompilerContext
+	createSQL string
+}
+
+func (c showCreatePublicationTestContext) QueryPublicationCreateSQL(string) (string, error) {
+	return c.createSQL, nil
+}
+
+func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
+	for _, tc := range []struct{ name, sql string }{
+		{name: "initially table"},
+		{name: "initially absent"},
+		{name: "initially query", sql: "CREATE PUBLICATION export DATABASE sales QUERY (SELECT id FROM orders) ACCOUNT reader"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			const catalogTableID = 990021
+			mock.ctxt.objects[catalog.MO_PUBS] = &ObjectRef{
+				Obj: catalogTableID, SchemaName: catalog.MO_CATALOG, ObjName: catalog.MO_PUBS,
+			}
+			mock.ctxt.tables[catalog.MO_PUBS] = &TableDef{
+				TblId: catalogTableID, Name: catalog.MO_PUBS, TableType: catalog.SystemOrdinaryRel,
+				Cols: []*ColDef{
+					{Name: "account_id", Typ: planpb.Type{Id: int32(types.T_int32), NotNullable: true}},
+					{Name: "pub_name", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 64}},
+					{Name: "database_name", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 5000}},
+					{Name: "table_list", Typ: planpb.Type{Id: int32(types.T_text)}},
+					{Name: "account_list", Typ: planpb.Type{Id: int32(types.T_text)}},
+				},
+			}
+			mock.ctxt.id2name[catalogTableID] = catalog.MO_PUBS
+			ctx := showCreatePublicationTestContext{MockCompilerContext: &mock.ctxt, createSQL: tc.sql}
+			stmt, err := mysql.ParseOne(ctx.GetContext(), "show create publication export", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, true, nil)
+			require.NoError(t, err)
+			require.True(t, built.GetQuery().GetHasQueryPublicationMetadata())
+			require.Equal(t, []string{"Publication", "Create Publication"}, built.GetQuery().GetHeadings())
+			require.Equal(t, tc.sql == "", hasTableScanForTable(built.GetQuery(), catalog.MO_PUBS))
+		})
+	}
+}
+
+func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	def := pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id, name from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 2}},
+		Columns: []pubsub.QueryPublicationColumn{
+			{Name: "export_id", Type: planpb.Type{Id: int32(types.T_int64)}},
+			{Name: "ExportName", Type: planpb.Type{Id: int32(types.T_varchar), Width: 20}},
+		},
+	}
+	raw, err := json.Marshal(def)
+	require.NoError(t, err)
+	ctx := &subscriptionMetadataTestContext{
+		MockCompilerContext: &mock.ctxt, lowerCaseTableNames: 1,
+		subscription: &SubscriptionMeta{SubName: "logical_sub", Name: "export", QueryDefinition: string(raw)},
+	}
+	for _, tc := range []struct{ sql, heading string }{
+		{"show table_number from logical_sub", "Number of tables in logical_sub"},
+		{"show column_number from logical_sub.export", "Number of columns in export"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, true, nil)
+			require.NoError(t, err)
+			require.True(t, built.GetQuery().GetHasQueryPublicationMetadata())
+			columns := GetResultColumnsFromPlan(built)
+			require.Len(t, columns, 1)
+			require.Equal(t, tc.heading, columns[0].Name)
+			require.Equal(t, int32(types.T_int64), columns[0].Typ.Id)
+		})
+	}
+	stmt, err := mysql.ParseOne(ctx.GetContext(), "show column_number from logical_sub.t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = BuildPlan(ctx, stmt, false, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 }

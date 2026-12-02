@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -277,8 +278,24 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		}
 		def.Columns = append(def.Columns, col)
 	}
+	output := builder.qry.Nodes[node]
+	var indexedSource *pb.Node
+	var indexes []*IndexDef
 	if ref != 0 {
-		output := builder.qry.Nodes[node]
+		if scan, filters := builder.queryPublicationSimpleSource(output); scan != nil && len(filters) == 1 {
+			if col, id := queryPublicationSimpleComparison(builder.GetContext(), filters[0]); col != nil && id == function.EQUAL {
+				indexedSource = scan
+				indexes = queryPublicationPublisherIndexes(scan, col)
+			}
+		}
+	}
+	for _, scan := range binding.scans {
+		scan.TableDef.Indexes = nil
+	}
+	if indexedSource != nil {
+		indexedSource.TableDef.Indexes = indexes
+	}
+	if ref != 0 {
 		if output.NodeType != pb.Node_PROJECT || len(output.ProjectList) != len(def.Columns) {
 			return 0, nil, moerr.NewInternalError(builder.GetContext(), "invalid query publication output projection")
 		}
@@ -296,6 +313,145 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 		}, ctx)
 	}
 	return node, def, nil
+}
+
+// queryPublicationSimpleSource proves that filtering out a source row early
+// cannot hide a diagnostic produced by the publisher's projection or WHERE.
+func (builder *QueryBuilder) queryPublicationSimpleSource(project *pb.Node) (*pb.Node, []*Expr) {
+	if project.NodeType != pb.Node_PROJECT || len(project.Children) != 1 ||
+		project.Limit != nil || project.Offset != nil || len(project.FilterList) != 0 {
+		return nil, nil
+	}
+	scan := builder.qry.Nodes[project.Children[0]]
+	var filters []*Expr
+	if scan.NodeType == pb.Node_FILTER && len(scan.Children) == 1 && !scan.IsEnd && !scan.FilterIsBarrier &&
+		scan.Limit == nil && scan.Offset == nil {
+		filters = scan.FilterList
+		scan = builder.qry.Nodes[scan.Children[0]]
+	}
+	if scan.NodeType != pb.Node_TABLE_SCAN || scan.QueryPublicationRef == 0 || len(scan.BindingTags) != 1 ||
+		scan.Limit != nil || scan.Offset != nil {
+		return nil, nil
+	}
+	for _, expr := range project.ProjectList {
+		if col := expr.GetCol(); col != nil && col.RelPos == scan.BindingTags[0] {
+			continue
+		}
+		if lit := expr.GetLit(); lit == nil || lit.Src != nil {
+			return nil, nil
+		}
+	}
+	filters = slices.Concat(filters, scan.FilterList)
+	for _, filter := range filters {
+		col, _ := queryPublicationSimpleComparison(builder.GetContext(), filter)
+		if col == nil || col.RelPos != scan.BindingTags[0] {
+			return nil, nil
+		}
+	}
+	return scan, filters
+}
+
+func queryPublicationSimpleComparison(ctx context.Context, expr *Expr) (*pb.ColRef, int32) {
+	fn := expr.GetF()
+	if !hasNonNilFunctionArgs(fn, 2) {
+		return nil, 0
+	}
+	column, bound := fn.Args[0], fn.Args[1]
+	if column.GetCol() == nil {
+		column, bound = bound, column
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if _, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj); !ok ||
+		column.GetCol() == nil || !comparisonEvaluationIsTotal(id, column.Typ, bound.Typ) ||
+		!queryPublicationComparisonBoundIsTotal(ctx, bound) {
+		return nil, 0
+	}
+	return column.GetCol(), id
+}
+
+func queryPublicationComparisonBoundIsTotal(ctx context.Context, bound *Expr) bool {
+	if literal := bound.GetLit(); literal != nil {
+		return !literal.Isnull && literal.Src == nil
+	}
+	cast := bound.GetF()
+	if !hasNonNilFunctionArgs(cast, 2) || cast.SyntaxExplicitCast || cast.Args[1].GetT() == nil {
+		return false
+	}
+	// The comparison binder can narrow a fitting integer literal to the key
+	// type while leaving the cast for the ordinary scan constant folder.
+	id, overload := function.DecodeOverloadID(cast.Func.Obj)
+	from, to := makeTypeByPlan2Expr(cast.Args[0]), makeTypeByPlan2Expr(bound)
+	literal := cast.Args[0].GetLit()
+	return id == function.CAST && overload == 0 && from.Oid.IsInteger() && to.Oid.IsInteger() &&
+		literal != nil && !literal.Isnull && literal.Src == nil && checkNoNeedCast(ctx, from, to, cast.Args[0])
+}
+
+func queryPublicationPublisherIndexes(scan *pb.Node, col *pb.ColRef) []*IndexDef {
+	if col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) {
+		return nil
+	}
+	name := scan.TableDef.Cols[col.ColPos].Name
+	var indexes []*IndexDef
+	for _, idx := range scan.TableDef.Indexes {
+		if idx != nil && idx.TableExist && catalog.IsRegularIndexAlgo(idx.IndexAlgo) &&
+			!isSpatialIndexDef(idx) && len(idx.Parts) > 0 && idx.Parts[0] == name &&
+			(catalog.IsUniqueIndexTable(idx.IndexTableName) || catalog.IsSecondaryIndexTable(idx.IndexTableName)) {
+			indexes = append(indexes, idx)
+		}
+	}
+	return indexes
+}
+
+// queryPublicationPointFilters admits only direct point lookups through this
+// publication's own projection. The barrier continues to own all residuals.
+func (builder *QueryBuilder) queryPublicationPointFilters(project *pb.Node, filters []*Expr) (safe, residual []*Expr) {
+	if len(filters) == 0 || project.QueryPublicationOutput == nil || len(project.BindingTags) != 1 {
+		return nil, filters
+	}
+	scan, _ := builder.queryPublicationSimpleSource(project)
+	if scan == nil || scan.QueryPublicationRef != project.QueryPublicationOutput.Reference || !hasOrderedPrimaryKey(scan.TableDef) ||
+		len(scan.TableDef.Pkey.Names) != 1 {
+		return nil, filters
+	}
+	pk, ok := scan.TableDef.Name2ColIndex[scan.TableDef.Pkey.PkeyColName]
+	if !ok || pk < 0 || int(pk) >= len(scan.TableDef.Cols) || !types.T(scan.TableDef.Cols[pk].Typ.Id).IsInteger() {
+		return nil, filters
+	}
+	for _, filter := range filters {
+		col, id := queryPublicationSimpleComparison(builder.GetContext(), filter)
+		if col != nil && id == function.EQUAL && col.RelPos == project.BindingTags[0] &&
+			col.ColPos >= 0 && int(col.ColPos) < len(project.ProjectList) {
+			expr := project.ProjectList[col.ColPos]
+			if source := expr.GetCol(); source != nil && source.RelPos == scan.BindingTags[0] && source.ColPos == pk {
+				safe = append(safe, filter)
+				continue
+			}
+		}
+		residual = append(residual, filter)
+	}
+	return safe, residual
+}
+
+func (builder *QueryBuilder) resolveQueryPublicationIndex(scan *pb.Node, index *IndexDef) (*ObjectRef, *TableDef, error) {
+	resolver, ok := queryPublicationSourceResolver(builder.compCtx)
+	source := scan.ObjRef
+	if !ok || source.GetPubInfo() == nil || !slices.Contains(scan.TableDef.Indexes, index) ||
+		(!catalog.IsUniqueIndexTable(index.IndexTableName) && !catalog.IsSecondaryIndexTable(index.IndexTableName)) {
+		return nil, nil, nil
+	}
+	meta := &SubscriptionMeta{AccountId: source.PubInfo.TenantId, DbName: source.SchemaName, QueryDatabaseId: scan.TableDef.DbId}
+	obj, def, err := resolver.ResolveQueryPublicationSource(meta, index.IndexTableName, scan.ScanSnapshot)
+	if err != nil {
+		return nil, nil, keySetPlanningControlError(builder.GetContext(), err)
+	}
+	if obj.GetPubInfo() == nil || obj.PubInfo.TenantId != meta.AccountId || obj.SchemaName != meta.DbName ||
+		obj.ObjName != index.IndexTableName || obj.Obj <= 0 || def == nil || uint64(obj.Obj) != def.TblId ||
+		def.DbId != meta.QueryDatabaseId || def.TableType != catalog.SystemIndexRel || def.IsTemporary ||
+		def.Pkey == nil || len(def.Cols) < 2 || def.Cols[0].GetName() != catalog.IndexTableIndexColName ||
+		def.Cols[1].GetName() != catalog.IndexTablePrimaryColName {
+		return nil, nil, nil
+	}
+	return obj, CloneTableDefForPlan(def, true), nil
 }
 
 func (b *baseBinder) validateQueryPublicationTruthOperand(ctx context.Context, expr *Expr) error {
@@ -395,9 +551,6 @@ func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema
 	}
 	def = CloneTableDefForPlan(def, true)
 	def.OriginalName = name
-	// Keep the physical scan tied to the admitted relation. Secondary-index
-	// substitution would introduce an additional catalog object.
-	def.Indexes = nil
 	tag := builder.genNewBindTag()
 	scan := &pb.Node{
 		NodeType: pb.Node_TABLE_SCAN, ObjRef: obj, TableDef: def, BindingTags: []int32{tag},
@@ -437,7 +590,7 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 		return 0, moerr.NewNotSupported(builder.GetContext(), "historical reads or locking reads of a query publication")
 	}
 	d, err := pubsub.DecodeQueryPublication(meta.QueryDefinition)
-	if err != nil {
+	if err != nil || d.Unavailable {
 		return 0, fail()
 	}
 	id, err := builder.compCtx.GetDatabaseId(meta.SubName, nil)
@@ -459,6 +612,20 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 		return 0, fail()
 	}
 	return node, nil
+}
+
+// QueryPublicationSourceMatches checks the recorded columns directly against a
+// relation definition, without binding unrelated expressions over that schema.
+func QueryPublicationSourceMatches(source pubsub.QueryPublicationSource, table *TableDef) bool {
+	if table == nil || table.TableType != catalog.SystemOrdinaryRel || source.LogicalID != SnapshotTableID(table) {
+		return false
+	}
+	for _, col := range source.Columns {
+		if !col.MatchesSource(FindColumn(table.Cols, col.Name)) {
+			return false
+		}
+	}
+	return true
 }
 
 // QueryPublicationContractMatches compares the bound column contract. Only a
@@ -495,7 +662,7 @@ func buildShowQueryPublicationTables(stmt *tree.ShowTables, ctx CompilerContext,
 	if stmt.Full {
 		sql += ", 'VIEW' AS Table_type"
 	}
-	sql += " FROM (SELECT " + sqlquote.String(sub.Name) + " AS relname) exported"
+	sql += " FROM " + queryPublicationTableRelation(sub)
 	ddlType := pb.DataDefinition_SHOW_TABLES
 	if stmt.Where != nil {
 		return markQueryPublicationMetadata(returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType))
@@ -508,7 +675,17 @@ func buildShowQueryPublicationTables(stmt *tree.ShowTables, ctx CompilerContext,
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
-func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContext, sub *SubscriptionMeta, name string, prepare bool) (*Plan, error) {
+func queryPublicationTableRelation(sub *SubscriptionMeta) string {
+	return "(SELECT " + sqlquote.String(sub.Name) + " AS relname) exported"
+}
+
+func buildShowQueryPublicationTableNumber(ctx CompilerContext, sub *SubscriptionMeta) (*Plan, error) {
+	sql := "SELECT count(relname) AS " + sqlquote.Ident("Number of tables in "+sub.SubName) +
+		" FROM " + queryPublicationTableRelation(sub)
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, pb.DataDefinition_SHOW_TABLES))
+}
+
+func queryPublicationColumns(ctx CompilerContext, sub *SubscriptionMeta, name string) ([]pubsub.QueryPublicationColumn, error) {
 	if tree.NewCStr(sub.Name, ctx.GetLowerCaseTableNames()).Compare() != tree.NewCStr(name, ctx.GetLowerCaseTableNames()).Compare() {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), sub.SubName, name)
 	}
@@ -516,8 +693,25 @@ func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContex
 	if err != nil {
 		return nil, moerr.NewInvalidInputf(ctx.GetContext(), "query publication result %s is unavailable", sub.Name)
 	}
-	cols := make([]*ColDef, len(d.Columns))
-	for i, c := range d.Columns {
+	return d.Columns, nil
+}
+
+func buildShowQueryPublicationColumnNumber(ctx CompilerContext, sub *SubscriptionMeta, name string) (*Plan, error) {
+	columns, err := queryPublicationColumns(ctx, sub, name)
+	if err != nil {
+		return nil, err
+	}
+	sql := fmt.Sprintf("SELECT CAST(%d AS BIGINT) AS %s", len(columns), sqlquote.Ident("Number of columns in "+name))
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, pb.DataDefinition_SHOW_COLUMNS))
+}
+
+func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContext, sub *SubscriptionMeta, name string, prepare bool) (*Plan, error) {
+	columns, err := queryPublicationColumns(ctx, sub, name)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]*ColDef, len(columns))
+	for i, c := range columns {
 		cols[i] = &ColDef{Name: strings.ToLower(c.Name), OriginName: c.Name, Typ: c.MetadataType()}
 	}
 	relation, err := metadataDescriptionRelation(ctx, 0, cols, 0, sub.SubName, sub.Name)
@@ -560,7 +754,7 @@ type queryPublicationCreateProvider interface {
 }
 
 func buildShowQueryPublicationCreate(ctx CompilerContext, name, sql string) (*Plan, error) {
-	return markQueryPublicationMetadata(returnByRewriteSQL(ctx,
+	return returnByRewriteSQL(ctx,
 		fmt.Sprintf("SELECT %s AS Publication, %s AS `Create Publication`", sqlquote.String(name), sqlquote.String(sql)),
-		pb.DataDefinition_SHOW_TARGET))
+		pb.DataDefinition_SHOW_TARGET)
 }

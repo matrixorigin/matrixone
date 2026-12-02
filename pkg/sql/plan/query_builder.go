@@ -3581,7 +3581,11 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if output := node.QueryPublicationOutput; output != nil {
 			names := make([]string, len(neededProj))
 			for i, position := range neededProj {
-				names[i] = output.ColumnNames[position]
+				// A numeric consumer can append an ENUM/SET storage slot.
+				// It participates in remapping but has no exported heading.
+				if int(position) < len(output.ColumnNames) {
+					names[i] = output.ColumnNames[position]
+				}
 			}
 			output.ColumnNames = names
 		}

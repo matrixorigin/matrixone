@@ -98,6 +98,37 @@ func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS
 	return "scope_kind", "query_definition"
 }
 
+// The database lock is already held. Lock source catalog keys in the
+// definition's sorted order and verify the exact generation after each lock.
+// COPY ALTER locks these same keys exclusively before changing the source.
+func lockQueryPublicationSources(ctx context.Context, bh BackgroundExec, binding *TxnCompilerContext,
+	meta *plan2.SubscriptionMeta, definition *pubsub.QueryPublicationDefinition,
+) error {
+	for _, source := range definition.Sources {
+		sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname = %s and rel_id = %d for share",
+			uint32(meta.AccountId), sqlquote.String(meta.DbName), sqlquote.String(source.Name), source.PhysicalID)
+		bh.ClearExecResultSet()
+		if err := bh.Exec(ctx, sql); err != nil {
+			return err
+		}
+		rows, err := getResultSet(ctx, bh)
+		if err != nil {
+			return err
+		}
+		if !execResultArrayHasData(rows) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		obj, table, err := binding.ResolveQueryPublicationSource(meta, source.Name, nil)
+		if err != nil {
+			return err
+		}
+		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+	}
+	return nil
+}
+
 // ResolveQueryPublicationSource opens an admitted publisher database directly in
 // the statement's data transaction. Its caller owns the restricted name scope
 // and verifies the resulting logical table and column identities.
@@ -153,13 +184,11 @@ func queryPublicationSubscriptionAtStatement(
 	if data != authority {
 		// The publication row in D must describe the same admitted definition
 		// as A. A reused name cannot redirect an old D alias.
-		publisherID := uint32(meta.AccountId)
-		if meta.QueryDefinition == "" {
-			publisher, _, lookupErr := getAccountIdAndStatusByName(ctx, authority, sub.PubAccountName)
-			if lookupErr != nil {
-				return nil, lookupErr
-			}
-			publisherID = uint32(publisher)
+		// Use the historical publisher identity for an empty TABLE alias.
+		// Its admitted AccountId can be the physical database's foreign owner.
+		publisherID := uint32(sub.PubAccountId)
+		if meta.QueryDefinition != "" {
+			publisherID = uint32(meta.AccountId)
 		}
 		historical, lookupErr := getPubInfo(defines.AttachAccountId(ctx, publisherID), data, sub.PubName)
 		if lookupErr != nil {
@@ -168,9 +197,17 @@ func queryPublicationSubscriptionAtStatement(
 		if meta.QueryDefinition == "" && (historical == nil || !historical.IsQuery() && !historical.InvalidScope) {
 			return meta, nil
 		}
-		if meta.QueryDefinition == "" || historical == nil || historical.InvalidScope ||
-			historical.QueryDefinition != meta.QueryDefinition || historical.DbId != meta.QueryDatabaseId {
+		if meta.QueryDefinition == "" || historical == nil || !historical.IsQuery() ||
+			historical.InvalidScope || historical.QueryUnavailable ||
+			historical.DbId != meta.QueryDatabaseId || historical.DbName != meta.DbName {
 			return nil, unavailable()
+		}
+		if historical.QueryDefinition != meta.QueryDefinition {
+			authorizedDefinition, authErr := pubsub.DecodeQueryPublication(meta.QueryDefinition)
+			dataDefinition, dataErr := pubsub.DecodeQueryPublication(historical.QueryDefinition)
+			if authErr != nil || dataErr != nil || !pubsub.SameQueryPublicationAuthorization(authorizedDefinition, dataDefinition) {
+				return nil, unavailable()
+			}
 		}
 		current, lookupErr := getSubInfosFromSub(ctx, authority, sub.SubName)
 		if lookupErr != nil {
@@ -190,6 +227,9 @@ func queryPublicationSubscriptionAtStatement(
 		if dataErr != nil || authorityErr != nil || dataID == 0 || dataID != authorityID || authorityType != catalog.SystemDBTypeSubscription {
 			return nil, unavailable()
 		}
+		// Binding opens the old physical layout in D. A only decides whether
+		// that same logical definition can still be used.
+		meta.QueryDefinition = historical.QueryDefinition
 	}
 	return meta, nil
 }

@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -72,6 +73,7 @@ type subscriptionCandidate struct {
 	sourceAccountID   uint32
 	publisherName     string
 	sourceDatabase    string
+	sourceDatabaseID  uint64
 	tableList         string
 	accountList       string
 	publicationName   string
@@ -520,6 +522,7 @@ func scanSubscriptionMetadata(
 	mp *mpool.MPool,
 ) error {
 	var lastDatabaseID uint64
+	var catalogHasQueryDefinition *bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -546,22 +549,48 @@ func scanSubscriptionMetadata(
 		if decodeErr != nil {
 			return decodeErr
 		}
+		admitted := candidates[:0]
+		var queryDefinitions map[queryPublicationKey]queryPublicationCatalogDefinition
 		for _, candidate := range candidates {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			candidate.subscriberID = subscriberID
 			if !subscriptionCandidateAuthorized(candidate) {
 				continue
 			}
+			admitted = append(admitted, candidate)
 			if candidate.query != nil {
-				match, matchErr := queryPublicationMetadataMatchesData(data, candidate)
-				if matchErr != nil {
-					return matchErr
+				if queryDefinitions == nil {
+					queryDefinitions = make(map[queryPublicationKey]queryPublicationCatalogDefinition)
 				}
-				if !match {
-					continue
+				queryDefinitions[candidate.queryKey()] = queryPublicationCatalogDefinition{
+					databaseID:   candidate.sourceDatabaseID,
+					databaseName: candidate.sourceDatabase,
+					raw:          candidate.queryDefinition,
+					definition:   candidate.query,
 				}
+			}
+		}
+		var matches map[queryPublicationKey]bool
+		if len(queryDefinitions) != 0 {
+			if catalogHasQueryDefinition == nil {
+				hasDefinition, err := queryPublicationDataCatalogHasDefinition(data)
+				if err != nil {
+					return err
+				}
+				catalogHasQueryDefinition = &hasDefinition
+			}
+			if *catalogHasQueryDefinition {
+				matches, err = matchQueryPublicationMetadataPage(data, queryDefinitions)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		for _, candidate := range admitted {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if candidate.query != nil && !matches[candidate.queryKey()] {
+				continue
 			}
 			if err := streamSubscriptionCandidate(ctx, data, candidate, config, streamCh, mp); err != nil {
 				return err
@@ -637,7 +666,7 @@ func buildAuthorizedSubscriptionQuery(subscriberID uint32, aliases []subscriptio
 	return fmt.Sprintf("SELECT d.dat_id, d.datname, d.owner, subscriber.account_name, "+
 		"CAST(p.account_id AS INT UNSIGNED), publisher.account_name, p.database_name, p.table_list, p.account_list, "+
 		"CAST(CASE WHEN p.database_id = 0 THEN p.account_id ELSE source.account_id END AS INT UNSIGNED), "+
-		"p.scope_kind, p.query_definition, p.pub_name, p.all_table "+
+		"p.scope_kind, p.query_definition, p.pub_name, p.all_table, p.database_id "+
 		"FROM (%s) d JOIN mo_catalog.mo_account publisher ON publisher.account_name = d.pub_account_name "+
 		"JOIN mo_catalog.mo_pubs p ON p.account_id = publisher.account_id AND p.pub_name = d.pub_name "+
 		"JOIN mo_catalog.mo_account subscriber ON subscriber.account_id = %d "+
@@ -667,6 +696,9 @@ func decodeSubscriptionCandidates(
 		}
 		for row := 0; row < source.RowCount(); row++ {
 			databaseID := vector.GetFixedAtWithTypeCheck[uint64](source.Vecs[0], row)
+			if rowCount == subscriptionCandidatePageSize {
+				return nil, 0, previousDatabaseID, moerr.NewInternalErrorNoCtx("subscription candidate page exceeded its limit")
+			}
 			if databaseID <= lastDatabaseID {
 				return nil, 0, previousDatabaseID, moerr.NewInternalErrorNoCtxf(
 					"subscription candidate database id %d did not follow %d", databaseID, lastDatabaseID)
@@ -685,7 +717,7 @@ func decodeSubscriptionCandidates(
 				tableList:         strings.Clone(source.Vecs[7].GetStringAt(row)),
 				accountList:       strings.Clone(source.Vecs[8].GetStringAt(row)),
 			}
-			if len(source.Vecs) == 14 {
+			if len(source.Vecs) == 15 {
 				candidate.scopeKind = vector.GetFixedAtWithTypeCheck[uint8](source.Vecs[10], row)
 				candidate.publicationName = strings.Clone(source.Vecs[12].GetStringAt(row))
 				switch candidate.scopeKind {
@@ -694,16 +726,17 @@ func decodeSubscriptionCandidates(
 						continue
 					}
 				case pubsub.PublicationScopeQuery:
-					if source.Vecs[11].IsNull(uint64(row)) || source.Vecs[13].IsNull(uint64(row)) || candidate.tableList != "" ||
+					candidate.sourceDatabaseID = vector.GetFixedAtWithTypeCheck[uint64](source.Vecs[14], row)
+					if candidate.sourceDatabaseID == 0 || source.Vecs[11].IsNull(uint64(row)) || source.Vecs[13].IsNull(uint64(row)) || candidate.tableList != "" ||
 						vector.GetFixedAtWithTypeCheck[bool](source.Vecs[13], row) {
 						continue
 					}
 					raw := source.Vecs[11].GetStringAt(row)
 					def, err := pubsub.DecodeQueryPublication(raw)
-					if err != nil {
+					if err != nil || def.Unavailable {
 						continue
 					}
-					candidate.queryDefinition = strings.Clone(raw)
+					candidate.queryDefinition = raw
 					candidate.query = def
 				default:
 					continue
@@ -729,7 +762,7 @@ func validateSubscriptionCandidateBatch(source *batch.Batch) error {
 		types.T_uint32,
 	}
 	if len(source.Vecs) != len(expected) {
-		expected = append(expected, types.T_uint8, types.T_text, types.T_varchar, types.T_bool)
+		expected = append(expected, types.T_uint8, types.T_text, types.T_varchar, types.T_bool, types.T_uint64)
 	}
 	return validateSubscriptionMetadataBatch(source, expected, 11, 13)
 }
@@ -934,27 +967,96 @@ func publishSubscriptionMetadataError(ctx context.Context, errCh chan<- error, e
 	}
 }
 
-func queryPublicationMetadataMatchesData(data *sqlexec.SqlContext, c subscriptionCandidate) (bool, error) {
-	sql := fmt.Sprintf("SELECT p.* FROM mo_catalog.mo_pubs p WHERE p.account_id = %d AND p.pub_name = %s",
-		c.publisherID, sqlquote.String(c.publicationName))
+type queryPublicationKey struct {
+	publisherID uint32
+	name        string
+}
+
+func (c subscriptionCandidate) queryKey() queryPublicationKey {
+	return queryPublicationKey{publisherID: c.publisherID, name: c.publicationName}
+}
+
+func queryPublicationDataCatalogHasDefinition(data *sqlexec.SqlContext) (bool, error) {
+	ctx := defines.AttachAccountId(data.Ctx, catalog.System_Account)
+	storage, ok := ctx.Value(defines.EngineKey{}).(engine.Engine)
+	if !ok {
+		return false, moerr.NewInternalError(ctx, "missing engine for subscription metadata")
+	}
+	db, err := storage.Database(ctx, catalog.MO_CATALOG, data.Txn())
+	if err != nil {
+		return false, err
+	}
+	table, err := db.Relation(ctx, catalog.MO_PUBS, nil)
+	if err != nil {
+		return false, err
+	}
+	def := table.GetTableDef(ctx)
+	if def == nil {
+		return false, moerr.NewInternalError(ctx, "missing publication catalog definition")
+	}
+	// Historical catalogs can predate query publication support.
+	return plan2.FindColumn(def.Cols, "scope_kind") != nil &&
+		plan2.FindColumn(def.Cols, "query_definition") != nil, nil
+}
+
+type queryPublicationCatalogDefinition struct {
+	databaseID   uint64
+	databaseName string
+	raw          string
+	definition   *pubsub.QueryPublicationDefinition
+}
+
+func (d queryPublicationCatalogDefinition) matches(databaseID uint64, databaseName, raw string) bool {
+	if d.databaseID != databaseID || d.databaseName != databaseName {
+		return false
+	}
+	if d.raw == raw {
+		return true // The admission snapshot already validated this exact definition.
+	}
+	historical, err := pubsub.DecodeQueryPublication(raw)
+	return err == nil && pubsub.SameQueryPublicationAuthorization(d.definition, historical)
+}
+
+func matchQueryPublicationMetadataPage(
+	data *sqlexec.SqlContext, definitions map[queryPublicationKey]queryPublicationCatalogDefinition,
+) (map[queryPublicationKey]bool, error) {
+	filters := make([]string, 0, len(definitions))
+	for key := range definitions {
+		filters = append(filters, fmt.Sprintf("(p.account_id = %d AND p.pub_name = %s)", key.publisherID, sqlquote.String(key.name)))
+	}
+	slices.Sort(filters)
+	sql := fmt.Sprintf("SELECT CAST(p.account_id AS INT UNSIGNED), p.pub_name, p.query_definition, p.database_id, p.database_name "+
+		"FROM mo_catalog.mo_pubs p WHERE p.scope_kind = %d AND p.query_definition IS NOT NULL "+
+		"AND p.database_id IS NOT NULL AND p.database_name IS NOT NULL AND (%s)",
+		pubsub.PublicationScopeQuery, strings.Join(filters, " OR "))
 	result, err := subscriptionMetadataRunSQL(sqlexec.NewSqlProcessWithContext(data).
 		WithExecutionIdentity(catalog.System_Account, catalog.MO_CATALOG), sql)
 	if err != nil {
 		result.Close()
-		return false, err
+		return nil, err
 	}
 	defer result.Close()
+	matches := make(map[queryPublicationKey]bool, len(definitions))
 	for _, b := range result.Batches {
-		// scope_kind and query_definition are the two appended catalog fields.
-		if b == nil || b.RowCount() == 0 || len(b.Vecs) < 15 {
+		if b == nil || b.RowCount() == 0 {
 			continue
 		}
-		return b.Vecs[13].GetType().Oid == types.T_uint8 &&
-			vector.GetFixedAtWithTypeCheck[uint8](b.Vecs[13], 0) == pubsub.PublicationScopeQuery &&
-			b.Vecs[14].GetType().Oid == types.T_text && !b.Vecs[14].IsNull(0) &&
-			b.Vecs[14].GetStringAt(0) == c.queryDefinition, nil
+		if err := validateSubscriptionMetadataBatch(b, []types.T{types.T_uint32, types.T_varchar, types.T_text, types.T_uint64, types.T_varchar}); err != nil {
+			return nil, err
+		}
+		for row := 0; row < b.RowCount(); row++ {
+			key := queryPublicationKey{
+				publisherID: vector.GetFixedAtWithTypeCheck[uint32](b.Vecs[0], row),
+				name:        b.Vecs[1].GetStringAt(row),
+			}
+			if definition, ok := definitions[key]; ok && definition.matches(
+				vector.GetFixedAtWithTypeCheck[uint64](b.Vecs[3], row), b.Vecs[4].UnsafeGetStringAt(row), b.Vecs[2].UnsafeGetStringAt(row),
+			) {
+				matches[key] = true
+			}
+		}
 	}
-	return false, nil
+	return matches, nil
 }
 
 // The producer owns each batch until it sends the result. The existing stream

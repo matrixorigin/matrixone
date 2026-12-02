@@ -102,3 +102,41 @@ func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {
 		require.False(t, col.validOutputType())
 	}
 }
+
+func TestSameQueryPublicationAuthorizationSeparatesLogicalAndPhysicalChanges(t *testing.T) {
+	makeDefinition := func() *QueryPublicationDefinition {
+		typ := plan.Type{Id: int32(types.T_varchar), Width: 12}
+		return &QueryPublicationDefinition{
+			Version: QueryPublicationVersion, ID: "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+			SQL: "select source.label from source", DivPrecisionIncrement: 4,
+			Sources: []QueryPublicationSource{
+				{Name: "source", LogicalID: 41, PhysicalID: 41,
+					Columns: []QueryPublicationColumn{{Name: "label", Sequence: 1, Type: typ}}},
+			},
+			Columns: []QueryPublicationColumn{{Name: "label", Type: typ}},
+		}
+	}
+	original, copied := makeDefinition(), makeDefinition()
+	copied.Sources[0].PhysicalID = 57
+	copied.Sources[0].Columns[0].Sequence = 2
+	require.True(t, SameQueryPublicationAuthorization(original, copied))
+	require.True(t, SameQueryPublicationAuthorization(copied, original))
+	for name, change := range map[string]func(*QueryPublicationDefinition){
+		"definition identity": func(d *QueryPublicationDefinition) { d.ID = "99e64a90-2a7b-47fd-99ca-27a93dca1a3d" },
+		"source identity":     func(d *QueryPublicationDefinition) { d.Sources[0].LogicalID++ },
+		"source name":         func(d *QueryPublicationDefinition) { d.Sources[0].Name = "other" },
+		"source type":         func(d *QueryPublicationDefinition) { d.Sources[0].Columns[0].Type.Width++ },
+		"output name":         func(d *QueryPublicationDefinition) { d.Columns[0].Name = "other" },
+		"SQL definition":      func(d *QueryPublicationDefinition) { d.SQL += " where 0=1" },
+		"SQL mode":            func(d *QueryPublicationDefinition) { d.SQLMode = "MATRIXONE_NATIVE" },
+		"version":             func(d *QueryPublicationDefinition) { d.Version++ },
+		"unavailable":         func(d *QueryPublicationDefinition) { d.Unavailable = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := makeDefinition()
+			change(changed)
+			require.False(t, SameQueryPublicationAuthorization(original, changed))
+			require.False(t, SameQueryPublicationAuthorization(changed, original))
+		})
+	}
+}

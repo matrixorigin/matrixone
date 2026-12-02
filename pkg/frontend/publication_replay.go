@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"go.uber.org/zap"
 )
 
 func publicationStatementForReplay(pub *pubsub.PubInfo) *tree.CreatePublication {
@@ -201,8 +202,8 @@ func loadQueryPublicationRestoreDependencies(
 				continue
 			}
 			def, err := pubsub.DecodeQueryPublication(raw)
-			if err != nil {
-				// Malformed records fail at the publication replay boundary.
+			if err != nil || def.Unavailable {
+				// Invalid definitions and unavailable exports do not bind targets.
 				continue
 			}
 			if state.needed == nil {
@@ -267,10 +268,24 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
 	historicalMeta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(pub.PubAccountId), QueryDatabaseId: pub.DbId}
 	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
-	historical, err := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, historicalMeta, snapshot, definition)
-	if err != nil || !plan2.QueryPublicationContractMatches(definition, historical, true) {
-		return fail()
+	if !definition.Unavailable {
+		available, checkErr := queryPublicationHistoricalSourcesMatch(definition, func(name string) (*plan.TableDef, error) {
+			_, table, err := tcc.ResolveQueryPublicationSource(historicalMeta, name, snapshot)
+			return table, err
+		})
+		if checkErr != nil {
+			return checkErr
+		}
+		if available {
+			historical, bindErr := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, historicalMeta, snapshot, definition)
+			if bindErr != nil {
+				return bindErr
+			}
+			available = plan2.QueryPublicationContractMatches(definition, historical, true)
+		}
+		definition.Unavailable = !available
 	}
+
 	handler := back.backSes.GetTxnHandler()
 	db, err := handler.GetStorage().Database(ctx, pub.DbName, handler.GetTxn())
 	if err != nil {
@@ -280,22 +295,50 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	if err != nil || dbID == pub.DbId {
 		return fail()
 	}
-	meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}
-	restored, err := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, meta, nil, definition)
-	if err != nil || !plan2.QueryPublicationContractMatches(definition, restored, false) {
-		return fail()
-	}
-	for _, relation := range restored.Sources {
-		key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: relation.Name}
-		if relation.PhysicalID == 0 || state.recreated[key] != relation.PhysicalID {
+	restored := definition
+	if definition.Unavailable {
+		getLogger(back.backSes.GetService()).Warn("query publication is unavailable in the restored snapshot",
+			zap.String("database", pub.DbName), zap.String("publication", pub.PubName), zap.Int64("snapshot-ts", ts))
+	} else {
+		meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}
+		restored, err = plan2.RebindQueryPublicationDefinition(tcc, selectStmt, meta, nil, definition)
+		if err != nil {
+			return err
+		}
+		if !plan2.QueryPublicationContractMatches(definition, restored, false) {
 			return fail()
 		}
+		for _, relation := range restored.Sources {
+			key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: relation.Name}
+			if relation.PhysicalID == 0 || state.recreated[key] != relation.PhysicalID {
+				return fail()
+			}
+		}
+		restored.Version, restored.ID = definition.Version, definition.ID
+		// Keep the frozen SQL. Only the proved physical binding changes.
+		restored.SQL = definition.SQL
 	}
-	restored.Version, restored.ID = definition.Version, definition.ID
-	// Keep the already frozen SQL. Only the proved physical binding changes.
-	restored.SQL = definition.SQL
+
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
 	return createPublicationWithTableSelection(ctx, bh, statement, false, restored.LowerCaseTableNames, restored)
+}
+
+// Missing historical objects and changed signatures are stale catalog state.
+// Continue checking every source so a separate storage error is not masked.
+func queryPublicationHistoricalSourcesMatch(definition *pubsub.QueryPublicationDefinition, resolve func(string) (*plan.TableDef, error)) (bool, error) {
+	available := true
+	for _, source := range definition.Sources {
+		table, err := resolve(source.Name)
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			available = false
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		available = plan2.QueryPublicationSourceMatches(source, table) && available
+	}
+	return available, nil
 }

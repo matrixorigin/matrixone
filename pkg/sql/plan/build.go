@@ -1345,7 +1345,7 @@ func resultColumnSourceFromQueryPublication(
 		position = int(ref.ColPos)
 		expr = node.ProjectList[position]
 	}
-	if position < 0 || expr == nil {
+	if position < 0 || expr == nil || output.ColumnNames[position] == "" {
 		return nil
 	}
 	return &resultColumnSource{

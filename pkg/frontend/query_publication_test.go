@@ -14,8 +14,11 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
+	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -65,22 +68,27 @@ func TestQueryPublicationAuthorizationRetainsLogicalRead(t *testing.T) {
 
 func TestQueryPublicationCatalogScopeDecoding(t *testing.T) {
 	ctx := context.Background()
-	encoded, err := json.Marshal(pubsub.QueryPublicationDefinition{
+	definition := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "fddc9123-3f05-4c09-a397-39dfa4413731", SQL: "select a from t",
 		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
 		Columns: []pubsub.QueryPublicationColumn{{Name: "a"}},
-	})
+	}
+	encoded, err := json.Marshal(definition)
+	require.NoError(t, err)
+	definition.Unavailable = true
+	encodedUnavailable, err := json.Marshal(definition)
 	require.NoError(t, err)
 	cases := []struct {
-		name            string
-		scope           uint8
-		all, definition any
-		tables          string
-		invalid, query  bool
+		name                        string
+		scope                       uint8
+		all, definition             any
+		tables                      string
+		invalid, query, unavailable bool
 	}{
 		{name: "legacy all", tables: "*", all: true},
 		{name: "legacy empty", all: false},
 		{name: "query", scope: 1, all: false, definition: string(encoded), query: true},
+		{name: "unavailable query", scope: 1, all: false, definition: string(encodedUnavailable), query: true, unavailable: true},
 		{name: "query missing", scope: 1, all: false, invalid: true, query: true},
 		{name: "query malformed", scope: 1, all: false, definition: "{", invalid: true, query: true},
 		{name: "query all conflict", scope: 1, all: true, definition: string(encoded), invalid: true, query: true},
@@ -99,6 +107,11 @@ func TestQueryPublicationCatalogScopeDecoding(t *testing.T) {
 			got := rows[0]
 			require.Equal(t, tc.invalid, got.InvalidScope)
 			require.Equal(t, tc.query, got.IsQuery())
+			require.Equal(t, tc.unavailable, got.QueryUnavailable)
+			if tc.unavailable {
+				require.Empty(t, got.DisplayTables())
+				require.Contains(t, got.GetCreateSql(), "QUERY (select a from t)")
+			}
 			if tc.invalid || tc.query {
 				require.Empty(t, got.TablesStr)
 			} else {
@@ -194,4 +207,93 @@ func TestQueryPublicationAlterLocksAndDetectsCommittedRevocation(t *testing.T) {
 			require.Contains(t, bh.executedSQLs[0], "'export' for update")
 		})
 	}
+}
+
+func TestQueryPublicationHistoricalSourceAvailability(t *testing.T) {
+	table := &plan.TableDef{
+		TableType: catalog.SystemOrdinaryRel, TblId: 1, LogicalId: 1,
+		Cols: []*plan.ColDef{{Name: "label", Seqnum: 2}},
+	}
+	definition := &pubsub.QueryPublicationDefinition{Sources: []pubsub.QueryPublicationSource{{
+		Name: "source", LogicalID: 1,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "label", Sequence: 2}},
+	}}}
+	resolve := func(string) (*plan.TableDef, error) { return table, nil }
+	available, err := queryPublicationHistoricalSourcesMatch(definition, resolve)
+	require.NoError(t, err)
+	require.True(t, available)
+
+	table.Cols[0].Seqnum++
+	available, err = queryPublicationHistoricalSourcesMatch(definition, resolve)
+	require.NoError(t, err)
+	require.False(t, available)
+	table.Cols[0].Seqnum--
+	table.LogicalId++
+	available, err = queryPublicationHistoricalSourcesMatch(definition, resolve)
+	require.NoError(t, err)
+	require.False(t, available)
+
+	missing := func(string) (*plan.TableDef, error) {
+		return nil, moerr.NewNoSuchTable(t.Context(), "sales", "source")
+	}
+	available, err = queryPublicationHistoricalSourcesMatch(definition, missing)
+	require.NoError(t, err)
+	require.False(t, available)
+
+	definition.Sources = append(definition.Sources, pubsub.QueryPublicationSource{Name: "other", LogicalID: 3})
+	catalogErr := moerr.NewInternalError(t.Context(), "failed to access historical catalog")
+	available, err = queryPublicationHistoricalSourcesMatch(definition, func(name string) (*plan.TableDef, error) {
+		if name == "source" {
+			return missing(name)
+		}
+		return nil, catalogErr
+	})
+	require.ErrorIs(t, err, catalogErr)
+	require.False(t, available)
+}
+
+func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newSes(nil, ctrl)
+	ses.tenant = &TenantInfo{Tenant: "reader", TenantID: 7}
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
+	authority.init()
+	authority.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "sys")] = newMrsForPublicationColumns(
+		[]string{"account_id", "status"}, [][]interface{}{{int64(0), "open"}})
+	authority.sql2result[fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(21), "shared_db")] = newMrsForPublicationColumns(
+		[]string{"account_id", "dat_type"}, [][]interface{}{{uint64(7), ""}})
+	current := &pubsub.PubInfo{
+		PubName: "export", DbId: 21, DbName: "shared_db", SubAccountsStr: "reader",
+	}
+	historical := &pubsub.PubInfo{}
+	sub := &pubsub.SubInfo{SubName: "alias", PubName: "export", PubAccountName: "sys", PubAccountId: 0}
+
+	original := getPubInfo
+	t.Cleanup(func() { getPubInfo = original })
+	var historicalReads int
+	getPubInfo = func(ctx context.Context, bh BackgroundExec, name string) (*pubsub.PubInfo, error) {
+		require.Equal(t, sub.PubName, name)
+		account, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint32(catalog.System_Account), account)
+		if bh == authority {
+			return current, nil
+		}
+		require.Same(t, data, bh)
+		historicalReads++
+		return historical, nil
+	}
+
+	meta, err := queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
+	require.NoError(t, err)
+	require.Equal(t, int32(7), meta.AccountId, "retain the physical owner for later table reads")
+	require.Empty(t, meta.Tables)
+	require.Equal(t, []uint32{0, 0}, authority.executionAccountIDs)
+
+	historical.ScopeKind = pubsub.PublicationScopeQuery
+	meta, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
+	require.ErrorContains(t, err, "query publication result export is unavailable")
+	require.Nil(t, meta)
+	require.Equal(t, 2, historicalReads)
 }

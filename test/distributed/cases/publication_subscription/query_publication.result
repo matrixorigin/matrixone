@@ -2,6 +2,9 @@ drop publication if exists paid_orders;
 drop publication if exists order_projection;
 drop publication if exists query_legacy_control;
 drop publication if exists query_set_projection;
+drop publication if exists query_stale_export;
+drop publication if exists query_renamed_export;
+drop publication if exists query_copy_export;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -122,6 +125,11 @@ create database query_sub_set from sys publication query_set_projection;
 select flag, named_flags, nullable_flag, nullable_flags, empty_label, hex(raw_payload) from query_sub_set.query_set_projection;
 ➤ flag[1,3,0]  ¦  named_flags[1,6,0]  ¦  nullable_flag[1,3,0]  ¦  nullable_flags[1,6,0]  ¦  empty_label[1,0,0]  ¦  hex(raw_payload)[12,8,0]  𝄀
 yes  ¦  yes  ¦  null  ¦  null  ¦    ¦  01
+select flag, named_flags, flag + 1 as flag_number, named_flags + 1 as flags_number,
+nullable_flag + 1 as nullable_flag_number, nullable_flags + 1 as nullable_flags_number
+from query_sub_set.query_set_projection where flag = 2 and named_flags = 2;
+➤ flag[1,3,0]  ¦  named_flags[1,6,0]  ¦  flag_number[-5,6,0]  ¦  flags_number[-5,21,0]  ¦  nullable_flag_number[-5,6,0]  ¦  nullable_flags_number[-5,21,0]  𝄀
+yes  ¦  yes  ¦  3  ¦  3  ¦  null  ¦  null
 desc query_sub_set.query_set_projection;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
 flag  ¦  enum('no','yes')  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
@@ -333,19 +341,94 @@ execute cached_query;
 1  𝄀
 3  𝄀
 4
-alter table query_sales.orders drop column status;
-alter table query_sales.orders add column status varchar(12);
+create table query_sales.copy_source(id int primary key, label varchar(12));
+insert into query_sales.copy_source values (1,'retained');
+create table query_sales.stale_source(id int primary key, label varchar(12));
+insert into query_sales.stale_source values (1,'original');
+create table query_sales.renamed_source(id int primary key, label varchar(12));
+insert into query_sales.renamed_source values (1,'renamed');
+create publication query_renamed_export database query_sales query
+(select label from renamed_source) account query_reader;
+create publication query_copy_export database query_sales query
+(select label from copy_source) account query_reader;
+create publication query_stale_export database query_sales query
+(select label from stale_source) account query_reader;
+create database query_sub_copy from sys publication query_copy_export;
+create database query_sub_renamed from sys publication query_renamed_export;
+select * from query_sub_renamed.query_renamed_export;
+➤ label[12,12,0]  𝄀
+renamed
+create database query_sub_stale from sys publication query_stale_export;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select * from query_sub_stale.query_stale_export;
+➤ label[12,12,0]  𝄀
+original
+set session transaction isolation level repeatable read;
+begin;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+➤ table_name[12,5000,0]  ¦  table_type[12,14,0]  𝄀
+query_copy_export  ¦  VIEW
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+label  ¦  varchar(12)
+alter table query_sales.copy_source rename to query_sales.copy_held;
+alter table query_sales.copy_held add column marker int default 7 first, algorithm=copy;
+alter table query_sales.copy_held drop column label, algorithm=copy;
+invalid input: cannot change source column copy_held.label used by query publication query_copy_export
+alter table query_sales.copy_held rename to query_sales.copy_source;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+➤ table_name[12,5000,0]  ¦  table_type[12,14,0]  𝄀
+query_copy_export  ¦  VIEW
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+label  ¦  varchar(12)
+commit;
+set session transaction_isolation = default;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+truncate table query_sales.copy_source;
+insert into query_sales.copy_source (id, label) values (1,'retained');
+alter table query_sales.renamed_source rename column label to archived_label, algorithm=inplace;
+alter table query_sales.renamed_source add column audit_tag int default 0, algorithm=copy;
+drop table query_sales.stale_source;
 create snapshot query_publication_invalid_snapshot for database query_sales;
-insert into query_sales.orders values (10,10,6,'kept after rollback','paid');
+insert into query_sales.orders values (10,10,'paid',6,'after stale snapshot');
 restore database query_sales{snapshot='query_publication_invalid_snapshot'};
-invalid input: cannot restore query publication paid_orders: source identity or schema changed
 select count(*) from query_sales.orders where id = 10;
 ➤ count(*)[-5,64,0]  𝄀
-1
+0
+select pub_name, scope_kind, json_extract(query_definition, '$.Unavailable') is not null as unavailable
+from mo_catalog.mo_pubs where pub_name in ('query_copy_export','query_renamed_export','query_stale_export') order by pub_name;
+➤ pub_name[12,64,0]  ¦  scope_kind[-6,8,0]  ¦  unavailable[-6,8,0]  𝄀
+query_copy_export  ¦  1  ¦  0  𝄀
+query_renamed_export  ¦  1  ¦  1  𝄀
+query_stale_export  ¦  1  ¦  1
 drop snapshot query_publication_invalid_snapshot;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select * from query_sub_stale.query_stale_export;
+invalid input: publication query_stale_export is unavailable
+select * from query_sub_renamed.query_renamed_export;
+invalid input: publication query_renamed_export is unavailable
 execute cached_query;
-invalid input: query publication result paid_orders is unavailable
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
 deallocate prepare cached_query;
+drop database query_sub_copy;
+drop database query_sub_stale;
+drop database query_sub_renamed;
 alter publication paid_orders account drop query_reader;
 alter publication paid_orders database query_sales table orders;
 not supported: altering the source of a query publication
@@ -370,6 +453,9 @@ drop publication paid_orders;
 drop publication order_projection;
 drop publication query_legacy_control;
 drop publication query_set_projection;
+drop publication query_copy_export;
+drop publication query_stale_export;
+drop publication query_renamed_export;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;

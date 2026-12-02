@@ -2,6 +2,9 @@ drop publication if exists paid_orders;
 drop publication if exists order_projection;
 drop publication if exists query_legacy_control;
 drop publication if exists query_set_projection;
+drop publication if exists query_stale_export;
+drop publication if exists query_renamed_export;
+drop publication if exists query_copy_export;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -94,6 +97,9 @@ create database query_sub_star from sys publication order_projection;
 create database query_sub_legacy from sys publication query_legacy_control;
 create database query_sub_set from sys publication query_set_projection;
 select flag, named_flags, nullable_flag, nullable_flags, empty_label, hex(raw_payload) from query_sub_set.query_set_projection;
+select flag, named_flags, flag + 1 as flag_number, named_flags + 1 as flags_number,
+       nullable_flag + 1 as nullable_flag_number, nullable_flags + 1 as nullable_flags_number
+    from query_sub_set.query_set_projection where flag = 2 and named_flags = 2;
 desc query_sub_set.query_set_projection;
 select column_name, data_type, column_type, character_maximum_length, is_nullable from information_schema.columns
     where table_schema = 'query_sub_set' order by ordinal_position;
@@ -211,16 +217,65 @@ restore database query_sales{snapshot='query_publication_snapshot'};
 execute cached_query;
 -- @session
 
-alter table query_sales.orders drop column status;
-alter table query_sales.orders add column status varchar(12);
+create table query_sales.copy_source(id int primary key, label varchar(12));
+insert into query_sales.copy_source values (1,'retained');
+create table query_sales.stale_source(id int primary key, label varchar(12));
+insert into query_sales.stale_source values (1,'original');
+create table query_sales.renamed_source(id int primary key, label varchar(12));
+insert into query_sales.renamed_source values (1,'renamed');
+create publication query_renamed_export database query_sales query
+    (select label from renamed_source) account query_reader;
+create publication query_copy_export database query_sales query
+    (select label from copy_source) account query_reader;
+create publication query_stale_export database query_sales query
+    (select label from stale_source) account query_reader;
+-- @session:id=1&user=query_reader:admin&password=111
+create database query_sub_copy from sys publication query_copy_export;
+create database query_sub_renamed from sys publication query_renamed_export;
+select * from query_sub_renamed.query_renamed_export;
+create database query_sub_stale from sys publication query_stale_export;
+select * from query_sub_copy.query_copy_export;
+select * from query_sub_stale.query_stale_export;
+set session transaction isolation level repeatable read;
+begin;
+select * from query_sub_copy.query_copy_export;
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+-- @session
+
+alter table query_sales.copy_source rename to query_sales.copy_held;
+alter table query_sales.copy_held add column marker int default 7 first, algorithm=copy;
+alter table query_sales.copy_held drop column label, algorithm=copy;
+alter table query_sales.copy_held rename to query_sales.copy_source;
+-- @session:id=1&user=query_reader:admin&password=111
+select * from query_sub_copy.query_copy_export;
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+commit;
+set session transaction_isolation = default;
+select * from query_sub_copy.query_copy_export;
+-- @session
+truncate table query_sales.copy_source;
+insert into query_sales.copy_source (id, label) values (1,'retained');
+alter table query_sales.renamed_source rename column label to archived_label, algorithm=inplace;
+alter table query_sales.renamed_source add column audit_tag int default 0, algorithm=copy;
+drop table query_sales.stale_source;
 create snapshot query_publication_invalid_snapshot for database query_sales;
-insert into query_sales.orders values (10,10,6,'kept after rollback','paid');
+insert into query_sales.orders values (10,10,'paid',6,'after stale snapshot');
 restore database query_sales{snapshot='query_publication_invalid_snapshot'};
 select count(*) from query_sales.orders where id = 10;
+select pub_name, scope_kind, json_extract(query_definition, '$.Unavailable') is not null as unavailable
+    from mo_catalog.mo_pubs where pub_name in ('query_copy_export','query_renamed_export','query_stale_export') order by pub_name;
 drop snapshot query_publication_invalid_snapshot;
 -- @session:id=1&user=query_reader:admin&password=111
+select * from query_sub_copy.query_copy_export;
+select * from query_sub_stale.query_stale_export;
+select * from query_sub_renamed.query_renamed_export;
 execute cached_query;
 deallocate prepare cached_query;
+drop database query_sub_copy;
+drop database query_sub_stale;
+drop database query_sub_renamed;
 -- @session
 
 alter publication paid_orders account drop query_reader;
@@ -244,6 +299,9 @@ drop publication paid_orders;
 drop publication order_projection;
 drop publication query_legacy_control;
 drop publication query_set_projection;
+drop publication query_copy_export;
+drop publication query_stale_export;
+drop publication query_renamed_export;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;

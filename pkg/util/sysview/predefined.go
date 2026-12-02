@@ -498,7 +498,7 @@ func informationSchemaColumnsPhysicalIndexDDL() string {
 
 const (
 	queryPublicationLabelPredicate   = "length(mc.attr_enum) > 0 OR (mc.relkind = 'q' AND upper(mo_show_visible_bin(mc.atttyp,2)) = 'ENUM')"
-	queryPublicationColumnPrivileges = "case when mc.relkind = 'q' then 'select' else 'select,insert,update,references' end"
+	queryPublicationColumnPrivileges = "case when mc.relkind <=> 'q' then 'select' else 'select,insert,update,references' end"
 )
 
 func informationSchemaQueryPublicationColumns(ddl string) string {

@@ -591,7 +591,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 					}
 				}
 			} else {
-				cantPushdown = append(cantPushdown, filters...)
+				var residual []*plan.Expr
+				safeFilters, residual = builder.queryPublicationPointFilters(builder.qry.Nodes[node.Children[0]], filters)
+				cantPushdown = append(cantPushdown, residual...)
 			}
 			childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], safeFilters, separateNonEquiConds)
 			if len(cantPushdownChild) > 0 {

@@ -16,10 +16,12 @@ package pubsub
 
 import (
 	"encoding/json"
-	"errors"
 	"math"
+	"reflect"
+	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -63,11 +65,48 @@ type QueryPublicationDefinition struct {
 	LowerCaseTableNames   int64
 	Sources               []QueryPublicationSource
 	Columns               []QueryPublicationColumn
+	// Unavailable records a restored definition already stale in its snapshot.
+	Unavailable bool `json:",omitempty"`
+}
+
+func (c QueryPublicationColumn) MatchesSource(col *plan.ColDef) bool {
+	if col == nil || c.Name != col.Name || c.Sequence != col.Seqnum {
+		return false
+	}
+	return c.MatchesSourceType(col)
+}
+
+func (c QueryPublicationColumn) MatchesSourceType(col *plan.ColDef) bool {
+	if col == nil || col.Hidden || col.GeneratedCol != nil && !col.GeneratedCol.IsStored {
+		return false
+	}
+	typ := col.Typ
+	typ.Table = ""
+	return reflect.DeepEqual(c.Type, typ)
+}
+
+// SameQueryPublicationAuthorization compares two decoded definitions from
+// different snapshots. Only source physical IDs and sequence numbers can
+// change while COPY preserves the authorized logical column identities.
+func SameQueryPublicationAuthorization(a, b *QueryPublicationDefinition) bool {
+	if a == nil || b == nil || a.Unavailable || b.Unavailable || a.Version != b.Version ||
+		a.ID != b.ID || a.SQL != b.SQL || a.SQLMode != b.SQLMode ||
+		a.DivPrecisionIncrement != b.DivPrecisionIncrement || a.LowerCaseTableNames != b.LowerCaseTableNames ||
+		!reflect.DeepEqual(a.Columns, b.Columns) {
+		return false
+	}
+	return slices.EqualFunc(a.Sources, b.Sources, func(first, second QueryPublicationSource) bool {
+		return first.Name == second.Name && first.LogicalID == second.LogicalID &&
+			slices.EqualFunc(first.Columns, second.Columns, func(left, right QueryPublicationColumn) bool {
+				return left.Name == right.Name && reflect.DeepEqual(left.Type, right.Type) &&
+					reflect.DeepEqual(left.DeclaredType, right.DeclaredType)
+			})
+	})
 }
 
 func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 	if len(raw) == 0 || len(raw) > MaxQueryPublicationDefinitionBytes {
-		return nil, errors.New("invalid query publication definition size")
+		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition size")
 	}
 	d := new(QueryPublicationDefinition)
 	if err := json.Unmarshal([]byte(raw), d); err != nil {
@@ -76,20 +115,20 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 	if d.Version != QueryPublicationVersion || len(d.ID) != 36 || d.SQL == "" ||
 		d.DivPrecisionIncrement < 0 || d.DivPrecisionIncrement > 30 ||
 		d.LowerCaseTableNames < 0 || d.LowerCaseTableNames > 2 || len(d.Sources) == 0 || len(d.Columns) == 0 {
-		return nil, errors.New("invalid query publication definition")
+		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition")
 	}
 	seen := make(map[string]struct{}, len(d.Columns))
 	for _, col := range d.Columns {
 		name := strings.ToLower(col.Name)
 		if _, duplicate := seen[name]; duplicate || name == "" || !col.validOutputType() {
-			return nil, errors.New("invalid query publication output")
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication output")
 		}
 		seen[name] = struct{}{}
 	}
 	clear(seen)
 	for _, source := range d.Sources {
 		if _, duplicate := seen[source.Name]; duplicate || source.Name == "" || source.LogicalID == 0 {
-			return nil, errors.New("invalid query publication source")
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication source")
 		}
 		seen[source.Name] = struct{}{}
 	}
