@@ -20,9 +20,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -97,6 +99,30 @@ func TestBindJSONSearchEscapeMustBeConstant(t *testing.T) {
 	multiRuneEscape := append(jsonSearchBindArgs(), makePlan2StringConstExprWithType("界!"))
 	_, err = BindFuncExprImplByPlanExpr(ctx, "json_search", multiRuneEscape)
 	require.ErrorContains(t, err, "Incorrect arguments to json_search")
+}
+
+func TestJSONSearchDoesNotFoldModeBeforeDocument(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	for _, sql := range []string{
+		"SELECT JSON_SEARCH(NULL, JSON_DEPTH('not-json'), 'x')",
+		"SELECT JSON_SEARCH(NULL, JSON_SEARCH('[]', 'bad', 'x'), 'x')",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			bound, err := NewDefaultBinder(t.Context(), nil, nil, planpb.Type{}, nil).BindExpr(ast, 0, false)
+			require.NoError(t, err)
+
+			result, free, err := colexec.GetReadonlyResultFromExpression(proc, bound, []*batch.Batch{batch.EmptyForConstFoldBatch})
+			if free != nil {
+				defer free()
+			}
+			require.NoError(t, err)
+			require.True(t, result.IsNull(0))
+		})
+	}
 }
 
 func TestBindJSONSearchEmptyEscapeHonorsSQLMode(t *testing.T) {
