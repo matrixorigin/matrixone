@@ -785,7 +785,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 				residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, scanNode.BindingTags[0], ivfCtx.partPos)
 			}
 			if len(residual) > 0 {
-				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, nil)
+				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex)
 			}
 		}
 		// An extracted comparison range already rejects NULL distances.
@@ -815,7 +815,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 				builder.forceAdaptiveVectorRegion(vecCtx)
 			}
 			if badLimit > 0 && !ungatedProvider && vecCtx.vecArgExpr != nil {
-				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, nil)
+				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex)
 			}
 			return nodeID, nil
 		}
@@ -828,7 +828,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			builder.forceAdaptiveVectorRegion(vecCtx)
 		}
 		if vecCtx.hasMembership && runtimeQuery != nil {
-			return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, runtimeQuery)
+			return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex)
 		}
 		return nodeID, nil
 	}
@@ -971,16 +971,25 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
-	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
+	rankMode := vectorRankMode(vecCtx)
+	iterative := ivfIterativeMode(rankMode)
 	bucketExpandStep := uint64(0)
 	if iterative && !vecCtx.hasMembership && len(remainingFilters) == 0 {
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
+	providerChildren := vectorSearchProviderChildren(vecCtx)
+	// Explicit PRE covers a short page when the reader can count qualifying rows
+	// itself. An optional membership filter on a correlated probe cannot prove that.
+	// A single-list index has no later list to probe.
+	expandShortPage := rankMode == "pre" && ivfCtx.totalLists != 1 &&
+		(len(newFilterList) > 0 || distRange != nil || vecCtx.hasMembership) &&
+		(len(remainingFilters) == 0 || len(providerChildren) == 0 || vecCtx.hasMembership)
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
 	algoOptions, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
 		InitialProbeCount: uint32(ivfCtx.nProbe),
 		BucketExpandStep:  uint32(bucketExpandStep),
 		Iterative:         iterative,
+		ExpandShortPage:   expandShortPage,
 		ThreadsSearch:     ivfCtx.nThread,
 	})
 	if err != nil {
@@ -995,7 +1004,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		// Async index payload may be committed locally before every CN has
 		// replayed the corresponding object metadata. Keep search on one CN
 		// until the async path provides a global visibility watermark.
-		Stats:  &plan.Stats{ForceOneCN: asyncIndex},
+		// Short-page expansion also needs one reader to count matches across
+		// all objects before deciding whether to probe another list.
+		Stats:  &plan.Stats{ForceOneCN: asyncIndex || expandShortPage},
 		ObjRef: DeepCopyObjectRef(scanNode.ObjRef),
 		// Keep the generic node snapshot in sync with the vector-specific
 		// specification.  The compiler uses the node-level field to choose the
@@ -1007,7 +1018,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			Cols:      buildIvfSearchColDefs(tableFuncIncludeColumns, scanNode.TableDef),
 		},
 		BindingTags: []int32{tableFuncTag},
-		Children:    vectorSearchProviderChildren(vecCtx),
+		Children:    providerChildren,
 		IndexSearchScan: &plan.IndexSearchScan{
 			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
 			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
@@ -1090,7 +1101,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			tableFuncNode.Stats.Selectivity = safeSelectivityRatio(outcnt, tableFuncNode.Stats.TableCnt)
 		}
 	}
-	tableFuncNode.Stats.ForceOneCN = asyncIndex
 
 	// Determine join structure based on the effective filtering strategy:
 	//   no pre-filter: JOIN(scanNode, vectorScan)
@@ -1137,7 +1147,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			wrapCandidateInput: addNullCandidates,
 			annotateRequiredDomain: func(tableFuncNode *plan.Node, requiredDomain bool) error {
 				if asyncIndex || candidateNodeID != tableFuncNodeID || !requiredDomain ||
-					bucketExpandStep != 0 ||
+					bucketExpandStep != 0 || expandShortPage ||
 					!types.T(ivfCtx.pkType.Id).IsInteger() {
 					return nil
 				}
@@ -1281,11 +1291,10 @@ func vectorRankMode(vecCtx *vectorSortContext) string {
 
 const ivfGuardedExactFilter = "ivf_guarded_exact_filter"
 
-// A relational fallback must apply the business predicate before pagination.
-// For tolerant async IVF, rank only current vectors the index could store:
-// a bad row can overflow distance(), and yesterday's ignored PK can refer to
-// a perfectly valid vector after an UPDATE in the current transaction.
-func (builder *QueryBuilder) ivfExactFallback(nodeID int32, ivf *ivfIndexContext, async bool, query *plan.Expr) (int32, error) {
+// Qualify the rows before pagination. For tolerant async IVF, skip a current
+// unindexable row only if it also overflows the exact SQL score. A finite
+// score must participate even if the vector cannot be quantized by the index.
+func (builder *QueryBuilder) ivfExactFallback(nodeID int32, ivf *ivfIndexContext, async bool) (int32, error) {
 	if !async || !ivf.preserveSQLNulls {
 		return nodeID, nil
 	}
@@ -1305,16 +1314,11 @@ func (builder *QueryBuilder) ivfExactFallback(nodeID int32, ivf *ivfIndexContext
 	}
 	c := exprChain{ctx: builder.GetContext()}
 	vec := GetColExpr(ivf.partType, vc.scanNode.BindingTags[0], ivf.partPos)
-	// A stored NULL is an eligible SQL row with a NULL distance.
-	storable := c.bind("mo_ivf_vector_storable", vec, MakePlan2StringConstExprWithType(ivf.quantization), minBound, maxBound)
-	pred := c.bind("coalesce", storable, MakePlan2BoolConstExprWithType(true))
-	if query != nil {
-		// A bound NULL gives every qualifying row a NULL distance, including
-		// ignored rows. Scalar providers already have a separate NULL branch.
-		q := DeepCopyExpr(query)
-		q.Typ.NotNullable = false
-		pred = c.bind("or", c.bind("isnull", q), pred)
-	}
+	query := DeepCopyExpr(ivf.vecLitArg)
+	query.Typ.NotNullable = false // It may have inherited the base column type.
+	m := metric.DistFuncNameToMetricType[ivf.origFuncName]
+	pred := c.bind("mo_ivf_exact_rankable", vec, query, MakePlan2Uint16ConstExprWithType(uint16(m)),
+		MakePlan2StringConstExprWithType(ivf.quantization), minBound, maxBound)
 	if c.err != nil {
 		return nodeID, c.err
 	}

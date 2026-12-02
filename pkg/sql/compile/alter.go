@@ -2900,12 +2900,25 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 
 	switch qry.AlterPartition.AlterType {
 	case plan.AlterPartitionType_AddPartitionTables:
-		stmt, _ := parsers.ParseOne(
+		// Concurrent index DDL reads the partition list under the parent's
+		// definition lock. Hold the same lock before reading the parent schema
+		// and publishing the new children, so either operation sees the other.
+		dbName, _, parent, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+		if err != nil {
+			return err
+		}
+		if err := lockTable(c.proc.Ctx, c.e, c.proc, parent, dbName, true); err != nil {
+			return err
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
+		if err != nil {
+			return err
+		}
 
 		return ps.AddPartitions(
 			c.proc.Ctx,

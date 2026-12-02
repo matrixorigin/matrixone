@@ -127,6 +127,31 @@ show index ignored from c;
 select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
 rollback;
 
+-- A float16 storage rejection is not a SQL distance overflow. The only
+-- qualifying row must still appear in the exact Top-K, including after commit.
+create table finite_score(id int primary key, v vecf32(2));
+insert into finite_score values (1,'[1,0]'),(4,'[100000,0]');
+select id from finite_score where id=4 order by l2_distance(v,'[0,0]') limit 2;
+create index ifinite using ivfflat on finite_score(v) lists 1 op_type 'vector_l2_ops' quantization 'float16' max_bad_records 2 async;
+-- @ignore:4
+-- @wait_expect(2, 60)
+show index ignored from finite_score;
+prepare finite_topk from select id from (select id from finite_score where id in (select a from c_members where q is null and a=4) order by l2_distance(v,cast(? as vecf32(2))) limit 2) ranked order by id;
+set @finite_query = '[0,0]';
+execute finite_topk using @finite_query;
+set @finite_query = null;
+execute finite_topk using @finite_query;
+deallocate prepare finite_topk;
+prepare finite_write from insert into c_ranked select 3,id from (select id from finite_score where id in (select a from c_members where q is null and a=4) order by l2_distance(v,cast(? as vecf32(2))) limit 2) ranked;
+set @finite_query = '[1,0]';
+begin;
+execute finite_write using @finite_query;
+commit;
+deallocate prepare finite_write;
+-- @session:id=1{
+select a from ivf_ignored.c_ranked where path=3 order by a;
+-- @session}
+
 -- The overflow is still visible when exact ranking does evaluate that row.
 select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 -- one row more than the limit stops the sync

@@ -7804,11 +7804,11 @@ var supportedArrayOperations = []FuncNew{
 	},
 
 	{
-		functionId: MO_IVF_VECTOR_STORABLE,
+		functionId: MO_IVF_EXACT_RANKABLE,
 		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
-		Overloads:  ivfVectorStorableOverloads(),
+		Overloads:  ivfExactRankableOverloads(),
 	},
 
 	// function `l2_distance`
@@ -17189,6 +17189,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "unsupported_dml" {
+									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+								}
 								if errType == "odku_pk_mutation" {
 									return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
 								}

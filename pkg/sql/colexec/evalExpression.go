@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -96,7 +97,7 @@ type ExpressionExecutor interface {
 type memoExpressionState struct {
 	executor ExpressionExecutor
 	cached   *vector.Vector
-	refs     int
+	refs     refs.LockedCount
 }
 
 type memoExpressionExecutor struct {
@@ -125,8 +126,7 @@ func (expr *memoExpressionExecutor) EvalWithoutResultReusing(
 func (expr *memoExpressionExecutor) ResetForNextQuery() {}
 
 func (expr *memoExpressionExecutor) Free() {
-	expr.state.refs--
-	if expr.state.refs == 0 {
+	if expr.state.refs.TryRelease() {
 		expr.state.executor.Free()
 		expr.state.executor = nil
 		expr.state.cached = nil
@@ -353,7 +353,7 @@ func newExpressionExecutorWithAllocation(
 			buildCtx.memos = make(map[int32]*memoExpressionState)
 		}
 		if state, ok := buildCtx.memos[planExpr.AuxId]; ok {
-			state.refs++
+			state.refs.Retain()
 			return &memoExpressionExecutor{state: state}, nil
 		}
 		withoutMemo := *planExpr
@@ -2916,8 +2916,14 @@ func GetExprZoneMap(
 			case function.ISNOTNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					zm := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)])).ZoneMap()
-					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], zm.IsInited())
+					col := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)]))
+					var hasValue bool
+					if block, ok := meta.(objectio.BlockHeaderMeta); ok {
+						hasValue = col.NullCnt() < block.BlockHeader().Rows()
+					} else {
+						hasValue = col.ZoneMap().IsInited()
+					}
+					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], hasValue)
 					return zms[expr.AuxId]
 				default:
 					zms[expr.AuxId].Reset()

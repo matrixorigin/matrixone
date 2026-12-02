@@ -25,7 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	gc "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -108,10 +108,10 @@ func writeGCMetadata(
 	start, end types.TS,
 	stats ...objectio.ObjectStats,
 ) string {
-	bat := batch.NewWithTypes(gc.ObjectTableMetaTypes, common.DebugAllocator)
-	defer bat.Clean(common.DebugAllocator)
+	bat := batch.NewWithTypes(gc.ObjectTableMetaTypes, engine.DebugAllocator)
+	defer bat.Clean(engine.DebugAllocator)
 	for _, stat := range stats {
-		require.NoError(t, vector.AppendBytes(bat.GetVector(0), stat[:], false, common.DebugAllocator))
+		require.NoError(t, vector.AppendBytes(bat.GetVector(0), stat[:], false, engine.DebugAllocator))
 	}
 
 	name := ioutil.EncodeGCMetadataName(start, end)

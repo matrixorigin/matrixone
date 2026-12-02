@@ -459,7 +459,7 @@ func ReadDeletes(
 	}
 
 	meta, release, err = LoadTombstoneColumns(
-		ctx, cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
+		objectio.WithoutColumnReadSpec(ctx), cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
 	)
 	if err != nil || isPersistedByCN {
 		return
@@ -485,7 +485,7 @@ func ReadDeletes(
 			release()
 			cols[commitIdx] = physicalCommitTS
 			meta, release, err = LoadTombstoneColumns(
-				ctx, cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
+				objectio.WithoutColumnReadSpec(ctx), cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
 			)
 			if err != nil {
 				return

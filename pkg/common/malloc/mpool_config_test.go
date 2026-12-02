@@ -22,6 +22,16 @@ import (
 )
 
 func TestMpoolProfileFractionConfig(t *testing.T) {
+	defaultFraction := GetDefaultConfig().MpoolFullStackFraction
+	require.NotNil(t, defaultFraction)
+	require.Equal(t, uint32(10), *defaultFraction)
+	WithTempDefaultConfig(GetDefaultConfig(), func() {
+		SetDefaultConfig(Config{MpoolProfiling: ptrTo(true)})
+		require.Equal(t, uint32(10), MpoolProfileFraction())
+		SetDefaultConfig(Config{MpoolFullStackFraction: ptrTo(uint32(1))})
+		require.Equal(t, uint32(1), MpoolProfileFraction())
+	})
+
 	initial := MpoolProfileFraction()
 	WithTempDefaultConfig(Config{}, func() {
 		require.Zero(t, MpoolProfileFraction())

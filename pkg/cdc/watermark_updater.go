@@ -72,6 +72,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -1651,7 +1652,7 @@ func (u *CDCWatermarkUpdater) ClaimWatermarkOwner(
 // watermarkProgressRead tracks publication events, not cached progress. A
 // successful guarded checkpoint need not have updated its durable row.
 type watermarkProgressRead struct {
-	readers  int
+	readers  refs.LockedCount
 	revision uint64
 }
 
@@ -1672,13 +1673,12 @@ func (u *CDCWatermarkUpdater) loadWatermarkProgress(
 		observation = &watermarkProgressRead{}
 		u.progressReads[*key] = observation
 	}
-	observation.readers++
+	observation.readers.Retain()
 	revision := observation.revision
 	u.Unlock()
 	defer func() {
 		u.Lock()
-		observation.readers--
-		if observation.readers == 0 && u.progressReads[*key] == observation {
+		if observation.readers.TryRelease() && u.progressReads[*key] == observation {
 			delete(u.progressReads, *key)
 		}
 		u.Unlock()

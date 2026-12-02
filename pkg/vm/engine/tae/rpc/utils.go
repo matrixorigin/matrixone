@@ -17,6 +17,7 @@ package rpc
 import (
 	"context"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
@@ -24,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
@@ -152,8 +152,8 @@ func logCNCommittedObjects(
 		zap.Int("table-id", int(tableId)),
 		zap.String("table-name", tableName),
 		zap.Int("obj-cnt", len(statsList)),
-		zap.String("obj-osize", common.HumanReadableBytes(totalOSize)),
-		zap.String("obj-size", common.HumanReadableBytes(totalCSize)),
+		zap.String("obj-osize", units.BytesSize(float64(totalOSize))),
+		zap.String("obj-size", units.BytesSize(float64(totalCSize))),
 		zap.Int("blk-cnt", totalBlkCnt),
 		zap.Int("row-cnt", totalRowCnt),
 		zap.Strings("names", objNames),

@@ -22,11 +22,11 @@ import "C"
 
 import (
 	"runtime"
-	"sync/atomic"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -40,8 +40,14 @@ const TagCRoaring byte = 2
 // same C bitmap can be shared across parallel readers and freed exactly once.
 type CRoaringFilter struct {
 	ptr           unsafe.Pointer
-	refcnt        int32
+	refcnt        refs.Count
 	memoryRelease func()
+}
+
+func newCRoaringFilter(ptr unsafe.Pointer, release func()) *CRoaringFilter {
+	f := &CRoaringFilter{ptr: ptr, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f
 }
 
 // vecFixedArgs extracts the (data ptr, byte len, elemsz, nitem, nullmap ptr,
@@ -174,7 +180,7 @@ func NewCRoaringFilter(data []byte) (*CRoaringFilter, error) {
 	if ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("croaring: deserialize failed")
 	}
-	return &CRoaringFilter{ptr: ptr, refcnt: 1}, nil
+	return newCRoaringFilter(ptr, nil), nil
 }
 
 // Test reports whether the raw fixed bytes of a single doc_id are present.
@@ -211,7 +217,7 @@ func (f *CRoaringFilter) Valid() bool {
 // SharePointer increments the refcount and returns the same filter, so each
 // parallel reader holds a share and the C bitmap is freed exactly once.
 func (f *CRoaringFilter) SharePointer() *CRoaringFilter {
-	atomic.AddInt32(&f.refcnt, 1)
+	f.refcnt.Add(1)
 	return f
 }
 
@@ -223,7 +229,7 @@ func (f *CRoaringFilter) Share() MembershipFilter {
 // Free drops one reference; the C bitmap is released when the last is freed.
 func (f *CRoaringFilter) Free() {
 	if f != nil && f.ptr != nil {
-		if atomic.AddInt32(&f.refcnt, -1) == 0 {
+		if f.refcnt.TryRelease() {
 			C.mo_croaring_free(f.ptr)
 			f.ptr = nil
 			if f.memoryRelease != nil {

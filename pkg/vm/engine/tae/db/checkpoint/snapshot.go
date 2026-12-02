@@ -20,10 +20,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 // `files` should be sorted by the end-ts in the asc order
@@ -169,7 +169,7 @@ func loadCheckpointMeta(
 		// Read entries from this file
 		fileEntries := make([]*CheckpointEntry, 0)
 		for {
-			batchEntries, err := getter.NextBatch(ctx, nil, common.DebugAllocator)
+			batchEntries, err := getter.NextBatch(ctx, nil, engine.DebugAllocator)
 			if err != nil {
 				if moerr.IsMoErrCode(err, moerr.OkStopCurrRecur) {
 					break

@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -99,7 +100,7 @@ func (srv *Server) AttachProcByUuidOrWait(
 			waiter = &remoteReceiverWaitState{changed: make(chan struct{})}
 			srv.uuidCsChanMap.waiters[u] = waiter
 		}
-		waiter.refs++
+		waiter.refs.Retain()
 		return nil, nil, RemoteReceiverMissing, &RemoteReceiverWaiter{
 			server: srv,
 			uid:    u,
@@ -156,7 +157,7 @@ func (w *RemoteReceiverWaiter) Close() {
 		if state == nil || state != w.state {
 			return
 		}
-		state.refs--
+		state.refs.TryRelease()
 		if state.refs <= 0 {
 			delete(w.server.uuidCsChanMap.waiters, w.uid)
 			if item, ok := w.server.uuidCsChanMap.mp[w.uid]; ok &&
@@ -293,9 +294,9 @@ func (srv *Server) PutCnSegment(
 	if _, ok := owned.keys[key]; !ok {
 		owned.keys[key] = struct{}{}
 		if srv.cnSegmentMap.refs == nil {
-			srv.cnSegmentMap.refs = make(map[string]int)
+			srv.cnSegmentMap.refs = make(refs.KeyedCount[string])
 		}
-		srv.cnSegmentMap.refs[key]++
+		srv.cnSegmentMap.refs.Retain(key)
 	}
 }
 
@@ -321,13 +322,10 @@ func (srv *Server) RetireTxnWorkspaceSegments(owned *TxnWorkspaceSegments) {
 	srv.cnSegmentMap.Lock()
 	defer srv.cnSegmentMap.Unlock()
 	for key := range owned.keys {
-		if srv.cnSegmentMap.refs[key] <= 1 {
+		if srv.cnSegmentMap.refs.Release(key) {
 			// The last claim — or a pre-refs entry a zero-value map
 			// never counted — owns the entry outright.
 			delete(srv.cnSegmentMap.mp, key)
-			delete(srv.cnSegmentMap.refs, key)
-		} else {
-			srv.cnSegmentMap.refs[key]--
 		}
 	}
 	owned.keys = nil

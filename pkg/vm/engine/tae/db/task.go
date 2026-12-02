@@ -18,7 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
@@ -26,10 +26,10 @@ type ScheduledTxnTask struct {
 	*tasks.BaseTask
 	db      *DB
 	factory tasks.TxnTaskFactory
-	scopes  []common.ID
+	scopes  []model.ID
 }
 
-func NewScheduledTxnTask(ctx *tasks.Context, db *DB, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory) (task *ScheduledTxnTask) {
+func NewScheduledTxnTask(ctx *tasks.Context, db *DB, taskType tasks.TaskType, scopes []model.ID, factory tasks.TxnTaskFactory) (task *ScheduledTxnTask) {
 	task = &ScheduledTxnTask{
 		db:      db,
 		factory: factory,
@@ -39,8 +39,8 @@ func NewScheduledTxnTask(ctx *tasks.Context, db *DB, taskType tasks.TaskType, sc
 	return
 }
 
-func (task *ScheduledTxnTask) Scopes() []common.ID { return task.scopes }
-func (task *ScheduledTxnTask) Scope() *common.ID {
+func (task *ScheduledTxnTask) Scopes() []model.ID { return task.scopes }
+func (task *ScheduledTxnTask) Scope() *model.ID {
 	if len(task.scopes) == 0 {
 		return nil
 	}

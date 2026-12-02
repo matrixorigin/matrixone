@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -171,7 +171,7 @@ func (obj *txnObject) Prefetch(idxes []int) error {
 	return nil
 }
 
-func (obj *txnObject) Fingerprint() *common.ID { return obj.entry.AsCommonID() }
+func (obj *txnObject) Fingerprint() *model.ID { return obj.entry.AsCommonID() }
 
 func (obj *txnObject) Scan(
 	ctx context.Context,

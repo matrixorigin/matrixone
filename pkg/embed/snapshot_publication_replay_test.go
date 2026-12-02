@@ -421,20 +421,28 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 		owner.SetMaxOpenConns(1)
 		defer owner.Close()
 		defer sub.Close()
-		for _, tc := range []struct {
+		type publicationCase struct {
 			name, selection, want string
-			unservableView        bool
+		}
+		for _, fixture := range []struct {
+			name           string
+			unservableView bool
+			publications   []publicationCase
 		}{
 			{name: "no_publication"},
-			{name: "all_tables", selection: "*", want: "*"},
-			{name: "ordinary", selection: "base_t", want: "base_t"},
-			{name: "external_only", selection: "`ext-t`"},
-			{name: "mixed", selection: "base_t,`ext-t`", want: "base_t"},
+			{name: "external_tables", publications: []publicationCase{
+				{name: "all_tables", selection: "*", want: "*"},
+				{name: "ordinary", selection: "base_t", want: "base_t"},
+				{name: "external_only", selection: "`ext-t`"},
+				{name: "mixed", selection: "base_t,`ext-t`", want: "base_t"},
+			}},
 			{name: "unservable_no_publication", unservableView: true},
-			{name: "unservable_all_tables", selection: "*", want: "*", unservableView: true},
-			{name: "unservable_explicit", selection: "base_t,v_ft", want: "base_t", unservableView: true},
+			{name: "unservable_view", unservableView: true, publications: []publicationCase{
+				{name: "unservable_all_tables", selection: "*", want: "*"},
+				{name: "unservable_explicit", selection: "base_t,v_ft", want: "base_t"},
+			}},
 		} {
-			if !t.Run(tc.name, func(t *testing.T) {
+			if !t.Run(fixture.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 				defer cancel()
 				exec := func(query string) {
@@ -442,35 +450,46 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 					_, err := owner.ExecContext(ctx, query)
 					require.NoError(t, err, query)
 				}
-				const db, pub, snap = "external_pub_db", "external_pub", "external_pub_snapshot"
+				const db, snap = "external_pub_db", "external_pub_snapshot"
+				publicationName := func(tc publicationCase) string { return "external_pub_" + tc.name }
+				aliasName := func(tc publicationCase) string { return "external_pub_subscription_" + tc.name }
 				exec("create database " + db)
 				defer func() {
-					_, err := sub.Exec("drop database if exists external_pub_subscription")
-					require.NoError(t, err)
-					for _, query := range []string{"drop snapshot if exists " + snap, "drop publication if exists " + pub, "drop database if exists " + db} {
-						_, err := owner.Exec(query)
-						require.NoError(t, err, query)
+					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancelCleanup()
+					cleanup := func(client *sql.DB, query string) {
+						t.Helper()
+						if _, err := client.ExecContext(cleanupCtx, query); err != nil {
+							t.Errorf("cleanup %s: %v", query, err)
+						}
 					}
+					for _, tc := range fixture.publications {
+						cleanup(sub, "drop database if exists "+aliasName(tc))
+						cleanup(owner, "drop publication if exists "+publicationName(tc))
+					}
+					cleanup(owner, "drop snapshot if exists "+snap)
+					cleanup(owner, "drop database if exists "+db)
 				}()
 				exec("create table " + db + ".base_t(id int primary key, body text)")
 				exec("insert into " + db + ".base_t(id) values(1)")
 				exec("create external table " + db + ".`ext-t`(id int) infile{'filepath'='/unused-publication-test.csv','format'='csv'}")
-				if tc.unservableView {
+				if fixture.unservableView {
 					exec("use " + db)
 					exec("create fulltext index ft_body on " + db + ".base_t(body)")
 					exec("create view " + db + ".v_ft as select id from base_t where match(body) against('hello')")
 				}
-				if tc.selection != "" {
+				for _, tc := range fixture.publications {
 					selection := ""
 					if tc.selection != "*" {
 						selection = " table " + tc.selection
 					}
+					pub := publicationName(tc)
 					exec("create publication " + pub + " database " + db + selection + " account external_pub_sub comment 'external selection'")
-					_, err := sub.ExecContext(ctx, "create database external_pub_subscription from external_pub_owner publication "+pub)
+					_, err := sub.ExecContext(ctx, "create database "+aliasName(tc)+" from external_pub_owner publication "+pub)
 					require.NoError(t, err)
 				}
 				level := "database " + db
-				if tc.unservableView {
+				if fixture.unservableView {
 					exec("drop index ft_body on " + db + ".base_t")
 				}
 				exec("create snapshot " + snap + " for " + level)
@@ -480,43 +499,51 @@ func TestSnapshotPublicationSkipsExternalTables(t *testing.T) {
 					var rows int
 					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from "+db+".base_t").Scan(&rows))
 					require.Equal(t, 1, rows, "skipping an external table must not roll back the ordinary table restore")
-					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='"+db+"' and relname='ext-t'").Scan(&rows))
+					require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname='ext-t'", db).Scan(&rows))
 					require.Zero(t, rows)
-					if tc.unservableView {
-						require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='"+db+"' and relname='v_ft'").Scan(&rows))
+					if fixture.unservableView {
+						require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=? and relname='v_ft'", db).Scan(&rows))
 						require.Zero(t, rows, "restore deliberately omits the unservable FULLTEXT view")
 					}
-					if tc.selection == "" {
+					for _, tc := range fixture.publications {
+						pub, alias := publicationName(tc), aliasName(tc)
+						var all bool
+						var tables, grants, comment string
+						require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where account_name='external_pub_owner' and pub_name=?", pub).Scan(&all, &tables, &grants, &comment))
+						require.Equal(t, tc.want == "*", all, tc.name)
+						require.Equal(t, tc.want, tables, tc.name)
+						require.Equal(t, "external_pub_sub", grants, tc.name)
+						require.Equal(t, "external selection", comment, tc.name)
+						var actualAlias, pubTables string
+						require.NoError(t, admin.QueryRowContext(ctx, "select sub_name,pub_tables from mo_catalog.mo_subs where pub_account_name='external_pub_owner' and pub_name=? and sub_account_name='external_pub_sub'", pub).Scan(&actualAlias, &pubTables))
+						require.Equal(t, alias, actualAlias, tc.name)
+						require.Equal(t, tc.want, pubTables, tc.name)
+						if tc.want != "" {
+							require.NoError(t, sub.QueryRowContext(ctx, "select count(*) from "+alias+".base_t").Scan(&rows))
+							require.Equal(t, 1, rows, tc.name)
+						} else {
+							_, err := sub.ExecContext(ctx, "select * from "+alias+".base_t")
+							require.ErrorContains(t, err, "base_t", "external-only selection must not widen to ALL")
+						}
+					}
+					if len(fixture.publications) == 0 {
 						continue
 					}
-					var all bool
-					var tables, grants, comment string
-					require.NoError(t, admin.QueryRowContext(ctx, "select all_table,table_list,account_list,comment from mo_catalog.mo_pubs where account_name='external_pub_owner' and pub_name='"+pub+"'").Scan(&all, &tables, &grants, &comment))
-					require.Equal(t, tc.want == "*", all)
-					require.Equal(t, tc.want, tables)
-					require.Equal(t, "external_pub_sub", grants)
-					require.Equal(t, "external selection", comment)
-					var pubTables string
-					require.NoError(t, admin.QueryRowContext(ctx, "select pub_tables from mo_catalog.mo_subs where pub_account_name='external_pub_owner' and pub_name='"+pub+"' and sub_account_name='external_pub_sub'").Scan(&pubTables))
-					require.Equal(t, tc.want, pubTables)
-					if tc.want != "" {
-						require.NoError(t, sub.QueryRowContext(ctx, "select count(*) from external_pub_subscription.base_t").Scan(&rows))
-						require.Equal(t, 1, rows)
-					} else {
-						_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.base_t")
-						require.ErrorContains(t, err, "base_t", "external-only selection must not widen to ALL")
-					}
 					exec("create table " + db + ".`ext-t`(id int primary key)")
-					if tc.want != "*" {
-						_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.`ext-t`")
-						require.ErrorContains(t, err, "ext-t", "reusing an excluded name must not revive publication access")
-					}
-					if tc.unservableView {
+					if fixture.unservableView {
 						exec("use " + db)
 						exec("create view " + db + ".v_ft as select id from base_t")
-						if tc.want != "*" {
-							_, err := sub.ExecContext(ctx, "select * from external_pub_subscription.v_ft")
-							require.ErrorContains(t, err, "v_ft", "reusing an omitted view name must not revive publication access")
+					}
+					for _, tc := range fixture.publications {
+						if tc.want == "*" {
+							continue
+						}
+						alias := aliasName(tc)
+						_, err := sub.ExecContext(ctx, "select * from "+alias+".`ext-t`")
+						require.ErrorContains(t, err, "ext-t", "%s must not revive access to an excluded name", tc.name)
+						if fixture.unservableView {
+							_, err := sub.ExecContext(ctx, "select * from "+alias+".v_ft")
+							require.ErrorContains(t, err, "v_ft", "%s must not revive access to an omitted view name", tc.name)
 						}
 					}
 				}

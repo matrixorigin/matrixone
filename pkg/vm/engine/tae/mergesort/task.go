@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -457,17 +456,17 @@ func logMergeStart(tasksource, name, txnInfo, host, startTS string, mergedObjs [
 	logutil.Info(
 		"[MERGE-START]",
 		zap.String("task", name),
-		common.AnyField("txn-info", txnInfo),
-		common.AnyField("host", host),
-		common.AnyField("timestamp", startTS),
+		zap.Any("txn-info", txnInfo),
+		zap.Any("host", host),
+		zap.Any("timestamp", startTS),
 		zap.String("from-objs", fromObjsDescBuilder.String()),
 		zap.String("from-size", units.BytesSize(fromSize)),
 		zap.String("est-size", units.BytesSize(estSize)),
 		zap.Int("num-obj", len(mergedObjs)),
-		common.AnyField("num-blk", blkn),
-		common.AnyField("rows", rows),
-		common.AnyField("task-source-note", tasksource),
-		common.AnyField("level", level),
+		zap.Any("num-blk", blkn),
+		zap.Any("rows", rows),
+		zap.Any("task-source-note", tasksource),
+		zap.Any("level", level),
 	)
 
 	if host == "TN" {
@@ -501,9 +500,9 @@ func logMergeEnd(name string, start time.Time, objs [][]byte) {
 	logutil.Info(
 		"[MERGE-END]",
 		zap.String("task", name),
-		common.AnyField("to-objs", toObjsDesc),
-		common.AnyField("to-size", units.BytesSize(toSize)),
-		common.DurationField(time.Since(start)),
+		zap.Any("to-objs", toObjsDesc),
+		zap.Any("to-size", units.BytesSize(toSize)),
+		zap.Duration("duration", time.Since(start)),
 	)
 }
 

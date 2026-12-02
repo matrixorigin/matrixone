@@ -145,6 +145,7 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 // JemallocAllocator uses one explicit jemalloc arena. It deliberately bypasses
@@ -160,7 +161,7 @@ type JemallocAllocator struct {
 type jemallocArena struct {
 	mu         sync.Mutex
 	index      uint
-	refs       uint64 // allocator owner plus every successful allocation
+	refs       refs.LockedCount // allocator owner plus every successful allocation
 	closed     bool
 	destroyed  bool
 	destroyErr error
@@ -186,18 +187,14 @@ func (a *jemallocArena) retain(allowClosed bool) (uint, error) {
 	if a.closed && !allowClosed {
 		return 0, moerr.NewInvalidStateNoCtxf("jemalloc arena %d is closed", a.index)
 	}
-	a.refs++
+	a.refs.Retain()
 	return a.index, nil
 }
 
 func (a *jemallocArena) release() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.refs == 0 {
-		panic("jemalloc arena reference underflow")
-	}
-	a.refs--
-	if !a.closed || a.refs != 0 {
+	if last := a.refs.Release(); !a.closed || !last {
 		return nil
 	}
 	return a.destroyLocked()
@@ -210,11 +207,7 @@ func (a *jemallocArena) close() error {
 		return a.destroyErr
 	}
 	a.closed = true
-	if a.refs == 0 {
-		panic("jemalloc arena owner reference is missing")
-	}
-	a.refs--
-	if a.refs != 0 {
+	if !a.refs.Release() {
 		return nil
 	}
 	return a.destroyLocked()

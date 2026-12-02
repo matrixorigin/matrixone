@@ -74,9 +74,6 @@
 /pkg/common/log @XuPeng-SH @aptend
 /pkg/common/reuse @XuPeng-SH @aptend
 
-# pkg/compare
-/pkg/compare @XuPeng-SH @aptend
-
 # pkg/compress
 /pkg/compress @XuPeng-SH @aptend
 
@@ -208,9 +205,6 @@
 /pkg/util/export @gouhongshen @aptend @XuPeng-SH
 /pkg/util/metric/v2 @aptend @XuPeng-SH
 /pkg/util/fault @XuPeng-SH
-
-# pkg/vectorize
-/pkg/vectorize @XuPeng-SH @aptend
 
 # engines and engine related stuff
 /pkg/vm @XuPeng-SH

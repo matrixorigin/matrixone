@@ -33,6 +33,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -109,7 +110,7 @@ type diskCachePathUpdate struct {
 // pathname; stale readers retain only the scalar id and cannot re-index it.
 type diskCachePathReadGeneration struct {
 	id      uint64
-	readers int
+	readers refs.LockedCount
 }
 
 type openedDiskCacheFile struct {
@@ -1222,7 +1223,7 @@ func (d *DiskCache) addPathReaderLocked(path string) uint64 {
 		d.updatingPaths.nextReadGeneration++
 		generation.id = d.updatingPaths.nextReadGeneration
 	}
-	generation.readers++
+	generation.readers.Retain()
 	d.updatingPaths.readGenerations[path] = generation
 	return generation.id
 }
@@ -1233,8 +1234,7 @@ func (d *DiskCache) finishPathRead(
 ) {
 	d.updatingPaths.L.Lock()
 	if generation, ok := d.updatingPaths.readGenerations[path]; ok && generation.id == generationID {
-		generation.readers--
-		if generation.readers == 0 {
+		if generation.readers.TryRelease() {
 			delete(d.updatingPaths.readGenerations, path)
 		} else {
 			d.updatingPaths.readGenerations[path] = generation

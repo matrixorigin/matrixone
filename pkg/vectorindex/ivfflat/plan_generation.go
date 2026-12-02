@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
@@ -41,7 +42,7 @@ type planSearchGeneration struct {
 	membership   docfilter.MembershipFilter
 	route        []int64
 	search       func(*planReader) error
-	refs         atomic.Int32
+	refs         refs.Count
 	parallelism  int32
 	completed    atomic.Int32
 	outputRows   atomic.Uint64
@@ -49,7 +50,7 @@ type planSearchGeneration struct {
 }
 
 func (s *planSearchGeneration) release() {
-	if s.refs.Add(-1) != 0 {
+	if !s.refs.TryRelease() {
 		return
 	}
 	if s.membership != nil {

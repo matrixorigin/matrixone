@@ -18,9 +18,9 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -29,7 +29,7 @@ import (
 type txnDBIt struct {
 	*sync.RWMutex
 	txn    txnif.AsyncTxn
-	linkIt *common.GenericSortedDListIt[*catalog.DBEntry]
+	linkIt *linkedlist.GenericSortedDListIt[*catalog.DBEntry]
 	itered bool // linkIt has no dummy head, use this to avoid duplicate filter logic for the very first entry
 	curr   *catalog.DBEntry
 	err    error

@@ -23,7 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
@@ -31,7 +31,7 @@ import (
 func TestBatch1a(t *testing.T) {
 	vecTypes := types.MockColTypes()[2:4] // int32, int64
 	attrs := []string{"attr1", "attr2"}
-	bat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
+	bat := batch.NewBatchWithDeletesTypes(vecTypes, engine.DefaultAllocator)
 	bat.Vecs[0].MustAppendValue(int32(1), false)
 	bat.Vecs[0].MustAppendValue(int32(2), false)
 	bat.Vecs[0].MustAppendValue(int32(3), false)
@@ -41,17 +41,17 @@ func TestBatch1a(t *testing.T) {
 
 	assert.Equal(t, 3, bat.Length())
 	assert.False(t, bat.HasDelete())
-	bat.Delete(1, common.DefaultAllocator)
+	bat.Delete(1, engine.DefaultAllocator)
 	assert.Equal(t, 3, bat.Length())
 	assert.True(t, bat.HasDelete())
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
+	_, err := bat.WriteWAL(w, attrs, engine.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
+	bat2, names, _, err := batch.ReadWAL(r, engine.DefaultAllocator)
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
@@ -62,7 +62,7 @@ func TestBatch1a(t *testing.T) {
 func TestBatch1b(t *testing.T) {
 	vecTypes := types.MockColTypes()[12:14] // Varchar, Char
 	attrs := []string{"attr1", "attr2"}
-	bat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
+	bat := batch.NewBatchWithDeletesTypes(vecTypes, engine.DefaultAllocator)
 	bat.Vecs[0].MustAppendValue([]byte("a"), false)
 	bat.Vecs[0].MustAppendValue([]byte("b"), false)
 	bat.Vecs[0].MustAppendValue([]byte("c"), false)
@@ -72,17 +72,17 @@ func TestBatch1b(t *testing.T) {
 
 	assert.Equal(t, 3, bat.Length())
 	assert.False(t, bat.HasDelete())
-	bat.Delete(1, common.DefaultAllocator)
+	bat.Delete(1, engine.DefaultAllocator)
 	assert.Equal(t, 3, bat.Length())
 	assert.True(t, bat.HasDelete())
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
+	_, err := bat.WriteWAL(w, attrs, engine.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
+	bat2, names, _, err := batch.ReadWAL(r, engine.DefaultAllocator)
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
@@ -94,11 +94,11 @@ func TestBatch2(t *testing.T) {
 	bat := testutils.MockBatch(vecTypes, 10, 3, nil)
 	assert.Equal(t, 10, bat.Length())
 
-	cloned := bat.CloneWindow(0, 5, common.DefaultAllocator)
+	cloned := bat.CloneWindow(0, 5, engine.DefaultAllocator)
 	assert.Equal(t, 5, cloned.Length())
 	t.Log(cloned.Allocated())
 	cloned.Close()
-	cloned = bat.CloneWindow(0, bat.Length(), common.DefaultAllocator)
+	cloned = bat.CloneWindow(0, bat.Length(), engine.DefaultAllocator)
 	assert.True(t, bat.Equals(cloned))
 	cloned.Close()
 	bat.Close()

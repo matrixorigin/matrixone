@@ -21,8 +21,8 @@ import (
 )
 
 // guardIvfMembershipSort keeps a derived Top-K with no projecting parent an
-// exact sort. Its SEMI join already qualifies the rows, but a tolerant async
-// index must still exclude unrepresentable vectors before non-NULL scoring.
+// exact sort. Its SEMI join already qualifies the rows; only unindexable
+// vectors that also overflow the exact score need to be excluded from ranking.
 func (builder *QueryBuilder) guardIvfMembershipSort(id int32, sort *plan.Node) (int32, error) {
 	if builder.sqlCalcFoundRows || sort.Limit == nil || sort.RankOption != nil || len(sort.OrderBy) != 1 {
 		return id, nil
@@ -69,7 +69,7 @@ func (builder *QueryBuilder) guardIvfMembershipSort(id int32, sort *plan.Node) (
 		if err != nil || ivf == nil {
 			return id, err
 		}
-		root, err := builder.ivfExactFallback(id, ivf, async, ivf.vecLitArg)
+		root, err := builder.ivfExactFallback(id, ivf, async)
 		if err == nil && root != id {
 			err = builder.recordPreparedPluginDependencies(vc.scanNode)
 		}

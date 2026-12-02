@@ -94,7 +94,7 @@ func TestIvfflatPreparedMembershipFallbackDomain(t *testing.T) {
 			var guardCount func(int32) int
 			guardCount = func(id int32) int {
 				n := q.Nodes[id]
-				count := countExprFunctionCalls(n.FilterList, "mo_ivf_vector_storable") + countExprFunctionCalls(n.OnList, "mo_ivf_vector_storable")
+				count := countExprFunctionCalls(n.FilterList, "mo_ivf_exact_rankable") + countExprFunctionCalls(n.OnList, "mo_ivf_exact_rankable")
 				for _, child := range n.Children {
 					count += guardCount(child)
 				}
@@ -226,23 +226,26 @@ func TestIvfflatImplicitAutoPreservesNullsInBothIndexBranches(t *testing.T) {
 
 func TestIvfflatIterativeWidens(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		sql       string
-		rounds    bool
-		iterative bool
+		name             string
+		sql              string
+		rounds           bool
+		iterative        bool
+		expandsShortPage bool
 	}{
 		{"iterative, key filter", `select id from ivf_rounds where id between 3 and 9
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=iterative'`, true, true},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=iterative'`, true, true, false},
 		{"iterative, residual filter", `select id from ivf_rounds where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=iterative'`, false, true},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=iterative'`, false, true, false},
 		{"pre, key filter", `select id from ivf_rounds where id between 3 and 9
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'`, false, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'`, true, false, true},
 		{"pre, residual filter", `select id from ivf_rounds where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'`, false, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'`, true, false, true},
+		{"pre, no filter", `select id from ivf_rounds
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre'`, false, false, false},
 		{"post, key filter", `select id from ivf_rounds where id between 3 and 9
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false, false},
 		{"no mode, key filter", `select id from ivf_rounds where id between 3 and 9
-			order by l2_distance(v,'[0,0]') limit 2`, false, false},
+			order by l2_distance(v,'[0,0]') limit 2`, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := ivfRoundsPlanFixture(t, tc.sql)
@@ -250,8 +253,14 @@ func TestIvfflatIterativeWidens(t *testing.T) {
 			require.NotNil(t, search)
 			opts, err := ivfflatplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
 			require.NoError(t, err)
-			require.Equal(t, tc.rounds, opts.BucketExpandStep > 0)
+			rounds, err := ivfflatplan.MultiRound(search.IndexSearchScan)
+			require.NoError(t, err)
+			require.Equal(t, tc.rounds, rounds)
 			require.Equal(t, tc.iterative, opts.Iterative)
+			require.Equal(t, tc.expandsShortPage, opts.ExpandShortPage)
+			if tc.expandsShortPage {
+				require.Nil(t, search.IndexSearchScan.ScanWork)
+			}
 		})
 	}
 }

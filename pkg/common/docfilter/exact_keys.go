@@ -22,10 +22,10 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -39,7 +39,7 @@ type exactKeys struct {
 	rows             [][]uint64
 	typ              types.Type
 	serialFloatProbe types.T
-	refs             atomic.Int32
+	refs             refs.Count
 	release          func()
 }
 
@@ -289,41 +289,24 @@ func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uin
 func (f *exactKeys) Valid() bool { return f != nil && f.refs.Load() > 0 }
 func (f *exactKeys) Exact() bool { return true }
 func (f *exactKeys) Share() MembershipFilter {
-	for {
-		n := f.refs.Load()
-		if n <= 0 {
-			return nil
-		}
-		if f.refs.CompareAndSwap(n, n+1) {
-			return f
-		}
+	if !f.refs.TryRetain() {
+		return nil
 	}
+	return f
 }
 func (f *exactKeys) Free() {
-	if f == nil {
+	if f == nil || !f.refs.TryRelease() {
 		return
 	}
-	for {
-		n := f.refs.Load()
-		if n <= 0 {
-			return
-		}
-		if !f.refs.CompareAndSwap(n, n-1) {
-			continue
-		}
-		if n == 1 {
-			for i := range f.views {
-				f.views[i].Free(nil)
-			}
-			f.views = nil
-			f.rows = nil
-			f.keys.Release()
-			f.keys = nil
-			if f.release != nil {
-				f.release()
-				f.release = nil
-			}
-		}
-		return
+	for i := range f.views {
+		f.views[i].Free(nil)
+	}
+	f.views = nil
+	f.rows = nil
+	f.keys.Release()
+	f.keys = nil
+	if f.release != nil {
+		f.release()
+		f.release = nil
 	}
 }
