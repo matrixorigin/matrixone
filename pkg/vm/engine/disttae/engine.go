@@ -149,6 +149,12 @@ func New(
 	for _, opt := range options {
 		opt(e)
 	}
+	if e.TracksTenantCatalog() {
+		s := newLazyCatalogCNState()
+		s.idle = newCatalogIdlePolicy(e.config.idleMode, e.config.idleTTL, e.config.retainAccounts)
+		s.idle.applied = e.pClient.LatestLogtailAppliedTime
+		e.pClient.lazyCatalog = s
+	}
 
 	if err := e.init(ctx); err != nil {
 		panic(err)
@@ -626,8 +632,8 @@ func (e *Engine) Database(
 
 	catalog := e.GetLatestCatalogCache()
 
-	if ok := catalog.GetDatabase(item); !ok {
-		if !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
+	if found, visible := catalog.LookupDatabase(item); !found {
+		if !visible || !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
 			!e.pClient.CanServeAccount(accountId, op.SnapshotTS()) {
 			logutil.Info(
 				"engine.database.load.from.storage",
@@ -775,7 +781,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	// not found in tableOps, try cache
 	if tableName == "" {
 		cache := e.GetLatestCatalogCache()
-		cacheItem := cache.GetTableByIdAndTime(accountId, 0 /*db is not specified */, tableId, txn.op.SnapshotTS())
+		cacheItem, visible := cache.LookupTableByID(accountId, 0 /*db is not specified */, tableId, txn.op.SnapshotTS())
 		if cacheItem == nil {
 			latest := cache.GetTableById(accountId, 0, tableId)
 			if latest != nil && isSessionTemporaryCatalogItem(
@@ -797,7 +803,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !cache.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
+		} else if !visible || !cache.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
 			!e.pClient.CanServeAccount(accountId, op.SnapshotTS()) {
 			// not found in cache, try storage
 			logutil.Info(
@@ -1515,6 +1521,14 @@ func (e *Engine) PushClient() *PushClient {
 // ActivateTenantCatalog implements engine.TenantCatalogActivator.
 func (e *Engine) ActivateTenantCatalog(ctx context.Context, accountID uint32) error {
 	return e.pClient.ActivateTenantCatalog(ctx, e, accountID)
+}
+
+func (e *Engine) TracksTenantCatalog() bool {
+	return e.config.lazyCatalogSubscription && e.config.idleTTL > 0 && (e.config.idleMode == "observe" || e.config.idleMode == "evict")
+}
+
+func (e *Engine) AcquireTenantCatalog(ctx context.Context, id uint32) (func(), error) {
+	return e.pClient.acquireTenantCatalog(ctx, e, id)
 }
 
 // TryToSubscribeTable implements the LogtailEngine interface.

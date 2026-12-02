@@ -261,9 +261,10 @@ func resolveBranchCloneSource(ctx context.Context, ses *Session, bh BackgroundEx
 	}
 	defer proc.Free()
 	tcc := InitTxnCompilerContext(ses.GetTxnCompileCtx().DefaultDatabase())
-	defer tcc.Close()
 	exec := ExecCtx{ses: bh.(*backExec).backSes, proc: proc}
+	defer exec.Close()
 	tcc.SetExecCtx(&exec)
+	defer tcc.Close()
 	return resolveBranchCloneDefinition(ctx, tcc, &exec, source)
 }
 
@@ -310,6 +311,7 @@ func (a *lifecycleRCAdmission) admitBranchCloneRC(ctx context.Context, ses *Sess
 	// context within each catalog frontier, and discard it across the locks.
 	beforeResolver := InitTxnCompilerContext(ses.GetTxnCompileCtx().DefaultDatabase())
 	beforeExec := ExecCtx{ses: bh.(*backExec).backSes, proc: a.proc}
+	defer beforeExec.Close()
 	beforeResolver.SetExecCtx(&beforeExec)
 	defer beforeResolver.Close()
 	before := make([]branchResolvedSource, len(requests))
@@ -516,6 +518,7 @@ func (a *lifecycleRCAdmission) admitBranchCloneRC(ctx context.Context, ses *Sess
 	}
 	afterResolver := InitTxnCompilerContext(ses.GetTxnCompileCtx().DefaultDatabase())
 	afterExec := ExecCtx{ses: bh.(*backExec).backSes, proc: a.proc}
+	defer afterExec.Close()
 	afterResolver.SetExecCtx(&afterExec)
 	defer afterResolver.Close()
 	for i, request := range requests {

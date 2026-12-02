@@ -191,6 +191,9 @@ const (
 type Session struct {
 	feSessionImpl
 
+	catalogRelease func() // protected by mu; owned from authentication through close
+	catalogClosed  bool
+
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
 	loggerOnce sync.Once
@@ -2231,13 +2234,22 @@ func (ses *Session) resetTempTables(ctx context.Context) error {
 }
 
 func (ses *Session) Close() {
+	ses.mu.Lock()
+	release := ses.catalogRelease
+	ses.catalogRelease, ses.catalogClosed = nil, true
+	ses.mu.Unlock()
 	// The disconnect path has no next borrower, so temporary-table cleanup can
 	// be asynchronous. Reset uses resetTempTables before it reaches Close.
 	tempTables, tenantInfo := ses.takeTempTables()
 	if len(tempTables) > 0 {
+		closed := make(chan struct{})
+		defer close(closed)
 		service := ses.GetService()
 		timeZone := ses.GetTimeZone()
 		go func() {
+			if release != nil {
+				defer func() { <-closed; release() }()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 
@@ -2248,6 +2260,8 @@ func (ses *Session) Close() {
 				return nil
 			})
 		}()
+	} else if release != nil {
+		defer release()
 	}
 
 	if ses.proc != nil {
@@ -3682,9 +3696,15 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	ses.timestampMap[TSCheckTenantEnd] = time.Now()
 	v2.CheckTenantDurationHistogram.Observe(ses.timestampMap[TSCheckTenantEnd].Sub(ses.timestampMap[TSCheckTenantStart]).Seconds())
 
-	if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(tenantID)); err != nil {
+	release, err := acquireAccountCatalog(ctx, ses, uint32(tenantID))
+	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 
 	ses.timestampMap[TSCheckUserStart] = time.Now()
 	tenantCtx := defines.AttachAccountId(ctx, uint32(tenantID))
@@ -3943,7 +3963,22 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	ses.Debug(ctx, tenant.String())
 	ses.SetCreateVersion(createVersion)
 
-	return GetPassWord(pwd)
+	psw, err = GetPassWord(pwd)
+	if err != nil {
+		return nil, err
+	}
+	ses.mu.Lock()
+	if ses.catalogClosed {
+		ses.mu.Unlock()
+		return nil, context.Canceled
+	}
+	old := ses.catalogRelease
+	ses.catalogRelease, release = release, nil
+	ses.mu.Unlock()
+	if old != nil {
+		old()
+	}
+	return psw, nil
 }
 
 func readStoredDefaultRoleID(ctx context.Context, userResult ExecResult) (int64, bool, error) {
@@ -4386,7 +4421,7 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 		}
 	}
 
-	return prev.closeForReset(ctx)
+	return prev.closeForResetInto(ctx, ses)
 }
 
 // errSessionResetConnectionMustClose marks an error after the old session
@@ -4398,6 +4433,10 @@ var errSessionResetConnectionMustClose = moerr.NewInternalErrorNoCtx("session re
 // protocol connection. All reusable server-side state must be gone before
 // the replacement generation can be published.
 func (ses *Session) closeForReset(ctx context.Context) error {
+	return ses.closeForResetInto(ctx, nil)
+}
+
+func (ses *Session) closeForResetInto(ctx context.Context, next *Session) error {
 	// rollback the transactions in the old session.
 	rollbackCtx := ses.getCleanupContext()
 	if ctx != nil {
@@ -4454,6 +4493,17 @@ func (ses *Session) closeForReset(ctx context.Context) error {
 		ses.Error(tempCleanupCtx, "failed to drop temporary tables during session reset",
 			zap.Error(err))
 		return errors.Join(err, errSessionResetConnectionMustClose)
+	}
+	if next != nil {
+		// All fallible cleanup is over. The unpublished replacement keeps
+		// the same account pinned across COM_RESET_CONNECTION.
+		ses.mu.Lock()
+		release := ses.catalogRelease
+		ses.catalogRelease = nil
+		ses.mu.Unlock()
+		next.mu.Lock()
+		next.catalogRelease = release
+		next.mu.Unlock()
 	}
 	// close the previous session.
 	ses.ReserveConnAndClose()

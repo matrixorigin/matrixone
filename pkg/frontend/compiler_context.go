@@ -121,6 +121,7 @@ func (tcc *TxnCompilerContext) NewViewDescriptionCompilerContext(
 		execCopy.proc.GetSessionInfo().CompilerContext = child
 	}
 	return child, func() {
+		defer execCopy.releaseCatalogPins()
 		child.Close()
 		if execCopy.proc != nil {
 			execCopy.proc.Free()
@@ -138,6 +139,29 @@ func (tcc *TxnCompilerContext) Close() {
 	tcc.execCtx = nil
 	tcc.snapshot = nil
 	tcc.views = nil
+}
+
+func (tcc *TxnCompilerContext) holdCatalog(ctx context.Context, id uint32) error {
+	tcc.mu.Lock()
+	exec := tcc.execCtx
+	if exec == nil {
+		tcc.mu.Unlock()
+		return context.Canceled
+	}
+	eng := exec.ses.GetTxnHandler().GetStorage()
+	if !engine.TracksTenantCatalog(eng) {
+		tcc.mu.Unlock()
+		if a, ok := eng.(engine.TenantCatalogActivator); ok {
+			return a.ActivateTenantCatalog(ctx, id)
+		}
+		return nil
+	}
+	if exec.catalogPinsOwner != exec {
+		exec.catalogPins, exec.catalogPinsOwner = new(engine.TenantCatalogPins), exec
+	}
+	pins := exec.catalogPins
+	tcc.mu.Unlock()
+	return pins.Hold(ctx, eng, id)
 }
 
 func (tcc *TxnCompilerContext) GetLowerCaseTableNames() int64 {
@@ -2312,10 +2336,8 @@ func (tcc *TxnCompilerContext) getCatalogSubscriptionMeta(dbName string, snapsho
 	// subsequent catalog queries (show tables, desc, select) can see
 	// the publisher's table metadata.
 	if sub != nil && sub.AccountId != 0 {
-		if activator, ok := tcc.GetTxnHandler().GetStorage().(engine.TenantCatalogActivator); ok {
-			if err = activator.ActivateTenantCatalog(tempCtx, uint32(sub.AccountId)); err != nil {
-				return nil, err
-			}
+		if err = tcc.holdCatalog(tempCtx, uint32(sub.AccountId)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2579,10 +2601,8 @@ func (tcc *TxnCompilerContext) ResolveSnapshotWithSnapshotName(snapshotName stri
 	// reads (show databases/tables {snapshot = 'xxx'}) can see the
 	// target account's metadata.
 	if snap != nil && snap.GetTenant() != nil && snap.Tenant.TenantID != 0 {
-		if activator, ok := tcc.GetTxnHandler().GetStorage().(engine.TenantCatalogActivator); ok {
-			if err = activator.ActivateTenantCatalog(tenantCtx, snap.Tenant.TenantID); err != nil {
-				return nil, err
-			}
+		if err = tcc.holdCatalog(tenantCtx, snap.Tenant.TenantID); err != nil {
+			return nil, err
 		}
 	}
 

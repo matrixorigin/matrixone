@@ -154,8 +154,8 @@ type PushClient struct {
 
 	// lazyCatalog tracks per-account catalog readiness for lazy loading.
 	lazyCatalog *lazyCatalogCNState
-	// catalogCacheMu serializes shared CatalogCache mutation across replay,
-	// delayed flush, and steady-state push updates.
+	// catalogCacheMu orders delayed flushes, push updates and catalog replay.
+	// Snapshot column schemas use per-table conditional publication inside the cache.
 	catalogCacheMu sync.Mutex
 
 	// timestampWaiter is used to notify the latest commit timestamp
@@ -540,7 +540,7 @@ func (c *PushClient) init(
 		c.consumeErrC = make(chan error, consumerNumber)
 		c.pauseC = make(chan bool, 1)
 		c.resumeC = make(chan chan struct{})
-		if e.config.lazyCatalogSubscription {
+		if e.config.lazyCatalogSubscription && c.lazyCatalog == nil {
 			c.lazyCatalog = newLazyCatalogCNState()
 		}
 	}
@@ -1343,6 +1343,13 @@ func (c *PushClient) CanServeAccount(accountID uint32, ts timestamp.Timestamp) b
 	if c.lazyCatalog == nil {
 		return true
 	}
+	if p := c.lazyCatalog.idle; p != nil && p.evict && accountID != 0 {
+		s := c.lazyCatalog
+		s.mu.RLock()
+		cc := p.cache
+		s.mu.RUnlock()
+		return cc != nil && (catalogIdleView{s, cc}).Read(accountID, ts, false)
+	}
 	readyTS, ok := c.lazyCatalog.getAccountReadyTS(accountID)
 	if ok && readyTS.IsEmpty() {
 		return true
@@ -1356,6 +1363,10 @@ func (c *PushClient) CanServeAccount(accountID uint32, ts timestamp.Timestamp) b
 func (c *PushClient) replayCatalogCacheAt(
 	ctx context.Context, e *Engine, ts timestamp.Timestamp, accountIDs []uint32,
 ) (err error) {
+	return c.replayCatalogCacheInto(ctx, e, ts, accountIDs, e.catalog.Load(), false)
+}
+
+func (c *PushClient) replayCatalogCacheInto(ctx context.Context, e *Engine, ts timestamp.Timestamp, accountIDs []uint32, target *cache.CatalogCache, confirmAccount bool) (err error) {
 	// The replay SQL reads shared system tables (mo_database, mo_tables,
 	// mo_columns) with an explicit account_id filter. It must always run
 	// under the sys account (TenantIDKey=0) so that table resolution goes
@@ -1364,7 +1375,7 @@ func (c *PushClient) replayCatalogCacheAt(
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(0))
 
 	var op client.TxnOperator
-	ccache := e.catalog.Load()
+	ccache := target.WithoutActivity()
 	typeTs := types.TimestampToTS(ts)
 	createByOpt := client.WithTxnCreateBy(
 		0,
@@ -1386,13 +1397,30 @@ func (c *PushClient) replayCatalogCacheAt(
 		return err
 	}
 
+	if confirmAccount {
+		res, readErr := execReadSql(ctx, op, fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id=%d", accountIDs[0]), true)
+		if readErr != nil {
+			return readErr
+		}
+		found := false
+		for _, b := range res.Batches {
+			if b.RowCount() > 0 {
+				found = true
+				break
+			}
+		}
+		res.Close()
+		if !found {
+			return errIdleAccountGone
+		}
+	}
 	if err = replayCatalogDatabaseCache(ctx, op, ccache, typeTs, accountIDs, c.applyCatalogCacheChange); err != nil {
 		return err
 	}
 	if err = replayCatalogTableCache(ctx, e, op, ccache, typeTs, accountIDs, c.applyCatalogCacheChange); err != nil {
 		return err
 	}
-	if err = replayCatalogColumnCache(ctx, op, ccache, typeTs, accountIDs, c.applyCatalogCacheChange); err != nil {
+	if err = replayCatalogColumnCache(ctx, op, ccache, typeTs, accountIDs); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
@@ -1412,6 +1440,44 @@ func (c *PushClient) replayCatalogCacheAt(
 // backoff (500ms, 1s, 2s, 4s) so that a transient reconnect does not
 // surface as a frontend error.
 func (c *PushClient) ActivateTenantCatalog(ctx context.Context, e *Engine, accountID uint32) error {
+	if s := c.lazyCatalog; s != nil && s.idle != nil {
+		release, err := c.acquireTenantCatalog(ctx, e, accountID)
+		if err == nil {
+			release()
+		}
+		return err
+	}
+	return c.activateCatalog(ctx, e, accountID)
+}
+
+func (c *PushClient) acquireTenantCatalog(ctx context.Context, e *Engine, id uint32) (func(), error) {
+	var release func()
+	if s := c.lazyCatalog; s != nil && s.idle != nil {
+		var err error
+		c.lifecycleMu.Lock()
+		owner := c.ctx
+		c.lifecycleMu.Unlock()
+		if owner == nil {
+			return nil, context.Canceled
+		}
+		release, err = s.pinIdle(ctx, owner, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := c.activateCatalog(ctx, e, id); err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	if release == nil {
+		release = func() {}
+	}
+	return release, nil
+}
+
+func (c *PushClient) activateCatalog(ctx context.Context, e *Engine, accountID uint32) error {
 	if c.lazyCatalog == nil || !c.lazyCatalog.isEnabled() {
 		return nil
 	}
@@ -1430,7 +1496,11 @@ func (c *PushClient) ActivateTenantCatalog(ctx context.Context, e *Engine, accou
 	if c.lazyCatalog.isAccountReady(accountID) {
 		return nil
 	}
-
+	if c.lazyCatalog.idle != nil && c.lazyCatalog.idle.evict {
+		if handled, err := c.recoverIdleCatalog(ctx, ownerCtx, e, accountID); handled {
+			return err
+		}
+	}
 	// Subscription is CN state. Even the first caller only waits for it;
 	// losing the last waiter must not abandon a request already sent to TN.
 	inflight := &c.lazyCatalog.inflightActivations
@@ -1577,7 +1647,14 @@ func (c *PushClient) doActivateTenantCatalog(ctx context.Context, e *Engine, acc
 		return fail("wait_logtail", err, targetTSCopy)
 	}
 
-	if err := c.replayCatalogCacheAt(ctx, e, replayTS, []uint32{accountID}); err != nil {
+	c.lazyCatalog.mu.RLock()
+	cc := e.catalog.Load()
+	current := c.lazyCatalog.pendingSeq[accountID] == seq
+	c.lazyCatalog.mu.RUnlock()
+	if !current || cc == nil {
+		return fail("replay_catalog", errActivationInterruptedByReconnect, targetTSCopy)
+	}
+	if err := c.replayCatalogCacheInto(ctx, e, replayTS, []uint32{accountID}, cc, false); err != nil {
 		c.lazyCatalog.cleanupFailedActivation(accountID, seq)
 		replayTSCopy := replayTS
 		record("replay_catalog", "error", err, targetTSCopy, &replayTSCopy, 0)
@@ -1684,16 +1761,13 @@ func replayCatalogColumnCache(
 	ccache *cache.CatalogCache,
 	typeTs types.TS,
 	accountIDs []uint32,
-	applyCatalogCacheChange func(func()),
 ) error {
 	result, err := execReadSql(ctx, op, catalog.BuildMoColumnsBatchQuery(accountIDs), true)
 	if err != nil {
 		return err
 	}
 	logutil.Infof("catalog-load read mo_catalog.mo_columns %v rows", rowCountString(result.Batches))
-	return consumeReplayColumns(ctx, result.Batches, result.Mp, typeTs, func(b *batch.Batch) {
-		applyCatalogCacheChange(func() { ccache.InsertColumns(b) })
-	})
+	return consumeReplayColumns(ctx, result.Batches, result.Mp, typeTs, ccache.ReplayColumns)
 }
 
 func rowCountString(batches []*batch.Batch) string {
@@ -3089,6 +3163,11 @@ func (e *Engine) InitLogTailPushModel(ctx context.Context, timestampWaiter clien
 	}
 	e.pClient.eng = e
 	e.pClient.subscribed.eng = e
+	if s := e.pClient.lazyCatalog; s != nil && s.idle != nil {
+		if !e.pClient.runOwned(func() { s.runIdleCatalog(ownerCtx) }) {
+			return context.Canceled
+		}
+	}
 
 	if !e.pClient.runOwned(func() {
 		e.pClient.connector.run(ownerCtx)
@@ -3161,6 +3240,27 @@ func dispatchUpdateResponse(
 	receiveAt time.Time) error {
 	list := response.GetLogtailList()
 
+	// Only the three catalog tables are applied synchronously here. The
+	// same boundary admits a local rebuild even when there is no next frame.
+	var cut *catalogIdlePolicy
+	if s := e.pClient.lazyCatalog; s != nil && s.idle != nil && s.idle.evict {
+		cut = s.idle
+		cut.frame.Lock()
+		defer func() {
+			if cut != nil {
+				// A failed frame may already have routed a prefix of its
+				// mutations. Never continue a local replay across that prefix.
+				s.mu.Lock()
+				cut.finishFrameLocked(timestamp.Timestamp{})
+				for _, a := range cut.attempts {
+					a.cancel(errActivationInterruptedByReconnect)
+				}
+				s.mu.Unlock()
+				cut.frame.Unlock()
+			}
+		}()
+	}
+
 	// loops for mo_database, mo_tables, mo_columns.
 	for i := 0; i < len(list); i++ {
 		table := list[i].Table
@@ -3191,6 +3291,11 @@ func dispatchUpdateResponse(
 		lastLogtailIndex [consumerNumber]int
 		hasLogtail       [consumerNumber]bool
 	)
+	if cut != nil {
+		cut.finishFrameLocked(*response.To)
+		cut.frame.Unlock()
+		cut = nil
+	}
 	for i := range lastLogtailIndex {
 		lastLogtailIndex[i] = -1
 	}

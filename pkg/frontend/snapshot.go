@@ -916,22 +916,13 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
-// activateAccountCatalogIfNeeded ensures the lazy catalog for the given
-// account is activated before internal SQL reads that account's catalog.
-// Without this, logtail entries for the target account's catalog tables
-// would be delayed and invisible to background SQL sessions.
-func activateAccountCatalogIfNeeded(ctx context.Context, ses FeSession, accountID uint32) error {
-	if accountID == 0 {
-		return nil // sys account is always activated
+func acquireAccountCatalog(ctx context.Context, ses FeSession, accountID uint32) (func(), error) {
+	if accountID != 0 {
+		if h := ses.GetTxnHandler(); h != nil {
+			return engine.AcquireTenantCatalog(ctx, h.GetStorage(), accountID)
+		}
 	}
-	txnHandler := ses.GetTxnHandler()
-	if txnHandler == nil {
-		return nil
-	}
-	if activator, ok := txnHandler.GetStorage().(engine.TenantCatalogActivator); ok {
-		return activator.ActivateTenantCatalog(ctx, accountID)
-	}
-	return nil
+	return func() {}, nil
 }
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
@@ -1028,14 +1019,18 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	// activate the target account's catalog so internal SQL can see its tables
-	if err = activateAccountCatalogIfNeeded(ctx, ses, toAccountId); err != nil {
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(ctx, ses, toAccountId); err != nil {
 		return
 	}
+	defer releaseTarget()
 
 	if restoreAccount != toAccountId {
-		if err = activateAccountCatalogIfNeeded(ctx, ses, restoreAccount); err != nil {
+		var releaseSource func()
+		if releaseSource, err = acquireAccountCatalog(ctx, ses, restoreAccount); err != nil {
 			return
 		}
+		defer releaseSource()
 	}
 
 	if stmt.Level == tree.RESTORELEVELTABLE {
@@ -4040,9 +4035,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	ctx = ownershipCtx
 
 	// activate the target account's catalog so internal SQL can see its tables
-	if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(toAccountId)); err != nil {
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(ctx, ses, uint32(toAccountId)); err != nil {
 		return
 	}
+	defer releaseTarget()
 
 	// Activate the source (from) account's catalog so restore queries
 	// (SHOW DATABASES, SHOW TABLES, CLONE TABLE, etc.) can discover the
@@ -4052,9 +4049,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	// databases/tables and effectively do nothing for that account.
 	// The downstream FK and table-resolution code handles that gracefully.
 	if uint64(fromAccount) != toAccountId {
-		if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(fromAccount)); err != nil {
+		var releaseSource func()
+		if releaseSource, err = acquireAccountCatalog(ctx, ses, uint32(fromAccount)); err != nil {
 			return
 		}
+		defer releaseSource()
 	}
 
 	// drop foreign key related tables first

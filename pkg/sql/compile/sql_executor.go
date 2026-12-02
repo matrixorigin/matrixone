@@ -474,11 +474,11 @@ func (exec *txnExecutor) exec(
 			exec.ctx = originCtx
 		}()
 		if statementOption.RequiresTenantCatalog() {
-			if activator, ok := exec.s.eng.(engine.TenantCatalogActivator); ok {
-				if err := activator.ActivateTenantCatalog(exec.ctx, statementOption.AccountID()); err != nil {
-					return executor.Result{}, err
-				}
+			release, err := engine.AcquireTenantCatalog(exec.ctx, exec.s.eng, statementOption.AccountID())
+			if err != nil {
+				return executor.Result{}, err
 			}
+			defer release()
 		}
 	}
 	//------------------------------------------------------------------------------------------------------------------

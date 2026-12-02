@@ -206,11 +206,11 @@ func resolveTableStatsKeyParts(e engine.Engine, proc *process.Process, dbname, t
 	if caller, err := defines.GetAccountId(proc.Ctx); err != nil {
 		return pb.StatsInfoKey{}, nil, err
 	} else if caller != accountID {
-		if activator, ok := e.(engine.TenantCatalogActivator); ok {
-			if err := activator.ActivateTenantCatalog(targetCtx, accountID); err != nil {
-				return pb.StatsInfoKey{}, nil, err
-			}
+		release, err := engine.AcquireTenantCatalog(targetCtx, e, accountID)
+		if err != nil {
+			return pb.StatsInfoKey{}, nil, err
 		}
+		defer release()
 	}
 	rel, err := getRelation(e, targetCtx, proc.GetTxnOperator(), dbname, tablename)
 	if err != nil {

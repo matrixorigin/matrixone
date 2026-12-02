@@ -106,6 +106,19 @@ func TestLazyCatalogDebugState(t *testing.T) {
 	require.Equal(t, int64(200), got.Accounts[1].ReadyTS.PhysicalTime)
 	require.Equal(t, uint32(2), got.Accounts[1].ReadyTS.LogicalTime)
 
+	id := uint32(10)
+	filtered := state.debugState(&id)
+	require.Equal(t, got.Accounts[:1], filtered.Accounts)
+	require.Empty(t, filtered.WantedAccounts)
+	id = 20
+	filtered = state.debugState(&id)
+	require.Equal(t, got.Accounts[1:], filtered.Accounts)
+	require.Equal(t, []uint32{id}, filtered.WantedAccounts)
+	id = 30
+	filtered = state.debugState(&id)
+	require.Empty(t, filtered.Accounts)
+	require.Empty(t, filtered.WantedAccounts)
+
 	account := state.debugAccountState(20)
 	require.True(t, account.Present)
 	require.True(t, account.InWantedAccounts)

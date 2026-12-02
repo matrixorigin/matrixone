@@ -74,6 +74,14 @@ func consumeEntry(
 	if skipCatalogCache {
 		return nil
 	}
+	if isSub && cache != nil {
+		cache = cache.WithoutActivity()
+	}
+	if s := engine.PushClient().lazyCatalog; !isSub && s != nil && s.idle != nil && s.idle.filteredAccounts.Load() != 0 && catalog.IsLazyCatalogTableID(e.TableId) {
+		if handled, err := s.routeIdleEntry(cache, e); handled || err != nil {
+			return err
+		}
+	}
 
 	if engine.PushClient().dcaTryDelayEntry(isSub, cache, e) {
 		return nil

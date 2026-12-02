@@ -1911,6 +1911,86 @@ type TenantCatalogActivator interface {
 	ActivateTenantCatalog(ctx context.Context, accountID uint32) error
 }
 
+type TenantCatalogHolder interface {
+	TracksTenantCatalog() bool
+	AcquireTenantCatalog(context.Context, uint32) (func(), error)
+}
+
+func TracksTenantCatalog(eng Engine) bool {
+	h, ok := eng.(TenantCatalogHolder)
+	return ok && h.TracksTenantCatalog()
+}
+
+// AcquireTenantCatalog pins the catalog for the lifetime of its consumer.
+// Engines without eviction retain the existing activation contract.
+func AcquireTenantCatalog(ctx context.Context, eng Engine, id uint32) (func(), error) {
+	if id != 0 {
+		if h, ok := eng.(TenantCatalogHolder); ok && h.TracksTenantCatalog() {
+			return h.AcquireTenantCatalog(ctx, id)
+		}
+		if a, ok := eng.(TenantCatalogActivator); ok {
+			if err := a.ActivateTenantCatalog(ctx, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return func() {}, nil
+}
+
+// TenantCatalogPins holds each referenced account once for one execution.
+// Activation can wait for logtail, so it must not hold the set's lock.
+type TenantCatalogPins struct {
+	mu       sync.Mutex
+	releases map[uint32]func()
+	closed   bool
+}
+
+func (p *TenantCatalogPins) Hold(ctx context.Context, eng Engine, id uint32) error {
+	if id == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	exists, closed := p.releases[id] != nil, p.closed
+	p.mu.Unlock()
+	if closed {
+		return context.Canceled
+	}
+	if exists {
+		return nil
+	}
+	release, err := AcquireTenantCatalog(ctx, eng, id)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	closed = p.closed
+	if !closed && p.releases[id] == nil {
+		if p.releases == nil {
+			p.releases = make(map[uint32]func())
+		}
+		p.releases[id] = release
+		release = nil
+	}
+	p.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	if closed {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (p *TenantCatalogPins) Close() {
+	p.mu.Lock()
+	releases := p.releases
+	p.releases, p.closed = nil, true
+	p.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}
+
 // CatalogCacheGCer is an optional interface for engines that support
 // on-demand GC of the in-memory catalog cache.
 type CatalogCacheGCer interface {

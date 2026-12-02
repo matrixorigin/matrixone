@@ -515,9 +515,11 @@ func publicationSystemRelationAvailable(
 
 	for _, target := range targetAccountIDs {
 		if target != publicationTargetAnyGeneralAccount {
-			if err := activatePublicationCatalog(ctx, bh, target); err != nil {
+			releaseTarget, err := acquirePublicationCatalog(ctx, bh, target)
+			if err != nil {
 				return false, err
 			}
+			defer releaseTarget()
 		}
 	}
 	sql := fmt.Sprintf(
