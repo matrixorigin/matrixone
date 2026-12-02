@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // RecoverGeneratedCheckOrdinals preserves the origin of live CHECK names before
@@ -39,7 +40,10 @@ func RecoverGeneratedCheckOrdinals(ctx context.Context, def *plan.TableDef) *pla
 			continue
 		}
 		if declared == nil {
-			declared = TableCheckDeclarationNames(ctx, def.Createsql, def.DbName, def.Name)
+			declared = readTableCheckDeclarationNames(ctx, def.Createsql, func(create *tree.CreateTable) bool {
+				return MatchesCatalogTableName(&create.Table, def.DbName, def.Name) ||
+					matchesRenamedReleaseChecks(create, def)
+			})
 			if len(declared) != len(def.Checks) {
 				break
 			}
@@ -57,6 +61,29 @@ func RecoverGeneratedCheckOrdinals(ctx context.Context, def *plan.TableDef) *pla
 		result.Checks[i] = &copy
 	}
 	return result
+}
+
+// Released in-place renames kept the relation's original CREATE. When its
+// table name is stale, verify every declaration against the live catalog in
+// release order before using that CREATE to distinguish omitted symbols from
+// explicitly named __mo_chk_N constraints.
+func matchesRenamedReleaseChecks(create *tree.CreateTable, def *plan.TableDef) bool {
+	table := &create.Table
+	if table.ExplicitCatalog || table.AtTsExpr != nil || table.IcebergRef != nil ||
+		table.ExplicitSchema && !strings.EqualFold(string(table.SchemaName), def.DbName) {
+		return false
+	}
+	rows := legacyCheckRowsFromCreateTable(create)
+	if len(rows) != len(def.Checks) {
+		return false
+	}
+	for i, row := range rows {
+		check := def.Checks[i]
+		if check == nil || row.Name != check.Name || row.Clause != check.OriginSql || row.Enforced != "YES" {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateCheckConstraintNames checks the final authored identities, including

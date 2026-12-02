@@ -1673,13 +1673,18 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 // TableCheckDeclarationNames reads CHECK names in declaration order from a CREATE
 // belonging to the given table. An empty name denotes an anonymous CHECK.
 func TableCheckDeclarationNames(ctx context.Context, sql, database, table string) []string {
+	return readTableCheckDeclarationNames(ctx, sql, func(create *tree.CreateTable) bool {
+		return MatchesCatalogTableName(&create.Table, database, table)
+	})
+}
+
+func readTableCheckDeclarationNames(ctx context.Context, sql string, accept func(*tree.CreateTable) bool) []string {
 	for _, mode := range TableDumpParserModesForOrigin(sql) {
 		node, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
 		if err != nil {
 			continue
 		}
-		if create, ok := node.(*tree.CreateTable); ok && IsTableDumpTargetDefinition(create) &&
-			MatchesCatalogTableName(&create.Table, database, table) {
+		if create, ok := node.(*tree.CreateTable); ok && IsTableDumpTargetDefinition(create) && accept(create) {
 			names, _ := TableDumpCheckDeclarations(create)
 			node.Free()
 			return names

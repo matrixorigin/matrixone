@@ -204,6 +204,40 @@ func TestAlterCheckKeepsReleasedNameProvenance(t *testing.T) {
 	}
 }
 
+func TestRecoverCheckOrdinalsAfterReleasedRename(t *testing.T) {
+	// The release stored the same name for an anonymous column CHECK and for
+	// an explicitly named table CHECK at the corresponding position.
+	const columns = "v int check(v > 0), constraint __mo_chk_2 check(v < 10)"
+	def := &planpb.TableDef{
+		DbName: "db", Name: "live",
+		Checks: []*planpb.CheckDef{
+			{Name: "__mo_chk_1", OriginSql: "`v` > 0"},
+			{Name: "__mo_chk_2", OriginSql: "`v` < 10"},
+		},
+	}
+	def.Createsql = "create table db.original (" + columns + ")"
+	recovered := RecoverGeneratedCheckOrdinals(t.Context(), def)
+	require.Equal(t, uint32(1), recovered.Checks[0].GeneratedNameOrdinal)
+	require.Same(t, def.Checks[1], recovered.Checks[1])
+	require.Zero(t, def.Checks[0].GeneratedNameOrdinal)
+	// The reader of an archive manifest still requires the named source.
+	require.Nil(t, TableCheckDeclarationNames(t.Context(), def.Createsql, "db", "live"))
+
+	for _, ddl := range []string{
+		"create table other.original (" + columns + ")",
+		"create table original (v int check(v > 0))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 20))",
+		"create table original (v int check(v > 0), constraint named check(v < 10))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 10) not enforced)",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			live := *def
+			live.Createsql = ddl
+			require.Same(t, &live, RecoverGeneratedCheckOrdinals(t.Context(), &live))
+		})
+	}
+}
+
 func TestInplaceRenameKeepsReleasedCheckOrdinals(t *testing.T) {
 	for _, actions := range []string{
 		"rename column v to amount, rename to renamed",

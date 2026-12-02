@@ -2987,18 +2987,20 @@ func TestTableDumpManifestCreateSQLRebuildsAlteredLegacyText(t *testing.T) {
 
 func TestTableDumpManifestCreateSQLKeepsCheckNamingIntent(t *testing.T) {
 	for _, tc := range []struct {
-		name, declaration, storedName, replayName string
-		ordinals                                  sqlplan.TableDumpCheckOrdinals
+		name, createdAs, declaration, storedName, replayName string
+		ordinals                                             sqlplan.TableDumpCheckOrdinals
 	}{
-		{"current anonymous", "check (id > 0)", "source_chk_1", "", nil},
-		{"released anonymous", "check (id > 0)", "__mo_chk_1", "__mo_chk_1", sqlplan.TableDumpCheckOrdinals{1}},
-		{"explicit release-like name", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1", nil},
+		{"current anonymous", "source", "check (id > 0)", "source_chk_1", "", nil},
+		{"released anonymous", "source", "check (id > 0)", "__mo_chk_1", "__mo_chk_1", sqlplan.TableDumpCheckOrdinals{1}},
+		{"explicit release-like name", "source", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1", nil},
+		{"renamed before upgrade", "old_source", "check (id > 0)", "__mo_chk_1", "__mo_chk_1", sqlplan.TableDumpCheckOrdinals{1}},
+		{"explicit name renamed before upgrade", "old_source", "constraint __mo_chk_1 check (id > 0)", "__mo_chk_1", "__mo_chk_1", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			def := &plan.TableDef{
 				Name:      "source",
 				TableType: catalog.SystemOrdinaryRel,
-				Createsql: "create table source (id int, " + tc.declaration + ")",
+				Createsql: "create table " + tc.createdAs + " (id int, " + tc.declaration + ")",
 				Cols: []*plan.ColDef{{
 					Name: "id", Typ: plan.Type{Id: int32(types.T_int32)},
 					Default: &plan.Default{NullAbility: true},
