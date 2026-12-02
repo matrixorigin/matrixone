@@ -356,7 +356,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	interpreter.bh.ClearExecResultSet()
 
 	// use current database as default
-	err = interpreter.bh.Exec(interpreter.ctx, "use "+quoteIdentifierForSQL(dbName))
+	err = interpreter.bh.Exec(interpreter.ctx, useDatabaseSQL(dbName))
 	if err != nil {
 		return err
 	}

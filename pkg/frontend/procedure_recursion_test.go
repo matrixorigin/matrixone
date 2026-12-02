@@ -77,7 +77,12 @@ func (b *procedureRecursionTestExec) Exec(ctx context.Context, sql string) error
 	}
 	b.currentSql = sql
 	if strings.HasPrefix(sql, "use ") {
-		b.database = strings.TrimPrefix(sql, "use ")
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		b.database = stmt.(*tree.Use).Name.Compare()
 	} else if sql == "select 1" {
 		*b.session.entered = append(*b.session.entered, b.database)
 		return b.session.bodyErr
