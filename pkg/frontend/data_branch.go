@@ -1785,13 +1785,18 @@ func checkDataBranchPrimaryKeyCompatibilityWithResolver(
 }
 
 func dataBranchColumnTypeAttributesEqual(left, right plan.Type) bool {
-	return left.Width == right.Width &&
-		left.Scale == right.Scale &&
-		left.NumericAttributes == right.NumericAttributes &&
-		left.Enumvalues == right.Enumvalues &&
-		left.EnumCollation == right.EnumCollation &&
-		left.AutoIncr == right.AutoIncr &&
-		left.NotNullable == right.NotNullable
+	if left.Width != right.Width ||
+		left.Scale != right.Scale ||
+		left.NumericAttributes != right.NumericAttributes ||
+		left.EnumCollation != right.EnumCollation ||
+		left.AutoIncr != right.AutoIncr ||
+		left.NotNullable != right.NotNullable {
+		return false
+	}
+	if left.Id == int32(types.T_enum) && right.Id == left.Id {
+		return types.EnumMembersEqual(left.Enumvalues, left.GetEnumEncoding(), right.Enumvalues, right.GetEnumEncoding())
+	}
+	return left.Enumvalues == right.Enumvalues
 }
 
 type dataBranchEndpointColumnResolver func(*plan.ColDef) *plan.ColDef
@@ -1950,9 +1955,15 @@ func checkSchemaCompatibilityWithResolver(
 // preserved by an inplace ALTER, so matching column IDs and OIDs alone do not
 // guarantee that values valid on one side can be materialized into the other.
 func isDataBranchLogicalTypeEquivalent(left, right plan.Type) bool {
-	return left.Id == right.Id &&
-		left.SameCollation(right) &&
-		dataBranchColumnTypeAttributesEqual(left, right)
+	if left.Id != right.Id || !dataBranchColumnTypeAttributesEqual(left, right) {
+		return false
+	}
+	if left.Id == int32(types.T_enum) {
+		// Field Charset carries the member encoding for ENUM. The domain
+		// comparison above has already checked its meaning.
+		left.Charset = right.Charset
+	}
+	return left.SameCollation(right)
 }
 
 func getRelationById(

@@ -1141,20 +1141,15 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
 		expr = raw
 	}
-	if fn := expr.GetF(); isEnumPlanType(&expr.Typ) && expr.Typ.Enumvalues == "" && fn != nil && fn.Func != nil &&
-		len(fn.Args) >= 2 && len(fn.Args) <= 4 && (fn.Func.ObjName == moEnumCastValueToIndexFun || fn.Func.ObjName == moEnumCastIndexValueToIndexFun) {
-		// A SQL-authored conversion returns a generic ENUM. Its own arguments
-		// define the source, including the singleton empty member.
-		source := fn.Args[0]
-		if cast := source.GetF(); cast != nil && cast.Func != nil && cast.Func.ObjName == "cast" && len(cast.Args) > 0 &&
-			types.T(cast.Args[0].Typ.Id).IsMySQLString() {
-			source = cast.Args[0]
-		}
-		domain := source.GetLit()
-		if fn.Func.ObjName == moEnumCastValueToIndexFun && (domain == nil || domain.Isnull ||
-			(len(fn.Args) >= 3 && fn.Args[2].GetLit() == nil) || (len(fn.Args) == 4 && fn.Args[3].GetLit() == nil)) {
-			// Resolve both domains in a single call when the source definition
-			// is supplied at execution. Each SQL argument is evaluated once.
+	if fn := untypedEnumOrdinalHelper(expr); fn != nil {
+		domain, known := enumOrdinalHelperDomain(expr.Typ, fn)
+		switch {
+		case known:
+			expr = DeepCopyExpr(expr)
+			expr.Typ = domain
+		case fn.Func.ObjName == moEnumCastValueToIndexFun:
+			// Resolve both domains in one call when the source definition
+			// is supplied at execution. Each argument is evaluated once.
 			args := append([]*Expr(nil), fn.Args...)
 			for len(args) < 4 {
 				args = append(args, makePlan2Int64ConstExprWithType(0))
@@ -1168,21 +1163,8 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 			}
 			converted.Typ = targetType
 			return converted, nil
-		}
-		if domain == nil {
-			return nil, moerr.NewNotSupported(ctx, "ENUM ordinal conversion requires a known source member list")
-		}
-		expr = DeepCopyExpr(expr)
-		expr.Typ.Enumvalues = domain.GetSval()
-		if len(fn.Args) >= 3 {
-			tag := fn.Args[2].GetLit()
-			if tag == nil {
-				return nil, moerr.NewNotSupported(ctx, "ENUM ordinal conversion requires a known source member encoding")
-			}
-			expr.Typ.Charset = uint32(tag.GetI64Val())
-		}
-		if len(fn.Args) == 4 {
-			expr.Typ.EnumCollation = uint32(fn.Args[3].GetLit().GetI64Val())
+		default:
+			return nil, moerr.NewNotSupported(ctx, "ENUM ordinal conversion requires a known source domain")
 		}
 	}
 	funcName := moEnumCastValueToIndexFun

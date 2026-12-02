@@ -367,6 +367,20 @@ Subquery returns more than 1 row
 select count(*) from contract where hex(serial(e))=hex(serial(cast(e as char)));
 ➤ count(*)[-5,64,0]  𝄀
 3
+create table projected_helper(id int primary key,e enum('','a','b') collate utf8mb4_bin);
+insert into projected_helper select 1,cast_value_to_index('a,b','a',0,2);
+insert into projected_helper select 2,x from (select cast_index_value_to_index('a,b',2) x) s;
+insert into projected_helper select 3,x from (select cast_value_to_index('2#1:b1:a','a',1,2) x) s;
+insert into projected_helper select 4,cast_value_to_index('b,a','b',0,2) union all select 5,cast_value_to_index('a,b','a',0,2);
+insert into projected_helper select id+10,cast_value_to_index(concat('a,',hex(e)),'a',0,2) from src where id=1 union all select 12,null;
+not supported: projected ENUM ordinal requires a known source domain or an explicit cast
+select id,e+0,hex(cast(e as char)) from projected_helper order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  hex(cast(e as char))[-1,16383,0]  𝄀
+1  ¦  2  ¦  61  𝄀
+2  ¦  3  ¦  62  𝄀
+3  ¦  2  ¦  61  𝄀
+4  ¦  3  ¦  62  𝄀
+5  ¦  2  ¦  61
 create table literal_empty(e enum(''));
 insert into literal_empty values(cast_index_value_to_index('',1)),(cast_value_to_index('',''));
 select e+0 from literal_empty order by e+0;

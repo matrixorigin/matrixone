@@ -4968,7 +4968,21 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			}
 		}
 
+		projectList := builder.qry.Nodes[nodeID].ProjectList
 		for i, expr := range subCtx.results {
+			// A set operation compares values across input domains. Raw
+			// ENUM results (such as ordinal helpers) must expose their labels
+			// before ordinary common-type selection can merge the inputs.
+			if isEnumPlanType(&projectList[i].Typ) {
+				if err := builder.requireProjectedEnumDomain(projectList[i]); err != nil {
+					return 0, err
+				}
+				expr, err = makeEnumOrSetDisplayValue(builder.GetContext(), projectList[i])
+				if err != nil {
+					return 0, err
+				}
+				projectList[i] = expr
+			}
 			projectTypList[i][idx] = makeTypeByPlan2Expr(expr)
 		}
 		subCtxList[idx] = subCtx
@@ -10285,6 +10299,13 @@ func (builder *QueryBuilder) bindProjection(
 	for i, proj := range ctx.projects {
 		if err = rejectStandaloneIntervalExpr(builder.GetContext(), proj, "SELECT list"); err != nil {
 			return
+		}
+		// Preserve an ordinal helper's literal domain before this projection
+		// is exposed as a column reference to its consumers.
+		if fn := untypedEnumOrdinalHelper(proj); fn != nil {
+			if domain, known := enumOrdinalHelperDomain(proj.Typ, fn); known {
+				proj.Typ = domain
+			}
 		}
 		exprKey, keyErr := projectExprKey(proj)
 		if keyErr != nil {

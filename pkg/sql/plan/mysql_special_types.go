@@ -893,6 +893,89 @@ func enumValueToIndexArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 	return []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value, makePlan2Int64ConstExprWithType(int64(typ.GetEnumEncoding())), makePlan2Int64ConstExprWithType(int64(typ.EnumCollation))}
 }
 
+// untypedEnumOrdinalHelper identifies the SQL conversion overloads whose
+// result type otherwise carries just the physical ordinal.
+func untypedEnumOrdinalHelper(expr *Expr) *plan.Function {
+	if expr == nil || !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != "" ||
+		expr.Typ.GetEnumEncoding() != 0 || expr.Typ.EnumCollation != 0 {
+		return nil
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) < 2 || len(fn.Args) > 4 {
+		return nil
+	}
+	switch fn.Func.ObjName {
+	case moEnumCastValueToIndexFun:
+		return fn
+	case moEnumCastIndexValueToIndexFun:
+		if len(fn.Args) <= 3 {
+			return fn
+		}
+	}
+	return nil
+}
+
+// enumOrdinalHelperDomain derives a result domain from literal metadata.
+// The conversion operator still owns decoding the payload and SQL-mode policy.
+func enumOrdinalHelperDomain(typ plan.Type, fn *plan.Function) (plan.Type, bool) {
+	source := fn.Args[0]
+	if cast := source.GetF(); cast != nil && cast.Func != nil && cast.Func.ObjName == "cast" &&
+		!cast.SyntaxExplicitCast && len(cast.Args) == 2 && cast.Args[0] != nil &&
+		source.Typ.Id == int32(types.T_varchar) &&
+		types.T(cast.Args[0].Typ.Id).IsMySQLString() {
+		// The helper's VARCHAR overload coerces CHAR literals, including ''.
+		source = cast.Args[0]
+	}
+	literal := source.GetLit()
+	if literal == nil || literal.Isnull {
+		return typ, false
+	}
+	domain, ok := literal.Value.(*plan.Literal_Sval)
+	if !ok {
+		return typ, false
+	}
+	var metadata [2]uint32
+	for i, arg := range fn.Args[2:] {
+		value := arg.GetLit()
+		if value == nil || value.Isnull {
+			return typ, false
+		}
+		number, ok := value.Value.(*plan.Literal_I64Val)
+		if !ok || number.I64Val < 0 || number.I64Val > int64(^uint32(0)) {
+			return typ, false
+		}
+		metadata[i] = uint32(number.I64Val)
+	}
+	if types.ValidateEnumEncoding(metadata[0]) != nil || types.ValidateEnumCollation(metadata[1]) != nil {
+		return typ, false
+	}
+	typ.Enumvalues, typ.Charset, typ.EnumCollation = domain.Sval, metadata[0], metadata[1]
+	return typ, true
+}
+
+func unresolvedProjectedEnumHelper(expr *Expr) bool {
+	fn := untypedEnumOrdinalHelper(expr)
+	if fn == nil {
+		return false
+	}
+	for _, arg := range fn.Args {
+		if isNullLiteralExpr(arg) {
+			return false
+		}
+	}
+	_, known := enumOrdinalHelperDomain(expr.Typ, fn)
+	return !known
+}
+
+func (builder *QueryBuilder) requireProjectedEnumDomain(expr *Expr) error {
+	if expr != nil && isEnumPlanType(&expr.Typ) && expr.Typ.Enumvalues == "" &&
+		expr.Typ.GetEnumEncoding() == 0 && expr.Typ.EnumCollation == 0 &&
+		builder.isProjectedDisplayValueExpr(expr, unresolvedProjectedEnumHelper, false, nil, nil) {
+		return moerr.NewNotSupported(builder.GetContext(), "projected ENUM ordinal requires a known source domain or an explicit cast")
+	}
+	return nil
+}
+
 // mysqlSpecialOrderTypeForExpr returns the storage type whose definition order
 // belongs to a visible string expression. Provenance is deliberately narrow:
 // an exact ENUM/SET display call originates it, and an exact ColRef may carry it

@@ -139,9 +139,6 @@ func boundExpressionTypeNeedsNormalization(typ planpb.Type) bool {
 }
 
 func boundExpressionNeedsHistoricalProjection(a, b *planpb.Expr, projection boundExpressionProjection) bool {
-	if projection != boundExpressionHistorical && projection != boundExpressionLegacyOrigin {
-		return false
-	}
 	if projection&boundExpressionHistorical != 0 {
 		candidate := *b
 		omitHistoricalFloatCoercibility(a, &candidate)
@@ -149,7 +146,8 @@ func boundExpressionNeedsHistoricalProjection(a, b *planpb.Expr, projection boun
 			return true
 		}
 	}
-	return boundExpressionRecoversSyntax(a.GetF(), b.GetF(), projection)
+	return projection&(boundExpressionCastOrigin|boundExpressionDisplayOrigin) != 0 &&
+		boundExpressionRecoversSyntax(a.GetF(), b.GetF(), projection)
 }
 
 // Only a complete SQL-origin witness may account for a missing syntax marker.

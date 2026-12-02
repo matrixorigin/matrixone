@@ -5657,6 +5657,9 @@ func (builder *QueryBuilder) castInsertSourceColumn(projExpr, sourceExpr *plan.E
 		} else if ok {
 			projExpr = raw
 		}
+		if err := builder.requireProjectedEnumDomain(sourceExpr); err != nil {
+			return nil, err
+		}
 		return funcCastForEnumType(builder.GetContext(), projExpr, typ)
 	case isSetPlanType(&typ):
 		return funcCastForSetType(builder.GetContext(), projExpr, typ)
