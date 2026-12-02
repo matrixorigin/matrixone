@@ -87,7 +87,7 @@ func tableDumpDDLCatalogAuthored(t *testing.T, ctx CompilerContext, catalog *pla
 			}
 		case *tree.CheckIndex:
 			name := catalog.Checks[len(result.Checks)].Name
-			require.NoError(t, appendCheckDef(ctx, result, name, declaration.Expr, -1))
+			require.NoError(t, appendCheckDef(ctx, result, name, declaration.Expr, -1, 0))
 		}
 	}
 	return result

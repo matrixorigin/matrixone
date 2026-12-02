@@ -72,6 +72,12 @@ select count(*) from (select id from t where category = 1 order by l2_distance(v
 explain analyze select id from t where category = 0 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=1', 'itopk=1000';
 select group_concat(id order by id) from (select id from t where id in (3, 700, 999) order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 
+-- With all ten lists eligible, ids 600..1000 guarantee a full page for any draw.
+-- Sampling the predicate again after candidate selection can shorten the page.
+select count(*) from (select id from t
+where id >= 600 or hex(random_bytes(category + 1)) < '16'
+order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=10') x;
+
 -- mode=include is an alias of mode=iterative
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
 
