@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -81,15 +82,14 @@ func TestJSONValueBindingContract(t *testing.T) {
 
 	for _, prepare := range []bool{false, true} {
 		for _, policy := range []string{"empty", "error"} {
-			for _, target := range []string{"date", "time(6)"} {
-				valid := "2024-01-02"
-				if target == "time(6)" {
-					valid = "12:34:56"
-				}
-				_, err := bind("select json_value('\""+valid+"\"', '$' returning "+target+" default '2024-01-02 12:34:56' on "+policy+")", prepare)
-				require.Error(t, err, "invalid unused %s default on %s; prepare=%v", target, policy, prepare)
+			for _, invalid := range []string{"'true'", "9007199254740993e0", "' 12 '"} {
+				_, err := bind("select json_value('1', '$' returning signed default "+invalid+" on "+policy+")", prepare)
+				require.Error(t, err, "invalid unused default on %s; prepare=%v", policy, prepare)
 			}
 		}
+		expr, err := bind("select json_value('{}', '$.x' returning signed default 9007199254740993 on empty)", prepare)
+		require.NoError(t, err)
+		require.Equal(t, int64(9007199254740993), expr.GetF().Args[4].GetLit().GetI64Val())
 	}
 
 	t.Run("prepared document and path remain parameters", func(t *testing.T) {
@@ -97,7 +97,7 @@ func TestJSONValueBindingContract(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, expr.GetF().Args[0].GetP())
 		require.NotNil(t, expr.GetF().Args[1].GetP())
-		require.Equal(t, int32(types.T_char), expr.Typ.Id)
+		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, int32(12), expr.Typ.Width)
 	})
 }
@@ -178,8 +178,8 @@ func TestJSONValueImplicitTypeSurvivesSQLRoundTrip(t *testing.T) {
 		charset uint8
 	}{
 		{`select json_value('{"a":[12]}', '$.a' default 'empty' on empty)`, types.T_varchar, 512, types.CharsetUTF8MB4Bin},
-		{`select json_value('"x"', '$' returning char)`, types.T_varchar, types.MaxVarcharLen, types.CharsetUTF8},
-		{`select json_value('{"a":[12]}', '$.a' returning char(12) character set utf8mb4 default 'empty' on empty default 'error' on error)`, types.T_char, 12, types.CharsetUTF8},
+		{`select json_value('"x"', '$' returning char)`, types.T_text, 0, types.CharsetUTF8MB4Bin},
+		{`select json_value('{"a":[12]}', '$.a' returning char(12) character set utf8mb4 default 'empty' on empty default 'error' on error)`, types.T_varchar, 12, types.CharsetUTF8},
 	} {
 		sql := tc.sql
 		for range 2 {
@@ -200,7 +200,7 @@ func TestJSONValueImplicitTypeSurvivesSQLRoundTrip(t *testing.T) {
 
 	// Exercise the two production OriginString writers, then rebuild their
 	// stored expressions instead of only formatting a SELECT AST.
-	for _, target := range []string{"char", "char(12)", "unsigned"} {
+	for _, target := range []string{"char", "char(12)", "signed integer", "unsigned int"} {
 		t.Run("persisted "+target, func(t *testing.T) {
 			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
 			sql := `create table jv_origin (doc json, d varchar(32) default (json_value('"7"', '$' returning ` + target + `)), g varchar(32) generated always as (json_value(doc, '$' returning ` + target + `)) stored)`
@@ -212,8 +212,9 @@ func TestJSONValueImplicitTypeSurvivesSQLRoundTrip(t *testing.T) {
 			cols := built.GetDdl().GetCreateTable().GetTableDef().GetCols()
 			defaultOrigin := cols[1].GetDefault().GetOriginString()
 			generatedOrigin := cols[2].GetGeneratedCol().GetOriginString()
-			require.Contains(t, defaultOrigin, "returning "+target)
-			require.Contains(t, generatedOrigin, "returning "+target)
+			keyword := strings.Fields(target)[0]
+			require.Contains(t, defaultOrigin, "returning "+keyword)
+			require.Contains(t, generatedOrigin, "returning "+keyword)
 			reparsed, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 				`create table jv_origin_reparsed (doc json, d varchar(32) default `+defaultOrigin+`, g varchar(32) generated always as (`+generatedOrigin+`) stored)`, 1)
 			require.NoError(t, err)
@@ -256,8 +257,8 @@ func TestJSONValueBindingTypeAndDefaultBoundaries(t *testing.T) {
 			{`select json_value('{"a":1}', '$.a' returning time(3))`, types.T_time, 3, 3},
 			{`select json_value('{"a":1}', '$.a' returning datetime(6))`, types.T_datetime, 6, 6},
 			{`select json_value('{"a":1}', '$.a' returning year)`, types.T_year, 4, 0},
-			{`select json_value('{"a":1}', '$.a' returning char(12) character set utf8mb4)`, types.T_char, 12, 0},
-			{`select json_value('{"a":1}', '$.a' returning binary(12))`, types.T_binary, 12, -1},
+			{`select json_value('{"a":1}', '$.a' returning char(12) character set utf8mb4)`, types.T_varchar, 12, 0},
+			{`select json_value('{"a":1}', '$.a' returning binary(12))`, types.T_varbinary, 12, 0},
 			{`select json_value('{"a":1}', '$.a' returning json)`, types.T_json, 0, 0},
 		}
 		for _, tc := range cases {
@@ -278,7 +279,6 @@ func TestJSONValueBindingTypeAndDefaultBoundaries(t *testing.T) {
 		`select json_value('{"a":1}', '$.a' returning time(7))`,
 		`select json_value('{"a":1}', '$.a' returning datetime(7))`,
 		`select json_value('{"a":1}', '$.a' returning binary(12) character set utf8mb4)`,
-		`select json_value('{"a":1}', '$.a' returning binary)`,
 	} {
 		t.Run("reject "+sql, func(t *testing.T) {
 			_, err := bind(sql)
@@ -290,157 +290,54 @@ func TestJSONValueBindingTypeAndDefaultBoundaries(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestJSONValueDefaultValidationMatrix(t *testing.T) {
+func TestJSONValueDefaultBindingMatrix(t *testing.T) {
 	ctx := context.Background()
-	literal := func(value string) tree.Expr {
-		return tree.NewNumVal(value, value, false, tree.P_char)
-	}
-	boolLiteral := func(value bool) tree.Expr {
-		text := "false"
-		if value {
-			text = "true"
-		}
-		return tree.NewNumVal(value, text, false, tree.P_bool)
-	}
-
-	require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("0e+1000001"), types.T_int64.ToType()))
-	require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("1e+1000001"), types.T_int64.ToType()))
-
-	text, err := jsonValueDefaultLiteralText(&tree.UnaryExpr{
-		Op:   tree.UNARY_MINUS,
-		Expr: literal("1"),
-	})
-	require.NoError(t, err)
-	require.Equal(t, "-1", text)
-	_, err = jsonValueDefaultLiteralText(tree.NewNumVal("", "", false, tree.P_null))
-	require.Error(t, err)
-	_, err = jsonValueDefaultLiteralText(&tree.UnaryExpr{Op: tree.UNARY_PLUS, Expr: tree.NewStrVal("1")})
-	require.Error(t, err)
-	_, err = jsonValueDefaultLiteralText(tree.NewStrVal("1"))
-	require.Error(t, err)
-
-	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64} {
-		require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("7"), types.New(oid, 0, 0)), oid)
-	}
 	for _, tc := range []struct {
-		name  string
-		value string
-		typ   types.Type
+		target  types.Type
+		source  string
+		wantErr bool
 	}{
-		{"int8 overflow", "128", types.New(types.T_int8, 0, 0)},
-		{"int16 overflow", "32768", types.New(types.T_int16, 0, 0)},
-		{"int32 overflow", "2147483648", types.New(types.T_int32, 0, 0)},
-		{"signed fraction", "1.5", types.New(types.T_int64, 0, 0)},
-		{"signed invalid", "not-a-number", types.New(types.T_int64, 0, 0)},
+		{types.T_int64.ToType(), "1.5", true},
+		{types.T_int64.ToType(), " 12", false},
+		{types.T_int64.ToType(), " 12 ", true},
+		{types.T_int64.ToType(), "true", true},
+		{types.T_uint64.ToType(), "18446744073709551615", false},
+		{types.T_uint64.ToType(), "-0", true},
+		{types.T_float64.ToType(), "1e1000", true},
+		{types.T_float64.ToType(), "NaN", true},
+		{types.T_year.ToType(), "22", true},
+		{types.T_year.ToType(), "2024", false},
+		{types.New(types.T_decimal64, 6, 2), "1.25", false},
+		{types.New(types.T_decimal64, 6, 2), "1.2500", true},
+		{types.New(types.T_decimal128, 30, 2), "1.255", true},
+		{types.New(types.T_decimal256, 65, 30), "0e+1000001", false},
+		{types.New(types.T_decimal256, 65, 30), "1e+1000001", true},
+		{types.New(types.T_decimal256, 65, 30), "1.25", false},
+		{types.T_date.ToType(), "2024-01-02 12:34:56", false},
+		{types.T_date.ToType(), "0000-00-00", true},
+		{types.New(types.T_time, 0, 3), "12:34:56.1230", false},
+		{types.New(types.T_time, 0, 3), "12:34:56.1234", true},
+		{types.New(types.T_datetime, 0, 3), "2024-01-02", true},
+		{types.New(types.T_datetime, 0, 3), "2024-01-02 12:34:56.123", false},
+		{types.T_json.ToType(), "1", false},
+		{types.T_json.ToType(), "not-json", true},
+		{types.New(types.T_varchar, 3, 0), "abcd", true},
+		{types.New(types.T_varbinary, 3, 0), "abc", false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, validateJSONValueDefaultLiteral(ctx, literal(tc.value), tc.typ))
-		})
-	}
-
-	for _, oid := range []types.T{types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64} {
-		require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("7"), types.New(oid, 0, 0)), oid)
-	}
-	for _, tc := range []struct {
-		name string
-		oid  types.T
-	}{
-		{"signed whitespace", types.T_int64},
-		{"unsigned whitespace", types.T_uint64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal(" 12 "), types.New(tc.oid, 0, 0)))
-		})
-	}
-	for _, tc := range []struct {
-		name  string
-		value string
-		typ   types.Type
-	}{
-		{"uint8 overflow", "256", types.New(types.T_uint8, 0, 0)},
-		{"uint16 overflow", "65536", types.New(types.T_uint16, 0, 0)},
-		{"uint32 overflow", "4294967296", types.New(types.T_uint32, 0, 0)},
-		{"unsigned negative", "-1", types.New(types.T_uint64, 0, 0)},
-		{"unsigned fraction", "1.5", types.New(types.T_uint64, 0, 0)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, validateJSONValueDefaultLiteral(ctx, literal(tc.value), tc.typ))
-		})
-	}
-	require.NoError(t, validateJSONValueDefaultLiteral(ctx, boolLiteral(true), types.New(types.T_float32, 0, 0)))
-	require.NoError(t, validateJSONValueDefaultLiteral(ctx, boolLiteral(false), types.New(types.T_float64, 0, 0)))
-	require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("1e1000"), types.New(types.T_float64, 0, 0)))
-	require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("NaN"), types.New(types.T_float64, 0, 0)))
-
-	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
-		typ := types.New(oid, 6, 2)
-		require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("1.25"), typ), oid)
-		require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("1.255"), typ), oid)
-	}
-
-	for _, tc := range []struct {
-		name  string
-		value string
-		typ   types.Type
-	}{
-		{"date valid", "2024-01-02", types.New(types.T_date, 0, 0)},
-		{"time valid", "12:34:56.123", types.New(types.T_time, 0, 3)},
-		{"datetime valid", "2024-01-02 12:34:56.123", types.New(types.T_datetime, 0, 3)},
-		{"year valid", "2024", types.New(types.T_year, 0, 0)},
-		{"year numeric fallback", "+2024", types.New(types.T_year, 0, 0)},
-		{"json valid", "1", types.New(types.T_json, 0, 0)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal(tc.value), tc.typ))
-		})
-	}
-	for _, tc := range []struct {
-		name  string
-		value string
-		typ   types.Type
-	}{
-		{"date invalid", "not-a-date", types.New(types.T_date, 0, 0)},
-		{"date datetime is not truncated", "2024-01-02 12:34:56", types.New(types.T_date, 0, 0)},
-		{"date iso datetime is not truncated", "2024-01-02T12:34:56", types.New(types.T_date, 0, 0)},
-		{"date zero", "0000-00-00", types.New(types.T_date, 0, 0)},
-		{"time datetime loses date", "2024-01-02 12:34:56", types.New(types.T_time, 0, 6)},
-		{"time midnight loses date", "2024-01-02 00:00:00", types.New(types.T_time, 0, 6)},
-		{"time invalid", "not-a-time", types.New(types.T_time, 0, 3)},
-		{"time excess fractional precision", "12:34:56.1234", types.New(types.T_time, 0, 3)},
-		{"time zero datetime", "0000-00-00 00:00:00", types.New(types.T_time, 0, 3)},
-		{"datetime invalid", "not-a-datetime", types.New(types.T_datetime, 0, 3)},
-		{"datetime excess fractional precision", "2024-01-02 12:34:56.1234", types.New(types.T_datetime, 0, 3)},
-		{"datetime zero", "0000-00-00 00:00:00", types.New(types.T_datetime, 0, 3)},
-		{"year invalid", "2156", types.New(types.T_year, 0, 0)},
-		{"json invalid", "not-json", types.New(types.T_json, 0, 0)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, validateJSONValueDefaultLiteral(ctx, literal(tc.value), tc.typ))
-		})
-	}
-
-	require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("abc"), types.New(types.T_varchar, 3, 0)))
-	require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("abcd"), types.New(types.T_varchar, 3, 0)))
-	require.NoError(t, validateJSONValueDefaultLiteral(ctx, literal("abc"), types.New(types.T_binary, 3, 0)))
-	require.Error(t, validateJSONValueDefaultLiteral(ctx, literal("abcd"), types.New(types.T_binary, 3, 0)))
-}
-
-func TestJSONValueIntegerDefaultWhitespaceBinds(t *testing.T) {
-	for _, sql := range []string{
-		`select json_value('{}', '$.missing' returning signed default ' 12 ' on empty)`,
-		`select json_value('{"a":"bad"}', '$.a' returning signed default ' 12 ' on error)`,
-		`select json_value('{}', '$.missing' returning unsigned default ' 12 ' on empty)`,
-		`select json_value('{"a":"bad"}', '$.a' returning unsigned default ' 12 ' on error)`,
-	} {
-		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			selectStmt := stmt.(*tree.Select).Select.(*tree.SelectClause)
-			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-			binder := NewDefaultBinder(context.Background(), builder, nil, plan.Type{}, nil)
-			_, err = binder.BindExpr(selectStmt.Exprs[0].Expr, 0, false)
-			require.NoError(t, err)
+		t.Run(tc.target.DescString()+"/"+tc.source, func(t *testing.T) {
+			literal := tree.NewNumVal(tc.source, tc.source, false, tree.P_char)
+			expr, err := bindJSONValueDefaultLiteral(ctx, literal, tc.target, makePlan2Type(&tc.target))
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, int32(tc.target.Oid), expr.Typ.Id)
+				if tc.target.Oid == types.T_decimal256 {
+					require.Equal(t, int32(1), expr.GetVec().Len)
+				} else {
+					require.NotNil(t, expr.GetLit())
+				}
+			}
 		})
 	}
 }
@@ -450,7 +347,7 @@ func TestJSONValueTargetValidationBoundaries(t *testing.T) {
 	require.NoError(t, validateJSONValueTarget(ctx, types.New(types.T_char, 4, 0)))
 	require.NoError(t, validateJSONValueTarget(ctx, types.New(types.T_json, 0, 0)))
 	require.Error(t, validateJSONValueTarget(ctx, types.New(types.T_bool, 0, 0)))
-	require.Error(t, validateJSONValueTarget(ctx, types.New(types.T_binary, 0, 0)))
+	require.NoError(t, validateJSONValueTarget(ctx, types.New(types.T_varbinary, 0, 0)))
 	require.Error(t, validateJSONValueTarget(ctx, types.New(types.T_time, 0, 7)))
 	require.Error(t, validateJSONValueTarget(ctx, types.New(types.T_decimal64, 4, 5)))
 

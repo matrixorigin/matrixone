@@ -78,7 +78,7 @@ func TestJSONValueWarningsFollowSelectedRowsAndAttemptOutcome(t *testing.T) {
 				Func: &plan.ObjectRef{Obj: planfunction.EncodeOverloadID(planfunction.JSON_VALUE, 2), ObjName: "json_value"},
 				Args: []*plan.Expr{document, text("$"), target, number(1), number(0), number(3), number(7)},
 			}}}
-			bad := []byte(`"bad"`)
+			bad := []byte("bad")
 			values := testutil.MakeVarlenaVector([][]byte{bad, bad, bad}, nil, docType, proc.Mp())
 			t.Cleanup(func() { values.Free(proc.Mp()) })
 			input := batch.NewWithSize(1)
@@ -119,7 +119,7 @@ func TestJSONValueWarningsFollowSelectedRowsAndAttemptOutcome(t *testing.T) {
 			attempt = nil
 			require.Equal(t, tc.published, session.totalWarnings)
 			for _, warning := range session.warnings {
-				require.Equal(t, moerr.WARN_DATA_TRUNCATED, warning.code)
+				require.Equal(t, moerr.ER_INVALID_JSON_TEXT_IN_PARAM, warning.code)
 			}
 			require.Nil(t, proc.WarningSink)
 		})

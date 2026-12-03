@@ -15197,20 +15197,24 @@ json_value_default_literal:
         }
         $$ = $1
     }
-|   '+' literal
+|   DATE STRING
     {
-        if nv, ok := $2.(*tree.NumVal); !ok || nv.ValType == tree.P_null {
-            yylex.Error("JSON_VALUE DEFAULT must be a signed literal")
-            goto ret1
-        }
+        $$ = tree.NewJsonValueTemporalDefault($1, $2)
+    }
+|   TIME STRING
+    {
+        $$ = tree.NewJsonValueTemporalDefault($1, $2)
+    }
+|   TIMESTAMP STRING
+    {
+        $$ = tree.NewJsonValueTemporalDefault($1, $2)
+    }
+|   '+' num_literal
+    {
         $$ = tree.NewUnaryExpr(tree.UNARY_PLUS, $2)
     }
-|   '-' literal
+|   '-' num_literal
     {
-        if nv, ok := $2.(*tree.NumVal); !ok || nv.ValType == tree.P_null {
-            yylex.Error("JSON_VALUE DEFAULT must be a signed literal")
-            goto ret1
-        }
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
     }
 
@@ -15283,6 +15287,9 @@ function_call_keyword:
             spec = &tree.JsonValueSpec{}
         }
         spec.Returning = $6
+        if spec.Returning == nil && !spec.OnEmpty.IsExplicit() && !spec.OnError.IsExplicit() {
+            spec = nil
+        }
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
             FuncName: tree.NewCStr($1, 1),
@@ -15497,7 +15504,6 @@ name_confict:
 |   IF
 |   FORMAT
 |   JSON_TABLE_EMPTY
-|   JSON_TABLE_ERROR
 |   LEFT
 |   MICROSECOND
 |   MINUTE

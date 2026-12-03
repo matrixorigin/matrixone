@@ -71,10 +71,10 @@ func TestJSONValueClausesParseAndFormat(t *testing.T) {
 
 func TestJSONValueReturningTypesParse(t *testing.T) {
 	for _, returning := range []string{
-		"signed", "unsigned", "decimal(10,2)", "float", "double", "date",
+		"signed", "unsigned", "signed int", "signed integer", "unsigned int", "unsigned integer", "decimal(10,2)", "float", "double", "date",
 		"time(3)", "datetime(6)", "year", "char", "char(12)",
 		"char character set utf8mb4", "char(12) character set utf8mb4",
-		"char charset utf8mb4", "char(12) charset utf8mb4", "binary(12)", "json",
+		"char charset utf8mb4", "char(12) charset utf8mb4", "binary(12)", "binary", "json",
 	} {
 		t.Run(returning, func(t *testing.T) {
 			stmt, err := ParseOne(context.Background(),
@@ -149,6 +149,8 @@ func TestJSONValueDefaultLiteralAndClauseRejections(t *testing.T) {
 		"select json_value(doc, '$' default doc on error)",
 		"select json_value(doc, '$' default length('x') on error)",
 		"select json_value(doc, '$' default ? on error)",
+		"select json_value(doc, '$' default -'12' on error)",
+		"select error('x')",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := ParseOne(context.Background(), sql, 1)
@@ -161,7 +163,6 @@ func TestJSONValueKeywordsPreserveExistingEmptyCalls(t *testing.T) {
 	for _, sql := range []string{
 		"select empty(''), empty('text')",
 		"select empty(instr('a', 'b'))",
-		"select error('x')",
 		"create table output as select empty(col) from input",
 		"select empty(json_value(doc, '$' default '' on empty error on error)) from input",
 		"select empty, error from empty as error",

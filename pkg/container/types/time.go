@@ -153,8 +153,7 @@ func (t Time) NumericString(scale int32) string {
 //	"-11:11:11.9995"      		"-11:11:12.000"
 //
 // ParseTimeWithoutDate preserves ParseTime's duration grammar but rejects the
-// datetime branch that would discard a calendar date. SQL/JSON conversion and
-// DEFAULT validation use this boundary; ordinary SQL casts still use ParseTime.
+// datetime branch that would discard a calendar date in a typed TIME literal.
 func ParseTimeWithoutDate(s string, scale int32) (Time, error) {
 	s = strings.TrimSpace(s)
 	timeString := s

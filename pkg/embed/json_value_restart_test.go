@@ -67,7 +67,7 @@ func TestJSONValuePersistedExpressionsSurviveRestart(t *testing.T) {
 		`insert into json_value_restart.docs(id, doc) values (1, '{"keep":2}')`,
 		`create view json_value_restart.legacy_view as select json_value(doc, '$.keep') as v from json_value_restart.docs`,
 		`create view json_value_restart.typed_view as select json_value(doc, '$.keep' returning signed default 9 on error) as v from json_value_restart.docs`,
-		`create table json_value_restart.defaults (n bigint default (json_value('5', '$' returning signed)))`,
+		`create table json_value_restart.defaults (n bigint default (json_value('{}', '$.missing' returning signed integer default 9007199254740993 on empty)))`,
 		`insert into json_value_restart.defaults values (default)`,
 		`select mo_ctl('dn', 'flush', 'json_value_restart.docs')`,
 		`select mo_ctl('dn', 'flush', 'json_value_restart.defaults')`,
@@ -91,7 +91,7 @@ func TestJSONValuePersistedExpressionsSurviveRestart(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, `select count(*) from json_value_restart.docs force index(n_idx) where n=2`).Scan(&indexed))
 	require.Equal(t, int64(2), typed)
 	require.Equal(t, int64(2), generated)
-	require.Equal(t, int64(5), defaultValue)
+	require.Equal(t, int64(9007199254740993), defaultValue)
 	require.Equal(t, int64(1), indexed)
 
 	// Exercise catalog and data restoration after the persisted restart. Both
@@ -109,8 +109,12 @@ func TestJSONValuePersistedExpressionsSurviveRestart(t *testing.T) {
 	require.Equal(t, "2", legacy)
 	require.Equal(t, int64(2), typed)
 	require.Equal(t, int64(2), generated)
-	require.Equal(t, int64(5), defaultValue)
+	require.Equal(t, int64(9007199254740993), defaultValue)
 	require.Equal(t, int64(1), indexed)
+	exec(db, `delete from json_value_restart.defaults`)
+	exec(db, `insert into json_value_restart.defaults values (default)`)
+	require.NoError(t, db.QueryRowContext(ctx, `select n from json_value_restart.defaults`).Scan(&defaultValue))
+	require.Equal(t, int64(9007199254740993), defaultValue)
 	exec(db, `update json_value_restart.docs set doc='{"keep":3}' where id=1`)
 	require.NoError(t, db.QueryRowContext(ctx, `select count(*) from json_value_restart.docs force index(n_idx) where n=3`).Scan(&indexed))
 	require.Equal(t, int64(1), indexed)

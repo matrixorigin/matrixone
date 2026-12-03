@@ -7,11 +7,24 @@ each response mode with its typed default. The default result type is
 nullable `VARCHAR(512)` in `utf8mb4_bin`. The binder validates DEFAULT literals
 even when no row takes that response.
 
-A missing match uses ON EMPTY. Multiple matches and strict conversion failures
-use ON ERROR. Handled conversion failures report one warning per evaluated row.
-Malformed documents, excessive depth, and invalid paths are statement errors.
-A NULL path returns SQL NULL. Overload 2 validates a non-NULL path even when
-the document is SQL NULL. A matched JSON null also returns SQL NULL.
+A missing match uses ON EMPTY. Multiple matches and conversion failures use
+ON ERROR. The conversion follows the extracted JSON domain. For example,
+SIGNED rounds a JSON double to the nearest integer with ties to even and
+requires a complete base-ten integer in a JSON string. The binder converts
+each DEFAULT into its target SQL type once and stores that value in the plan.
+
+The response behavior is checked against MySQL 8.0.46. Handled malformed JSON
+text reports one warning per evaluated row. Handled type conversion failures
+return the requested fallback without a warning. Excessive depth, invalid
+paths and corrupt stored JSON are statement errors. A NULL path or a matched
+JSON null returns SQL NULL. MatrixOne also supports expression-valued paths
+and validates each non-NULL path before evaluating the document.
+
+Character results use a MatrixOne collation identity. Without a charset
+clause they use `utf8mb4_bin`. With a charset clause they use the requested
+charset's supported default. Scalar comparison follows that identity's
+MatrixOne implementation.
+
 
 ## Execution and upgrade
 

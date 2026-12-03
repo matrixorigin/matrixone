@@ -8,18 +8,17 @@ select json_value('{"a":[12]}', '$.a');
 select json_value('{"a":{"k":1}}', '$.a');
 select json_value('{}', '$.missing' default 'empty' on empty);
 select json_value('{"a":"bad"}', '$.a' returning unsigned default 7 on error);
--- Integer DEFAULT text accepts the same surrounding whitespace as extracted numeric strings.
-select json_value('{}', '$.missing' returning signed default ' 12 ' on empty) as signed_empty;
-select json_value('{"a":"bad"}', '$.a' returning signed default ' 12 ' on error) as signed_error;
-select json_value('{}', '$.missing' returning unsigned default ' 12 ' on empty) as unsigned_empty;
-select json_value('{"a":"bad"}', '$.a' returning unsigned default ' 12 ' on error) as unsigned_error;
+-- Integer conversion accepts leading whitespace and requires a complete integer.
+select json_value('{}', '$.missing' returning signed default ' 12' on empty) as signed_empty;
+select json_value('{"a":"bad"}', '$.a' returning signed default ' 12' on error) as signed_error;
+select json_value('{}', '$.missing' returning unsigned default ' 12' on empty) as unsigned_empty;
+select json_value('{"a":"bad"}', '$.a' returning unsigned default ' 12' on error) as unsigned_error;
 select json_value('{"a":1,"b":2}', '$.*' returning unsigned default 7 on error);
 select json_value('{"a":[12]}', '$.a' returning json);
 select json_value('{"a":"longer"}', '$.a' returning char(4) default 'back' on error);
 select json_value(null, '$.a' default 'empty' on empty);
 
--- RETURNING DATE must route a datetime-valued scalar through ON ERROR;
--- DATE-only text remains valid.
+-- RETURNING DATE takes the calendar date from a JSON datetime string.
 select json_value('{"d":"2024-01-02 12:34:56"}', '$.d' returning date default '2000-01-01' on error) as d;
 select json_value('{"d":"2024-01-02"}', '$.d' returning date) as d;
 
@@ -131,7 +130,7 @@ select id from json_value_generated_idx force index(extracted_idx) where extract
 select id from json_value_generated_idx force index(extracted_idx) where extracted = '[99]';
 drop table json_value_generated_idx;
 
--- Strict temporal conversion, persisted consumers and prepared reuse.
+-- Temporal result conversion, persisted consumers and prepared reuse.
 select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) null on error) as t;
 select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) default '01:02:03' on error) as t;
 select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) error on error) as t;
@@ -154,7 +153,7 @@ select id from json_value_legacy_nulls where id < 6 and json_value(j, p) is null
 select json_value(j, p null on error) as jv from json_value_legacy_nulls where id = 1;
 drop table json_value_legacy_nulls;
 create table json_value_temporal (id int primary key, doc json, text_doc varchar(100), t time(6) generated always as (json_value(doc, '$.t' returning time(6) default '01:02:03' on error)) stored, key t_idx(t));
-insert into json_value_temporal(id, doc, text_doc) values (1, '{"t":"2024-01-02 12:34:56"}', '{"t":"2024-01-02 12:34:56"}'), (2, '{"t":"12:34:56"}', '{"t":"12:34:56"}');
+insert into json_value_temporal(id, doc, text_doc) values (1, '{"t":"2024-01-02 12:34:56"}', '{"t":"2024-01-02 12:34:56"}'), (2, '{"t":"12:34:56"}', '{"t":"12:34:56"}'), (3, '{"t":"bad"}', '{"t":"bad"}');
 select id, t, json_value(text_doc, '$.t' returning time(6) default '01:02:03' on error) as text_t from json_value_temporal order by id;
 select id from json_value_temporal force index(t_idx) where t = '01:02:03';
 create view json_value_temporal_view as select id, json_value(doc, '$.t' returning time(6) null on error) as t from json_value_temporal;
@@ -169,10 +168,10 @@ execute json_value_time_stmt using @json_value_time_doc;
 set @json_value_time_doc = '{"t":"12:34:56"}';
 execute json_value_time_stmt using @json_value_time_doc;
 deallocate prepare json_value_time_stmt;
-prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''2024-01-02 12:34:56'' on empty)';
-prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''2024-01-02 12:34:56'' on error)';
-prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''2024-01-02 12:34:56'' on empty)';
-prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''2024-01-02 12:34:56'' on error)';
+prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''invalid date'' on empty)';
+prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''invalid date'' on error)';
+prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''invalid time'' on empty)';
+prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''invalid time'' on error)';
 
 -- Legacy and clause-bearing calls have different path/width contracts during reuse.
 set @json_value_saved_sql_mode = @@sql_mode;
@@ -212,16 +211,56 @@ create view json_value_calendar_view as select week(cast('2024-12-31' as date), 
 select w, d, v from json_value_calendar_view;
 drop view json_value_calendar_view;
 
--- Constant conversion warnings belong to each evaluated row, including masked branches.
+-- MySQL 8.0 distinguishes JSON numbers from numeric strings for integer conversion.
+select json_value('123.45', '$' returning signed default -7 on error) as number_value, json_value('"123.45"', '$' returning signed default -7 on error) as string_value, json_value('123.55', '$' returning signed default -7 on error) as rounded_value;
+select json_value('"123.455"', '$' returning decimal(6,2)) as rounded_decimal, json_value('123.45', '$' returning decimal(6,4)) as decimal_overflow;
+select json_value('{}', '$.x' returning signed default 9007199254740993 on empty) as exact_default;
+select json_value('1', '$' returning signed default 9007199254740993e0 on empty);
+select json_value('1', '$' returning signed default 'true' on error);
+select json_value('43', '$' returning year) as short_year, json_value('2026', '$' returning year) + 0 as full_year;
+select json_value('2026', '$' returning year default 1 on error);
+select json_value('{}', '$.x' returning signed default true on empty) as bool_default;
+prepare json_value_exact_default from 'select json_value(?, ''$.x'' returning signed default 9007199254740993 on empty) as exact_default';
+set @json_value_empty_doc = '{}';
+execute json_value_exact_default using @json_value_empty_doc;
+deallocate prepare json_value_exact_default;
+select json_value('{}', '$.x' returning date default date '2020-01-02' on empty) as d, json_value('{}', '$.x' returning time default time '12:34:56' on empty) as t, json_value('{}', '$.x' returning datetime default timestamp '2020-01-02 12:34:56' on empty) as dt;
+select json_value('["2020-01-01","2020-01-02"]', '$[*]' returning date default date '1999-12-31' on error) as typed_error_default;
+select hex(json_value('"a"', '$' returning binary(4))) as binary_result, hex(json_value('{}', '$.x' returning binary(4) default 'a' on empty)) as binary_default, hex(json_value('"a"', '$' returning binary)) as binary_unbounded;
+select json_value('"a"', '$' returning char(4)) = 'A' as binary_collation, json_value('"a"', '$' returning char(4) charset utf8mb4) like 'A' as explicit_charset;
+select json_value('1', '$.x' error on empty);
+select json_value('[1,2]', '$[*]' error on error);
+select JSON_VALUE('1', '$');
+
+-- Star expansion must write SQL that recreates the same RETURNING and DEFAULT clauses.
+create table json_value_roundtrip (id int primary key, doc varchar(32));
+insert into json_value_roundtrip values (1, '{}'), (2, '{"x": "invalid"}'), (3, '{"x": 3}');
+set @json_value_roundtrip_sql_mode = @@sql_mode;
+set sql_mode = '';
+create view json_value_roundtrip_standard as select *, json_value(doc, '$.x' returning signed integer default 5 on empty default 7 on error) as n, json_value(doc, '$.x' returning char(5) default 'a\\b''c' on empty default 'd\\e''f' on error) as s from json_value_roundtrip;
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create view json_value_roundtrip_nbe as select *, json_value(doc, '$.x' returning unsigned int default 5 on empty default 7 on error) as n, json_value(doc, '$.x' returning char(5) default 'a\b''c' on empty default 'd\e''f' on error) as s from json_value_roundtrip;
+select id, n, hex(s) as text_hex from json_value_roundtrip_standard order by id;
+set sql_mode = '';
+select id, n, hex(s) as text_hex from json_value_roundtrip_nbe order by id;
+set sql_mode = @json_value_roundtrip_sql_mode;
+drop view json_value_roundtrip_standard;
+drop view json_value_roundtrip_nbe;
+drop table json_value_roundtrip;
+
+-- Handled malformed JSON text warns once per evaluated row.
 drop table if exists json_value_warning_rows;
 create table json_value_warning_rows (id int primary key);
 insert into json_value_warning_rows values (1), (2), (3);
-select json_value('"bad"', '$' returning signed null on error) as v from json_value_warning_rows order by id;
+select json_value('bad', '$' returning signed null on error) as v from json_value_warning_rows order by id;
 show count(*) warnings;
-select json_value('"bad"', '$' returning signed default 7 on error) as v from json_value_warning_rows order by id;
+select json_value('bad', '$' returning signed default 7 on error) as v from json_value_warning_rows order by id;
 show count(*) warnings;
 select json_value('"7"', '$' returning signed null on error) as v from json_value_warning_rows order by id;
 show count(*) warnings;
-select case when id=2 then json_value('"bad"', '$' returning signed null on error) else 5 end as v from json_value_warning_rows order by id;
+select case when id=2 then json_value('bad', '$' returning signed null on error) else 5 end as v from json_value_warning_rows order by id;
 show count(*) warnings;
+select json_value('"bad"', '$' returning signed default 7 on error) as v from json_value_warning_rows order by id;
+show count(*) warnings;
+select json_value('bad', '$' returning signed error on error) as v;
 drop table json_value_warning_rows;

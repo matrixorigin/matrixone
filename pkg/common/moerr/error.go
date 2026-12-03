@@ -480,8 +480,9 @@ const (
 	// Group 16: CCPR
 	ErrCCPRReadOnly uint16 = 22401
 	// JSON_VALUE response errors use the MySQL 8.0 diagnostics 3966/3967.
-	ErrMissingJSONValue   uint16 = 22402
-	ErrMultipleJSONValues uint16 = 22403
+	ErrMissingJSONValue         uint16 = 22402
+	ErrMultipleJSONValues       uint16 = 22403
+	ErrJSONValueInvalidDocument uint16 = 22404
 
 	// Group 17: Data Branch
 	// ErrDataBranchConflict reports a DATA BRANCH merge/pick write-write
@@ -859,6 +860,10 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	},
 	ErrMultipleJSONValues: {
 		ER_MULTIPLE_JSON_VALUES, []string{"22034"}, "More than one value was found by '%.192s' on the specified path.",
+	},
+
+	ErrJSONValueInvalidDocument: {
+		ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument 1 to function json_value: \"%s\" at position %d.",
 	},
 
 	// Group 17: Data Branch. The conflict report is a deterministic data
@@ -1402,13 +1407,17 @@ func NewCharacterSetMismatch(ctx context.Context, left, right, function string) 
 }
 
 // NewMissingJSONValue reports JSON_VALUE's ER_MISSING_JSON_VALUE response.
-func NewMissingJSONValue(ctx context.Context, path string) *Error {
-	return newError(ctx, ErrMissingJSONValue, path)
+func NewMissingJSONValue(ctx context.Context, function string) *Error {
+	return newError(ctx, ErrMissingJSONValue, function)
 }
 
 // NewMultipleJSONValues reports JSON_VALUE's ER_MULTIPLE_JSON_VALUES response.
-func NewMultipleJSONValues(ctx context.Context, path string) *Error {
-	return newError(ctx, ErrMultipleJSONValues, path)
+func NewMultipleJSONValues(ctx context.Context, function string) *Error {
+	return newError(ctx, ErrMultipleJSONValues, function)
+}
+
+func NewJSONValueInvalidDocument(ctx context.Context, reason string, position int) *Error {
+	return newError(ctx, ErrJSONValueInvalidDocument, reason, position)
 }
 
 func NewUnknownStmtHandler(ctx context.Context, name, operation string) *Error {

@@ -27,8 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -3970,21 +3970,6 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 		return nil, moerr.NewInvalidArg(b.GetContext(), "json_value requires document and path", len(astExpr.Exprs))
 	}
 	spec := astExpr.JsonValue
-	if !jsonValueUsesContract(spec) {
-		args := make([]*Expr, len(astExpr.Exprs))
-		for i, arg := range astExpr.Exprs {
-			bound, err := b.impl.BindExpr(arg, depth, false)
-			if err != nil {
-				return nil, err
-			}
-			args[i] = bound
-		}
-		legacy, err := bindFuncExprImplByPlanExpr(b.GetContext(), nil, "json_value", args, false, nil, nil, false)
-		if err != nil {
-			return nil, err
-		}
-		return legacy, b.observeExpressionProtocol(legacy)
-	}
 	target := types.NewWithCharset(types.T_varchar, 512, 0, types.CharsetUTF8MB4Bin)
 	if spec.Returning != nil {
 		if spec.Returning.Type == nil {
@@ -4002,31 +3987,16 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 		if (target.Oid == types.T_float32 || target.Oid == types.T_float64) && target.Width < 0 {
 			target.Width = 0
 		}
-		if spec.Returning.Charset != "" {
-			if !target.Oid.IsMySQLString() {
+		astType := spec.Returning.Type.InternalType
+		switch strings.ToLower(astType.FamilyString) {
+		case "char", "varchar", "binary":
+			if err := setJSONValueStringTarget(b.GetContext(), &target, astType, spec.Returning.Charset); err != nil {
+				return nil, err
+			}
+		default:
+			if spec.Returning.Charset != "" {
 				return nil, moerr.NewInvalidInputf(b.GetContext(),
 					"JSON_VALUE CHARACTER SET is only valid for character RETURNING types")
-			}
-			charset, ok := charsetForName(spec.Returning.Charset)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(b.GetContext(), "unsupported character set '%s'", spec.Returning.Charset)
-			}
-			if target.Oid == types.T_binary || target.Oid == types.T_varbinary || target.Oid == types.T_blob {
-				if charset != uint32(types.CharsetBinary) {
-					return nil, moerr.NewInvalidInputf(b.GetContext(),
-						"JSON_VALUE BINARY RETURNING type cannot use character set '%s'", spec.Returning.Charset)
-				}
-			}
-			target.Charset = uint8(charset)
-			if target.Charset == types.CharsetBinary {
-				switch target.Oid {
-				case types.T_char:
-					target.Oid = types.T_binary
-				case types.T_varchar:
-					target.Oid = types.T_varbinary
-				case types.T_text:
-					target.Oid = types.T_blob
-				}
 			}
 		}
 		if err := validateJSONValueTarget(b.GetContext(), target); err != nil {
@@ -4064,21 +4034,7 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 		}
 		args = append(args, &Expr{Expr: makePlan2Int64ConstExprWithType(int64(mode)).Expr, Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}})
 		if response.Mode == tree.JsonValueDefaultResponse {
-			if response.Default == nil {
-				return nil, moerr.NewInvalidArg(b.GetContext(), "json_value DEFAULT requires a literal", "")
-			}
-			if err := validateJSONValueDefaultLiteral(b.GetContext(), response.Default, target); err != nil {
-				return nil, err
-			}
-			defaultExpr, err := b.impl.BindExpr(response.Default, depth, false)
-			if err != nil {
-				return nil, err
-			}
-			// DEFAULT is validated during binding even when the response branch
-			// is not reached by the current data. The strict cast preserves the
-			// SQL/JSON contract and prevents an invalid or over-width literal from
-			// being silently truncated in a prepared plan.
-			defaultExpr, err = appendExplicitCastBeforeExpr(b.GetContext(), defaultExpr, targetPlan)
+			defaultExpr, err := bindJSONValueDefaultLiteral(b.GetContext(), response.Default, target, targetPlan)
 			if err != nil {
 				return nil, err
 			}
@@ -4104,153 +4060,146 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 	return expr, b.observeExpressionProtocol(expr)
 }
 
-func validateJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type) error {
-	value, err := jsonValueDefaultLiteralText(expr)
-	if err != nil {
-		return err
+func setJSONValueStringTarget(ctx context.Context, target *types.Type, astType tree.InternalType, name string) error {
+	charset := types.CharsetUTF8MB4Bin
+	if name != "" {
+		value, ok := charsetForName(name)
+		if !ok {
+			return moerr.NewInvalidInputf(ctx, "unsupported character set '%s'", name)
+		}
+		charset = uint8(value)
 	}
-	numericText := function.JSONValueNumericText(value, true)
-	// typeswitch:partial JSON_VALUE defaults support FLOAT/DOUBLE, not low-precision floats.
-	switch target.Oid {
-	case types.T_char, types.T_varchar, types.T_text:
-		if target.Width > 0 && utf8.RuneCountInString(value) > int(target.Width) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default exceeds character width")
+	if strings.EqualFold(astType.FamilyString, "binary") {
+		if name != "" && charset != types.CharsetBinary {
+			return moerr.NewInvalidInputf(ctx, "JSON_VALUE BINARY RETURNING type cannot use character set '%s'", name)
 		}
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		if target.Width > 0 && len(value) > int(target.Width) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default exceeds binary width")
-		}
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		if !function.JSONValueNumericExactAtScale(numericText, 0) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default integer loses fractional precision")
-		}
-		parsed, ok := bytejson.NumericTextToInt64(numericText)
-		if !ok {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-		min, max := int64(-1<<63), int64(1<<63-1)
-		switch target.Oid {
-		case types.T_int8:
-			min, max = -1<<7, 1<<7-1
-		case types.T_int16:
-			min, max = -1<<15, 1<<15-1
-		case types.T_int32:
-			min, max = -1<<31, 1<<31-1
-		}
-		if parsed < min || parsed > max {
-			return moerr.NewOutOfRange(ctx, "JSON_VALUE", "default integer is out of range")
-		}
-	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		if !function.JSONValueNumericExactAtScale(numericText, 0) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default unsigned integer loses fractional precision")
-		}
-		parsed, ok := bytejson.NumericTextToUint64(numericText)
-		if !ok {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-		max := uint64(^uint8(0))
-		switch target.Oid {
-		case types.T_uint16:
-			max = uint64(^uint16(0))
-		case types.T_uint32:
-			max = uint64(^uint32(0))
-		case types.T_uint64:
-			max = ^uint64(0)
-		}
-		if parsed > max {
-			return moerr.NewOutOfRange(ctx, "JSON_VALUE", "default unsigned integer is out of range")
-		}
-	case types.T_float32, types.T_float64:
-		bits := 64
-		if target.Oid == types.T_float32 {
-			bits = 32
-		}
-		parsed, parseErr := strconv.ParseFloat(numericText, bits)
-		if parseErr != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-	case types.T_decimal64:
-		if !function.JSONValueNumericExactAtScale(numericText, target.Scale) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default decimal loses fractional precision")
-		}
-		if _, err = types.ParseDecimal64(numericText, target.Width, target.Scale); err != nil {
-			return err
-		}
-	case types.T_decimal128:
-		if !function.JSONValueNumericExactAtScale(numericText, target.Scale) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default decimal loses fractional precision")
-		}
-		if _, err = types.ParseDecimal128(numericText, target.Width, target.Scale); err != nil {
-			return err
-		}
-	case types.T_decimal256:
-		if !function.JSONValueNumericExactAtScale(numericText, target.Scale) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default decimal loses fractional precision")
-		}
-		if _, err = types.ParseDecimal256(numericText, target.Width, target.Scale); err != nil {
-			return err
-		}
-	case types.T_date:
-		var parsed types.Date
-		if parsed, err = types.ParseDateCastWithoutTime(value); err != nil {
-			return err
-		}
-		if parsed == types.ZeroDate {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-	case types.T_time:
-		if !function.JSONValueFractionalPrecisionExact(value, target.Scale) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default time loses fractional precision")
-		}
-		if function.JSONValueIsZeroDatetime(value) {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-		if _, err = types.ParseTimeWithoutDate(value, target.Scale); err != nil {
-			return err
-		}
-	case types.T_datetime:
-		if !function.JSONValueFractionalPrecisionExact(value, target.Scale) {
-			return moerr.NewDataTruncatedf(ctx, "JSON_VALUE", "default datetime loses fractional precision")
-		}
-		var parsed types.Datetime
-		if parsed, err = types.ParseDatetime(value, target.Scale); err != nil {
-			return err
-		}
-		if parsed == types.ZeroDatetime {
-			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE default %q", value)
-		}
-	case types.T_year:
-		if _, parseErr := types.ParseMoYear(value); parseErr != nil {
-			if numeric, numericErr := strconv.ParseInt(strings.TrimSpace(value), 10, 64); numericErr != nil {
-				return parseErr
-			} else if _, numericErr = types.ParseMoYearFromInt(numeric); numericErr != nil {
-				return numericErr
-			}
-		}
-	case types.T_json:
-		if _, err = types.ParseSliceToByteJsonWithDepthLimit([]byte(value), bytejson.JSONDocumentMaxNestingDepth); err != nil {
-			return err
+		charset = types.CharsetBinary
+	}
+
+	// SQL/JSON string results are variable length, including RETURNING
+	// CHAR(n) and BINARY(n). Omitting n requests an unbounded result.
+	oid := types.T_varchar
+	if charset == types.CharsetBinary {
+		oid = types.T_varbinary
+	}
+	if astType.DisplayWith < 0 {
+		oid = types.T_text
+		if charset == types.CharsetBinary {
+			oid = types.T_blob
 		}
 	}
+	*target = types.NewWithCharset(oid, max(astType.DisplayWith, 0), 0, charset)
 	return nil
 }
 
-func jsonValueDefaultLiteralText(expr tree.Expr) (string, error) {
-	switch value := expr.(type) {
-	case *tree.NumVal:
-		if value.ValType == tree.P_null {
-			return "", moerr.NewInvalidInputNoCtx("JSON_VALUE DEFAULT cannot be NULL")
-		}
-		return value.String(), nil
-	case *tree.UnaryExpr:
-		num, ok := value.Expr.(*tree.NumVal)
-		if !ok || num.ValType == tree.P_null {
-			return "", moerr.NewInvalidInputNoCtx("JSON_VALUE DEFAULT must be a signed literal")
-		}
-		return value.Op.ToString() + num.String(), nil
-	default:
-		return "", moerr.NewInvalidInputNoCtx("JSON_VALUE DEFAULT must be a literal")
+func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type, typ plan.Type) (*Expr, error) {
+	text, temporal, err := jsonValueDefaultLiteralText(ctx, expr)
+	if err != nil {
+		return nil, err
 	}
+	value, err := function.ConvertJSONValueDefault(ctx, text, temporal, target)
+	if err != nil {
+		return nil, err
+	}
+	typ.NotNullable = true
+	switch v := value.(type) {
+	case string:
+		return &Expr{Typ: typ, Expr: makePlan2StringConstExprWithType(v).Expr}, nil
+	case types.Date:
+		return &Expr{Typ: typ, Expr: makePlan2DateConstExpr(int32(v))}, nil
+	case types.Datetime:
+		return &Expr{Typ: typ, Expr: makePlan2DateTimeConstExpr(int64(v))}, nil
+	case types.Time:
+		return &Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &Const{Value: &plan.Literal_Timeval{Timeval: int64(v)}}}}, nil
+	case types.MoYear:
+		return &Expr{Typ: typ, Expr: makePlan2Int32ConstExpr(int32(v))}, nil
+	case int64:
+		return &Expr{Typ: typ, Expr: makePlan2Int64ConstExprWithType(v).Expr}, nil
+	case uint64:
+		return &Expr{Typ: typ, Expr: makePlan2Uint64ConstExprWithType(v).Expr}, nil
+	case float32:
+		return &Expr{Typ: typ, Expr: makePlan2Float32ConstExpr(v)}, nil
+	case float64:
+		return &Expr{Typ: typ, Expr: makePlan2Float64ConstExpr(v)}, nil
+	case types.Decimal64:
+		return MakePlan2Decimal64ExprWithType(v, &typ), nil
+	case types.Decimal128:
+		return MakePlan2Decimal128ExprWithType(v, &typ), nil
+	case types.Decimal256:
+		constant := vector.NewVecWithData(target, 1, types.EncodeFixed(v), nil, nil)
+		constant.SetClass(vector.CONSTANT)
+		data, err := constant.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		return &Expr{Typ: typ, Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{
+			Data: data, Len: 1, StringSource: uint32(types.StringSourceLiteral), DecimalLiteralRequiresV82: true,
+		}}}, nil
+	default:
+		return nil, moerr.NewInternalErrorf(ctx, "unsupported JSON_VALUE DEFAULT representation %T", value)
+	}
+}
+
+func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, temporal string, err error) {
+	var sign string
+	if unary, ok := expr.(*tree.UnaryExpr); ok {
+		if unary.Op == tree.UNARY_MINUS {
+			sign = "-"
+		}
+		expr = unary.Expr
+	}
+	if literal, ok := expr.(*tree.FuncExpr); ok && len(literal.Exprs) == 1 {
+		temporal = strings.ToLower(literal.FuncName.Origin())
+		expr = literal.Exprs[0]
+	}
+	num, ok := expr.(*tree.NumVal)
+	if !ok || num.ValType == tree.P_null {
+		return "", "", moerr.NewInvalidInput(ctx, "JSON_VALUE DEFAULT requires a non-NULL literal")
+	}
+	text = num.String()
+	switch num.ValType {
+	case tree.P_int64, tree.P_uint64:
+		text = strings.TrimLeft(text, "0")
+		if text == "" {
+			text = "0"
+		}
+	case tree.P_decimal:
+		integer, fraction, _ := strings.Cut(text, ".")
+		integer = strings.TrimLeft(integer, "0")
+		if integer == "" {
+			integer = "0"
+		}
+		text = integer
+		if fraction != "" {
+			text += "." + fraction
+		}
+	case tree.P_float64:
+		v, _ := num.Float64()
+		if (math.Abs(v) < 1e15 && math.Abs(v) >= 1e-15) || v == 0 {
+			text = strconv.FormatFloat(v, 'f', -1, 64)
+		} else {
+			mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(v, 'e', -1, 64), "e")
+			e, _ := strconv.Atoi(exponent)
+			text = mantissa + "e" + strconv.Itoa(e)
+		}
+	case tree.P_bool:
+		if strings.EqualFold(text, "true") {
+			text = "1"
+		} else {
+			text = "0"
+		}
+	case tree.P_hexnum, tree.P_ScoreBinaryHexnum:
+		hexText := text[2:]
+		if len(hexText)%2 != 0 {
+			hexText = "0" + hexText
+		}
+		data, decodeErr := hex.DecodeString(hexText)
+		return string(data), temporal, decodeErr
+	case tree.P_bit:
+		data, decodeErr := util.DecodeBinaryString(text[2:])
+		return string(data), temporal, decodeErr
+	}
+	return sign + text, temporal, nil
 }
 
 func validateJSONValueTarget(ctx context.Context, target types.Type) error {
@@ -4272,10 +4221,7 @@ func validateJSONValueTarget(ctx context.Context, target types.Type) error {
 	default:
 		return moerr.NewInvalidInputf(ctx, "unsupported JSON_VALUE RETURNING type %s", target.String())
 	}
-	if (target.Oid == types.T_binary || target.Oid == types.T_varbinary) && target.Width <= 0 {
-		return moerr.NewInvalidInputf(ctx, "JSON_VALUE binary RETURNING type requires a positive width")
-	}
-	if target.Oid.IsDecimal() && (target.Width <= 0 || target.Width > 65 || target.Scale < 0 || target.Scale > target.Width) {
+	if target.Oid.IsDecimal() && (target.Width <= 0 || target.Width > 65 || target.Scale < 0 || target.Scale > 30 || target.Scale > target.Width) {
 		return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE decimal precision %d,%d", target.Width, target.Scale)
 	}
 	return nil

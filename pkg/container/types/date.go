@@ -415,9 +415,7 @@ func parseDateCast(ctx context.Context, s string, observe bool, discardedClock *
 }
 
 // ParseDateCastWithoutTime preserves ParseDateCast's date grammar while
-// rejecting a datetime component. SQL/JSON RETURNING DATE must route a
-// datetime-valued scalar through ON ERROR instead of silently discarding its
-// time portion.
+// rejecting a datetime component in a typed DATE literal.
 func ParseDateCastWithoutTime(s string) (Date, error) {
 	s = strings.TrimSpace(s)
 	if strings.ContainsAny(s, " T") {

@@ -123,7 +123,7 @@ func TestJSONValueNumericConvertersCoverSourceDomains(t *testing.T) {
 		{"unsigned", jsonValueTestExtracted(t, "12"), 12},
 		{"float", jsonValueTestExtracted(t, "12.0"), 12},
 		{"decimal", jsonValueExtracted{state: jsonValueOneValue, value: newTypedByteJson(bytejson.TpCodeDecimal, "12"), text: "12"}, 12},
-		{"string", jsonValueTestExtracted(t, `" 12 "`), 12},
+		{"string", jsonValueTestExtracted(t, `" 12"`), 12},
 		{"true", jsonValueTestExtracted(t, "true"), 1},
 		{"false", jsonValueTestExtracted(t, "false"), 0},
 	}
@@ -144,34 +144,33 @@ func TestJSONValueNumericConvertersCoverSourceDomains(t *testing.T) {
 	require.Error(t, err)
 	_, err = parseJSONValueUint64(jsonValueTestExtracted(t, `"not-a-number"`), types.T_uint64.ToType())
 	require.Error(t, err)
-	_, err = parseJSONValueInt64(jsonValueTestExtracted(t, "1.5"), types.T_int64.ToType())
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDataTruncated))
+	for input, want := range map[string]int64{"123.45": 123, "123.55": 124, "124.5": 124, "-125.5": -126} {
+		got, err := parseJSONValueInt64(jsonValueTestExtracted(t, input), types.T_int64.ToType())
+		require.NoError(t, err, input)
+		require.Equal(t, want, got, input)
+	}
+	decimal := jsonValueExtracted{state: jsonValueOneValue, value: newTypedByteJson(bytejson.TpCodeDecimal, "2.5"), text: "2.5"}
+	got, err := parseJSONValueInt64(decimal, types.T_int64.ToType())
+	require.NoError(t, err)
+	require.Equal(t, int64(3), got)
+
+	for _, input := range []string{`"123.45"`, `"1e0"`, `" 12 "`} {
+		_, err := parseJSONValueInt64(jsonValueTestExtracted(t, input), types.T_int64.ToType())
+		require.Error(t, err, input)
+	}
 }
 
 func TestJSONValueTemporalConversionBoundaries(t *testing.T) {
-	for _, input := range []string{`"2024-01-02 12:34:56"`, `"2024-01-02 00:00:00.000000"`} {
-		_, err := parseJSONValueTime(jsonValueTestExtracted(t, input), types.New(types.T_time, 0, 6))
-		require.Error(t, err, "TIME must not discard the date: %s", input)
-	}
-	_, err := parseJSONValueDate(jsonValueTestExtracted(t, `"0000-00-00"`), types.T_date.ToType())
+	target := types.New(types.T_time, 0, 3)
+	got, err := parseJSONValueTime(jsonValueTestExtracted(t, `"2024-01-02 12:34:56.1239"`), target)
+	require.NoError(t, err)
+	require.Equal(t, "12:34:56.123", got.String2(target.Scale))
+	date, err := parseJSONValueDate(jsonValueTestExtracted(t, `"2024-01-02 12:34:56"`), types.T_date.ToType())
+	require.NoError(t, err)
+	require.Equal(t, "2024-01-02", date.String())
+	_, err = parseJSONValueDate(jsonValueTestExtracted(t, "20240102"), types.T_date.ToType())
 	require.Error(t, err)
-
-	_, err = parseJSONValueTime(
-		jsonValueTestExtracted(t, `"12:34:56.1234"`),
-		types.New(types.T_time, 0, 3),
-	)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDataTruncated))
-
-	_, err = parseJSONValueDatetime(
-		jsonValueTestExtracted(t, `"2024-01-02 12:34:56.1234"`),
-		types.New(types.T_datetime, 0, 3),
-	)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDataTruncated))
-
-	_, err = parseJSONValueDatetime(
-		jsonValueTestExtracted(t, `"0000-00-00 00:00:00"`),
-		types.New(types.T_datetime, 0, 3),
-	)
+	_, err = parseJSONValueDatetime(jsonValueTestExtracted(t, `"2024-01-02"`), types.New(types.T_datetime, 0, 3))
 	require.Error(t, err)
 }
 
@@ -203,15 +202,15 @@ func TestJSONValueTextAndScalarBoundaries(t *testing.T) {
 	require.Error(t, err)
 
 	composite := jsonValueTestExtracted(t, `{"a":1}`)
-	_, err = jsonValueScalarText(composite)
+	_, err = jsonValueTemporalText(composite)
 	require.Error(t, err)
 	_, err = jsonValueNumericText(composite)
 	require.Error(t, err)
 }
 
 func TestJSONValueResponseAndWarningBoundaries(t *testing.T) {
-	empty := jsonValueExtracted{state: jsonValueEmpty, path: "$.missing"}
-	multiple := jsonValueExtracted{state: jsonValueMultiple, path: "$.*"}
+	empty := jsonValueExtracted{state: jsonValueEmpty}
+	multiple := jsonValueExtracted{state: jsonValueMultiple}
 	var nulls, defaults int
 	var defaultWasEmpty bool
 	appendNull := func() error {
@@ -242,16 +241,10 @@ func TestJSONValueResponseAndWarningBoundaries(t *testing.T) {
 
 	session := &numericWarningSession{}
 	proc := &process.Process{Session: session}
-	appendJSONValueWarning(nil, errors.New("ignored"), false)
-	appendJSONValueWarning(proc, errors.New("invalid json"), false)
-	appendJSONValueWarning(proc, moerr.NewOutOfRangeNoCtxf("DOUBLE", "value"), true)
-	appendJSONValueWarning(proc, moerr.NewDataTruncatedf(moerr.Context(), "DOUBLE", "value"), true)
-	appendJSONValueWarning(proc, errors.New("conversion"), true)
-	require.Len(t, session.warnings, 4)
-	require.Equal(t, moerr.ER_INVALID_JSON_TEXT, session.warnings[0].code)
-	require.Equal(t, moerr.ER_WARN_DATA_OUT_OF_RANGE, session.warnings[1].code)
-	require.Equal(t, moerr.WARN_DATA_TRUNCATED, session.warnings[2].code)
-	require.Equal(t, moerr.WARN_DATA_TRUNCATED, session.warnings[3].code)
+	appendJSONValueWarning(nil, errors.New("ignored"))
+	appendJSONValueWarning(proc, errors.New("invalid json"))
+	require.Len(t, session.warnings, 1)
+	require.Equal(t, moerr.ER_INVALID_JSON_TEXT_IN_PARAM, session.warnings[0].code)
 }
 
 func TestDecodeJSONValueStoredRejectsShortInput(t *testing.T) {
@@ -259,34 +252,15 @@ func TestDecodeJSONValueStoredRejectsShortInput(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestJSONValueNumericExactAtScale(t *testing.T) {
-	for _, tc := range []struct {
-		text  string
-		scale int32
-		exact bool
-	}{
-		{"0e+1000001", 0, true},
-		{"1e+1000001", 0, true},
-		{"1e-1000001", 65, false},
-		{"0e-999999999999999999999999", 0, true},
-		{"1e+999999999999999999999999", 0, true},
-		{"1e+999999999999999999999999x", 0, false},
-		{" -0.01200E+1 ", 2, true},
-		{" -0.01200E+1 ", 1, false},
-		{"1200e-2", 0, true},
-		{"1200e-3", 0, false},
-		{".75", 2, true},
-		{"1.", 0, true},
-		{".", 0, false},
-		{"1e+", 0, false},
-		{"1/2", 1, false},
-		{"0x1", 0, false},
-	} {
-		require.Equal(t, tc.exact, JSONValueNumericExactAtScale(tc.text, tc.scale), "%q at scale %d", tc.text, tc.scale)
+func TestJSONValueDecimalExponentBoundaries(t *testing.T) {
+	target := types.New(types.T_decimal128, 30, 18)
+	for _, input := range []string{"0e+1000001", "0e+99999999999999999999999", "1e-1000001"} {
+		got, err := parseJSONValueDecimal128(jsonValueTestExtracted(t, `"`+input+`"`), target)
+		require.NoError(t, err, input)
+		require.Equal(t, types.Decimal128{}, got)
 	}
-	zero, err := parseJSONValueInt64(jsonValueTestExtracted(t, `"0e+1000001"`), types.T_int64.ToType())
-	require.NoError(t, err)
-	require.Zero(t, zero)
-	_, err = parseJSONValueInt64(jsonValueTestExtracted(t, `"1e+1000001"`), types.T_int64.ToType())
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
+	for _, input := range []string{"1e+1000001", "1e+99999999999999999999999", "1e+99999999999999999999999x"} {
+		_, err := parseJSONValueDecimal128(jsonValueTestExtracted(t, `"`+input+`"`), target)
+		require.Error(t, err, input)
+	}
 }

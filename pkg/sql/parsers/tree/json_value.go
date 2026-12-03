@@ -14,7 +14,11 @@
 
 package tree
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/defines"
+)
 
 // JsonValueResponseMode describes how JSON_VALUE responds when extraction or
 // conversion cannot produce the requested value.
@@ -93,7 +97,15 @@ func formatJsonValueExpr(ctx *FmtCtx, node *FuncExpr) {
 		if strings.EqualFold(target.FamilyString, "varchar") && target.DisplayWith == -1 {
 			target.FamilyString = "char"
 		}
-		target.Format(ctx)
+		if target.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) {
+			if target.Unsigned {
+				ctx.WriteString("unsigned")
+			} else {
+				ctx.WriteString("signed")
+			}
+		} else {
+			target.Format(ctx)
+		}
 		if spec.Returning.Charset != "" {
 			ctx.WriteString(" character set ")
 			ctx.WriteString(spec.Returning.Charset)
@@ -126,21 +138,33 @@ func formatJsonValueResponse(ctx *FmtCtx, response JsonValueResponse, clause str
 	ctx.WriteString(strings.ToLower(clause))
 }
 
-// formatJsonValueDefault keeps string defaults as valid SQL literals even
-// when the surrounding formatter is configured to print ordinary strings
-// without quotes.
+// NewJsonValueTemporalDefault preserves the temporal literal's type and
+// reuses FuncExpr traversal for its string payload.
+func NewJsonValueTemporalDefault(name, value string) *FuncExpr {
+	return &FuncExpr{
+		Func:     FuncName2ResolvableFunctionReference(NewUnresolvedColName(name)),
+		FuncName: NewCStr(name, 1),
+		Exprs:    Exprs{NewNumVal(value, value, false, P_char)},
+	}
+}
+
+// formatJsonValueDefault emits a literal even when the surrounding formatter
+// uses unquoted strings for expression headings.
 func formatJsonValueDefault(ctx *FmtCtx, expr Expr) {
-	if nv, ok := expr.(*NumVal); ok && nv.ValType == P_char {
-		ctx.WriteByte('\'')
-		if ctx.NoBackslashEscape() {
-			ctx.WriteString(strings.ReplaceAll(nv.String(), "'", "''"))
-		} else {
-			ctx.WriteString(strings.ReplaceAll(FormatString(nv.String()), "'", "''"))
-		}
-		ctx.WriteByte('\'')
-		return
+	if temporal, ok := expr.(*FuncExpr); ok {
+		ctx.WriteString(strings.ToLower(temporal.FuncName.Origin()))
+		ctx.WriteByte(' ')
+		expr = temporal.Exprs[0]
+	}
+	quoteString, singleQuoteString, viewDefinition := ctx.quoteString, ctx.singleQuoteString, ctx.viewDefinition
+	ctx.quoteString, ctx.singleQuoteString = false, true
+	// DEFAULT requires a literal. For SQL persisted across SQL modes, use
+	// the existing introducer form of NumVal's mode-independent formatter.
+	if _, ok := expr.(*NumVal); ok && ctx.ModeIndependentStringLiterals() {
+		ctx.viewDefinition = true
 	}
 	expr.Format(ctx)
+	ctx.quoteString, ctx.singleQuoteString, ctx.viewDefinition = quoteString, singleQuoteString, viewDefinition
 }
 
 func (r JsonValueResponse) IsExplicit() bool {
