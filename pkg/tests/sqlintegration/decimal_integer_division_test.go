@@ -62,21 +62,10 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 					require.Zero(t, existing, "recreated source must not expose rows from the previous database")
 				}
 				exec("insert into src values(1,5.678,5.678,2,2),(2,-5.678,-5.678,-2,2)")
+				objectTypes := make(map[string][]string)
 				checkObject := func(name, columns string, want []string) {
 					t.Helper()
-					func() {
-						rows, err := conn.QueryContext(ctx, "select column_type from information_schema.columns where table_schema=? and table_name=? order by ordinal_position", schema, name)
-						require.NoError(t, err, name)
-						defer rows.Close()
-						var got []string
-						for rows.Next() {
-							var typ string
-							require.NoError(t, rows.Scan(&typ), name)
-							got = append(got, typ)
-						}
-						require.NoError(t, rows.Err())
-						require.Equal(t, want, got, name)
-					}()
+					objectTypes[name] = want
 					values := make([]int64, len(want))
 					dest := make([]any, len(want))
 					for i := range values {
@@ -122,6 +111,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 						}
 					}
 				}
+				requireSQLColumnTypes(t, ctx, conn, schema, objectTypes)
 				if round == 0 {
 					exec("insert into src values(3,null,null,2,2)")
 					for _, peer := range []string{"i", "u"} {
