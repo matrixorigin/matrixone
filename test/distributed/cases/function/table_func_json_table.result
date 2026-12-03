@@ -258,6 +258,11 @@ set sql_mode='';
 select n,hex(v) as encoded from jt_literal_view;
 ➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
 8  ¦  615C6227632F2A6B6565702A2F
+create view jt_comment_literal as select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt;
+select hex(v) as encoded from jt_comment_literal;
+➤ encoded[12,160,0]  𝄀
+612F2A6B6565702A2F62
+drop view jt_comment_literal;
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;
 ➤ n[4,32,0]  𝄀

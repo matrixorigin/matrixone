@@ -132,6 +132,9 @@ set @jt_replay_sql=null;
 set sql_mode='';
 select n,hex(v) as encoded from jt_literal_view;
 -- Direct and correlated stage-DATALINK, plus reader failure and next-query health.
+create view jt_comment_literal as select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt;
+select hex(v) as encoded from jt_comment_literal;
+drop view jt_comment_literal;
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;
 create table jt_links(id int,doc datalink);
