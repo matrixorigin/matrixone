@@ -267,6 +267,40 @@ func TestReadBarrierForcesFilteredProgressBeforeResponse(t *testing.T) {
 	require.Equal(t, frontier, *barrier.Timestamp)
 }
 
+func TestActivationForcesFilteredProgressBeforeAck(t *testing.T) {
+	server := newUnitLogtailServerWithStart(t, &controlledLogtailer{}, false)
+	transport := newCaptureSession()
+	session, err := server.getSession(newCaptureStream(transport))
+	require.NoError(t, err)
+	t.Cleanup(session.PostClean)
+	table := lazyCatalogTableIDs[0]
+	require.NoError(t, session.configureLazyCatalogSubscription(&logtail.SubscribeRequest{
+		Table: &table, LazyCatalog: true, InitialActiveAccounts: []uint32{0},
+	}))
+	id := MarshalTableID(&table)
+	_, generation := session.RegisterWithGeneration(id, table)
+	from := timestamp.Timestamp{PhysicalTime: 10}
+	ok, err := session.CompleteSubscription(t.Context(), id, generation, mockLogtail(table, from), nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, receiveCapturedLogtailResponse(t, transport).GetSubscribeResponse())
+	to := from.Next()
+	server.publishEvent(t.Context(), event{to: to, logtails: []logtail.TableLogtail{mockLogtail(mockTable(9, 9, 9), to)}})
+	require.True(t, session.beginLazyCatalogActivation(7, 1))
+	phase := &catalogActivationPhase1{activation: catalogActivation{timeout: time.Second, accountID: 7, seq: 1, session: session}}
+	for i, table := range lazyCatalogTableIDs {
+		phase.tails[i] = mockLogtail(table, from)
+	}
+	server.sendActivation(t.Context(), phase)
+	progress := receiveCapturedLogtailResponse(t, transport).GetUpdateResponse()
+	require.NotNil(t, progress)
+	require.Empty(t, progress.LogtailList)
+	require.Equal(t, to, *progress.To)
+	ack := receiveCapturedLogtailResponse(t, transport).GetActivateAccountForCatalogResponse()
+	require.NotNil(t, ack)
+	require.Equal(t, to, *ack.TargetTs)
+}
+
 func TestReadBarrierDoesNotRegressNewerSessionProgress(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
