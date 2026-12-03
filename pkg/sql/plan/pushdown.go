@@ -849,7 +849,17 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	}
 	scanNode.FilterList = filters
 
+	boundedCandidate := builder.compCtx.GetProcess().Ctx.Value(defines.IvfCandidateSearch{}) != nil
+	if boundedCandidate {
+		// The caller verifies every returned row's version and list. Use
+		// composite-prefix conditions only to prune disjoint blocks. A
+		// residual row filter between per-block and global Top-K could hide
+		// nearer eligible rows. Other plan shapes keep regular SQL Top-K.
+		scanNode.FilterList = nil
+	}
+
 	scanNode.IndexReaderParam = &plan.IndexReaderParam{
+		SkipNaN: boundedCandidate,
 		OrderBy: []*plan.OrderBySpec{
 			{
 				Expr:      orderFunc,

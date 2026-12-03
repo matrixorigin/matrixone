@@ -351,3 +351,58 @@ func TestSqlProcessServiceAndAccount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(42), acc)
 }
+
+func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	parent := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	proc.ReplaceTopCtx(parent)
+	proc.BuildPipelineContext(parent)
+	defer proc.Cancel(nil)
+
+	keys := []byte{0, 0x27, 0x80, 0xff}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	calls := 0
+	var native bool
+	capture := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+		calls++
+		if native {
+			require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
+			require.Equal(t, true, ctx.Value(defines.IvfCandidateSearch{}))
+			require.Nil(t, ctx.Value(defines.IvfExactSearch{}))
+			require.False(t, opts.StatementOption().HasParams())
+		} else {
+			require.Empty(t, ctx.Value(defines.IvfMembershipFilter{}))
+			require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
+			require.Nil(t, ctx.Value(defines.IvfCandidateSearch{}))
+			params, err := opts.StatementOption().Params(mp)
+			require.NoError(t, err)
+			defer params.Free(mp)
+			require.Equal(t, keys, params.GetBytesAt(0))
+		}
+		return executor.Result{}, nil
+	}}
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, capture)
+	t.Cleanup(func() {
+		if hadPrevious {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, capture)
+		}
+	})
+
+	for _, caller := range []*SqlProcess{NewSqlProcess(proc), NewSqlProcessWithContext(NewSqlContext(parent, proc.GetService(), nil, 7, nil))} {
+		caller.IvfMembershipFilter = []byte("outer")
+		native = false
+		_, err := RunIvfScalarSearch(caller, "SELECT ?", string(keys))
+		require.NoError(t, err)
+		native = true
+		_, err = RunIvfCandidateSearch(caller, "SELECT 1", keys)
+		require.NoError(t, err)
+		require.Nil(t, caller.GetContext().Value(defines.IvfCandidateSearch{}))
+		require.Equal(t, []byte("outer"), caller.IvfMembershipFilter)
+	}
+	require.Equal(t, 4, calls)
+}

@@ -15,6 +15,8 @@
 package disttae
 
 import (
+	"context"
+	"errors"
 	"reflect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -41,6 +43,7 @@ func isNilMembershipFilter(filter docfilter.MembershipFilter) bool {
 // reader builder. The returned filter is shareable; owned reports whether this
 // call created its builder reference and therefore must Free it.
 func prepareMembershipFilter(
+	ctx context.Context,
 	hint engine.FilterHint,
 	admission docfilter.MemoryAdmission,
 ) (
@@ -73,6 +76,16 @@ func prepareMembershipFilter(
 		admission,
 	)
 	if err != nil {
+		var denied *docfilter.MemoryAdmissionError
+		if hint.CertifiedIVFCandidate && !hint.Must && errors.As(err, &denied) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return engine.FilterHint{}, nil, false, ctxErr
+			}
+			// Omitting the hint yields a superset. The IVF caller must certify
+			// the returned prefix or run its exact source semijoin.
+			hint.MembershipFilterBytes = nil
+			return hint, nil, false, nil
+		}
 		return engine.FilterHint{}, nil, false, err
 	}
 	hint.MembershipFilterBytes = nil
