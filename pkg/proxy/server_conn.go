@@ -793,6 +793,8 @@ type CNServer struct {
 	reqLabel labelInfo
 	// cnLabel is the labels that CN server has.
 	cnLabel map[string]metadata.LabelList
+	// pluginSelected records an admitted plugin.Select decision for this backend.
+	pluginSelected bool
 	// hash keep the hash in it.
 	hash LabelHash
 	// uuid of the CN server.

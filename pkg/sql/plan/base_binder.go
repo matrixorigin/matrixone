@@ -4493,6 +4493,16 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 					}
 				}
 				typ := makePlan2Type(&castType)
+				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
+					castType.Oid == types.T_varchar &&
+					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun) {
+					// An implicit cast would put the argument in a new vector and
+					// lose its source kind. Decode the parameter as VARCHAR directly.
+					param := *args[idx]
+					param.Typ = typ
+					args[idx] = &param
+					continue
+				}
 				args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
 				if err != nil {
 					return nil, err

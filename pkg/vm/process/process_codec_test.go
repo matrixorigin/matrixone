@@ -358,10 +358,12 @@ func TestCodecServiceRoundTripsPreparedRowsFrameParams(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(frameParams, []byte("1"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(frameParams, []byte("0"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(frameParams, []byte("true"), false, proc.Mp()))
-	proc.SetPrepareParamsWithMeta(frameParams, []bool{true, false, false}, []vector.PrepareParamKind{
+	require.NoError(t, vector.AppendBytes(frameParams, []byte("1.0000001e+08"), false, proc.Mp()))
+	proc.SetPrepareParamsWithMeta(frameParams, []bool{true, false, false, false}, []vector.PrepareParamKind{
 		vector.PrepareParamNone,
 		vector.PrepareParamDecimal,
 		vector.PrepareParamBoolean,
+		vector.PrepareParamFloat32,
 	})
 
 	svc := NewCodecService(fakeCodecTxnClient{op: fakeCodecTxnOperator{}}, nil, nil, nil, nil, nil, nil, nil)
@@ -371,10 +373,10 @@ func TestCodecServiceRoundTripsPreparedRowsFrameParams(t *testing.T) {
 	info := pipeline.ProcessInfo{}
 	require.NoError(t, info.Unmarshal(payload))
 	require.Equal(t, []bool{
-		true, false, false,
-		false, true, false,
-		false, true, false,
-		false, false, true,
+		true, false, false, false,
+		false, true, false, true,
+		false, true, false, false,
+		false, false, true, true,
 	}, info.PrepareParams.IsBin)
 	decodedProc, err := svc.Decode(context.Background(), info)
 	require.NoError(t, err)
@@ -382,18 +384,21 @@ func TestCodecServiceRoundTripsPreparedRowsFrameParams(t *testing.T) {
 
 	decodedParams := decodedProc.GetPrepareParams()
 	require.NotNil(t, decodedParams)
-	require.Equal(t, 3, decodedParams.Length())
+	require.Equal(t, 4, decodedParams.Length())
 	require.False(t, decodedParams.GetNulls().Contains(0))
 	require.False(t, decodedParams.GetNulls().Contains(1))
 	require.False(t, decodedParams.GetNulls().Contains(2))
+	require.False(t, decodedParams.GetNulls().Contains(3))
 	require.True(t, decodedProc.GetPrepareParamIsBin(0))
 	require.False(t, decodedProc.GetPrepareParamIsBin(1))
 	require.Equal(t, vector.PrepareParamNone, decodedProc.GetPrepareParamKind(0))
 	require.Equal(t, vector.PrepareParamDecimal, decodedProc.GetPrepareParamKind(1))
 	require.Equal(t, vector.PrepareParamBoolean, decodedProc.GetPrepareParamKind(2))
+	require.Equal(t, vector.PrepareParamFloat32, decodedProc.GetPrepareParamKind(3))
 	require.Equal(t, "1", decodedParams.GetStringAt(0))
 	require.Equal(t, "0", decodedParams.GetStringAt(1))
 	require.Equal(t, "true", decodedParams.GetStringAt(2))
+	require.Equal(t, "1.0000001e+08", decodedParams.GetStringAt(3))
 }
 
 func TestCodecServiceDecodesLegacyPrepareParamsWithoutBinaryFlags(t *testing.T) {

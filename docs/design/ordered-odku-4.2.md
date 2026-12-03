@@ -79,8 +79,9 @@ leave an empty pre-change phase and comparison set.
 
 For each strictly increasing source ordinal:
 
-1. Resolve the first eligible current physical conflict in constraint order,
-   or allocate an insert owner. An insert runs CHECK/NOT NULL on the inserted row and
+1. Validate the materialized incoming row against the table CHECK constraints.
+   Resolve the first eligible current physical conflict in constraint order,
+   or allocate an insert owner. An insert enforces NOT NULL and
    is eligible for applicable non-self FKs.
 2. For an update, retain the immediate before-image. Execute explicit RHSs
    exactly once in order; each sees earlier assignments. Evaluate the first

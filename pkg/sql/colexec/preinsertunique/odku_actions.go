@@ -169,7 +169,7 @@ func (preInsertUnique *PreInsertUnique) prepareODKUActions(proc *process.Process
 	if a.insertChecks, err = odkueval.CompileChecks(c.InsertChecks, left, right, proc, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
-	a.directInsert = a.staticKeys && odkueval.DirectNotNullChecks(a.insertChecks, c.InputColumns)
+	a.directInsert = c.InputCheckCount == 0 && a.staticKeys && odkueval.DirectNotNullChecks(a.insertChecks, c.InputColumns)
 	if a.updateChecks, err = odkueval.CompileChecks(c.UpdateChecks, left, right, proc, preInsertUnique.allocationAccount); err != nil {
 		return err
 	}
@@ -392,6 +392,15 @@ func odkuSourceOrdinalAt(v *vector.Vector, row int) int64 {
 	return vector.GetFixedAtNoTypeCheck[int64](v, row)
 }
 
+func (a *odkuActions) useIncomingImage(columns []int32) {
+	for i, p := range columns {
+		a.image.Vecs[i] = a.nullImage.Vecs[i]
+		if p >= 0 {
+			a.image.Vecs[i] = a.incoming.Vecs[p]
+		}
+	}
+}
+
 // Keep the most recent image pending until it is superseded or emitted as a
 // final row. Only superseded images need transient FK validation; final images
 // must reach the existing parent-lock/retry path before a missing-parent error.
@@ -404,6 +413,15 @@ func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process,
 	if !a.directInsert {
 		if err := preInsertUnique.copyODKURow(proc, a.incoming, a.source, a.sourceRow, c.SourceColumns); err != nil {
 			return err
+		}
+		// An input error belongs to this ordinal, not to the entire source
+		// batch. Reuse the compiled table CHECKs on the already materialized
+		// image before looking up or mutating any target for this action.
+		if c.InputCheckCount > 0 {
+			a.useIncomingImage(c.InputColumns)
+			if err := odkueval.EvaluateChecks(a.updateChecks[:c.InputCheckCount], a.image, a.incoming, proc); err != nil {
+				return err
+			}
 		}
 	}
 	owner := int64(-1)
@@ -474,12 +492,7 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 	insert := owner < 0
 	changed := insert
 	if insert {
-		for i, p := range c.InputColumns {
-			a.image.Vecs[i] = a.nullImage.Vecs[i]
-			if p >= 0 {
-				a.image.Vecs[i] = a.incoming.Vecs[p]
-			}
-		}
+		a.useIncomingImage(c.InputColumns)
 		owner = int64(preInsertUnique.ctr.actionRows.images.RowCount())
 		if err := odkueval.EvaluateChecks(a.insertChecks, a.image, a.incoming, proc); err != nil {
 			return err

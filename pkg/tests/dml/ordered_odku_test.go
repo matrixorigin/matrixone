@@ -595,13 +595,13 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into check_unknown values(1,10,null),(2,10,2) on duplicate key update v=values(v)")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select * from check_unknown"))
 		})
-		t.Run("duplicate validates the assigned row", func(t *testing.T) {
+		t.Run("duplicate checks incoming and assigned rows", func(t *testing.T) {
 			for _, tc := range []struct {
 				name, values, update, message string
 				wantError                     bool
 			}{
-				{"primary repaired", "(1,90,1,-1)", "v=2", "", false},
-				{"unique repaired", "(9,10,1,-1)", "v=2", "", false},
+				{"invalid primary input", "(1,90,1,-1)", "v=2", "positive_incoming", true},
+				{"invalid unique input", "(9,10,1,-1)", "v=2", "positive_incoming", true},
 				{"invalid assignment", "(9,10,1,1)", "v=-1", "positive_incoming", true},
 				{"unique not null repaired", "(9,10,1,NULL)", "v=2", "", false},
 				{"unique foreign key repaired", "(9,10,999,1)", "pid=1,v=2", "", false},
@@ -643,10 +643,11 @@ func TestODKUSystematicSQL(t *testing.T) {
 
 			exec(t, "create table explicit_nn (id int primary key,v int,constraint require_v check(v is not null))")
 			exec(t, "insert into explicit_nn values(1,1)")
-			exec(t, "insert into explicit_nn values(1,null) on duplicate key update v=2")
+			_, err = conn.ExecContext(ctx, "insert into explicit_nn values(1,null) on duplicate key update v=2")
+			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Check constraint 'require_v' is violated")
 			_, err = conn.ExecContext(ctx, "insert into explicit_nn values(1,1) on duplicate key update v=null")
 			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Check constraint 'require_v' is violated")
-			require.Equal(t, []string{"1|2"}, rows(t, "select * from explicit_nn"))
+			require.Equal(t, []string{"1|1"}, rows(t, "select * from explicit_nn"))
 		})
 		t.Run("incoming not null across retained batches", func(t *testing.T) {
 			exec(t, "create table incoming_batches(id bigint primary key,u int unique,v int not null)")
@@ -659,15 +660,15 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into incoming_batches select result+100,10,2 from generate_series(1,8193) g order by result on duplicate key update v=values(v)")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select id,u,v from incoming_batches"))
 		})
-		t.Run("generated check validates the selected action", func(t *testing.T) {
+		t.Run("generated check validates incoming and assigned rows", func(t *testing.T) {
 			exec(t, "create table incoming_generated(id int primary key,u int unique,a int,g int generated always as(a*2) stored,constraint positive_generated_input check(g>0))")
 			for _, tc := range []struct {
 				name, values string
 				wantError    bool
 			}{
 				{"invalid insert", "(8,80,-1)", true},
-				{"primary repaired", "(1,90,-1)", false},
-				{"unique repaired", "(9,10,-1)", false},
+				{"invalid primary input", "(1,90,-1)", true},
+				{"invalid unique input", "(9,10,-1)", true},
 				{"unique null repaired", "(9,10,null)", false},
 				{"unique valid", "(9,10,3)", false},
 			} {

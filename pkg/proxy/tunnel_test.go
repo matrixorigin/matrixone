@@ -874,7 +874,12 @@ func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	logger := rt.Logger()
 
 	ctx := context.Background()
-	tun := newTunnel(ctx, logger, newCounterSet())
+	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
+		clusterservice.WithServices([]metadata.CNService{
+			{ServiceID: "draining", WorkState: metadata.WorkState_Draining},
+		}, nil))
+	t.Cleanup(cluster.Close)
+	tun := newTunnel(ctx, logger, newCounterSet(), withRebalancer(&rebalancer{mc: cluster}))
 	tun.cc = &clientConn{connID: 1}
 	tun.mu.started = true
 	tun.mu.csp = &pipe{}
@@ -882,23 +887,25 @@ func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	tun.mu.scp.src = newMySQLConn("", nil, 0, nil, nil, false, 0)
 	tun.mu.scp.mu.inTxn = true
 
-	queue := make(chan *tunnel, 1)
-	deliver := newTunnelDeliver(queue, logger)
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	tun.mu.sc = &mockServerConn{cn: &CNServer{uuid: "draining"}}
+	queue := make(chan transferRequest, 1)
+	deliver := newTunnelDeliver(queue, logger, nil)
+	request := transferRequest{tunnel: tun, source: "draining", typ: transferByScaling}
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 
 	queued := <-queue
-	require.Same(t, tun, queued)
-	require.Error(t, queued.transfer(ctx))
-	require.True(t, tun.transferIntent.Load())
-	defer tun.setTransferIntent(false)
+	require.Equal(t, request, queued)
+	require.Error(t, queued.tunnel.transfer(ctx, queued.typ))
+	require.True(t, tun.hasTransferIntent())
+	defer tun.setTransferIntent(noTransferIntent)
 
 	tun.mu.Lock()
 	require.False(t, tun.mu.inTransfer)
 	tun.mu.Unlock()
 
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 }
 
 func TestTransferSyncInTransferLatch(t *testing.T) {
@@ -910,6 +917,8 @@ func TestTransferSyncInTransferLatch(t *testing.T) {
 	t.Run("skip_when_async_transfer_in_progress", func(t *testing.T) {
 		tun := newTunnel(ctx, logger, newCounterSet())
 		tun.mu.inTransfer = true
+		tun.setTransferIntent(transferByRebalance)
+		t.Cleanup(func() { tun.setTransferIntent(noTransferIntent) })
 
 		require.NoError(t, tun.transferSync(ctx))
 
@@ -925,11 +934,11 @@ func TestTransferSyncInTransferLatch(t *testing.T) {
 		tun.mu.scp = &pipe{}
 		tun.mu.scp.src = newMySQLConn("", nil, 0, nil, nil, false, 0)
 		tun.mu.scp.mu.inTxn = true
-		tun.setTransferIntent(true)
-		defer tun.setTransferIntent(false)
+		tun.setTransferIntent(transferByRebalance)
+		defer tun.setTransferIntent(noTransferIntent)
 
 		require.Error(t, tun.transferSync(ctx))
-		require.True(t, tun.transferIntent.Load())
+		require.True(t, tun.hasTransferIntent())
 
 		tun.mu.Lock()
 		require.False(t, tun.mu.inTransfer)
@@ -945,41 +954,33 @@ func TestSetTransferIntentUpdatesGaugeOnStateChange(t *testing.T) {
 	tun := newTunnel(context.Background(), logger, newCounterSet())
 	before := testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge)
 
-	tun.setTransferIntent(true)
+	tun.setTransferIntent(transferByRebalance)
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(true)
+	tun.setTransferIntent(transferByRebalance)
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(false)
+	tun.setTransferIntent(noTransferIntent)
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(false)
+	tun.setTransferIntent(noTransferIntent)
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 }
 
-func TestSetTransferIntentUsesAttemptedTransferType(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	runtime.SetupServiceBasedRuntime("", rt)
-	logger := rt.Logger()
-
-	tun := newTunnel(
-		context.Background(),
-		logger,
-		newCounterSet(),
-		withRebalancePolicy(RebalancePolicyPassive),
-	)
+func TestPassiveTransferIntentAndClose(t *testing.T) {
+	tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet(),
+		withRebalancePolicy(RebalancePolicyPassive))
+	t.Cleanup(func() { require.NoError(t, tun.Close()) })
 	before := testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge)
 
-	attemptedType := transferByScaling
-	tun.setTransferType(transferByRebalance)
-	tun.setTransferIntentForType(true, attemptedType)
-	require.True(t, tun.transferIntent.Load())
+	tun.setTransferIntent(transferByRebalance)
+	require.False(t, tun.hasTransferIntent())
+	tun.setTransferIntent(transferByScaling)
+	require.True(t, tun.hasTransferIntent())
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferType(transferByRebalance)
-	tun.setTransferIntent(false)
-	require.False(t, tun.transferIntent.Load())
+	require.NoError(t, tun.Close())
+	require.False(t, tun.hasTransferIntent())
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 }
 
@@ -1481,14 +1482,14 @@ func Test_transfer(t *testing.T) {
 	tun.mu.Unlock()
 
 	///test 1
-	err := tun.transfer(ctx)
+	err := tun.transfer(ctx, transferByRebalance)
 	assert.Error(t, err)
 
 	///test 2
 	p2.mu.Lock()
 	p2.mu.started = false
 	p2.mu.Unlock()
-	err = tun.transfer(ctx)
+	err = tun.transfer(ctx, transferByRebalance)
 	assert.Error(t, err)
 
 	///test 3
@@ -1498,19 +1499,14 @@ func Test_transfer(t *testing.T) {
 	p1.mu.Lock()
 	p1.mu.started = false
 	p1.mu.Unlock()
-	err = tun.transfer(ctx)
+	err = tun.transfer(ctx, transferByRebalance)
 	assert.NoError(t, err)
 
-	///test 4
-	p2.mu.Lock()
-	p2.mu.started = false
-	p2.mu.Unlock()
-	p1.mu.Lock()
-	p1.mu.started = false
-	p1.mu.Unlock()
-	err = tun.transferSync(ctx)
-	assert.Error(t, err)
-
+	// The failed restart closed the tunnel. A client response can no longer
+	// claim a migration.
+	require.True(t, tun.mu.closed)
+	require.NoError(t, tun.transferSync(ctx))
+	require.False(t, tun.mu.inTransfer)
 }
 
 func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
@@ -1559,6 +1555,7 @@ func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
 	tun.mu.csp.mu.lastCmdTime = now
 	tun.mu.scp.mu.lastCmdTime = now.Add(time.Second)
 
+	tun.setTransferIntent(transferByRebalance)
 	err := tun.transferSync(ctx)
 	require.ErrorContains(t, err, "route failed in transfer")
 	require.Equal(t, 1, source.sourceCalls)
