@@ -161,9 +161,6 @@ func (t *CDCDao) CreateTask(
 		if insertSql, err = opts.ToInsertTaskSQL(ctx, tx, t.ses.GetService()); err != nil {
 			return
 		}
-		if err = lockCDCSchemaEvolution(ctx, tx); err != nil {
-			return 0, err
-		}
 		if rowsAffected, err = ExecuteAndGetRowsAffected(ctx, tx, insertSql); err != nil {
 			return
 		}
@@ -174,23 +171,6 @@ func (t *CDCDao) CreateTask(
 		ctx, opts.BuildTaskMetadata(), details, creatTaskJob,
 	)
 	return
-}
-
-// Use the task-storage transaction: a lock acquired by the initiating
-// session would not belong to the transaction that publishes the CDC task.
-func lockCDCSchemaEvolution(ctx context.Context, tx taskservice.SqlExecutor) error {
-	rows, err := tx.QueryContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for share")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
-	}
-	return rows.Close()
 }
 
 func (t *CDCDao) ShowTasks(
