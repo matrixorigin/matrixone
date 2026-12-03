@@ -37,8 +37,8 @@ func exactSearchMatcher(want string) func([]byte) (bool, error) {
 	}
 }
 
-func (doc ByteJson) testSearchStringPaths(ctx context.Context, paths []*Path, match func([]byte) (bool, error), stop bool, maxBytes int) ([]string, error) {
-	locations, _, release, err := doc.searchStringPaths(ctx, paths, match, stop, maxBytes, nil)
+func (bj ByteJson) testSearchStringPaths(ctx context.Context, paths []*Path, match func([]byte) (bool, error), stop bool, maxBytes int) ([]string, error) {
+	locations, _, release, err := bj.searchStringPaths(ctx, paths, match, stop, maxBytes, nil)
 	if release != nil {
 		release()
 	}
