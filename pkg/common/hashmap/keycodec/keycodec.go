@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
 )
 
 // ValidVectors verifies that each vector covers the requested logical rows.
@@ -479,13 +478,13 @@ func canonicalByteJSONValid(value bytejson.ByteJson) bool {
 		_, ok := bytejson.CanonicalNumberSize(value)
 		return ok
 	case bytejson.TpCodeString, bytejson.TpCodeDate, bytejson.TpCodeTime, bytejson.TpCodeDatetime:
-		_, ok := bytejsonvalidate.UvarintPayload(value.Data)
+		_, ok := bytejson.ValidUvarintPayload(value.Data)
 		return ok
 	case bytejson.TpCodeBlob, bytejson.TpCodeOpaque, bytejson.TpCodeBit:
 		_, ok := bytejson.CanonicalBinarySize(value)
 		return ok
 	case bytejson.TpCodeArray, bytejson.TpCodeObject:
-		return bytejsonvalidate.Container(value.Type, value.Data, func(tp byte, data []byte) bool {
+		return bytejson.ValidContainer(value.Type, value.Data, func(tp byte, data []byte) bool {
 			return canonicalByteJSONValid(bytejson.ByteJson{Type: bytejson.TpCode(tp), Data: data})
 		})
 	default:
