@@ -39,11 +39,14 @@ type scaling struct {
 	// mc is MO-Cluster instance, which is used to get CN servers.
 	mc clusterservice.MOCluster
 	// tunnelDeliver is used to deliver tunnel to the queue.
-	tunnelDeliver TunnelDeliver
+	tunnelDeliver *tunnelDeliver
+	// Keep observed drains while the source still has sessions. Discovery can
+	// remove the CN before a busy tunnel admits the first transfer.
+	draining map[string]struct{}
 }
 
 func newScaling(
-	cm *connManager, tunnelDeliver TunnelDeliver, mc clusterservice.MOCluster, logger *log.MOLogger, disabled bool,
+	cm *connManager, tunnelDeliver *tunnelDeliver, mc clusterservice.MOCluster, logger *log.MOLogger, disabled bool,
 ) *scaling {
 	return &scaling{
 		interval:      defaultScalingInterval,
@@ -52,6 +55,7 @@ func newScaling(
 		connManager:   cm,
 		mc:            mc,
 		tunnelDeliver: tunnelDeliver,
+		draining:      make(map[string]struct{}),
 	}
 }
 
@@ -61,7 +65,7 @@ func (s *scaling) run(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			s.doScaling()
+			s.doScaling(ctx)
 		case <-ctx.Done():
 			s.logger.Info("scaling runner ended")
 			return
@@ -69,30 +73,37 @@ func (s *scaling) run(ctx context.Context) {
 	}
 }
 
-func (s *scaling) doScaling() {
+func (s *scaling) doScaling(ctx context.Context) {
 	if s.disabled {
 		return
 	}
-	drainingCNs := make([]string, 0, 100)
-	s.mc.GetCNService(clusterservice.NewSelectAll(), func(s metadata.CNService) bool {
-		if isDraining(s) {
-			drainingCNs = append(drainingCNs, s.ServiceID)
-		}
-		return true
-	})
-	v2.ProxyDrainCounter.Add(float64(len(drainingCNs)))
-	for _, cn := range drainingCNs {
-		tuns := s.connManager.getTunnelsByCNID(cn)
-		tunNum := len(tuns)
-		if tunNum == 0 {
+	var observed int
+	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, s.mc, clusterservice.NewSelector(),
+		func(cn metadata.CNService) bool {
+			if isDraining(cn) {
+				observed++
+				s.draining[cn.ServiceID] = struct{}{}
+			} else {
+				delete(s.draining, cn.ServiceID)
+			}
+			return true
+		})
+	if err != nil {
+		return
+	}
+	v2.ProxyDrainCounter.Add(float64(observed))
+	for cn := range s.draining {
+		tunnels := s.connManager.getTunnelsByCNID(cn)
+		if len(tunnels) == 0 {
+			delete(s.draining, cn)
 			continue
 		}
 		s.logger.Info("transferring tunnels on CN",
-			zap.Int("tunnel number", len(tuns)),
+			zap.Int("tunnel number", len(tunnels)),
 			zap.String("CN ID", cn),
 		)
-		for _, t := range tuns {
-			s.tunnelDeliver.Deliver(t, transferByScaling)
+		for _, t := range tunnels {
+			s.tunnelDeliver.deliver(transferRequest{tunnel: t, source: cn, typ: transferByScaling})
 		}
 	}
 }
