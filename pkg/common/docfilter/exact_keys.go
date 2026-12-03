@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"math"
 	"reflect"
 	"slices"
@@ -39,12 +40,30 @@ type exactKeys struct {
 	rows             [][]uint64
 	typ              types.Type
 	serialFloatProbe types.T
+	prefixedVarchar  bool
 	refs             refs.Count
 	release          func()
 }
 
 func (f *exactKeys) value(address uint64) []byte {
-	return f.views[address>>13].GetRawBytesAt(int(address & 8191))
+	return f.views[address/keycodec.KeyChunkRows].GetRawBytesAt(int(address % keycodec.KeyChunkRows))
+}
+
+// Put a byte-ordered prefix in the unused high half of a chunk address. Zero
+// padding preserves order when prefixes differ; equal prefixes (including a
+// short key and its NUL extension) still require the full byte comparison.
+func varcharPrefix(value []byte) uint32 {
+	if len(value) >= 4 {
+		return binary.BigEndian.Uint32(value)
+	}
+	var prefix [4]byte
+	copy(prefix[:], value)
+	return binary.BigEndian.Uint32(prefix[:])
+}
+
+func (f *exactKeys) varcharValue(entry uint64) []byte {
+	address := uint32(entry)
+	return f.views[address/keycodec.KeyChunkRows].GetBytesAt(int(address % keycodec.KeyChunkRows))
 }
 
 func (f *exactKeys) compare(left, right []byte) int {
@@ -125,6 +144,17 @@ func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	f.views = make([]vector.Vector, keys.ChunkCount())
 	runs := make([][]uint64, len(f.views))
 	compareRows := func(a, b uint64) int { return f.compare(f.value(a), f.value(b)) }
+	// Guard by chunk count, not live rows: a payload may have short chunks.
+	f.prefixedVarchar = serialFloatProbe == 0 && typ.Oid == types.T_varchar &&
+		!types.IsUnicodeCollation(typ.Charset) && parts <= (1<<32)/keycodec.KeyChunkRows
+	if f.prefixedVarchar {
+		compareRows = func(a, b uint64) int {
+			if x, y := a>>32, b>>32; x != y {
+				return cmp.Compare(x, y)
+			}
+			return bytes.Compare(f.varcharValue(a), f.varcharValue(b))
+		}
+	}
 	var packedWidth int
 	var packedTag byte
 	if serialFloatProbe != 0 {
@@ -168,7 +198,11 @@ func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 					run = append(run, math.Float64bits(x.(float64)))
 				}
 			} else if !f.notJoinable(value) {
-				run = append(run, uint64(part)<<13|uint64(row))
+				address := uint64(part)*keycodec.KeyChunkRows + uint64(row)
+				if f.prefixedVarchar {
+					address |= uint64(varcharPrefix(value)) << 32
+				}
+				run = append(run, address)
 			}
 		}
 		slices.SortFunc(run, compareRows)
@@ -240,6 +274,9 @@ func (f *exactKeys) Test(value []byte) bool {
 	if !f.Valid() || f.notJoinable(value) {
 		return false
 	}
+	if f.prefixedVarchar {
+		return f.testPrefixedVarchar(value)
+	}
 	if f.serialFloatProbe != 0 {
 		var bits uint64
 		// typeswitch:partial NewExactSerialFloatKeys admits only 4-byte FLOAT and 8-byte DOUBLE keys.
@@ -269,6 +306,25 @@ func (f *exactKeys) Test(value []byte) bool {
 	rows := f.rows[i]
 	j := sort.Search(len(rows), func(j int) bool { return f.compare(f.value(rows[j]), value) >= 0 })
 	return j < len(rows) && f.compare(f.value(rows[j]), value) == 0
+}
+
+func (f *exactKeys) testPrefixedVarchar(value []byte) bool {
+	prefix := varcharPrefix(value)
+	compare := func(entry uint64, key []byte) int {
+		if p := uint32(entry >> 32); p != prefix {
+			return cmp.Compare(p, prefix)
+		}
+		return bytes.Compare(f.varcharValue(entry), key)
+	}
+	i := sort.Search(len(f.rows), func(i int) bool {
+		row := f.rows[i]
+		return compare(row[len(row)-1], value) >= 0
+	})
+	if i == len(f.rows) {
+		return false
+	}
+	_, found := slices.BinarySearchFunc(f.rows[i], value, compare)
+	return found
 }
 
 func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {

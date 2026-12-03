@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -68,22 +69,86 @@ func TestExactKeysGloballySortedChunks(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+func marshalExactStringKeys(tb testing.TB, mp *mpool.MPool, typ types.Type, rows []string, nullRows ...int) []byte {
+	tb.Helper()
+	v := vector.NewVec(typ, mp)
+	defer v.Free(mp)
+	for i, row := range rows {
+		require.NoError(tb, vector.AppendBytes(v, []byte(row), slices.Contains(nullRows, i), mp))
+	}
+	data, err := v.MarshalBinary()
+	require.NoError(tb, err)
+	return data
+}
+
+func TestExactVarcharBytewiseMembership(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	typ := types.T_varchar.ToType()
+	const longKey = "same-prefix-out-of-line-abcdefghijklmnopqrstuvwxyz-"
+	first := []string{"\xff\x00", longKey + "z", "", "a\x00", "\x80", "ab\x00c", "abc\x00"}
+	second := []string{longKey + "a", "\xff", "abc", "a", longKey + "z", "a\x00\x00\x00"}
+	open := func(chunks ...[]byte) MembershipFilter {
+		t.Helper()
+		keys, err := keycodec.NewKeyPayload(ctx, chunks, 0, nil)
+		require.NoError(t, err)
+		defer keys.Release()
+		f, err := NewExactKeys(ctx, keys, typ, nil)
+		require.NoError(t, err)
+		t.Cleanup(f.Free)
+		return f
+	}
+	f := open(
+		marshalExactStringKeys(t, mp, typ, first),
+		marshalExactStringKeys(t, mp, typ, second),
+		marshalExactStringKeys(t, mp, typ, []string{""}, 0),
+	)
+
+	want := make(map[string]bool)
+	for _, key := range slices.Concat(first, second) {
+		want[key] = true
+	}
+	misses := []string{"\x00", "a\x00\x00", "abc\x00\x00", "abc ", "ab\x00d", "same", longKey, longKey + "m", "\x7f", "\xfe", "\xff\xff"}
+	for _, probe := range slices.Concat(first, second, misses) {
+		require.Equalf(t, want[probe], f.Test([]byte(probe)), "probe %q", probe)
+	}
+	require.False(t, open(marshalExactStringKeys(t, mp, typ, []string{""}, 0)).Test(nil), "NULL is not an empty string")
+}
+
 func TestExactKeysUsesPrimaryKeyDomain(t *testing.T) {
 	mp := mpool.MustNewZero()
-	v := vector.NewVec(types.T_varchar.ToType(), mp)
-	defer v.Free(mp)
-	require.NoError(t, vector.AppendBytes(v, []byte("char-key "), false, mp))
-	data, err := v.MarshalBinary()
-	require.NoError(t, err)
+	// Equivalent CHAR probes must not be rejected by unequal four-byte prefixes.
+	data := marshalExactStringKeys(t, mp, types.T_varchar.ToType(), []string{"a   "})
 	keys, err := keycodec.NewKeyPayload(context.Background(), [][]byte{data}, 0, nil)
 	require.NoError(t, err)
 	defer keys.Release()
 	f, err := NewExactKeys(context.Background(), keys, types.T_char.ToType(), nil)
 	require.NoError(t, err)
 	defer f.Free()
-	require.True(t, f.Test([]byte("char-key")))
-	require.True(t, f.Test([]byte("char-key    ")))
+	require.True(t, f.Test([]byte("a")))
+	require.True(t, f.Test([]byte("a    ")))
 	require.False(t, f.Test([]byte("different")))
+}
+
+func TestExactVarcharUnicodeMatchesComparator(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	typ := types.NewWithCharset(types.T_varchar, 64, 0, types.CharsetUTF8MB4UnicodeCI)
+	stored := []string{"Z", "\u00c9", "\u00df", "resume"}
+	data := marshalExactStringKeys(t, mp, types.T_varchar.ToType(), stored)
+	keys, err := keycodec.NewKeyPayload(ctx, [][]byte{data}, 0, nil)
+	require.NoError(t, err)
+	defer keys.Release()
+	f, err := NewExactKeys(ctx, keys, typ, nil)
+	require.NoError(t, err)
+	defer f.Free()
+	for _, probe := range []string{"e", "E", "\u00e9", "z", "SS", "r\u00e9sum\u00e9", "x", "", "\xff"} {
+		value := []byte(probe)
+		want := slices.ContainsFunc(stored, func(key string) bool {
+			return types.CompareStringValues(typ, []byte(key), value) == 0
+		})
+		require.Equalf(t, want, f.Test(value), "probe %q", probe)
+	}
 }
 
 func TestExactKeysFloatNullAndCancellation(t *testing.T) {
@@ -157,6 +222,64 @@ func TestExactSerialFloatKeysPreserveStoredIdentity(t *testing.T) {
 				require.Zero(t, testing.AllocsPerRun(10, func() { f.Test(raw) }))
 			}
 			require.False(t, f.Test([]byte{0}), "wrong physical width")
+		})
+	}
+}
+
+// Run unchanged on the baseline and candidate. Both distributions use two
+// chunks of equal-length keys, with the same deterministic 50/50 probe mix.
+func BenchmarkExactVarcharMembership(b *testing.B) {
+	ctx := context.Background()
+	typ := types.T_varchar.ToType()
+	const n = 2 * keycodec.KeyChunkRows
+	for _, name := range []string{"varied-prefix", "shared-prefix"} {
+		b.Run(name, func(b *testing.B) {
+			key := func(i int) string {
+				suffix := uint32(i) * 2654435761
+				prefix := suffix
+				if name == "shared-prefix" {
+					prefix = 0x12345678
+				}
+				return fmt.Sprintf("%08x%08x-membership-key", prefix, suffix)
+			}
+			mp := mpool.MustNewZero()
+			var chunks [][]byte
+			for start := 0; start < n; start += keycodec.KeyChunkRows {
+				rows := make([]string, keycodec.KeyChunkRows)
+				for i := range rows {
+					rows[i] = key(2 * (start + i))
+				}
+				chunks = append(chunks, marshalExactStringKeys(b, mp, typ, rows))
+			}
+			keys, err := keycodec.NewKeyPayload(ctx, chunks, 0, nil)
+			require.NoError(b, err)
+			defer keys.Release()
+			b.Run("build", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					f, err := NewExactKeys(ctx, keys, typ, nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					f.Free()
+				}
+			})
+			b.Run("probe", func(b *testing.B) {
+				f, err := NewExactKeys(ctx, keys, typ, nil)
+				require.NoError(b, err)
+				defer f.Free()
+				var probes [256][]byte
+				for i := range probes {
+					probes[i] = []byte(key(2*((i*997)%n) + i%2))
+					require.Equal(b, i%2 == 0, f.Test(probes[i]))
+				}
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					f.Test(probes[i%len(probes)])
+					i++
+				}
+			})
 		})
 	}
 }
