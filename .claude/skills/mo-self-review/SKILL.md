@@ -27,13 +27,8 @@ These rules apply to Codex, Claude, and every other compatible reviewing agent.
   unproven risk, or item already accepted by the developer is **non-blocking**
   (or omitted). Do not turn every observation into a blocker: if everything is
   blocking, the label has lost its meaning.
-- MatrixOne upgrades by full-cluster shutdown only; old and new binaries never
-  serve one cluster together. "An older CN/TN cannot decode or run this" is not
-  a finding: never request, or block on the absence of, a per-feature
-  `MORPCVersion`, `AllCNsSupportProtocol`/capability gate, or old-peer
-  fallback. Check supported persisted state, backups and external contracts,
-  including changes to the meaning of existing stored definitions. Use the
-  [shared upgrade compatibility contract](../../../.agents/skills/mo-dev/references/upgrade-compatibility.md).
+- Without a trigger in the change map, skip the upgrade reference, release
+  lookup and report. Same-binary RPC needs no mixed-version check.
 - When uncertain, classify non-blocking and ask for the developer's decision;
   never use a blocking label merely to force attention or another review round.
 
@@ -78,6 +73,7 @@ logs, repeated summaries or the experiment/review chronology.
 |---|---|
 | Shared state, cancellation, close/terminal paths, callbacks, retry/restart, pooling/reuse, async cleanup | [references/concurrency-lifecycle.md](references/concurrency-lifecycle.md) |
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [executable probes](../../../.agents/skills/mo-self-review/references/executable-probes.md) |
+| Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [Shared upgrade compatibility contract](../../../.agents/skills/mo-dev/references/upgrade-compatibility.md) |
 
 ## Running this skill IS the review (don't retype the long prompt)
 
@@ -169,7 +165,7 @@ only the code and callers needed to verify the affected contracts.
 | **Control path** | Can cancel/close/reject/timeout make progress independently of the blocked operation, or does it wait on the same lock/channel/RPC? |
 | **State / generation** | Is every transition and failed transition defined? Can old work affect a restarted/reused generation or observe it before admission completes? |
 | **Resource lifecycle** | Every fd/goroutine/lock/alloc created on the change's paths — closed/released on **every** branch incl. error/panic? (→ §4 Q1) |
-| **Compatibility / boundary** | Do released formats, stored definitions, backups and external contracts work as expected on the target? Apply the shared upgrade compatibility contract. |
+| **Compatibility / boundary** | Which released operation, stored artifact or independently versioned consumer does the change affect? |
 | **Failure modes** | Every error return handled; partial failure leaves consistent state; no silent fallback that hides corruption. |
 | **Contract / API** | Callers updated on both ends of a protocol change; interface impls complete (compile-time `var _` checks intact). |
 | **Performance / scale** | On frequency-sensitive paths, did allocations, copies, scans, locks/atomics, goroutines, I/O, logs, or metric cardinality materially change? Benchmark/profile only when the cost can be material; otherwise record a bounded cost analysis. |
@@ -196,7 +192,7 @@ half* of the closure. Trace to the terminal node.
 
 | Change kind | Closure to walk end-to-end |
 |-------------|----------------------------|
-| storage / on-disk format | create → write → **read** → backup → **restore** → upgrade → restart |
+| storage / on-disk format | follow the changed writer or reader to its consumer, including restore, upgrade or restart when the changed contract reaches it |
 | operator (colexec) | Prepare → Call → **Reset** → Cleanup (+ the error branch) |
 | index / CDC | CREATE (+ InitSQL) → sync → query → reindex → DROP |
 | resource handle | create → hand-off → … → **Destroy/Free/Close** (all holders) |
