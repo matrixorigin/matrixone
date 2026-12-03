@@ -231,6 +231,7 @@ func TestPluginRouter_SelectBypassesBreakerOnTransfer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cn)
 	require.Equal(t, "cn0", cn.uuid)
+	require.True(t, cn.pluginSelected)
 }
 
 func TestPluginRouter_Route(t *testing.T) {
@@ -243,6 +244,7 @@ func TestPluginRouter_Route(t *testing.T) {
 		mockRecommendCNFn func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error)
 		expectErr         bool
 		expectUUID        string
+		expectPluginRoute bool
 		expectRefresh     int
 		filter            func(prevAddr string) bool
 	}{{
@@ -255,7 +257,8 @@ func TestPluginRouter_Route(t *testing.T) {
 				},
 			}, nil
 		},
-		expectUUID: "cn0",
+		expectUUID:        "cn0",
+		expectPluginRoute: true,
 	}, {
 		name: "recommend bypass",
 		mockRecommendCNFn: func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
@@ -312,8 +315,9 @@ func TestPluginRouter_Route(t *testing.T) {
 				Updated: true,
 			}, nil
 		},
-		expectUUID:    "cn0",
-		expectRefresh: 1,
+		expectUUID:        "cn0",
+		expectPluginRoute: true,
+		expectRefresh:     1,
 	}, {
 		name: "filter out current CN",
 		mockRecommendCNFn: func(ctx context.Context, ci clientInfo) (*plugin.Recommendation, error) {
@@ -348,6 +352,7 @@ func TestPluginRouter_Route(t *testing.T) {
 			} else {
 				require.NotNil(t, cn)
 				require.Equal(t, tt.expectUUID, cn.uuid)
+				require.Equal(t, tt.expectPluginRoute, cn.pluginSelected)
 			}
 			require.Equal(t, r.refreshCount, tt.expectRefresh)
 		})

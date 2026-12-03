@@ -387,7 +387,7 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 
 	predicate := fmt.Sprintf("%s IN (%s)",
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","))
-	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL, readerParam)
+	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL, readerParam, false)
 	if err != nil {
 		return "", err
 	}
@@ -403,49 +403,29 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 	predicate string,
 	pushdownFilterSQL string,
 	readerParam *plan.IndexReaderParam,
+	deferVectorFilter bool,
 ) (string, error) {
 	queryExpr, err := idx.entryQueryExpression(idxcfg, query)
 	if err != nil {
 		return "", err
 	}
-	distExpr := fmt.Sprintf("%s(%s, %s) as vec_dist",
-		metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
-		queryExpr,
-	)
-
-	selectCols := []string{
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-		distExpr,
+	entry := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
+	score := fmt.Sprintf("%s(%s, %s)", metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)], entry, queryExpr)
+	if !deferVectorFilter {
+		predicate += " AND " + entry + " IS NOT NULL"
 	}
-	for _, col := range includeCols {
-		selectCols = append(selectCols, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+col))
-	}
-
-	sql := fmt.Sprintf(
-		"SELECT %s FROM %s WHERE %s = %d AND %s AND %s IS NOT NULL",
-		strings.Join(selectCols, ", "),
-		sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-		version,
-		predicate,
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry),
-	)
 	if pushdownFilterSQL != "" {
-		// pushdownFilterSQL is produced by the optimizer's AST deparse path after
-		// column remap and validation, so this concatenation only stitches in
-		// controlled SQL emitted from bound plan expressions.
-		sql += " AND " + pushdownFilterSQL
+		predicate += " AND " + pushdownFilterSQL
 	}
+	var rangeTerms []string
 	if distRange := readerParam.GetDistRange(); distRange != nil {
-		// WHERE must qualify the original distance before each candidate LIMIT,
-		// including when the entries reader cannot push Top-K below a residual.
+		// Qualify in the original distance units and precision before each chunk LIMIT.
 		metricType, ok := metric.DistFuncNameToMetricType[readerParam.OrigFuncName]
 		if !ok {
 			return "", moerr.NewInternalErrorNoCtx("ivfflat: unknown distance function for range predicate")
 		}
 		distance := fmt.Sprintf("%s(%s, %s)", metric.MetricTypeToDistFuncName[metricType],
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry), queryExpr)
+			entry, queryExpr)
 		for _, side := range []struct {
 			kind  plan.BoundType
 			value *plan.Expr
@@ -464,10 +444,31 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 			if side.kind == plan.BoundType_INCLUSIVE {
 				side.op += "="
 			}
-			sql += " AND " + distance + " " + side.op + " " + strconv.FormatFloat(bound, 'e', -1, 64)
+			rangeTerms = append(rangeTerms, distance+" "+side.op+" "+strconv.FormatFloat(bound, 'e', -1, 64))
 		}
 	}
-	return sql + " ORDER BY vec_dist", nil
+	orderBy := "vec_dist"
+	rangePredicate := strings.Join(rangeTerms, " AND ")
+	if deferVectorFilter {
+		// Reading a wide entry in WHERE materializes it for every scanned key.
+		// Score only PK matches. NULL scores sort last and readSearchRows drops
+		// them, including padding on a page with fewer than LIMIT valid rows.
+		if rangePredicate == "" {
+			orderBy = entry + " IS NULL, vec_dist"
+		} else {
+			score = "CASE WHEN " + rangePredicate + " THEN " + score + " END"
+			orderBy = "vec_dist IS NULL, vec_dist"
+		}
+	} else if rangePredicate != "" {
+		predicate += " AND " + rangePredicate
+	}
+	selectCols := []string{sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk), score + " as vec_dist"}
+	for _, col := range includeCols {
+		selectCols = append(selectCols, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+col))
+	}
+	return fmt.Sprintf("SELECT %s FROM %s WHERE %s = %d AND %s ORDER BY %s",
+		strings.Join(selectCols, ", "), sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version), version, predicate, orderBy), nil
 }
 
 func sortAndLimitExactResults(
@@ -661,11 +662,16 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 	includeCols []string,
 	limit uint,
 ) ([]any, []float64, error) {
-	// Search the active index version across all lists. NULL entries cannot
-	// contribute a distance and must not use up the SQL Top-K budget.
 	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
-	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL, sqlproc.IndexReaderParam)
+	// A NULL can switch scoring kernels. Only CPU float32 L2 has the same
+	// precision on both paths; in particular, preserve the VECF64 kernel.
+	_, float32Query := any(query).([]float32)
+	entryType := types.T(idxcfg.Ivfflat.VectorType)
+	distanceMetric := metric.MetricType(idxcfg.Ivfflat.Metric)
+	deferVectorFilter := !gpumode.GpuMode && float32Query && (entryType == 0 || entryType == types.T_array_float32) &&
+		(distanceMetric == metric.Metric_L2sqDistance || distanceMetric == metric.Metric_L2Distance)
+	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, idx.Version, includeCols, predicate, rt.PushdownFilterSQL, sqlproc.IndexReaderParam, deferVectorFilter)
 	if err != nil {
 		return nil, nil, err
 	}
