@@ -433,7 +433,7 @@ func TestPersistedDecimalNormalizationCancellation(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, changed, err := normalizeCatalogDecimalExpr(ctx, stored.Checks[0].Check)
+	_, changed, err := normalizeCatalogExpr(ctx, stored.Checks[0].Check)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, changed)
 	err = MigrateLegacyCatalogTableDef(ctx, newPlanTestProcess(t), CloneTableDefForPlan(stored, true))

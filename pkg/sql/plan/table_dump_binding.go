@@ -1364,6 +1364,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		if supplied != nil && (sourceItems[i].kind != item.kind || !strings.EqualFold(sourceItems[i].name, item.name) || sourceItems[i].origin != item.origin) {
 			return false, moerr.NewInvalidInputNoCtx("table dump expression declaration does not match target")
 		}
+		want := item.expr
+		if supplied != nil {
+			want = sourceItems[i].expr
+		}
+		previousRegistry := false
+		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
+			if fn := node.GetF(); !previousRegistry && fn != nil && fn.Func != nil && fn.RoutineCall == nil {
+				previousRegistry = currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+			}
+			return nil
+		})
 		integerDecimal := tableDumpHasIntegerDecimalCoercion(item.expr)
 		decimalPrecision := tableDumpHasLegacyDecimalPrecision(item.expr)
 		normalizedDecimal := item.kind == "default" && tableDumpHasIntegerNumericOperand(item.expr)
@@ -1648,10 +1659,6 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 			}
 			var first *planpb.Expr
-			want := item.expr
-			if supplied != nil {
-				want = sourceItems[i].expr
-			}
 			matchCandidate := func(mode tableDumpBindingMode, candidate *planpb.Expr) (accepted bool, matchErr error) {
 				defer func() {
 					if accepted && matchErr == nil && item.kind == "default" {
@@ -1662,6 +1669,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					return sameTableDumpBoundExpression(want, candidate), nil
 				}
 				if sameTableDumpBoundExpression(want, candidate) ||
+					previousRegistry && sameProjectedBoundExpression(want, candidate, boundExpressionPreviousMainRegistry) ||
 					mode&tableDumpBindingLegacyFloat != 0 && sameHistoricalFloatBoundExpression(want, candidate) {
 					return true, nil
 				}
@@ -1680,7 +1688,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if budget.visits > candidateVisitLimit {
 					return false, moerr.NewInvalidInputNoCtx("table dump expression binding exceeds limit")
 				}
-				normalized, changed, err := normalizeCatalogDecimalExpr(ctx.GetContext(), candidate)
+				normalized, changed, err := normalizeCatalogExpr(ctx.GetContext(), candidate)
 				if err != nil {
 					return false, ctx.GetContext().Err()
 				}
