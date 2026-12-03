@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -291,15 +292,31 @@ func (c *Compile) alterTableHasLatestHistoricalBranchSource(
 }
 
 func (c *Compile) lockDataBranchLineageOwnerPublication() error {
-	return databranchutils.LockLineageOwnerPublication(func(sql string) error {
-		return c.runSqlWithAccountId(sql, int32(catalog.System_Account))
-	})
+	_, err := c.lockLineagePublication(lock.LockMode_Exclusive, false)
+	return err
 }
 
-// lockAlterCopyPublication fences snapshot and PITR publishers before refreshing
-// the workspace. Shared holders may publish independent lineage edges.
-// Exclusive holders also cross the catalog write barrier.
-func (c *Compile) lockAlterCopyPublication(mode lock.LockMode) (int64, error) {
+// lockLineagePublication fences snapshot and PITR publishers. An exact lock
+// lets the owner promote an existing shared hold before the catalog write.
+func (c *Compile) lockLineagePublication(mode lock.LockMode, advanceSnapshot bool) (int64, error) {
+	var publicationTS int64
+	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		var err error
+		publicationTS, err = c.lockLineagePublicationRow(mode, advanceSnapshot)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if mode == lock.LockMode_Exclusive {
+		// The write also serializes concurrent optimistic snapshot/PITR owners.
+		return publicationTS, databranchutils.LockLineageOwnerPublication(func(sql string) error {
+			return c.runSqlWithAccountId(sql, int32(catalog.System_Account))
+		})
+	}
+	return publicationTS, nil
+}
+
+func (c *Compile) lockLineagePublicationRow(mode lock.LockMode, advanceSnapshot bool) (int64, error) {
 	ctx := defines.AttachAccountId(c.proc.Ctx, catalog.System_Account)
 	db, err := c.e.Database(ctx, catalog.MO_CATALOG, c.proc.GetTxnOperator())
 	if err != nil {
@@ -315,13 +332,16 @@ func (c *Compile) lockAlterCopyPublication(mode lock.LockMode) (int64, error) {
 	if err = vector.AppendBytes(keys.Vecs[0], []byte(databranchutils.LineageOwnerFeatureCode), false, c.proc.Mp()); err != nil {
 		return 0, err
 	}
-	if err = lockop.LockRowsForSnapshotRefreshWithContext(ctx, c.e, c.proc,
-		registry, keys, *keys.Vecs[0].GetType(), mode, catalog.System_Account); err != nil {
+	if err = lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+		registry, keys, *keys.Vecs[0].GetType(), mode); err != nil {
 		return 0, err
 	}
-	publicationTS, err := c.advanceAlterDataBranchLineageSnapshot()
-	if err != nil {
-		return 0, err
+	var publicationTS int64
+	if advanceSnapshot {
+		publicationTS, err = c.advanceAlterDataBranchLineageSnapshot()
+		if err != nil {
+			return 0, err
+		}
 	}
 	current, err := db.Relation(ctx, catalog.MO_FEATURE_REGISTRY, nil)
 	if err != nil {
@@ -330,22 +350,27 @@ func (c *Compile) lockAlterCopyPublication(mode lock.LockMode) (int64, error) {
 	if current.GetTableID(ctx) != registry.GetTableID(ctx) {
 		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	if mode == lock.LockMode_Shared {
-		return publicationTS, nil
+	return publicationTS, nil
+}
+
+func alterCopySnapshotLockSQL(account, database, table string, tableIDs []uint64) string {
+	ids := make([]string, len(tableIDs))
+	for i, id := range tableIDs {
+		ids[i] = strconv.FormatUint(id, 10)
 	}
-	// Keep the write barrier for concurrent optimistic snapshot/PITR owners.
-	return publicationTS, c.lockDataBranchLineageOwnerPublication()
+	// Account and database snapshots can cover earlier generations of the table.
+	return fmt.Sprintf(
+		"select sname from %s.%s where kind='user' and (level='cluster' or "+
+			"(account_name=%s and level in ('account', 'database')) or "+
+			"(level='table' and (obj_id in (%s) or (account_name=%s and database_name=%s and table_name=%s)))) order by sname",
+		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, sqlquote.String(account), strings.Join(ids, ","),
+		sqlquote.String(account), sqlquote.String(database), sqlquote.String(table),
+	)
 }
 
 // Named branch clones lock the same snapshot keys exclusively. An ALTER can
 // share them in bounded exact batches routed to the owning lock service.
-// Include account snapshots of earlier names in the component's history.
-func (c *Compile) lockAlterCopySnapshots(accountID uint32) error {
-	account := c.proc.GetSessionInfo().Account
-	query := fmt.Sprintf(
-		"select sname from %s.%s where kind='user' and (level='cluster' or account_name='%s') order by sname",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, sqlquote.EscapeString(account),
-	)
+func (c *Compile) lockAlterCopySnapshots(accountID uint32, query string) error {
 	result, err := c.runSqlWithResult(query, int32(accountID))
 	if err != nil {
 		result.Close()
@@ -369,8 +394,8 @@ func (c *Compile) lockAlterCopySnapshots(accountID uint32) error {
 		}
 		err = lockMetaKeyBatches(vecs[0], limit, c.proc.Mp(), func(names *vector.Vector) error {
 			keys.SetVector(0, names)
-			return lockop.LockRowsForSnapshotRefreshWithContext(ctx, c.e, c.proc,
-				owners, keys, *names.GetType(), lock.LockMode_Shared, accountID)
+			return lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+				owners, keys, *names.GetType(), lock.LockMode_Shared)
 		})
 		return err == nil
 	})
@@ -384,18 +409,32 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	qry *plan.AlterTable, accountID uint32, oldID uint64, dbName, tableName string,
 ) (alterDataBranchLineagePlan, error) {
 	lineage := alterDataBranchLineagePlan{scopedReplacement: true}
-	if err := c.lockAlterCopySnapshots(catalog.System_Account); err != nil {
+	participates, err := c.alterTableParticipatesInDataBranch(oldID)
+	if err != nil {
+		return lineage, err
+	}
+	tableIDs := []uint64{oldID}
+	if participates {
+		dag, err := c.loadAlterDataBranchDAG(false)
+		if err != nil {
+			return lineage, err
+		}
+		// A table snapshot records the physical ID even under a former name.
+		tableIDs, _ = dag.LineageComponent(oldID)
+	}
+	account := c.proc.GetSessionInfo().Account
+	query := alterCopySnapshotLockSQL(account, dbName, tableName, tableIDs)
+	if err := c.lockAlterCopySnapshots(catalog.System_Account, query); err != nil {
 		return lineage, err
 	}
 	if accountID != catalog.System_Account {
-		if err := c.lockAlterCopySnapshots(accountID); err != nil {
+		if err := c.lockAlterCopySnapshots(accountID, query); err != nil {
 			return lineage, err
 		}
 	}
 	if _, err := c.advanceAlterDataBranchLineageSnapshot(); err != nil {
 		return lineage, err
 	}
-	account := c.proc.GetSessionInfo().Account
 	covered, err := alterCopyHistoricalSourceExists(
 		func(owner uint32, sql string) (executor.Result, error) { return c.runSqlWithResult(sql, int32(owner)) },
 		accountID,
@@ -405,9 +444,11 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	if err != nil {
 		return lineage, err
 	}
-	participates, err := c.alterTableParticipatesInDataBranch(oldID)
-	if err != nil {
-		return lineage, err
+	if !participates {
+		participates, err = c.alterTableParticipatesInDataBranch(oldID)
+		if err != nil {
+			return lineage, err
+		}
 	}
 	lineage.enabled = covered
 	lineage.preserveHistoricalSource = covered
@@ -1562,7 +1603,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			return err
 		}
 	} else if sharePublication {
-		if lineageCloneTS, err = c.lockAlterCopyPublication(lock.LockMode_Shared); err != nil {
+		if lineageCloneTS, err = c.lockLineagePublication(lock.LockMode_Shared, true); err != nil {
 			return err
 		}
 		if originRel, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
@@ -1692,7 +1733,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 
 	if copyBeforePublication {
 		publicationStarted = true
-		publicationTS, publicationErr := c.lockAlterCopyPublication(lock.LockMode_Exclusive)
+		publicationTS, publicationErr := c.lockLineagePublication(lock.LockMode_Exclusive, true)
 		if publicationErr != nil {
 			return publicationErr
 		}

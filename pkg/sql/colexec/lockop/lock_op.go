@@ -541,9 +541,9 @@ func LockRows(
 		lockMode, sharding, group, exactRows, true)
 }
 
-// LockRowsForSnapshotRefreshWithContext acquires exact row locks for a caller
-// that will refresh its workspace snapshot before reading the locked keys.
-func LockRowsForSnapshotRefreshWithContext(
+// LockCatalogRowsWithContext acquires exact row locks in the default SQL lock
+// group. The caller validates catalog state under the locks it acquires.
+func LockCatalogRowsWithContext(
 	ctx context.Context,
 	eng engine.Engine,
 	proc *process.Process,
@@ -551,10 +551,9 @@ func LockRowsForSnapshotRefreshWithContext(
 	bat *batch.Batch,
 	pkType types.Type,
 	mode lock.LockMode,
-	group uint32,
 ) error {
 	return lockRowsWithContext(ctx, eng, proc, rel, rel.GetTableID(ctx), bat, 0, pkType,
-		mode, lock.Sharding_None, group, true, false)
+		mode, lock.Sharding_None, 0, true, false)
 }
 
 func lockRowsWithContext(

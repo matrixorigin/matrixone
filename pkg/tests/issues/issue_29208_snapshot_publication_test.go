@@ -1,0 +1,206 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package issues
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/stretchr/testify/require"
+)
+
+func TestIssue29208TenantSnapshotLockIdentity(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		root := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { root.Close() })
+		const account = "issue29208_snapshot_locks"
+		db := issue29208Tenant(t, ctx, root, cluster, cn0, account)
+		peer := issue29208OpenTenant(t, account, cn1)
+		const snapshot = "issue29208_local_lock"
+		execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for account")
+		t.Cleanup(func() { issue29208Cleanup(t, db, "drop snapshot "+snapshot) })
+		var pinned string
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select sname from mo_catalog.mo_snapshots where sname=? for update", snapshot).Scan(&pinned))
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+
+		txn, err := peer.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer txn.Rollback()
+		_, err = txn.ExecContext(ctx, "update migration.outbox set status=9 where id=1")
+		require.NoError(t, err)
+		_, err = txn.ExecContext(ctx, "/* cloud_nonuser */ alter table migration.outbox add column work_id int default 12, algorithm=copy")
+		require.NoError(t, err)
+
+		owner := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+		tableID := issue29208CatalogID(t, ctx, db, "mo_snapshots")
+		err = issue29208ProbeCatalogLock(t, ctx, owner, tableID, snapshot, lock.LockMode_Exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict),
+			"the named snapshot's default SQL lock must conflict with COPY: %v", err)
+		require.NoError(t, txn.Commit())
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+		execSQLRequire(t, ctx, db,
+			"data branch create table migration.snapshot_proof from migration.outbox {snapshot = '"+snapshot+"'}")
+		var value int
+		require.NoError(t, db.QueryRowContext(ctx, "select status from migration.snapshot_proof where id=1").Scan(&value))
+		require.Equal(t, 7, value)
+		require.NoError(t, db.QueryRowContext(ctx, "select status from migration.outbox where id=1").Scan(&value))
+		require.Equal(t, 9, value)
+	})
+}
+
+func TestIssue29208SnapshotLocksCoverHistoricalScope(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		root := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		defer root.Close()
+		worker := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
+		defer worker.Close()
+		const db = "issue29208_snapshot_scope"
+		execSQLRequire(t, ctx, root, "create database "+db)
+		defer issue29208Cleanup(t, root, "drop database "+db)
+		execSQLRequire(t, ctx, root, "create table "+db+".before_rename(id int primary key, v int)")
+		execSQLRequire(t, ctx, root, "insert into "+db+".before_rename values (1,7)")
+		execSQLRequire(t, ctx, root, "create table "+db+".unrelated(id int primary key)")
+		for _, snap := range []struct{ name, scope string }{
+			{"issue29208_earlier_table", "table " + db + " before_rename"},
+			{"issue29208_unrelated_table", "table " + db + " unrelated"},
+			{"issue29208_account_scope", "account"},
+		} {
+			execSQLRequire(t, ctx, root, "create snapshot "+snap.name+" for "+snap.scope)
+			defer issue29208Cleanup(t, root, "drop snapshot "+snap.name)
+		}
+		execSQLRequire(t, ctx, root,
+			"alter table "+db+".before_rename add column copy_id int default 11, algorithm=copy")
+		execSQLRequire(t, ctx, root, "rename table "+db+".before_rename to "+db+".current_name")
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+
+		txn, err := worker.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer txn.Rollback()
+		_, err = txn.ExecContext(ctx,
+			"/* cloud_nonuser */ alter table "+db+".current_name add column work_id int default 12, algorithm=copy")
+		require.NoError(t, err)
+		owner := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+		tableID := issue29208CatalogID(t, ctx, root, "mo_snapshots")
+		require.NoError(t, issue29208ProbeCatalogLock(t, ctx, owner, tableID,
+			"issue29208_unrelated_table", lock.LockMode_Exclusive))
+		for _, snapshot := range []string{"issue29208_earlier_table", "issue29208_account_scope"} {
+			err := issue29208ProbeCatalogLock(t, ctx, owner, tableID, snapshot, lock.LockMode_Exclusive)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%s must remain protected: %v", snapshot, err)
+		}
+		require.NoError(t, txn.Commit())
+	})
+}
+
+func TestIssue29208ExclusivePublicationUpgrade(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		root := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		defer root.Close()
+		peer := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
+		defer peer.Close()
+		execSQLRequire(t, ctx, root, "create database issue29208_exclusive_gate")
+		defer issue29208Cleanup(t, root, "drop database issue29208_exclusive_gate")
+		execSQLRequire(t, ctx, root, "create table issue29208_exclusive_gate.parent(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table issue29208_exclusive_gate.child(id int primary key, pid int, foreign key(pid) references issue29208_exclusive_gate.parent(id))")
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+		writerConn, err := peer.Conn(ctx)
+		require.NoError(t, err)
+		defer writerConn.Close()
+		_, err = writerConn.ExecContext(ctx, "use issue29208_exclusive_gate")
+		require.NoError(t, err)
+
+		const gate = "select feature_code from mo_catalog.mo_feature_registry where feature_code='SNAPSHOT' for share"
+		const alter = "/* cloud_nonuser */ alter table issue29208_exclusive_gate.child add column work_id int default 12, algorithm=copy"
+		readGate := func(txn *sql.Tx) {
+			var key string
+			require.NoError(t, txn.QueryRowContext(ctx, gate).Scan(&key))
+			require.Equal(t, "SNAPSHOT", key)
+		}
+		reader, err := root.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer reader.Rollback()
+		readGate(reader)
+		writer, err := writerConn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer writer.Rollback()
+		readGate(writer)
+		_, err = writer.ExecContext(ctx, alter)
+		require.ErrorContains(t, err, "lock options conflict")
+		require.NoError(t, writer.Rollback())
+		require.NoError(t, reader.Rollback())
+
+		writer, err = writerConn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer writer.Rollback()
+		readGate(writer)
+		_, err = writer.ExecContext(ctx, alter)
+		require.NoError(t, err)
+		tableID := issue29208CatalogID(t, ctx, root, "mo_feature_registry")
+		err = issue29208ProbeCatalogLock(t, ctx, lockservice.GetLockServiceByServiceID(cn0.ServiceID()),
+			tableID, "SNAPSHOT", lock.LockMode_Shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "new readers must wait for the exclusive publisher: %v", err)
+		require.NoError(t, writer.Commit())
+	})
+}
+
+func issue29208CatalogID(t *testing.T, ctx context.Context, db *sql.DB, name string) uint64 {
+	t.Helper()
+	var tableID uint64
+	require.NoError(t, db.QueryRowContext(ctx,
+		"select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname=?", name).Scan(&tableID))
+	return tableID
+}
+
+func issue29208ProbeCatalogLock(t *testing.T, ctx context.Context, service lockservice.LockService, tableID uint64, name string, mode lock.LockMode) error {
+	t.Helper()
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeStringType([]byte(name))
+	probe := uuid.New()
+	_, err := service.Lock(ctx, tableID, [][]byte{packer.Bytes()}, probe[:], lock.LockOptions{
+		Granularity: lock.Granularity_Row,
+		Mode:        mode,
+		Policy:      lock.WaitPolicy_FastFail,
+	}.WithExactRows())
+	require.NoError(t, service.Unlock(ctx, probe[:], timestamp.Timestamp{}))
+	return err
+}

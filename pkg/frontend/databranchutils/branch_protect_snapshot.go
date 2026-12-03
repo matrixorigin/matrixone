@@ -380,11 +380,14 @@ func (d BranchReclaimDag) connectedComponent(
 // contains start has a live logical branch owner. Plain "alter" rows only pin
 // historical physical generations and do not represent logical branches.
 func (d BranchReclaimDag) ComponentHasLiveLogicalBranch(start uint64) bool {
-	_, hasLiveLogicalBranch := d.connectedComponent(
-		start,
-		make(map[uint64]struct{}, len(d.Info)),
-	)
+	_, hasLiveLogicalBranch := d.LineageComponent(start)
 	return hasLiveLogicalBranch
+}
+
+// LineageComponent returns all related physical table IDs, including deleted
+// generations and roots, and reports whether a live logical branch owns them.
+func (d BranchReclaimDag) LineageComponent(start uint64) ([]uint64, bool) {
+	return d.connectedComponent(start, make(map[uint64]struct{}))
 }
 
 // BuildAlterLineageSnapshotDeleteSQL deletes only branch-managed snapshots.
