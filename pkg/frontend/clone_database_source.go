@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -36,6 +37,30 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 )
+
+// cloneDatabaseSourceLoadHook observes the worker and owner boundaries after
+// prefetch starts. Integration tests use it to hold a read across owner unwind;
+// production never installs an observer.
+var cloneDatabaseSourceLoadHook atomic.Pointer[func(context.Context, string, bool)]
+
+// SetCloneDatabaseSourceLoadHookForTest installs a process-local observer. The
+// reading event runs in the prefetch worker; the other event runs in the owner
+// after its join defer is installed. Restore only after the statement exits.
+func SetCloneDatabaseSourceLoadHookForTest(hook func(context.Context, string, bool)) func() {
+	previous := cloneDatabaseSourceLoadHook.Load()
+	if hook == nil {
+		cloneDatabaseSourceLoadHook.Store(nil)
+	} else {
+		cloneDatabaseSourceLoadHook.Store(&hook)
+	}
+	return func() { cloneDatabaseSourceLoadHook.Store(previous) }
+}
+
+func fireCloneDatabaseSourceLoad(ctx context.Context, database string, reading bool) {
+	if hook := cloneDatabaseSourceLoadHook.Load(); hook != nil {
+		(*hook)(ctx, database, reading)
+	}
+}
 
 type cloneDatabaseSource struct {
 	defaults           *plan.DatabaseDefaults

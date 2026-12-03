@@ -1473,22 +1473,25 @@ func handleCloneDatabaseWithSource(
 				go func() {
 					readErr, _ := ExecuteFuncWithRecover(func() error {
 						defer trace.StartRegion(loadCtx, "clone source logtail").End()
+						fireCloneDatabaseSourceLoad(loadCtx, source.srcResolveDBName, true)
 						return storage.LoadDatabaseCloneSources(loadCtx, sourceTxn, source.srcResolveDBName, pending)
 					})
 					loaded <- readErr
 				}()
 				// Finish the read-only workers before the owning clone commits
 				// or rolls back. The table reader remains the snapshot fence.
-				defer func() {
-					if err != nil {
+				defer finishDataBranchComponent(reqCtx, func(cloneErr error) error {
+					if cloneErr != nil {
 						cancelLoad()
 					}
 					readErr := <-loaded
 					cancelLoad()
-					if err == nil {
-						err = readErr
+					if cloneErr != nil {
+						return cloneErr
 					}
-				}()
+					return readErr
+				}, &err)
+				fireCloneDatabaseSourceLoad(loadCtx, source.srcResolveDBName, false)
 			}
 		}
 	}

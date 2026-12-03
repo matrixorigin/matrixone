@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,6 +119,68 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 					require.True(t, fired.Load(), "the private clone must reach target-table admission")
 					require.ErrorContains(t, cloneErr, "injected clone owner panic")
 					count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
+					exec(t, entry.sql)
+					count(t, "select count(*) from "+target+".native_index where id=1 and score=7", 1)
+				})
+			}
+		})
+
+		t.Run("owner panic cancels source prefetch before rollback", func(t *testing.T) {
+			for _, entry := range []struct{ name, sql string }{
+				{"plain clone", "create database " + target + " clone " + source},
+				{"data branch", "data branch create database " + target + " from " + source},
+			} {
+				t.Run(entry.name, func(t *testing.T) {
+					defer func() {
+						cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+						defer cancel()
+						_, err := conn.ExecContext(cleanupCtx, "drop database if exists "+target)
+						assert.NoError(t, err)
+					}()
+					var cloneErr error
+					func() {
+						reading, release := make(chan struct{}), make(chan struct{})
+						var unblock sync.Once
+						defer unblock.Do(func() { close(release) })
+						var canceled atomic.Bool
+						restore := frontend.SetCloneDatabaseSourceLoadHookForTest(func(loadCtx context.Context, database string, worker bool) {
+							if database != source {
+								return
+							}
+							if worker {
+								close(reading)
+								select {
+								case <-loadCtx.Done():
+									canceled.Store(true)
+								case <-release:
+								}
+								return
+							}
+							<-reading
+							panic("injected owner panic during source prefetch")
+						})
+						defer restore()
+						done := make(chan error, 1)
+						go func() {
+							_, err := conn.ExecContext(ctx, entry.sql)
+							done <- err
+						}()
+						// This deadline only releases a broken join so the test can
+						// report the missing cancellation and clean up its transaction.
+						guard := time.NewTimer(10 * time.Second)
+						defer guard.Stop()
+						select {
+						case cloneErr = <-done:
+						case <-guard.C:
+							unblock.Do(func() { close(release) })
+							cloneErr = <-done
+						}
+						require.True(t, canceled.Load(), "owner panic must cancel the read before joining it")
+					}()
+					require.ErrorContains(t, cloneErr, "injected owner panic during source prefetch")
+					count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
+					// A same-name retry checks that the old worker retains neither
+					// the transaction nor the target-name locks.
 					exec(t, entry.sql)
 					count(t, "select count(*) from "+target+".native_index where id=1 and score=7", 1)
 				})
