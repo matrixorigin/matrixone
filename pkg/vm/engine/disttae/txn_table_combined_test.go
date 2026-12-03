@@ -836,17 +836,6 @@ func TestCombinedTxnTable_UpdateConstraint(t *testing.T) {
 	})
 }
 
-func TestCombinedTxnTable_TableRenameInTxn(t *testing.T) {
-	table := newMockCombinedTxnTable()
-
-	assert.PanicsWithValue(t, "not implemented", func() {
-		table.TableRenameInTxn(
-			context.Background(),
-			[][]byte{},
-		)
-	})
-}
-
 func TestCombinedTxnTable_MaxAndMinValues(t *testing.T) {
 	table := newMockCombinedTxnTable()
 
@@ -2296,7 +2285,7 @@ func (m *mockRelation) AlterTable(ctx context.Context, c *engine.ConstraintDef, 
 	return nil
 }
 
-func (m *mockRelation) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
+func (m *mockRelation) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
 	return nil
 }
 

@@ -64,7 +64,7 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 				&engine.AttributeDef{Attr: engine.Attribute{Name: "original", Seqnum: 0, Type: typ}},
 			}
 			extra := &api.SchemaExtra{NextColSeqnum: tc.next}
-			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, true, extra, nil))
+			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, true, extra, tableCatalogOwnership{}))
 			recreated := txn.tableOps.existAndActive(genTableKey(1, "evolved", 7, "db"))
 			require.NotNil(t, recreated)
 			require.Equal(t, tc.want, recreated.extraInfo.NextColSeqnum)

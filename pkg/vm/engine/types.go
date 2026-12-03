@@ -1136,8 +1136,8 @@ type Relation interface {
 
 	AlterTable(context.Context, *ConstraintDef, []*api.AlterTableReq) error
 
-	// Support renaming tables within explicit transactions (CN worspace)
-	TableRenameInTxn(ctx context.Context, constraint [][]byte) error
+	// RenameAsReplacement publishes an ALTER COPY replica with the source name and owner.
+	RenameAsReplacement(ctx context.Context, source Relation) error
 
 	GetTableID(context.Context) uint64
 

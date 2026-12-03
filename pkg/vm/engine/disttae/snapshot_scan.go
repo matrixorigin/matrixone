@@ -530,7 +530,7 @@ func unwrapTxnTable(rel engine.Relation) (*txnTable, error) {
 		return tbl.origin, nil
 	default:
 		return nil, moerr.NewInternalErrorNoCtxf(
-			"snapshot scan requires disttae relation, got %T",
+			"expected disttae relation, got %T",
 			rel,
 		)
 	}

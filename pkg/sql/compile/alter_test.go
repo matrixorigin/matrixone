@@ -3561,8 +3561,8 @@ func newAlterCopyGateConcurrencyFixture(
 	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
-	copyRel.EXPECT().TableRenameInTxn(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, [][]byte) error {
+	copyRel.EXPECT().RenameAsReplacement(gomock.Any(), originRel).DoAndReturn(
+		func(context.Context, engine.Relation) error {
 			if renameRecorder, ok := exec.(interface{ markSourceRenamed() }); ok {
 				renameRecorder.markSourceRenamed()
 			}

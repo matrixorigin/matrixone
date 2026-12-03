@@ -420,7 +420,8 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 		logicalId = logicalIdFromCtx.(uint64)
 		replaceLogicalIdIndex = true
 	}
-	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, nil)
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: getDDLOwnerRoleId(ctx)}
+	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, ownership)
 }
 
 type tableCatalogOwnership struct {
@@ -438,16 +439,15 @@ func (db *txnDatabase) createWithID(
 	defs []engine.TableDef,
 	useAlterNote bool,
 	extra *api.SchemaExtra,
-	preservedOwnership *tableCatalogOwnership,
+	ownership tableCatalogOwnership,
 ) error {
 	if db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("create table in snapshot transaction")
 	}
-	accountId, userId, _, err := getAccessInfo(ctx)
+	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
 	}
-	roleId := getDDLOwnerRoleId(ctx)
 	txn := db.getTxn()
 	m := txn.proc.Mp()
 
@@ -466,6 +466,7 @@ func (db *txnDatabase) createWithID(
 		tbl.tableId = tableId
 		tbl.logicalId = logicalId
 		tbl.accountId = accountId
+		tbl.owner = ownership.owner
 		tbl.extraInfo = extra
 		if tbl.extraInfo == nil {
 			tbl.extraInfo = &api.SchemaExtra{}
@@ -557,8 +558,9 @@ func (db *txnDatabase) createWithID(
 		}
 		arg := catalog.Table{
 			AccountId:     accountId,
-			UserId:        userId,
-			RoleId:        roleId,
+			UserId:        ownership.creator,
+			RoleId:        ownership.owner,
+			CreatedTime:   ownership.createdTime,
 			DatabaseId:    db.databaseId,
 			DatabaseName:  db.databaseName,
 			TableName:     tbl.tableName,
@@ -573,11 +575,6 @@ func (db *txnDatabase) createWithID(
 			Version:       tbl.version,
 			ExtraInfo:     api.MustMarshalTblExtra(tbl.extraInfo),
 			LogicalId:     logicalId,
-		}
-		if preservedOwnership != nil {
-			arg.UserId = preservedOwnership.creator
-			arg.RoleId = preservedOwnership.owner
-			arg.CreatedTime = preservedOwnership.createdTime
 		}
 		bat, err := catalog.GenCreateTableTuple(arg, m, packer)
 		if err != nil {
