@@ -237,6 +237,90 @@ func TestJSONValueDocumentNumberDomains(t *testing.T) {
 	}
 }
 
+func TestJSONValueMySQLFloatMidpoint(t *testing.T) {
+	path, err := ParseJSONValuePath(context.Background(), "$")
+	require.NoError(t, err)
+	const midpoint = "1.000000059604644775390625"
+	for _, input := range []string{midpoint, `"` + midpoint + `"`} {
+		value := jsonValueExtractAtPath([]byte(input), types.T_varchar, path)
+		require.Equal(t, jsonValueOneValue, value.state)
+		f, err := parseJSONValueFloat32(value, types.T_float32.ToType())
+		require.NoError(t, err)
+		require.Equal(t, float32(1), f, input)
+	}
+}
+
+func TestJSONValueMySQLTimestampLiteralRounding(t *testing.T) {
+	target := types.New(types.T_datetime, 0, 6)
+	v, err := ConvertJSONValueDefault(context.Background(), "2020-12-31 23:59:59.9999999", "timestamp", target, nil)
+	require.NoError(t, err)
+	require.Equal(t, "2021-01-01 00:00:00.000000", v.(types.Datetime).String2(6))
+	extracted, err := parseJSONValueDatetime(jsonValueTestExtracted(t, `"2020-12-31 23:59:59.9999999"`), target)
+	require.NoError(t, err)
+	require.Equal(t, "2020-12-31 23:59:59.999999", extracted.String2(6))
+}
+
+func TestJSONValueMySQLPathMatches(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		doc, path string
+		state     jsonValueState
+		text      string
+	}{
+		{`[1]`, `$**[0]`, jsonValueOneValue, "1"},
+		{`[1,1]`, `$**[0]`, jsonValueMultiple, ""},
+		{`[null]`, `$**[0]`, jsonValueSQLNull, ""},
+		{`[null,null]`, `$**[0]`, jsonValueMultiple, ""},
+		{`{"😀":1}`, `$."\ud83d\ude00"`, jsonValueOneValue, "1"},
+		{`{"a/b":2}`, `$."a\/b"`, jsonValueOneValue, "2"},
+		{`{"á":3}`, `$.á`, jsonValueOneValue, "3"},
+	} {
+		t.Run(tc.doc+"/"+tc.path, func(t *testing.T) {
+			path, err := ParseJSONValuePath(ctx, tc.path)
+			require.NoError(t, err)
+			for _, oid := range []types.T{types.T_varchar, types.T_json} {
+				doc := []byte(tc.doc)
+				if oid == types.T_json {
+					bin, err := types.ParseSliceToByteJson(doc)
+					require.NoError(t, err)
+					doc, err = bin.Marshal()
+					require.NoError(t, err)
+				}
+				matched := jsonValueExtractAtPath(doc, oid, path)
+				require.Equal(t, tc.state, matched.state, "%s", oid)
+				require.Equal(t, tc.text, matched.text)
+			}
+		})
+	}
+}
+
+func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
+	for _, tc := range []struct{ path, position string }{
+		{`$.😀`, "6"},
+		{`$.𠀀`, "6"},
+		{`$."\ud800"`, "10"},
+		{`$."\udc00"`, "10"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			_, err := ParseJSONValuePath(context.Background(), tc.path)
+			require.ErrorContains(t, err, "position "+tc.position+".")
+		})
+	}
+	path, err := ParseJSONValuePath(context.Background(), "$")
+	require.NoError(t, err)
+	for _, tc := range []struct{ doc, position string }{
+		{`{"a" 3}`, "5"},
+		{`{"a"`, "4"},
+		{`[{"a" 3}]`, "6"},
+	} {
+		t.Run(tc.doc, func(t *testing.T) {
+			extracted := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+			require.Equal(t, jsonValueSourceParseError, extracted.state)
+			require.ErrorContains(t, extracted.err, `Missing a colon after a name of object member." at position `+tc.position+".")
+		})
+	}
+}
+
 func TestJSONValueTextAndScalarBoundaries(t *testing.T) {
 	require.Equal(t, "abc", func() string {
 		value, err := jsonValueText("abc", types.New(types.T_varchar, 3, 0))

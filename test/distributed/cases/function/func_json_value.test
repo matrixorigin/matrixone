@@ -299,3 +299,13 @@ set time_zone = '+03:00';
 select json_value('{}', '$.x' returning datetime default timestamp '2020-01-02 12:34:56+01:00' on empty) as zoned_datetime;
 set time_zone = default;
 set timestamp = default;
+
+-- MySQL 8.0.46 narrows a double once, rounds typed TIMESTAMP defaults, and counts distinct path nodes.
+select json_value('1.000000059604644775390625', '$' returning float) as raw_midpoint, json_value('"1.000000059604644775390625"', '$' returning float) as text_midpoint, json_value('{}', '$.x' returning float default 1.000000059604644775390625 on empty) as default_midpoint;
+select json_value('{}', '$.x' returning datetime(6) default timestamp '2020-01-02 12:34:56.9999999' on empty) as typed_timestamp, json_value('"2020-01-02 12:34:56.9999999"', '$' returning datetime(6)) as extracted_timestamp;
+select json_value('[1]', '$**[0]' returning signed error on error) as single_node, json_value('[1,1]', '$**[0]' returning signed default 7 on error) as two_nodes;
+select json_value('{"😀":1}', '$.😀' returning signed) as invalid_unquoted_member;
+select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted_unicode_member;
+select json_value('{"a" 3}', '$' returning signed default 7 on error) as missing_colon;
+show warnings;
+select json_value('{"a" 3}', '$' returning signed error on error) as missing_colon_error;

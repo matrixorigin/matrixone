@@ -1005,16 +1005,28 @@ var queryCollectorElementSize = uint64(reflect.TypeFor[ByteJson]().Size())
 const queryCheckInterval = 64
 
 type queryCollector struct {
-	values  []ByteJson
-	reserve func(uint64) (func(), error)
-	release func()
-	ctx     context.Context
-	steps   uint64
-	err     error
+	singleDistinct bool
+	multiple       bool
+	values         []ByteJson
+	reserve        func(uint64) (func(), error)
+	release        func()
+	ctx            context.Context
+	steps          uint64
+	err            error
+}
+
+func (c *queryCollector) done() bool {
+	return c.err != nil || c.multiple
 }
 
 func (c *queryCollector) append(value ByteJson) {
 	if c.err != nil {
+		return
+	}
+	if c.singleDistinct && len(c.values) != 0 {
+		// Every node of a validated document has its own bytes, including
+		// inline literals. Paths that revisit a node retain its backing slice.
+		c.multiple = &c.values[0].Data[0] != &value.Data[0]
 		return
 	}
 	if c.reserve == nil && c.ctx == nil {
@@ -1075,7 +1087,7 @@ func (c *queryCollector) close() {
 }
 
 func (bj ByteJson) query(cur *queryCollector, path *Path) {
-	if cur.err != nil {
+	if cur.done() {
 		return
 	}
 	if cur.ctx != nil {
@@ -1096,12 +1108,12 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 		bj.query(cur, &nPath)
 		if bj.Type == TpCodeObject {
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt && cur.err == nil; i++ {
+			for i := 0; i < cnt && !cur.done(); i++ {
 				bj.getObjectVal(i).query(cur, path) // take care here, the argument is path,not nPath
 			}
 		} else if bj.Type == TpCodeArray {
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt && cur.err == nil; i++ {
+			for i := 0; i < cnt && !cur.done(); i++ {
 				bj.getArrayElem(i).query(cur, path) // take care here, the argument is path,not nPath
 			}
 		}
@@ -1126,7 +1138,7 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 			}
 		case subPathKeyWildcard:
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt && cur.err == nil; i++ {
+			for i := 0; i < cnt && !cur.done(); i++ {
 				bj.getObjectVal(i).query(cur, &nPath)
 			}
 		}
@@ -1142,7 +1154,7 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 				return
 			}
 			if idx == subPathIdxALL {
-				for i := 0; i < cnt && cur.err == nil; i++ {
+				for i := 0; i < cnt && !cur.done(); i++ {
 					bj.getArrayElem(i).query(cur, &nPath)
 				}
 			} else {
@@ -1156,7 +1168,7 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 			if se[0] < 0 || se[1] < 0 {
 				return
 			}
-			for i := se[0]; i <= se[1] && cur.err == nil; i++ {
+			for i := se[0]; i <= se[1] && !cur.done(); i++ {
 				bj.getArrayElem(i).query(cur, &nPath)
 			}
 		}
@@ -1172,6 +1184,18 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 	if sub.tp == subPathRange && sub.iRange.matchesIndex(0, 1) {
 		bj.query(cur, &nPath)
 	}
+}
+
+// QuerySingleDistinctValue classifies single-path matches on a validated
+// document. Traversal stops after finding a second distinct node.
+func (bj ByteJson) QuerySingleDistinctValue(path *Path) (value ByteJson, exists, multiple bool) {
+	var first [1]ByteJson
+	collector := queryCollector{singleDistinct: true, values: first[:0]}
+	bj.query(&collector, path)
+	if len(collector.values) == 0 {
+		return Null, false, false
+	}
+	return first[0], true, collector.multiple
 }
 
 func (bj ByteJson) Query(paths []*Path) ByteJson {
@@ -1852,8 +1876,8 @@ type parser struct {
 	top          Node
 	maxDepth     int
 	depthErr     error
-	mysqlNumbers bool
-	numberErr    error
+	jsonValue    bool
+	jsonValueErr error
 }
 
 func (p *parser) do() (Node, error) {
@@ -1876,8 +1900,8 @@ func (p *parser) do() (Node, error) {
 			if p.depthErr != nil {
 				return z, p.depthErr
 			}
-			if p.numberErr != nil {
-				return z, p.numberErr
+			if p.jsonValueErr != nil {
+				return z, p.jsonValueErr
 			}
 			if errors.Is(p.tz.Err, io.EOF) {
 				return z, io.ErrUnexpectedEOF
@@ -1934,11 +1958,11 @@ func (p *parser) stateBeginValue() int {
 	case json2.Num:
 		text := string(p.tz.Value)
 		n = Node{json.Number(text)}
-		if p.mysqlNumbers && !isJSONValueInteger(text) {
+		if p.jsonValue && !isJSONValueInteger(text) {
 			value, ok := parseJSONValueDouble(text)
 			if !ok {
 				pos := len(p.src) - p.tz.Remaining() - len(p.tz.Value)
-				p.numberErr = moerr.NewJSONValueInvalidDocument(p.ctx, "Number too big to be stored in double.", pos)
+				p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx, "Number too big to be stored in double.", pos)
 				return scanError
 			}
 			n = Node{jsonValueDouble(value)}
@@ -1977,6 +2001,17 @@ func (p *parser) stateObjectKey() int {
 	}
 
 	g := p.stack[len(p.stack)-1]
+	if p.jsonValue && p.tz.Err == nil {
+		// The tokenizer resets its state at EOF. Inspect the bytes after
+		// the member name to preserve the same diagnosis at EOF as before
+		// any other unexpected token.
+		rest := bytes.TrimLeft(p.src[len(p.src)-p.tz.Remaining():], " \t\r\n")
+		if len(rest) == 0 || rest[0] != ':' {
+			p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx,
+				"Missing a colon after a name of object member.", len(p.src)-len(rest))
+			return scanError
+		}
+	}
 	g.Keys = append(g.Keys, string(p.tz.String()))
 	p.state = (*parser).stateColon
 	return scanContinue

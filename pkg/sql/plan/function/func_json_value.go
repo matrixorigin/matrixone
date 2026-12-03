@@ -70,7 +70,7 @@ func ValidateJSONValueDocumentType(ctx context.Context, typ types.Type) error {
 }
 
 func ParseJSONValuePath(ctx context.Context, text string) (bytejson.Path, error) {
-	path, position, err := bytejson.ParseJSONPathWithErrorPosition(text)
+	path, position, err := bytejson.ParseJSONValuePath(text)
 	if err != nil {
 		return path, moerr.NewJSONValueInvalidPath(ctx, position)
 	}
@@ -237,23 +237,12 @@ func jsonValueExtractAtPath(doc []byte, docType types.T, path bytejson.Path) jso
 		}
 	}
 
-	matched, exists := value.QueryWithExists([]*bytejson.Path{&path})
+	matched, exists, multiple := value.QuerySingleDistinctValue(&path)
+	if multiple {
+		return jsonValueExtracted{state: jsonValueMultiple}
+	}
 	if !exists {
 		return jsonValueExtracted{state: jsonValueEmpty}
-	}
-	if !path.IsSimple() {
-		if matched.Type != bytejson.TpCodeArray {
-			return jsonValueExtracted{state: jsonValueMultiple}
-		}
-		count := matched.GetElemCnt()
-		switch {
-		case count == 0:
-			return jsonValueExtracted{state: jsonValueEmpty}
-		case count > 1:
-			return jsonValueExtracted{state: jsonValueMultiple}
-		default:
-			matched = matched.GetArrayElem(0)
-		}
 	}
 	if matched.IsNull() {
 		return jsonValueExtracted{state: jsonValueSQLNull}
@@ -719,19 +708,19 @@ func checkedUnsignedRange(err error, value, max uint64) error {
 }
 
 func parseJSONValueFloat32(e jsonValueExtracted, _ types.Type) (float32, error) {
-	s, err := jsonValueNumericText(e)
-	if err != nil {
-		return 0, err
+	value, err := parseJSONValueFloat64(e, types.T_float64.ToType())
+	narrowed := float32(value)
+	if err != nil || math.IsInf(float64(narrowed), 0) {
+		return 0, moerr.NewOutOfRangeNoCtxf("FLOAT", "JSON_VALUE value %q", e.text)
 	}
-	v, err := strconv.ParseFloat(s, 32)
-	_, valid := jsonValueDecimalLayout(s)
-	if !valid || err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, moerr.NewOutOfRangeNoCtxf("FLOAT", "JSON_VALUE value %q", s)
-	}
-	return float32(v), nil
+	return narrowed, nil
 }
 
 func parseJSONValueFloat64(e jsonValueExtracted, _ types.Type) (float64, error) {
+	if e.value.Type == bytejson.TpCodeFloat64 {
+		// Use the value decoded from the document before any result formatting.
+		return e.value.GetFloat64(), nil
+	}
 	s, err := jsonValueNumericText(e)
 	if err != nil {
 		return 0, err
@@ -901,7 +890,7 @@ func parseJSONValueDatetime(e jsonValueExtracted, target types.Type) (types.Date
 			s += "." + fraction
 		}
 	}
-	return jsonValueDatetime(s, target.Scale, false)
+	return jsonValueDatetime(s, target.Scale, false, false)
 }
 
 func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
@@ -913,11 +902,14 @@ func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
 	}
 }
 
-func jsonValueDatetime(text string, scale int32, allowDate bool) (types.Datetime, error) {
+func jsonValueDatetime(text string, scale int32, allowDate, roundFraction bool) (types.Datetime, error) {
 	if !allowDate && !strings.ContainsAny(text, " T") && len(text) < 14 {
 		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", text)
 	}
-	value, err := types.ParseDatetime(types.TruncateTemporalFractionForParse(text, scale), scale)
+	if !roundFraction {
+		text = types.TruncateTemporalFractionForParse(text, scale)
+	}
+	value, err := types.ParseDatetime(text, scale)
 	if err == nil && value == types.ZeroDatetime {
 		err = moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", text)
 	}
@@ -962,7 +954,14 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 	case types.T_int64, types.T_uint64, types.T_year:
 		return jsonValueIntegerDefault(ctx, text, target.Oid)
 	case types.T_float32:
-		return parseJSONValueFloat32(e, target)
+		value, err := parseJSONValueFloat64(e, target)
+		if err != nil {
+			return nil, err
+		}
+		if math.Abs(value) > math.MaxFloat32 {
+			return nil, moerr.NewPreparedParamOutOfRange(ctx, "FLOAT DEFAULT", "json_value")
+		}
+		return float32(value), nil
 	case types.T_float64:
 		return parseJSONValueFloat64(e, target)
 	case types.T_decimal64:
@@ -980,7 +979,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		if target.Oid == types.T_time {
 			return parseJSONValueTime(e, target)
 		}
-		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, temporal == "date")
+		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, temporal == "date", false)
 	case types.T_json:
 		value, err := bytejson.ParseJSONValueDocument(ctx, util.UnsafeStringToBytes(text))
 		if err != nil {
@@ -1075,7 +1074,7 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	case "timestamp":
 		local := strings.TrimSpace(text)
 		local, offset, hasOffset := jsonValueDatetimeOffset(local)
-		v, err := jsonValueDatetime(local, 6, false)
+		v, err := jsonValueDatetime(local, 6, false, true)
 		if err != nil {
 			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "DATETIME", text)
 		}

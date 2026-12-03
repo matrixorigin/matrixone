@@ -121,13 +121,17 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (p Path, err error) {
-	p, _, err = ParseJSONPathWithErrorPosition(path)
+	p, _, err = parseJSONPath(path, false)
 	return
 }
 
-// ParseJSONPathWithErrorPosition also returns the parser's byte position when
-// a path is invalid. Existing callers keep their original error.
-func ParseJSONPathWithErrorPosition(path string) (p Path, position int, err error) {
+// ParseJSONValuePath checks MySQL member names and reports the byte position
+// on failure. Other JSON functions retain their existing path grammar.
+func ParseJSONValuePath(path string) (Path, int, error) {
+	return parseJSONPath(path, true)
+}
+
+func parseJSONPath(path string, jsonValue bool) (p Path, position int, err error) {
 	pg := newPathGenerator(path)
 	pg.trimSpace()
 	if !pg.hasNext() || pg.next() != '$' {
@@ -139,7 +143,7 @@ func ParseJSONPathWithErrorPosition(path string) (p Path, position int, err erro
 	for pg.hasNext() {
 		switch pg.front() {
 		case '.':
-			subPaths, ok = pg.generateKey(subPaths)
+			subPaths, ok = pg.generateKey(subPaths, jsonValue)
 		case '[':
 			subPaths, ok = pg.generateIndex(subPaths)
 		case '*':

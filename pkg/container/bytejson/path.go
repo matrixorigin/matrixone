@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
@@ -315,7 +316,7 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 	return legs, true
 }
 
-func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
+func (pg *pathGenerator) generateKey(legs []subPath, jsonValue bool) ([]subPath, bool) {
 	pg.next()
 	pg.trimSpace()
 	if !pg.hasNext() {
@@ -331,35 +332,49 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		var quoted bool
 		var key string
 		if pg.front() == '"' {
+			start := pg.pos
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
-					pg.next()
-					return true
+			for pg.hasNext() {
+				switch pg.next() {
+				case '\\':
+					if pg.hasNext() {
+						pg.next()
+					}
+				case '"':
+					key = pg.pathStr[start:pg.pos]
+					quoted = true
 				}
-				return b != '"'
-			})
-			if isEnd {
+				if quoted {
+					break
+				}
+			}
+			if !quoted {
 				return nil, false
 			}
-			pg.next()
-			key = str
-			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {
-				return !(unicode.IsSpace(rune(b)) || b == '.' || b == '[' || b == '*')
+				space := unicode.IsSpace(rune(b))
+				if jsonValue {
+					space = b < utf8.RuneSelf && space
+				}
+				return !(space || b == '.' || b == '[' || b == '*')
 			})
+			key = "\"" + key + "\""
 		}
-		key = "\"" + key + "\""
-		if !json.Valid(util.UnsafeStringToBytes(key)) {
-			return nil, false
-		}
-		key, err := strconv.Unquote(key)
-		if err != nil {
-			return nil, false
-		}
-		if !quoted && !isIdentifier(key) {
-			return nil, false
+		var err error
+		if jsonValue {
+			key, err = decodeJSONValuePathMember(key)
+			if err != nil || !quoted && !isJSONValuePathIdentifier(key) {
+				return nil, false
+			}
+		} else {
+			if !json.Valid(util.UnsafeStringToBytes(key)) {
+				return nil, false
+			}
+			key, err = strconv.Unquote(key)
+			if err != nil || !quoted && !isIdentifier(key) {
+				return nil, false
+			}
 		}
 		legs = append(legs, subPath{
 			tp:  subPathKey,
@@ -367,6 +382,68 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		})
 	}
 	return legs, true
+}
+
+// JSON path member names use JSON string escapes. The standard decoder
+// replaces unpaired UTF-16 surrogates, so reject them before decoding.
+func decodeJSONValuePathMember(raw string) (string, error) {
+	if !utf8.ValidString(raw) || !validPathSurrogates(raw) {
+		return "", strconv.ErrSyntax
+	}
+	var key string
+	err := json.Unmarshal(util.UnsafeStringToBytes(raw), &key)
+	return key, err
+}
+
+func validPathSurrogates(raw string) bool {
+	for i := 0; i+1 < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if raw[i] != 'u' || i+4 >= len(raw) {
+			continue
+		}
+		value, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
+		if err != nil {
+			return false
+		}
+		i += 4
+		if value >= 0xdc00 && value <= 0xdfff {
+			return false
+		}
+		if value < 0xd800 || value > 0xdbff {
+			continue
+		}
+		if i+6 >= len(raw) || raw[i+1:i+3] != "\\u" {
+			return false
+		}
+		low, err := strconv.ParseUint(raw[i+3:i+7], 16, 16)
+		if err != nil || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return true
+}
+
+func isJSONValuePathIdentifier(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i, r := range key {
+		// MySQL 8.0's identifier table covers BMP letters.
+		if r <= 0xffff && unicode.IsLetter(r) || r == '$' || r == '_' {
+			continue
+		}
+		if i != 0 && (r >= 0x300 && r <= 0x36f ||
+			unicode.IsDigit(r) && r <= 0xffff || unicode.Is(unicode.Pc, r) ||
+			r == 0x200c || r == 0x200d) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // genIndex returns originVal,modifiedVal,ok

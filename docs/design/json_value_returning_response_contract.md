@@ -9,8 +9,8 @@ type, parses literal paths, and validates DEFAULT literals before execution.
 The document can be JSON, a SQL string, or NULL. Evaluating a non-NULL
 binary string as a document raises a charset error.
 
-A missing match uses ON EMPTY. Multiple matches and conversion failures use
-ON ERROR. The conversion follows the extracted JSON domain. For example,
+A missing match uses ON EMPTY. Multiple distinct matches and conversion
+failures use ON ERROR. When a recursive path revisits a node, it counts once. The conversion follows the extracted JSON domain. For example,
 SIGNED rounds a JSON double to the nearest integer with ties to even and
 requires a complete base-ten integer in a JSON string. Text documents
 use the MySQL 8.0 floating-point decoder for approximate JSON numbers.

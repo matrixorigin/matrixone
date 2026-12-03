@@ -30,10 +30,10 @@ func ParseJSONValueDocument(ctx context.Context, data []byte) (ByteJson, error) 
 		return Null, moerr.NewJSONValueInvalidDocument(ctx, "The document is empty.", 0)
 	}
 	p := parser{
-		ctx:          ctx,
-		src:          data,
-		maxDepth:     JSONDocumentMaxNestingDepth,
-		mysqlNumbers: true,
+		ctx:       ctx,
+		src:       data,
+		maxDepth:  JSONDocumentMaxNestingDepth,
+		jsonValue: true,
 	}
 	bin, err := p.writeBinary()
 	if err != nil {
