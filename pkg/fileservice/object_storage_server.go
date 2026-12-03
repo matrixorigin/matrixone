@@ -639,7 +639,7 @@ type request interface {
 }
 
 var requestTypes = []request{statRequest{}, existsRequest{}, deleteRequest{}, copyRequest{}, statIdentityRequest{},
-	listRequest{}, rangeRead{}, putRequest{}, publishRequest{}, createMultipartRequest{},
+	listRequest{}, rangeRead{}, putRequest{}, streamPutRequest{}, publishRequest{}, createMultipartRequest{},
 	uploadPartRequest{}, completeMultipartRequest{}, abortMultipartRequest{}}
 
 type (
@@ -659,6 +659,13 @@ type (
 		key    string
 		body   io.ReaderAt
 		size   int64
+		expire *time.Time
+	}
+	// streamPutRequest writes the bytes of r as key, size of them when size is set.
+	streamPutRequest struct {
+		key    string
+		r      io.Reader
+		size   *int64
 		expire *time.Time
 	}
 	// publishRequest publishes the file a disk object storage staged at tempPath as key.
@@ -689,6 +696,7 @@ func (statIdentityRequest) op() objectStorageOp      { return opStat }
 func (listRequest) op() objectStorageOp              { return opCount }
 func (rangeRead) op() objectStorageOp                { return opRead }
 func (putRequest) op() objectStorageOp               { return opWrite }
+func (streamPutRequest) op() objectStorageOp         { return opWrite }
 func (publishRequest) op() objectStorageOp           { return opWrite }
 func (createMultipartRequest) op() objectStorageOp   { return opWrite }
 func (uploadPartRequest) op() objectStorageOp        { return opWrite }
@@ -766,6 +774,8 @@ func makeRequest(ctx context.Context, raw ObjectStorage, req request) (res resul
 		res.data, res.n, err = readRangeBody(ctx, raw, q)
 	case putRequest:
 		err = raw.Write(ctx, q.key, io.NewSectionReader(q.body, 0, q.size), &q.size, q.expire)
+	case streamPutRequest:
+		err = raw.Write(ctx, q.key, q.r, q.size, q.expire)
 	case publishRequest:
 		err = raw.(*diskObjectStorage).publish(ctx, q.key, q.tempPath)
 	case createMultipartRequest:

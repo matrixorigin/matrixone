@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1470,6 +1471,107 @@ func TestDeleteRemovalsAreBounded(t *testing.T) {
 				_, err := os.Stat(path)
 				return os.IsNotExist(err) && len(d.ranges.of(d.objectKey("object"))) == 0
 			}, diskCacheLifecycleTestTimeout, time.Millisecond)
+		})
+	}
+}
+
+// Deletes whose context ends while the publisher is held and its removal queue is full
+// queue no removal past the bound but the sweep: the removals queued stay within the bound
+// plus one. The objects deleted last read no cached byte at once, and once the publisher is
+// released their cached files are removed, in the disk cache and in the index-file cache.
+func TestCanceledDeleteRemovalsStayBounded(t *testing.T) {
+	for _, c := range []string{"disk", "index"} {
+		t.Run(c, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newIndexObjectFS(t, true)
+			d := fs.diskCache
+			if c == "index" {
+				d = fs.indexFileCache.disk
+			}
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			names := []string{"c0", "c1", "c2", "c3"}
+			var paths []string
+			for _, name := range names {
+				if c == "disk" {
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Policy: SkipMemoryCache,
+						Entries: []IOEntry{{Size: 4096, Data: data[:4096]}}}))
+					d.Flush(ctx)
+					rs := d.ranges.of(d.objectKey(name))
+					require.NotEmpty(t, rs)
+					for _, r := range rs {
+						paths = append(paths, r.diskPath)
+					}
+					continue
+				}
+				cacheIndexObject(t, fs, name, data[:4096])
+				path, err := d.pathForDir(IndexObjectEntry(name))
+				require.NoError(t, err)
+				require.DirExists(t, path)
+				paths = append(paths, path)
+			}
+			held, release := holdPublisher(t, d)
+			published := make(chan error, 1)
+			go func() {
+				if c == "disk" {
+					published <- fs.Write(ctx, IOVector{FilePath: "held", Policy: SkipMemoryCache,
+						Entries: []IOEntry{{Size: 4096, Data: data[:4096]}}})
+					return
+				}
+				_, err := fs.indexFileCache.Put(ctx, IndexObjectEntry("held"), []IndexCacheFile{{
+					Name: IndexObjectFile,
+					Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data[:4096])), nil },
+				}})
+				published <- err
+			}()
+			<-held
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			for b := range 4 {
+				batch := make([]string, 0, publisherQueueSize+len(names))
+				for i := range publisherQueueSize {
+					batch = append(batch, fmt.Sprintf("x%d-%d", b, i))
+				}
+				if b == 3 {
+					batch = append(batch, names...)
+				}
+				deleteCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				_ = fs.Delete(deleteCtx, batch...)
+				cancel()
+				require.GreaterOrEqual(t, queued(), publisherQueueSize, "batch %d", b)
+				require.LessOrEqual(t, queued(), publisherQueueSize+1, "batch %d", b)
+			}
+			for _, name := range names {
+				if c == "disk" {
+					vec := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 4096}}}
+					require.NoError(t, d.Read(ctx, vec))
+					require.False(t, vec.Entries[0].done, "a deleted object is read from the cache")
+					vec.Release()
+					continue
+				}
+				_, ok := fs.indexObjectCached(name)
+				require.False(t, ok, "a deleted object is read from the cache")
+			}
+			release()
+			require.NoError(t, <-published)
+			require.Eventually(t, func() bool {
+				d.Flush(ctx)
+				if queued() != 0 {
+					return false
+				}
+				for _, path := range paths {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						return false
+					}
+				}
+				return true
+			}, diskCacheLifecycleTestTimeout, time.Millisecond)
+			for _, path := range paths {
+				require.False(t, d.cache.Contains(path))
+			}
 		})
 	}
 }

@@ -1375,6 +1375,8 @@ func TestS3FSColdLockReadDoesNotFillDisk(t *testing.T) {
 		require.NoError(t, fs.Read(ctx, &v))
 		require.Equal(t, data[offset:offset+size], v.Entries[0].CachedData.Bytes())
 		require.Zero(t, v.Policy)
+		// A read joins a fill of its range still publishing; each read starts with none.
+		waitFillsIdle(t, fs.diskCache)
 	}
 
 	// Under memory pressure, a repeat miss may issue another GET, but it

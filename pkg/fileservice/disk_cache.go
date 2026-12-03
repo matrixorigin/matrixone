@@ -1488,7 +1488,8 @@ func (d *DiskCache) fillFileTo(
 
 // DeletePaths makes the entries of every path of paths unreadable at once and has the
 // publisher remove their files without waiting for it; see clearPath. It may wait for
-// room in the publisher's queue until ctx ends; see removeLater.
+// room in the publisher's queue until ctx ends, and then queues the sweep; see
+// removeLater.
 func (d *DiskCache) DeletePaths(
 	ctx context.Context,
 	paths []string,
@@ -1526,26 +1527,67 @@ func (d *DiskCache) clearPath(path string) (string, func() error) {
 // whatever the others return, and returns their errors joined. A range whose file is not
 // removed stays in the cache, stale.
 func (d *DiskCache) removeRanges(key string) error {
-	ctx := context.Background()
 	var errs []error
 	paths := d.ranges.staleOf(key)
 	for _, r := range d.ranges.of(key) {
 		paths = append(paths, r.diskPath)
 	}
 	for _, path := range paths {
-		err := os.Remove(path)
-		d.files.changed(path)
-		if err != nil && !os.IsNotExist(err) {
-			d.ranges.retire(path, key)
+		if err := d.removeRange(path, key); err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		if d.cache.Contains(path) {
-			d.preloads.deleted(path)
+	}
+	return errors.Join(errs...)
+}
+
+// removeRange removes the cached range file at path of the object with key. A range whose
+// file is not removed stays in the cache, stale.
+func (d *DiskCache) removeRange(path, key string) error {
+	err := os.Remove(path)
+	d.files.changed(path)
+	if err != nil && !os.IsNotExist(err) {
+		d.ranges.retire(path, key)
+		return err
+	}
+	if d.cache.Contains(path) {
+		d.preloads.deleted(path)
+	}
+	d.cache.Delete(context.Background(), path)
+	d.ranges.remove(path)
+	d.ranges.stale.Delete(path)
+	return nil
+}
+
+// removeStale removes the stale files of the objects with keys: their entry directories
+// and their range files, each whatever the others return, and returns their errors
+// joined.
+func (d *DiskCache) removeStale(keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	of := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		of[key] = struct{}{}
+	}
+	var paths, pathKeys []string
+	d.ranges.stale.Range(func(path, key any) bool {
+		if _, ok := of[key.(string)]; ok {
+			paths = append(paths, path.(string))
+			pathKeys = append(pathKeys, key.(string))
 		}
-		d.cache.Delete(ctx, path)
-		d.ranges.remove(path)
-		d.ranges.stale.Delete(path)
+		return true
+	})
+	var errs []error
+	for i, path := range paths {
+		var err error
+		if d.dirEntries && strings.HasSuffix(path, cacheDirSuffix) {
+			err = d.removeEntry(path)
+		} else {
+			err = d.removeRange(path, pathKeys[i])
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -1807,6 +1849,20 @@ func (c *cachedRanges) objectOfFile(diskPath string) string {
 func (c *cachedRanges) retire(diskPath, key string) {
 	c.stale.Store(diskPath, key)
 	c.remove(diskPath)
+}
+
+// staleObjects returns the keys of the objects with stale files, once each.
+func (c *cachedRanges) staleObjects() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	c.stale.Range(func(_, k any) bool {
+		if _, ok := seen[k.(string)]; !ok {
+			seen[k.(string)] = struct{}{}
+			out = append(out, k.(string))
+		}
+		return true
+	})
+	return out
 }
 
 // staleOf returns the stale range files of the object with key.

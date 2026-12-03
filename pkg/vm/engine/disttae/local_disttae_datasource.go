@@ -1866,7 +1866,7 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []u
 		}
 		prefetcher, isPrefetcher := ls.fs.(fileservice.ObjectPrefetcher)
 		if policy.Any(fileservice.ColumnPrefetch) {
-			ls.rc.prefetch.PrefetchColumns(ctx, ls.fs, blk, seqNums, due)
+			ls.rc.prefetch.PrefetchColumnsAhead(ctx, ls.fs, blk, seqNums, due)
 			continue
 		} else if ioutil.PrefetchSkipped(ctx, ls.fs, policy, blk) {
 			continue

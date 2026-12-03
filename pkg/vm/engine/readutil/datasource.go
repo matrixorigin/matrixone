@@ -225,7 +225,7 @@ func (rs *RemoteDataSource) prefetchColumns(ctx context.Context, seqNums []uint1
 			idx++
 		}
 		end = max(end, idx)
-		rs.prefetch.PrefetchColumns(ctx, rs.fs, &blk, seqNums, due)
+		rs.prefetch.PrefetchColumnsAhead(ctx, rs.fs, &blk, seqNums, due)
 	}
 	rs.columnPrefetchCursor = max(end, begin)
 }

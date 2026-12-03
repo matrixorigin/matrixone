@@ -17,6 +17,7 @@ package readutil
 import (
 	"context"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +33,8 @@ const (
 	scanPaceMinTime   = 50 * time.Millisecond
 	// scanPaceWeight is the weight of a scan's pace in the pace of scans.
 	scanPaceWeight = 0.2
+	// aheadPrefetches is how many prefetches ahead of a scan wait for its goroutine.
+	aheadPrefetches = BatchPrefetchSize
 )
 
 // scanPaces is the average pace of the scans, in blocks a second.
@@ -50,6 +53,68 @@ type ScanPrefetch struct {
 	// reached is the object the scan reads, when entered.
 	reached objectio.ObjectId
 	entered bool
+	ahead   *aheadWorker
+}
+
+// aheadWorker makes the prefetches ahead of a scan on a goroutine that runs while they wait.
+type aheadWorker struct {
+	mu      sync.Mutex
+	queue   []aheadPrefetch
+	running bool
+	wg      sync.WaitGroup
+	stop    context.Context
+	cancel  context.CancelFunc
+}
+
+// aheadPrefetch is a prefetch ahead of a scan: the columns seqNums of the object of blk,
+// due at due, for scan.
+type aheadPrefetch struct {
+	ctx     context.Context
+	fs      fileservice.FileService
+	blk     objectio.BlockInfo
+	seqNums []uint16
+	due     int64
+	scan    *fileservice.PrefetchScan
+}
+
+// add queues req, or drops it when aheadPrefetches prefetches wait, and starts the
+// goroutine when it is not running.
+func (w *aheadWorker) add(req aheadPrefetch) {
+	w.mu.Lock()
+	if len(w.queue) >= aheadPrefetches {
+		w.mu.Unlock()
+		return
+	}
+	w.queue = append(w.queue, req)
+	start := !w.running
+	w.running = true
+	w.mu.Unlock()
+	if start {
+		w.wg.Add(1)
+		go w.run()
+	}
+}
+
+// run makes the queued prefetches until none waits or the worker stops.
+func (w *aheadWorker) run() {
+	defer w.wg.Done()
+	for w.stop.Err() == nil {
+		w.mu.Lock()
+		if len(w.queue) == 0 {
+			w.queue, w.running = nil, false
+			w.mu.Unlock()
+			return
+		}
+		req := w.queue[0]
+		w.queue[0] = aheadPrefetch{}
+		w.queue = w.queue[1:]
+		w.mu.Unlock()
+		ctx, cancel := context.WithCancel(req.ctx)
+		stop := context.AfterFunc(w.stop, cancel)
+		prefetchColumns(ctx, req.fs, &req.blk, req.seqNums, req.due, req.scan)
+		stop()
+		cancel()
+	}
 }
 
 // Scan returns what the scan's prefetches are for.
@@ -60,8 +125,13 @@ func (p *ScanPrefetch) Scan() *fileservice.PrefetchScan {
 	return p.scan
 }
 
-// End ends the scan's prefetches and its pace.
+// End ends the scan's prefetches and its pace: it stops the goroutine of its prefetches
+// ahead and waits for it.
 func (p *ScanPrefetch) End() {
+	if p.ahead != nil {
+		p.ahead.cancel()
+		p.ahead.wg.Wait()
+	}
 	p.scan.End()
 	*p = ScanPrefetch{}
 }
@@ -102,6 +172,29 @@ func (p *ScanPrefetch) Reach(
 func (p *ScanPrefetch) PrefetchColumns(
 	ctx context.Context, fs fileservice.FileService, blk *objectio.BlockInfo, seqNums []uint16, due int64,
 ) {
+	prefetchColumns(ctx, fs, blk, seqNums, due, p.Scan())
+}
+
+// PrefetchColumnsAhead makes the prefetch of PrefetchColumns on the scan's goroutine of
+// prefetches ahead, so the scan does not wait for the object's metadata. It drops the
+// prefetch when aheadPrefetches prefetches wait for the goroutine.
+func (p *ScanPrefetch) PrefetchColumnsAhead(
+	ctx context.Context, fs fileservice.FileService, blk *objectio.BlockInfo, seqNums []uint16, due int64,
+) {
+	if _, ok := fs.(fileservice.ObjectPrefetcher); !ok {
+		return
+	}
+	if p.ahead == nil {
+		p.ahead = new(aheadWorker)
+		p.ahead.stop, p.ahead.cancel = context.WithCancel(context.Background())
+	}
+	p.ahead.add(aheadPrefetch{ctx: ctx, fs: fs, blk: *blk, seqNums: seqNums, due: due, scan: p.Scan()})
+}
+
+func prefetchColumns(
+	ctx context.Context, fs fileservice.FileService, blk *objectio.BlockInfo, seqNums []uint16, due int64,
+	scan *fileservice.PrefetchScan,
+) {
 	prefetcher, ok := fs.(fileservice.ObjectPrefetcher)
 	if !ok {
 		return
@@ -116,7 +209,7 @@ func (p *ScanPrefetch) PrefetchColumns(
 	}
 	err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
 		FilePath: blk.MetaLocation().Name().String(),
-		Size:     bytes, Due: due, Ranges: ranges, Scan: p.Scan(),
+		Size:     bytes, Due: due, Ranges: ranges, Scan: scan,
 	})
 	if err != nil {
 		logutil.Debug("prefetch columns", zap.String("blk", blk.String()), zap.Error(err))

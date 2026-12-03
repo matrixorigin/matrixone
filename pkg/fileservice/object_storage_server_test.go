@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -541,6 +542,25 @@ func TestServerRuleStreamCopiedIntoWrite(t *testing.T) {
 		streamCopiedIntoWrite(t, fs, data)
 		require.Len(t, storage.parts, 3)
 	})
+}
+
+// A write of bytes of unknown size to object storage without multipart upload streams the
+// reader to it: no temporary file of the process is needed.
+func TestWriteWithoutPartsStreams(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+		DisabledCacheConfig, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	fs.server.raw = struct{ ObjectStorage }{fs.server.raw}
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	data := bytes.Repeat([]byte{3}, 1<<20)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "streamed", Entries: []IOEntry{
+		{Size: -1, ReaderForWrite: bytes.NewReader(data)}}}))
+	read := &IOVector{FilePath: "streamed", Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(len(data))}}}
+	require.NoError(t, fs.Read(ctx, read))
+	require.Equal(t, data, read.Entries[0].Data)
+	read.Release()
 }
 
 // partsOnDisk is object storage that reads from its ObjectStorage and writes objects in

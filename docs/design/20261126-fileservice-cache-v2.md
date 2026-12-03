@@ -91,6 +91,12 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - A scan's prefetch makes waiting background fills for the column ranges it will read, with
   its due time and share. A request for bytes a waiting fill of the same cache holds merges
   into it; bytes a running fill holds need nothing; other bytes get fills at once.
+- A scan reads the metadata of the objects ahead of it, for their column ranges, on one
+  goroutine of its own that runs while such reads wait, so it never waits for the
+  metadata of an object it has not entered; it prefetches the columns of the object it
+  enters, due now, before it reads them. At most a window of objects wait for that
+  goroutine; one more is not prefetched ahead. The scan's end stops the goroutine and
+  waits for it.
 - Waiting background fills are bounded by bytes. A waiting fill whose scans all ended and
   that no read joined is dropped, never started.
 - A started fill first checks its cache, and ends without downloading when its bytes are
@@ -185,8 +191,14 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 |---|---|
 | reads a stream | reads the body of the stream's own request, outside the server (see "Streams") |
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
-| supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
+| supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it; object storage without multipart upload (HDFS) reads the caller inside its one request |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
+
+- **A write to object storage without multipart upload streams (decision, 2026-12-03).**
+  HDFS writes no parts, so a write whose bytes come from the caller's reader is one
+  request that reads the reader and stages the bytes in an HDFS temporary file, as on
+  main. It holds one room of its server while the caller supplies the bytes. Staging
+  them on the local disk first would need room on the node for the whole write.
 
 ### Streams (decision, 2026-12-02)
 
@@ -198,8 +210,9 @@ snapshots, `load_file` and datalinks, legacy column replay.
   reads, prefetches and fills, with its room, order, memory budget and floor. Streams are
   governed by the stream governor. Neither takes room, connections or memory from the
   other.
-- **Streams have connections of their own.** A file service reads its streams through
-  a connection pool of its own, sized to the open stream limit. Only the pool is apart:
+- **Streams have connections of their own (decision, 2026-12-02; reaffirmed
+  2026-12-03).** A file service reads its streams through a connection pool of its own,
+  sized to the open stream limit. Only the pool is apart:
   the credentials and the rest of the client are the server's, set up once per file
   service. A stream never goes through the server, never waits for its room, and its
   connections do not count toward `max-conns-per-host` or `concurrency`.
@@ -246,9 +259,18 @@ snapshots, `load_file` and datalinks, legacy column replay.
   (the entry is then not cached). A waiting submitter holds nothing the publisher needs.
 - Removals of cached files are queued apart, in order with the publications of their
   object. A delete waits for room while that queue holds as many removals as the
-  publication queue holds publications; once its context ends, it queues its removals
-  regardless. Evictions, repairs, reindexes and unloads never wait for room: they come
-  from the publisher, fills and reads, at most one per cache file and reason.
+  publication queue holds publications; once its context ends, a removal that finds no
+  room is still queued while a publication of its object is submitted or being
+  published, and otherwise the sweep is queued in its place (decision, 2026-12-03). The
+  sweep is queued at most once at a time; when the publisher takes it, it removes the
+  stale files of every object that has stale files then, after the publications of those
+  objects taken before it, and the publications of them taken after it wait for it. A
+  delete makes its object's files stale before it queues, so the sweep needs nothing of
+  the delete. Past its bound, the queue holds for deletes at most one removal per object
+  with a publication in flight, which the publication queue and the fills bound, and the
+  sweep, however many deletes end their context. Evictions, repairs, reindexes and
+  unloads never wait for room: they come from the publisher, fills and reads, at most
+  one per cache file and reason.
 - Only the publisher writes, renames or removes a published path. There are no path owners.
 - A whole object is cached as the range `[0, size)`; there is no separate whole-file name.
   An object counts as cached whole (`IsWholeObjectCached`) when its cached ranges, one or
@@ -269,7 +291,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   the fills reads made and makes the object's cached bytes unreadable (memory cache,
   disk-cache ranges, index-file entry). It has each publisher remove the files without
   waiting for the removals; it may wait for room to queue them, until its context ends.
-  A delete whose context ends still has them removed.
+  A delete whose context ends still has them removed, by the sweep when the queue is
+  full.
 - Removing the files is cleanup: the bytes are unreadable before it runs. A publication of
   a deleted object that lands after the delete holds bytes no read asks for, and evicts
   like any file.
@@ -288,7 +311,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
 - A read waits only for a fill or the server; neither waits for a read or caller code.
 - A submitter waiting for the publisher holds nothing the publisher needs. A delete
   waiting for room to queue removals holds nothing either; the publisher never waits for
-  that room.
+  that room. The sweep waits for the publications of its objects taken before it, and
+  those taken after it wait for it: every wait follows the order of taking.
 - Nothing waits for a server's memory. No server calls another.
 - The only wait of a stream is at its open, for a slot, before it holds anything; an open
   stream waits for nothing of the server. Slots are freed by the callers of streams, as
@@ -318,6 +342,10 @@ on its own streams: it has at most one.
 - Fix-missing is removed (see "Fix-missing removed"): a `fix-missing` key in a
   configuration file is ignored, and `-fs-fix-missing` and `MO_FS_FIX_MISSING` no longer
   exist.
+- The stopped upgrade from 4.2 (`docs/guides/upgrade-4.2-to-main.md`, "File-service
+  configuration") lists these as steps: change a `concurrency` or `max-conns-per-host`
+  from 1 to 7, drop `fix-missing`, and copy the disk cache directory first if its old
+  files are needed.
 - New setting: `object-storage-memory` (0 or at least 128 MiB). Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
@@ -344,15 +372,17 @@ on its own streams: it has at most one.
 - **Room is not a multiple of the CPU count.** The requests in flight needed are about
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
   defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
-- **The configured room has a floor of 8 (decision, 2026-12-02; replaces the floor of 64
-  of 2026-12-01).** A `max-conns-per-host` or `concurrency` in the configuration set from
+- **The configured room has a floor of 8 (decision, 2026-12-02, reaffirmed 2026-12-03;
+  replaces the floor of 64 of 2026-12-01).** A `max-conns-per-host` or `concurrency` in the configuration set from
   1 to 7 is a misconfiguration: the scans, index reads, prefetches, fills and writes of a
   database share the room of its file service, and fewer than 8 requests in flight do
   not serve them. The file service fails to start with an invalid-input error naming the
   setting. It never runs with more requests or connections than configured: a value is
   not raised to the floor. 0 means the default; 8 or more is a ceiling, honored exactly,
   as on main. A configuration main accepted with a value from 1 to 7 must be changed
-  before the upgrade; every other value starts as before. The object storage server has
+  before the upgrade, a step of the stopped upgrade from 4.2
+  (`docs/guides/upgrade-4.2-to-main.md`, "File-service configuration"); every other
+  value starts as before. The object storage server has
   no floor of its own.
 - **A SQL file path's request cap is per file service (decision, 2026-12-01).** A
   `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)
@@ -362,8 +392,13 @@ on its own streams: it has at most one.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
-- **A delete whose context ends queues past the bound.** Its removals are still queued,
-  so the queue may exceed its bound by the objects of such deletes.
+- **A delete whose context ends past the bound queues the sweep (decision, 2026-12-03;
+  replaces queuing its removals past the bound).** The sweep removes the files the delete
+  made stale; an object with a publication in flight has its own removal queued, which
+  removes that publication once it is published. The sweep also removes the
+  other stale files of the cache, which no read opens either. A removal of an idle or
+  unlisted index-file entry whose context ends with the queue full is not queued: the
+  entry stays indexed, and a later collection or load removes it.
 - **A file that cannot be removed is indexed again after a restart.** Which files could not
   be removed is held only in memory, so a restart reads such a file again as cached. Main
   has the same limit.

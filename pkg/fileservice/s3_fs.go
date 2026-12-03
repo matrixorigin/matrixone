@@ -899,8 +899,8 @@ func entriesBody(entries []IOEntry) io.ReaderAt {
 // in memory and sent as they are, otherwise the size bytes of r, or all when size is nil.
 // Object storage that writes in parts gets each part of r read before its request, at
 // once when parallel is set; the disk object storage gets the bytes staged in its own
-// temporary file and published by one request; other object storage gets r copied into
-// a temporary file of the process first, then sent by one request.
+// temporary file and published by one request; other object storage gets r read by one
+// request, which stages it as that object storage does.
 func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io.ReaderAt, size *int64, expire *time.Time, parallel bool) error {
 	concurrency := 1
 	if parallel {
@@ -931,19 +931,7 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 		_, err := s.server.Do(ctx, putRequest{key: key, body: body, size: *size, expire: expire})
 		return err
 	}
-	f, err := createUnlinkedTemp("mo-fs-write-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	n, err := io.Copy(f, r)
-	if err != nil {
-		return err
-	}
-	if size != nil && n != *size {
-		return moerr.NewSizeNotMatchNoCtx(key)
-	}
-	_, err = s.server.Do(ctx, putRequest{key: key, body: f, size: n, expire: expire})
+	_, err := s.server.Do(ctx, streamPutRequest{key: key, r: r, size: size, expire: expire})
 	return err
 }
 

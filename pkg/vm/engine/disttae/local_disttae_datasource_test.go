@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1324,12 +1325,34 @@ func (ls *prefetchTestLockService) GetConfig() lockservice.Config {
 
 type columnPrefetchFS struct {
 	fileservice.FileService
-	reqs []fileservice.ObjectPrefetch
+	reads atomic.Int32
+	mu    sync.Mutex
+	reqs  []fileservice.ObjectPrefetch
+}
+
+func (fs *columnPrefetchFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
+	defer fs.reads.Add(1)
+	return fs.FileService.Read(ctx, vec)
 }
 
 func (fs *columnPrefetchFS) PrefetchObject(_ context.Context, req fileservice.ObjectPrefetch) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	fs.reqs = append(fs.reqs, req)
 	return nil
+}
+
+func (fs *columnPrefetchFS) requests() []fileservice.ObjectPrefetch {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.reqs)
+}
+
+// waitPrefetchesAhead waits for the metadata read of the prefetch ahead of ls, then ends
+// the prefetches of ls, which waits for that prefetch.
+func waitPrefetchesAhead(t *testing.T, ls *LocalDisttaeDataSource, fs *columnPrefetchFS) {
+	require.Eventually(t, func() bool { return fs.reads.Load() > 0 }, 10*time.Second, time.Millisecond)
+	ls.rc.prefetch.End()
 }
 
 // newColumnPrefetchSource writes one object of 3 blocks, a small int32 column 0 and a large
@@ -1409,12 +1432,16 @@ func TestColumnPrefetchRangesOrWholeObject(t *testing.T) {
 			ls, fs, stats := newColumnPrefetchSource(t, !tc.bare)
 			ctx := fileservice.WithFileServicePolicy(context.Background(), tc.policy)
 			ls.batchPrefetch(ctx, tc.seqNums)
+			if tc.policy.Any(fileservice.ColumnPrefetch) {
+				waitPrefetchesAhead(t, ls, fs)
+			}
+			reqs := fs.requests()
 			if tc.ranges == -2 {
-				require.Empty(t, fs.reqs)
+				require.Empty(t, reqs)
 				return
 			}
-			require.Len(t, fs.reqs, 1, "an object is asked for once")
-			req := fs.reqs[0]
+			require.Len(t, reqs, 1, "an object is asked for once")
+			req := reqs[0]
 			require.Equal(t, stats.ObjectName().String(), req.FilePath)
 			if tc.ranges == -1 {
 				require.Empty(t, req.Ranges)
@@ -1465,7 +1492,7 @@ func TestSmallLocalScanPrefetchesColumnsOnReach(t *testing.T) {
 			require.Equal(t, engine.Persisted, state)
 			require.NotNil(t, blk)
 			var requests int
-			for _, req := range fs.reqs {
+			for _, req := range fs.requests() {
 				if req.FilePath == stats.ObjectName().String() {
 					require.Len(t, req.Ranges, 1)
 					requests++
@@ -1491,8 +1518,11 @@ func TestSmallLocalScanPrefetchesColumnsAhead(t *testing.T) {
 				policy = fileservice.SkipFullFilePreloads | fileservice.ColumnPrefetch
 			}
 			ls.batchPrefetch(fileservice.WithFileServicePolicy(context.Background(), policy), []uint16{0})
+			if columns {
+				waitPrefetchesAhead(t, ls, fs)
+			}
 			var requests int
-			for _, req := range fs.reqs {
+			for _, req := range fs.requests() {
 				if req.FilePath == stats.ObjectName().String() {
 					require.Len(t, req.Ranges, 1)
 					requests++
@@ -1536,7 +1566,7 @@ func TestOrderedLocalScanSkipsColumnPrefetch(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, engine.Persisted, state)
 			require.NotNil(t, block)
-			require.Empty(t, fs.reqs, "an ordered scan should issue zero column prefetches, got %d", len(fs.reqs))
+			require.Empty(t, fs.requests(), "an ordered scan should issue zero column prefetches")
 		})
 	}
 }

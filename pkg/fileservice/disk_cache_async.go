@@ -35,7 +35,8 @@ import (
 
 const (
 	// publisherQueueSize is the most publications queued at once, and the most removals
-	// queued without waiting that a delete queues to.
+	// queued without waiting that a delete queues to; past it, a delete whose context ended
+	// queues the removals of objects with a publication submitted or taken, and the sweep.
 	publisherQueueSize = 512
 	// publisherWorkers is the number of publications a publisher publishes at once.
 	publisherWorkers = 4
@@ -58,6 +59,10 @@ type publication struct {
 	removal bool
 	// job names a removal queued without waiting.
 	job queuedJob
+	// sweep marks the removal of the stale files of objects, which are set once it is
+	// taken; it is ordered by each of them.
+	sweep   bool
+	objects []string
 	// seq orders it among the publications submitted and the removals queued.
 	seq uint64
 	// publish makes it durable, renames it into place and indexes it, and reports whether
@@ -129,8 +134,12 @@ type publisher struct {
 }
 
 // queuedJob names a removal queued without waiting: its kind ("evict", "reindex",
-// "repair", "unload" or "delete") and the path it changes.
+// "repair", "unload", "delete" or "sweep") and the path it changes.
 type queuedJob struct{ kind, path string }
+
+// sweepJob names the sweep: the removal of the stale files of the objects that have them
+// when it is taken.
+var sweepJob = queuedJob{kind: "sweep"}
 
 type diskCacheWriteFailureState struct {
 	failed          atomic.Bool
@@ -452,25 +461,42 @@ func (p *publisher) take(pub *publication) {
 }
 
 // takeQueued takes the first removal queued with no publication of its object submitted
-// before it in jobs, entered in the order of its object, or returns nil.
+// before it in jobs, entered in the order of its object, or returns nil. The sweep is
+// taken in its place in the queue, with the objects that have stale files once it leaves
+// the queue, and entered in the order of each of them. Its caller holds taking.
 func (p *publisher) takeQueued() *publication {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var pub *publication
 	for e := p.mu.queued.Front(); e != nil; e = e.Next() {
-		pub := e.Value.(*publication)
-		if seqs := p.mu.inJobs[pub.object]; len(seqs) > 0 && seqs[0] < pub.seq {
+		q := e.Value.(*publication)
+		if seqs := p.mu.inJobs[q.object]; !q.sweep && len(seqs) > 0 && seqs[0] < q.seq {
 			continue
 		}
 		p.mu.queued.Remove(e)
-		delete(p.mu.waiting, pub.job)
-		p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
+		delete(p.mu.waiting, q.job)
 		if p.mu.room != nil {
 			close(p.mu.room)
 			p.mu.room = nil
 		}
+		pub = q
+		break
+	}
+	if pub == nil || !pub.sweep {
+		if pub != nil {
+			p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
+		}
+		p.mu.Unlock()
 		return pub
 	}
-	return nil
+	p.mu.Unlock()
+	objects := p.d.ranges.staleObjects()
+	p.mu.Lock()
+	pub.objects = objects
+	for _, object := range objects {
+		p.mu.taken[object] = append(p.mu.taken[object], pub)
+	}
+	p.mu.Unlock()
+	return pub
 }
 
 // queue has a worker run remove as job, a removal of object, without waiting for it, and
@@ -481,7 +507,8 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) boo
 }
 
 // queueWithin is queue; when bounded, while publisherQueueSize removals are queued and job
-// is not, it first waits for room until ctx ends, and then queues it regardless.
+// is not, it first waits for room until ctx ends, and then queues job while a publication
+// of object is submitted or taken, and the sweep in its place otherwise.
 func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string, job queuedJob, remove func() error) bool {
 	publish := func(context.Context) (bool, error) { return true, remove() }
 	var start time.Time
@@ -492,7 +519,13 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 			p.waited(start)
 			return false
 		}
-		if _, ok := p.mu.waiting[job]; ok || !bounded || p.mu.queued.Len() < publisherQueueSize || ctx.Err() != nil {
+		if _, ok := p.mu.waiting[job]; ok || !bounded || p.mu.queued.Len() < publisherQueueSize {
+			break
+		}
+		if ctx.Err() != nil {
+			if !p.publishingLocked(object) {
+				object, job = "", sweepJob
+			}
 			break
 		}
 		if p.mu.room == nil {
@@ -514,7 +547,10 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 	defer p.waited(start)
 	p.mu.seq++
 	if pub, ok := p.mu.waiting[job]; ok {
-		pub.object, pub.publish, pub.seq = object, publish, p.mu.seq
+		if !pub.sweep {
+			pub.object, pub.publish = object, publish
+		}
+		pub.seq = p.mu.seq
 		p.mu.Unlock()
 		return true
 	}
@@ -531,6 +567,10 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 		release:  func() error { return nil },
 		seq:      p.mu.seq,
 	}
+	if job == sweepJob {
+		pub.sweep = true
+		pub.publish = func(context.Context) (bool, error) { return true, p.d.removeStale(pub.objects) }
+	}
 	p.mu.queued.PushBack(pub)
 	p.mu.waiting[job] = pub
 	p.mu.Unlock()
@@ -540,6 +580,20 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 	default:
 	}
 	return true
+}
+
+// publishingLocked reports whether a publication of object is submitted to jobs, in it,
+// or taken and not done.
+func (p *publisher) publishingLocked(object string) bool {
+	if len(p.mu.inJobs[object]) > 0 {
+		return true
+	}
+	for _, q := range p.mu.taken[object] {
+		if !q.removal {
+			return true
+		}
+	}
+	return false
 }
 
 // runTaken waits for the turn of pub, taken, and publishes it, or runs it when it is a
@@ -569,14 +623,12 @@ func (p *publisher) runTaken(pub *publication) {
 		p.d.evictForDiskFull(p.ctx, pub.err)
 	}
 	p.mu.Lock()
-	taken := p.mu.taken[pub.object]
-	if i := slices.Index(taken, pub); i >= 0 {
-		taken = slices.Delete(taken, i, i+1)
-	}
-	if len(taken) == 0 {
-		delete(p.mu.taken, pub.object)
+	if pub.sweep {
+		for _, object := range pub.objects {
+			p.leaveTakenLocked(pub, object)
+		}
 	} else {
-		p.mu.taken[pub.object] = taken
+		p.leaveTakenLocked(pub, pub.object)
 	}
 	close(p.mu.finished)
 	p.mu.finished = make(chan struct{})
@@ -584,10 +636,37 @@ func (p *publisher) runTaken(pub *publication) {
 	p.release(pub)
 }
 
+// leaveTakenLocked removes pub, done, from the publications of object taken.
+func (p *publisher) leaveTakenLocked(pub *publication, object string) {
+	taken := p.mu.taken[object]
+	if i := slices.Index(taken, pub); i >= 0 {
+		taken = slices.Delete(taken, i, i+1)
+	}
+	if len(taken) == 0 {
+		delete(p.mu.taken, object)
+	} else {
+		p.mu.taken[object] = taken
+	}
+}
+
 // turnLocked reports whether pub, taken, may run: a removal once every publication of
-// its object taken before it is done, any other once every removal taken before it is.
+// its object, or of each of its objects for the sweep, taken before it is done, any other
+// once every removal taken before it is.
 func (p *publisher) turnLocked(pub *publication) bool {
-	for _, q := range p.mu.taken[pub.object] {
+	if !pub.sweep {
+		return p.turnOfLocked(pub, pub.object)
+	}
+	for _, object := range pub.objects {
+		if !p.turnOfLocked(pub, object) {
+			return false
+		}
+	}
+	return true
+}
+
+// turnOfLocked reports whether pub, taken, may run among the publications of object taken.
+func (p *publisher) turnOfLocked(pub *publication, object string) bool {
+	for _, q := range p.mu.taken[object] {
 		if q == pub {
 			return true
 		}
@@ -610,7 +689,9 @@ func (p *publisher) waited(start time.Time) {
 // removeLater has a worker run remove, which removes the cached files of object, after
 // every publication of the object submitted before it, without waiting for it. While
 // publisherQueueSize removals are queued it waits for room until ctx ends, and then
-// queues it regardless. Once the publisher is closed, remove runs after its workers exit.
+// queues it while a publication of the object is submitted or taken, and otherwise the
+// sweep, which removes the stale files of the object. Once the publisher is closed,
+// remove runs after its workers exit.
 func (p *publisher) removeLater(ctx context.Context, object string, remove func() error) {
 	if p.queueWithin(ctx, true, object, queuedJob{"delete", object}, remove) {
 		return
@@ -623,7 +704,7 @@ func (p *publisher) removeLater(ctx context.Context, object string, remove func(
 
 // remove has the publisher run remove, which removes the cached files of the object
 // deleted, after every publication of the object queued before it, and returns its error.
-// When ctx ends before it is queued, it is queued without waiting and ctx's error is
+// When ctx ends before it is queued, it is queued as by removeLater and ctx's error is
 // returned. Once the publisher is closed, it runs remove after the workers exit.
 func (p *publisher) remove(ctx context.Context, object string, remove func() error) error {
 	if p.begin() {
@@ -641,7 +722,7 @@ func (p *publisher) remove(ctx context.Context, object string, remove func() err
 		}
 		p.end()
 		if err := ctx.Err(); err != nil {
-			p.queue(object, queuedJob{"delete", object}, remove)
+			p.removeLater(ctx, object, remove)
 			return err
 		}
 	}
