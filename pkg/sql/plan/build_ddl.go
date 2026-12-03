@@ -415,9 +415,8 @@ func genViewTableDef(
 
 	// Check alter and change the viewsql.
 	rootSQL := ctx.GetRootSql()
-	viewSql := rootSQL
-	// remove sql hint
-	viewSql = cleanHint(viewSql)
+	parserSQLMode := parserSQLModeFromContext(ctx)
+	viewSql := cleanHint(rootSQL, *parserSQLMode)
 	if len(viewSql) != 0 {
 		if viewSql[0] == 'A' {
 			viewSql = strings.Replace(viewSql, "ALTER", "CREATE", 1)
@@ -454,7 +453,6 @@ func genViewTableDef(
 	if inferred.requiredProtocol > 0 {
 		persistedRequiredProtocol = &inferred.requiredProtocol
 	}
-	parserSQLMode := parserSQLModeFromContext(ctx)
 	viewData, err := json.Marshal(ViewData{
 		Stmt: viewSql,
 		// Definition must be generated from the same star-expanded SELECT that is

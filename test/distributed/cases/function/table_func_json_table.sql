@@ -110,7 +110,7 @@ show count(*) warnings;
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n int path '$')) jt;
 -- Star expansion preserves string tokens under the view's own SQL mode.
-create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
+create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c/*keep*/"' on empty)) jt;
 set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
 prepare jt_replay from @jt_replay_sql;
 execute jt_replay;
@@ -121,7 +121,7 @@ set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\b''c',7), '$."a\\b''c"' columns(n int path '$')) jt;
 select n,hex(v) as encoded from jt_literal_view;
-alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
+alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c/*keep*/"' on empty)) jt;
 set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
 prepare jt_replay from @jt_replay_sql;
 execute jt_replay;

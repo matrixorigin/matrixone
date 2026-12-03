@@ -222,6 +222,27 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 	}
 }
 
+func TestJSONTableViewCommentLiteral(t *testing.T) {
+	const authored = `create view v as/* remove */select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt`
+	ctx := &rootSQLCompilerContext{
+		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		rootSQL:             authored,
+	}
+	stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, "")
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+
+	persisted := built.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
+	parsed, err := parsePersistedViewDefinition(ctx, persisted)
+	require.NoError(t, err)
+	defer parsed.free()
+	require.Contains(t, parsed.data.Stmt, `default '"a/*keep*/b"'`)
+	require.Contains(t, parsed.data.Stmt, "as select")
+	require.NotContains(t, parsed.data.Stmt, "/* remove */")
+}
+
 func TestJSONTableCoreFailClosed(t *testing.T) {
 	for _, tc := range []struct{ sql, errorText string }{
 		{`SELECT * FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON jt.v IN (SELECT 1)`, "subquery in correlated"},
