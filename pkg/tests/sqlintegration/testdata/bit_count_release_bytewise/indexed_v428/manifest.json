@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "mixed_indexed",
+  "create_sql": "CREATE TABLE mixed_indexed (id INT PRIMARY KEY, d DOUBLE, payload VARCHAR(24),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, k INT, KEY by_k(k), CHECK (BIT_COUNT(CAST(d AS DOUBLE)) BETWEEN 0 AND 64))",
+  "schema_hash": "9ac71de98e3b5c99bee1d12edd9351560c7ec952e897e656d59d02f8bb056171",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "mixed_indexed",
+      "schema_hash": "9ac71de98e3b5c99bee1d12edd9351560c7ec952e897e656d59d02f8bb056171",
+      "objects": [
+        {
+          "name": "01a23847-3505-79ef-b8db-48e75be1b057_00000",
+          "stats": "AaI4RzUFee+420jnW+GwVwAAMDFhMjM4NDctMzUwNS03OWVmLWI4ZGItNDhlNzViZTFiMDU3XzAwMDAwAQoDAADoAQAAHwgAAAYAAAABAAAAAQAAAAAAAAAVAAAAAAAAAAAAAAAAAAAAAAAAAAAABAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FjIFAAA7DQAAAg==",
+          "tombstone": false,
+          "size": 1330,
+          "sha256": "4ceb63b8dae7d86726c6200e4e51c4e76ee0e6ae2631df117463afc8ff61b2e4",
+          "fixture_path": "objects/01a23847-3505-79ef-b8db-48e75be1b057_00000"
+        },
+        {
+          "name": "01a23847-3506-7f13-9288-f85422a1a61a_00000",
+          "stats": "AaI4RzUGfxOSiPhUIqGmGgAAMDFhMjM4NDctMzUwNi03ZjEzLTkyODgtZjg1NDIyYTFhNjFhXzAwMDAwAUUCAABoAQAANwUAAAYAAAABAAAAAaI4RzL2eQOoX+vQ8WbwKgAAAAAAAAAAAAAAAAAAGAGiOEcy9nkDqF/r0PFm8CoAAAAABQAAAAAAAAAAABiAZe0DAAC3CAAAAg==",
+          "tombstone": true,
+          "size": 1005,
+          "sha256": "f8c77e7072dfd01476248e0c3dfe9e4ad05b986f90ab7e881802631c00fa66e0",
+          "fixture_path": "objects/01a23847-3506-7f13-9288-f85422a1a61a_00000"
+        }
+      ]
+    },
+    {
+      "role": "index",
+      "index_name": "by_k",
+      "source_table": "__mo_index_secondary_01a23847-32e2-75c9-b131-c709571cfe0c",
+      "schema_hash": "cc4b228fb63d97cae51f5628c4a3c08c6fe9c2a72ac24e710107597fc834208e",
+      "objects": [
+        {
+          "name": "01a23847-330f-7183-b99d-2034b1069b72_00000",
+          "stats": "AaI4RzMPcYO5nSA0sQabcgAAMDFhMjM4NDctMzMwZi03MTgzLWI5OWQtMjAzNGIxMDY5YjcyXzAwMDAwAewBAABYAQAANwUAAAYAAAABAAAAOhUBOhUBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABjoVBjoVBgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAPYQDAABJCAAAAg==",
+          "tombstone": false,
+          "size": 900,
+          "sha256": "358805a998a26ade572cd465fcb8232abff12f99c254777a08d20e45c5e8b8f9",
+          "fixture_path": "objects/01a23847-330f-7183-b99d-2034b1069b72_00000"
+        },
+        {
+          "name": "01a23847-3310-734a-afd1-44229d20559a_00000",
+          "stats": "AaI4RzMQc0qv0UQinSBVmgAAMDFhMjM4NDctMzMxMC03MzRhLWFmZDEtNDQyMjlkMjA1NTlhXzAwMDAwAWACAABmAQAANwUAAAYAAAABAAAAAaI4RzL2e1GtWcJ9bhebBgAAAAAAAAAAAAAAAAAAGAGiOEcy9ntRrVnCfW4XmwYAAAAABQAAAAAAAAAAABiAZQYEAAAvCQAAAg==",
+          "tombstone": true,
+          "size": 1030,
+          "sha256": "b6ec63f8ae02bc31d63c2c282a9e0ab42627a3589d3e0855a920f2d82e22fed5",
+          "fixture_path": "objects/01a23847-3310-734a-afd1-44229d20559a_00000"
+        }
+      ]
+    }
+  ]
+}
