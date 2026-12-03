@@ -27,9 +27,8 @@ These rules apply to Codex, Claude, and every other compatible reviewing agent.
   unproven risk, or item already accepted by the developer is **non-blocking**
   (or omitted). Do not turn every observation into a blocker: if everything is
   blocking, the label has lost its meaning.
-- Use the existing change map to route upgrade work once. When the upgrade row
-  below does not apply, skip the reference, release lookup and upgrade reporting.
-  Same-binary RPC alone needs no mixed-version check under shutdown upgrade.
+- Without a trigger in the change map, skip the upgrade reference, release
+  lookup and report. Same-binary RPC needs no mixed-version check.
 - When uncertain, classify non-blocking and ask for the developer's decision;
   never use a blocking label merely to force attention or another review round.
 
@@ -74,7 +73,7 @@ logs, repeated summaries or the experiment/review chronology.
 |---|---|
 | Shared state, cancellation, close/terminal paths, callbacks, retry/restart, pooling/reuse, async cleanup | [references/concurrency-lifecycle.md](references/concurrency-lifecycle.md) |
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [executable probes](../../../.agents/skills/mo-self-review/references/executable-probes.md) |
-| Release cut, changed cross-release IDs or overloads, catalog layout or migration, changed meaning or availability of released data, backups, SQL or external protocols, RPC framing change, or a new old-peer gate | [Shared upgrade compatibility contract](../../../.agents/skills/mo-dev/references/upgrade-compatibility.md) |
+| Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [Shared upgrade compatibility contract](../../../.agents/skills/mo-dev/references/upgrade-compatibility.md) |
 
 ## Running this skill IS the review (don't retype the long prompt)
 

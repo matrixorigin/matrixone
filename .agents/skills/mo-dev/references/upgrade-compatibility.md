@@ -25,9 +25,9 @@ evidence for the same source, behavior and artifact while its inputs remain vali
   and refresh the affected comparison if another GA ships before the cut.
 - A **PR or forward-port** checks its affected capability. Exercise the old
   entry point with its expected result or error, or verify the supported
-  replacement for an explicitly retired feature. For a stateless SQL or
-  client contract, a focused target test with a released result or compatible
-  client can settle the claim.
+  replacement for an explicitly retired feature. For a stateless contract,
+  reuse a focused target test with a documented or released result, or a
+  compatible client.
 
 ## Check shared ID allocations and overloads
 
@@ -106,7 +106,13 @@ also requires a new protocol design.
 
 Retained catalog and tenant data, TAE objects and checkpoints, WAL/LogService
 records, saved definitions, index files, backups and configuration remain in
-scope even if they originated before the supported predecessor. New disk
-formats are opt-in. MySQL clients, cross-cluster publication/subscription,
+scope even if they originated before the supported predecessor. For a new
+disk format or a change to its selection, verify that an existing setting
+or default still writes the released layout and that explicit opt-in selects
+the new layout. Check the emitted format with a known fixture, format marker
+or independent reader. Reuse existing format-equivalence evidence for a
+buffer-only refactor.
+
+MySQL clients, cross-cluster publication/subscription,
 CDC sinks and external tools can be independently versioned. Validate the
 changed producer/consumer direction against its supported input.
