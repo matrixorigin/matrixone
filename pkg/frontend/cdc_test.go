@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -59,6 +60,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -625,12 +628,39 @@ func Test_handleCreateCdc(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
 
+	for _, lockSQL := range []string{catalog.SnapshotLifecycleGateSQL, catalog.ViewMetadataLifecycleGateSQL} {
+		mock.ExpectQuery(regexp.QuoteMeta(lockSQL)).
+			WillReturnRows(sqlmock.NewRows([]string{"feature_code"}).AddRow("present")).RowsWillBeClosed()
+	}
 	mock.ExpectQuery("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0").
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
 	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
 
-	pu := config.ParameterUnit{}
+	frontier := timestamp.Timestamp{PhysicalTime: 100}
+	rt := runtime.ServiceRuntime(ses.GetService())
+	priorSQL, hadPriorSQL := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	catalogExec := mock_executor.NewMockSQLExecutor(ctrl)
+	catalogExec.EXPECT().Exec(gomock.Any(),
+		"select reldatabase, relname, extra_info from mo_catalog.mo_tables where account_id = 0",
+		gomock.Any(),
+	).DoAndReturn(func(_ context.Context, _ string, opts executor.Options) (executor.Result, error) {
+		require.Equal(t, frontier, opts.MinCommittedTS())
+		require.Equal(t, uint32(catalog.System_Account), opts.AccountID())
+		return executor.Result{}, nil
+	})
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, catalogExec)
+	t.Cleanup(func() {
+		if hadPriorSQL {
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, priorSQL)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.InternalSQLExecutor, catalogExec)
+		}
+	})
+
+	pu := config.ParameterUnit{StorageEngine: &featureLimitBarrierEngine{
+		acquire: func(context.Context) (timestamp.Timestamp, error) { return frontier, nil },
+	}}
 	pu.TaskService = &testTaskService{
 		db: db,
 	}

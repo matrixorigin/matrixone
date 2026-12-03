@@ -662,6 +662,7 @@ func TestAppendDataToTableChecksColumns(t *testing.T) {
 	attrs := schema.Attrs()
 	for name, bad := range map[string][]string{
 		"swapped":       {attrs[1], attrs[0], attrs[2]},
+		"duplicate":     {attrs[0], attrs[0], attrs[2]},
 		"unknown":       {attrs[0], attrs[1], "no_such_column"},
 		"missing names": attrs[:2],
 	} {
@@ -669,7 +670,8 @@ func TestAppendDataToTableChecksColumns(t *testing.T) {
 			txn, rel := testutil.GetDefaultRelation(t, h.db, schema.Name)
 			bat := testutils.MockSchemaBatch(schema, 2)
 			defer bat.Close()
-			require.Error(t, AppendDataToTable(ctx, rel, bat.AsBatch(), bad))
+			err := AppendDataToTable(ctx, rel, bat.AsBatch(), bad)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "%v", err)
 			require.NoError(t, txn.Rollback(ctx))
 		})
 	}
@@ -678,4 +680,76 @@ func TestAppendDataToTableChecksColumns(t *testing.T) {
 	require.NoError(t, AppendDataToTable(ctx, rel, bat.AsBatch(), attrs))
 	require.NoError(t, txn.Commit(ctx))
 	testutil.CheckAllColRowsByScan(t, func() handle.Relation { _, r := testutil.GetDefaultRelation(t, h.db, schema.Name); return r }(), 2, true)
+}
+
+func TestInstantAddAdvancedRCSnapshotUsesTNWriteBinding(t *testing.T) {
+	ctx := t.Context()
+	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
+	defer h.HandleClose(ctx)
+	schema := catalog.MockSchema(2, 0)
+	schema.Name = "instant_add_rc_binding"
+	_, rel := testutil.CreateRelation(t, h.db, testutil.DefaultTestDB, schema, true)
+	table := rel.GetMeta().(*catalog.TableEntry)
+	dbID := table.GetDB().ID
+	bat := testutils.MockSchemaBatch(schema, 1)
+	defer bat.Close()
+
+	memory, err := makePBEntry(INSERT, dbID, rel.ID(), testutil.DefaultTestDB,
+		schema.Name, "", bat.AsBatch(), schema.Attrs())
+	require.NoError(t, err)
+	objectID := objectio.NewObjectid()
+	name := objectio.BuildObjectNameWithObjectID(&objectID)
+	writer, err := ioutil.NewBlockWriterNew(h.db.Runtime.Fs, name, 0, []uint16{0, 1}, false)
+	require.NoError(t, err)
+	writer.SetPrimaryKey(0)
+	_, err = writer.WriteBatch(bat.AsBatch())
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats()
+	statsBatch := batch.NewWithSize(1)
+	statsBatch.Vecs[0] = vector.NewVec(types.T_varbinary.ToType(), h.m)
+	defer statsBatch.Clean(h.m)
+	require.NoError(t, vector.AppendBytes(statsBatch.Vecs[0], stats[:], false, h.m))
+	statsBatch.SetRowCount(1)
+	object, err := makePBEntry(INSERT, dbID, rel.ID(), testutil.DefaultTestDB,
+		schema.Name, name.String(), statsBatch, []string{catalog2.ObjectMeta_ObjectStats})
+	require.NoError(t, err)
+
+	writes := []*api.Entry{memory, object}
+	bound := make([]*txnpb.TxnMeta, len(writes))
+	for i := range writes {
+		bound[i] = mock1PCTxn(h.db)
+		tn, err := h.db.GetOrCreateTxnWithMeta(nil, bound[i].ID, types.TimestampToTS(bound[i].SnapshotTS))
+		require.NoError(t, err)
+		tnDB, err := tn.GetDatabaseByID(dbID)
+		require.NoError(t, err)
+		_, err = tnDB.GetRelationByID(rel.ID())
+		require.NoError(t, err)
+	}
+	ddl, target := testutil.GetDefaultRelation(t, h.db, schema.Name)
+	require.NoError(t, target.AlterTable(ctx, api.NewAddColumnDefReq(dbID, rel.ID(), &plan.ColDef{
+		Name: "note", Seqnum: schema.Extra.NextColSeqnum, Typ: types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)))
+	require.NoError(t, ddl.Commit(ctx))
+
+	for i, label := range []string{"memory", "object"} {
+		t.Run(label, func(t *testing.T) {
+			advanced := mock1PCTxn(h.db)
+			advanced.Mode, advanced.Isolation = txnpb.TxnMode_Pessimistic, txnpb.TxnIsolation_RC
+			bound[i].Mode, bound[i].Isolation, bound[i].SnapshotTS = advanced.Mode, advanced.Isolation, advanced.SnapshotTS
+			payload, err := (&api.PrecommitWriteCmd{EntryList: []*api.Entry{writes[i]}}).MarshalBinary()
+			require.NoError(t, err)
+			req := &txnpb.TxnCommitRequest{Payload: []*txnpb.TxnRequest{{
+				CNRequest: &txnpb.CNOpRequest{OpCode: uint32(api.OpCode_OpPreCommit), Payload: payload},
+			}}}
+			_, err = h.HandleCommit(ctx, bound[i], nil, req)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+			_, err = h.HandleCommit(ctx, advanced, nil, req)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+			require.Zero(t, table.GetRows())
+			require.Zero(t, table.ObjectCnt(false))
+		})
+	}
 }

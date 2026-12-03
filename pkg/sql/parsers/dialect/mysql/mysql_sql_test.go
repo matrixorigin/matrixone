@@ -5288,6 +5288,9 @@ var (
 			input: "drop publication if exists pub1",
 		},
 		{
+			input: "alter publication pub1 database *",
+		},
+		{
 			input: "alter publication pub1 account all",
 		},
 		{

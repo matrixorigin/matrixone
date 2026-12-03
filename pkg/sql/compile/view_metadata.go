@@ -869,9 +869,13 @@ func (c *Compile) loadViewCatalogOwnership(
 	accountID uint32,
 	relationID uint64,
 ) (viewCatalogOwnership, error) {
+	return c.loadRelationCatalogOwnership(accountID, relationID, catalog.SystemViewRel)
+}
+
+func (c *Compile) loadRelationCatalogOwnership(accountID uint32, relationID uint64, relationKind string) (viewCatalogOwnership, error) {
 	result, err := c.runSqlWithResult(fmt.Sprintf(
 		"select creator,owner,created_time from %s.%s where account_id=%d and rel_id=%d and relkind='%s' limit 1",
-		catalog.MO_CATALOG, catalog.MO_TABLES, accountID, relationID, catalog.SystemViewRel,
+		catalog.MO_CATALOG, catalog.MO_TABLES, accountID, relationID, relationKind,
 	), int32(catalog.System_Account))
 	if err != nil {
 		return viewCatalogOwnership{}, err

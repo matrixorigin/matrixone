@@ -3000,6 +3000,8 @@ func (s *Scope) doAlterTable(c *Compile, cleanup *alterAutoIncrementResetCleanup
 		// COPY ALTER transfers mo_foreign_keys around the source-table drop,
 		// so its catalog statements are executed inside AlterTableCopy.
 		err = s.alterTableCopy(c, cleanup)
+	} else if qry.AlgorithmType == plan.AlterTable_INSTANT && len(qry.Actions) > 0 && qry.Actions[0].GetAddColumn() != nil {
+		err = c.alterTableInstantAdd(qry)
 	} else {
 		err = s.alterTableInplace(c, cleanup)
 	}

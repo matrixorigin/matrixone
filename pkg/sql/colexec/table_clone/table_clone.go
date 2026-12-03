@@ -422,7 +422,11 @@ func clone(
 		}
 
 		if dataObjBat.RowCount() != 0 {
-			if err = dstRel.Write(dstCtx, dataObjBat, colexec.CNS3ResultAttrs); err != nil {
+			writeCtx := dstCtx
+			if features.IsSchemaEvolved(dstRel.GetTableDef(dstCtx).FeatureFlag) {
+				writeCtx = api.WithCloneSource(dstCtx, reader.(*disttae.TableMetaReader).CloneSource())
+			}
+			if err = dstRel.Write(writeCtx, dataObjBat, colexec.CNS3ResultAttrs); err != nil {
 				return err
 			}
 		}

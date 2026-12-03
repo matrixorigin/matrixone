@@ -1108,6 +1108,7 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	mockPublicationSchemaRows(bh, sysAccountID, 1, "base", "v_only")
 	bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
 		[]string{"account_id", "account_name", "status", "version", "suspended_time"},
 		[][]interface{}{

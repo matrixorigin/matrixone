@@ -1293,6 +1293,13 @@ const (
 )
 
 var gSysVarsDefs = map[string]SystemVariable{
+	"enable_instant_add_column": {
+		Name:    "enable_instant_add_column",
+		Scope:   ScopeGlobal,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("enable_instant_add_column"),
+		Default: int8(0),
+	},
 	"port": {
 		Name:              "port",
 		Scope:             ScopeGlobal,

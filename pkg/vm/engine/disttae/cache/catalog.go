@@ -23,6 +23,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -1145,6 +1146,11 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	var partition *plan.Partition
 
 	cols, name2index, clusterByDef := projectColumns(tblItem.Name, coldefs)
+	if extra := tblItem.ExtraInfo; extra != nil &&
+		(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > uint32(len(cols)-1)) {
+		properties = append(properties, &plan.Property{Key: catalog.PropSchemaExtra,
+			Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum}))})
+	}
 
 	if tblItem.Comment != "" {
 		properties = append(properties, &plan.Property{

@@ -425,6 +425,7 @@ type Compile struct {
 	// cnLabel is the CN labels which is received from proxy when build connection.
 	cnLabel map[string]string
 
+	forceCopyAddColumn    bool
 	buildPlanFunc         func(ctx context.Context) (*plan2.Plan, error)
 	buildFallbackPlanFunc func(ctx context.Context) (*plan2.Plan, error)
 	startAt               time.Time

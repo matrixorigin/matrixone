@@ -131,6 +131,7 @@ func Test_recreatePublicationsAfterDbRestoreTS(t *testing.T) {
 	fixture := func() *backgroundExecTest {
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationSchemaRows(bh, sysAccountID, 0)
 		bh.sql2result[getPubInfoWithPitr(pubTs, 0, "test")] = newMrsForSqlForGetPubs([][]interface{}{
 			{int64(sysAccountID), sysAccountName, "pub01", pubsub.TableAll, uint64(0), pubsub.TableAll, pubsub.AccountAll, "", "", uint64(17), uint64(29), ""},
 		})

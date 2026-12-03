@@ -14,10 +14,13 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
 var (
@@ -140,26 +143,57 @@ func NewRenameTableReq(did, tid uint64, old, new string) *AlterTableReq {
 }
 
 func NewAddColumnReq(did, tid uint64, name string, typ plan.Type, insertAt int32) *AlterTableReq {
+	return NewAddColumnDefReq(did, tid, &plan.ColDef{
+		Name:       strings.ToLower(name),
+		OriginName: name,
+		Typ:        typ,
+		Default:    &plan.Default{NullAbility: true},
+	}, insertAt)
+}
+
+func NewAddColumnDefReq(did, tid uint64, column *plan.ColDef, insertAt int32) *AlterTableReq {
 	return &AlterTableReq{
 		DbId:    did,
 		TableId: tid,
 		Kind:    AlterKind_AddColumn,
 		Operation: &AlterTableReq_AddColumn{
-			&AlterTableAddColumn{
-				Column: &plan.ColDef{
-					Name:       strings.ToLower(name),
-					OriginName: name,
-					Typ:        typ,
-					Default: &plan.Default{
-						NullAbility:  true,
-						Expr:         nil,
-						OriginString: "",
-					},
-				},
-				InsertPosition: insertAt,
-			},
+			&AlterTableAddColumn{Column: column, InsertPosition: insertAt},
 		},
 	}
+}
+
+// CloneSource identifies the source snapshot for an imported object. The TN
+// checks the object against its own catalog before admitting a historical layout.
+type CloneSource struct {
+	DatabaseID uint64
+	TableID    uint64
+	Snapshot   timestamp.Timestamp
+}
+
+type cloneSourceKey struct{}
+
+func WithCloneSource(ctx context.Context, source *CloneSource) context.Context {
+	return context.WithValue(ctx, cloneSourceKey{}, source)
+}
+
+func GetCloneSource(ctx context.Context) *CloneSource {
+	source, _ := ctx.Value(cloneSourceKey{}).(*CloneSource)
+	return source
+}
+
+// Attr is carried after the object-stats column name in an INSERT entry.
+func (s *CloneSource) Attr() string {
+	return fmt.Sprintf("clone_source:%d:%d:%d:%d", s.DatabaseID, s.TableID, s.Snapshot.PhysicalTime, s.Snapshot.LogicalTime)
+}
+
+func ParseCloneSource(attr string) (*CloneSource, bool) {
+	var source CloneSource
+	_, err := fmt.Sscanf(attr, "clone_source:%d:%d:%d:%d", &source.DatabaseID, &source.TableID,
+		&source.Snapshot.PhysicalTime, &source.Snapshot.LogicalTime)
+	if err != nil || source.DatabaseID == 0 || source.TableID == 0 || source.Snapshot.IsEmpty() || source.Attr() != attr {
+		return nil, false
+	}
+	return &source, true
 }
 
 func NewRemoveColumnReq(did, tid uint64, idx, seqnum uint32) *AlterTableReq {

@@ -31,6 +31,7 @@ type TableHandle interface {
 type Table interface {
 	LockAppend()
 	UnlockAppend()
+	ClearAppendable()
 	GetHandle(bool) TableHandle
 	ApplyHandle(TableHandle, bool)
 }

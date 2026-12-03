@@ -225,6 +225,9 @@ func toPBEntry(e Entry) (*api.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.cloneSource != nil {
+		eattrs = []string{catalog.ObjectMeta_ObjectStats, e.cloneSource.Attr()}
+	}
 	return &api.Entry{
 		Bat:                bat,
 		Attrs:              eattrs,

@@ -35,7 +35,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/publication"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -222,6 +224,7 @@ func Test_doCreatePublication(t *testing.T) {
 		// publication view scope stability re-read
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedPublicationRelations(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(nil) // no schema-evolved source tables
 		// insert into mo_pubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		// getSubInfosFromPub
@@ -248,8 +251,12 @@ func TestCreatePublicationRejectsMissingContextAccount(t *testing.T) {
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)
 	er := mock_frontend.NewMockExecResult(ctrl)
 	er.EXPECT().GetRowCount().Return(uint64(0))
-	bh.EXPECT().ClearExecResultSet()
-	bh.EXPECT().Exec(gomock.Any(), getAccountIdNamesSql).Return(nil)
+	bh.EXPECT().ClearExecResultSet().Times(3)
+	gomock.InOrder(
+		bh.EXPECT().Exec(gomock.Any(), catalog.SnapshotLifecycleGateSQL).Return(nil),
+		bh.EXPECT().Exec(gomock.Any(), catalog.ViewMetadataLifecycleGateSQL).Return(nil),
+		bh.EXPECT().Exec(gomock.Any(), getAccountIdNamesSql).Return(nil),
+	)
 	bh.EXPECT().GetExecResultSet().Return([]interface{}{er})
 
 	stmts, err := mysql.Parse(ctx, "create publication pub1 database db1 account all", 1)
@@ -311,6 +318,18 @@ func TestPublicationCreateValidatesTableScope(t *testing.T) {
 		"an account-level statement with tables is refused before validation")
 }
 
+func mockPublicationSchemaRows(bh *backgroundExecTest, accountID uint32, databaseID uint64, names ...string) {
+	sql := fmt.Sprintf("select relname, extra_info from mo_catalog.mo_tables where account_id = %d", accountID)
+	if databaseID != 0 {
+		sql += fmt.Sprintf(" and reldatabase_id = %d", databaseID)
+	}
+	rows := make([][]interface{}, 0, len(names))
+	for _, name := range names {
+		rows = append(rows, []interface{}{name, ""})
+	}
+	bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"relname", "extra_info"}, rows)
+}
+
 func newCreatePublicationIfNotExistsTest(
 	t *testing.T,
 	ifNotExists bool,
@@ -324,6 +343,7 @@ func newCreatePublicationIfNotExistsTest(
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	mockPublicationSchemaRows(bh, sysAccountID, 7, "t1")
 	bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
 		{int64(sysAccountID), sysAccountName, "open", uint64(1), nil},
 		{int64(1), "acc1", "open", uint64(1), nil},
@@ -419,6 +439,7 @@ func TestCreatePublicationIfNotExistsUsesPublisherAccount(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("publisher exists=%t", existing), func(t *testing.T) {
 			bh, ctx, stmt := newCreatePublicationIfNotExistsTest(t, true, existing)
+			mockPublicationSchemaRows(bh, 1, 7, "t1")
 			stmt.AccountsSet.All = false
 			stmt.AccountsSet.SetAccounts = tree.IdentifierList{"acc1"}
 			ownDBSQL, err := getSqlForGetDbIdAndType(ctx, "db1", true, uint64(sysAccountID))
@@ -854,6 +875,7 @@ func Test_doAlterPublication(t *testing.T) {
 		// publication view scope stability re-read
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedAlterPublicationRelations(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(nil) // no schema-evolved source tables
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
@@ -988,7 +1010,9 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 		targetLookupDB      string
 		tableLookupDB       string
 		wantTableAccount    uint32
-		wantErr             bool
+		initialTables       string
+		evolvedTable        string
+		wantErr             string
 	}{
 		{
 			name:          "v74 explicit database rejects",
@@ -997,7 +1021,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			publicationID: 7,
 			statement:     "alter publication pub1 account acc1 database replacement_db comment 'updated'",
 			lookupDB:      "replacement_db",
-			wantErr:       true,
+			wantErr:       "is not a user database",
 		},
 		{
 			name:            "v74 effective database rejects",
@@ -1006,7 +1030,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			publicationID:   7,
 			statement:       "alter publication pub1 account acc1 comment 'updated'",
 			lookupPersisted: true,
-			wantErr:         true,
+			wantErr:         "is not a user database",
 		},
 		{
 			name:          "v75 explicit database succeeds",
@@ -1044,6 +1068,28 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			targetLookupDB:      "replacement_db",
 			tableLookupDB:       "replacement_db",
 			wantTableAccount:    1,
+		},
+		{
+			name:          "account expansion checks tables outside the inherited list",
+			protocol:      defines.MORPCVersion75,
+			publication:   "original_db",
+			publicationID: 7,
+			initialTables: "t",
+			statement:     "alter publication pub1 database *",
+			evolvedTable:  "outside_list",
+			wantErr:       "publication cannot include schema-evolved table",
+		},
+		{
+			name:          "database replacement checks the inherited list in the new database",
+			protocol:      defines.MORPCVersion75,
+			publication:   "original_db",
+			publicationID: 6,
+			initialTables: "t",
+			statement:     "alter publication pub1 database replacement_db",
+			lookupDB:      "replacement_db",
+			tableLookupDB: "replacement_db",
+			evolvedTable:  "t",
+			wantErr:       "publication cannot include schema-evolved table",
 		},
 		{
 			name:        "account level remains database independent",
@@ -1092,12 +1138,17 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			if publicationAccounts == "" {
 				publicationAccounts = pubsub.AccountAll
 			}
+			tables := test.initialTables
+			if tables == "" {
+				tables = pubsub.TableAll
+			}
 			pubSQL := fmt.Sprintf(getPubInfoSql, sysAccountID) + " and pub_name = 'pub1'"
 			bh.sql2result[pubSQL] = newMrsForRestoreStringRows(
 				[]string{"account_id", "account_name", "pub_name", "database_name", "database_id", "table_list", "account_list", "created_time", "update_time", "owner", "creator", "comment"},
-				[][]interface{}{{int64(sysAccountID), sysAccountName, "pub1", test.publication, test.publicationID, pubsub.TableAll, publicationAccounts, "", nil, uint64(0), uint64(0), "old"}},
+				[][]interface{}{{int64(sysAccountID), sysAccountName, "pub1", test.publication, test.publicationID, tables, publicationAccounts, "", nil, uint64(0), uint64(0), "old"}},
 			)
 			if test.lookupDB != "" {
+				mockPublicationSchemaRows(bh, sysAccountID, 7, "t")
 				dbSQL, err := getSqlForGetDbIdAndType(ctx, test.lookupDB, true, uint64(sysAccountID))
 				require.NoError(t, err)
 				bh.sql2result[dbSQL] = newMrsForRestoreStringRows(
@@ -1113,6 +1164,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 				)
 			}
 			if test.targetLookupDB != "" {
+				mockPublicationSchemaRows(bh, 1, 8, "t")
 				dbSQL, err := getSqlForGetDbIdAndType(ctx, test.targetLookupDB, true, 1)
 				require.NoError(t, err)
 				bh.sql2result[dbSQL] = newMrsForRestoreStringRows(
@@ -1125,9 +1177,21 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 					[]string{"Tables_in_" + test.tableLookupDB},
 					[][]interface{}{{"t"}},
 				)
-				bh.sql2result[publicationRelationsSQL(test.tableLookupDB, 1)] = newMrsForRestoreStringRows(
+				bh.sql2result[publicationRelationsSQL(test.tableLookupDB, test.wantTableAccount)] = newMrsForRestoreStringRows(
 					[]string{"relname", "relkind", "viewdef", "rel_id", "rel_version"},
 					[][]interface{}{{"t", catalog.SystemOrdinaryRel, "", uint64(0), uint64(0)}},
+				)
+			}
+			if test.evolvedTable != "" {
+				query := "select relname, extra_info from mo_catalog.mo_tables where account_id = 0"
+				if test.lookupDB != "" {
+					query += " and reldatabase_id = 7"
+				}
+				extra := api.SchemaExtra{FeatureFlag: features.SchemaEvolved}
+				raw, err := extra.Marshal()
+				require.NoError(t, err)
+				bh.sql2result[query] = newMrsForRestoreStringRows(
+					[]string{"relname", "extra_info"}, [][]interface{}{{test.evolvedTable, string(raw)}},
 				)
 			}
 			bh.sql2result[getSubsSql+" and pub_account_name = 'sys' and pub_name = 'pub1'"] =
@@ -1139,8 +1203,8 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			stmts, err := mysql.Parse(ctx, test.statement, 1)
 			require.NoError(t, err)
 			err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
-			if test.wantErr {
-				require.ErrorContains(t, err, "is not a user database")
+			if test.wantErr != "" {
+				require.ErrorContains(t, err, test.wantErr)
 				require.Contains(t, bh.executedSQLs, "rollback;")
 				require.NotContains(t, bh.executedSQLs, "commit;")
 				for _, sql := range bh.executedSQLs {
@@ -1174,7 +1238,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 				require.Contains(t, bh.executedSQLs, targetLookup)
 				require.Contains(t, strings.Join(bh.executedSQLs, "\n"), "database_id = 8")
 			}
-			if test.tableLookupDB != "" {
+			if test.tableLookupDB != "" && test.wantErr == "" {
 				tableSQL := "show tables from " + sqlquote.Ident(test.tableLookupDB)
 				foundTableLookup := false
 				for i, sql := range bh.executedSQLs {

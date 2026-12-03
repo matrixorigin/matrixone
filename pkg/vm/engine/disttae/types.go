@@ -2000,6 +2000,7 @@ type insertKeyOffsets struct {
 
 // Entry represents a delete/insert
 type Entry struct {
+	cloneSource  *api.CloneSource
 	typ          int
 	note         string // debug friendly note
 	tableName    string

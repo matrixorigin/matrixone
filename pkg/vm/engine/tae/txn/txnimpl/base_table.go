@@ -15,6 +15,7 @@
 package txnimpl
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -202,6 +204,109 @@ func (tbl *baseTable) BatchDedupLocal(bat *batch.BatchWithDeletes) error {
 	return tbl.DedupWorkSpace(bat.Vecs[tbl.schema.GetPrimaryKey().Idx])
 }
 
+func (tbl *baseTable) validateDataObjectLayout(
+	ctx context.Context, stats objectio.ObjectStats, published *catalog.Schema,
+) error {
+	if stats.BlkCnt() == 0 || stats.BlkCnt() > uint32(^uint16(0)) || stats.Rows() == 0 {
+		return moerr.NewInvalidInputNoCtx("invalid data object statistics")
+	}
+	location := stats.BlockLocation(0, tbl.schema.Extra.BlockMaxRows)
+	metadata, err := objectio.FastLoadObjectMeta(ctx, &location, false, tbl.txnTable.store.rt.Fs)
+	if err != nil {
+		return err
+	}
+	blocks, ok := metadata.CheckedDataBlocks(uint16(stats.BlkCnt()))
+	if !ok {
+		return moerr.NewInvalidInputNoCtx("invalid data object block metadata")
+	}
+
+	historical, err := checkDataObjectLayout(tbl.schema, blocks, stats.Rows())
+	if err != nil {
+		return err
+	}
+	if historical {
+		if err := tbl.validateCloneObject(ctx, stats); err != nil {
+			return err
+		}
+	}
+	return validateBoundWriteLayout(tbl.schema, published)
+}
+
+func checkDataObjectLayout(schema *catalog.Schema, blocks []objectio.BlockObject, expectedRows uint32) (bool, error) {
+	maxSeq := blocks[0].GetMaxSeqnum()
+	historical := maxSeq < schema.MaxSeqnum()
+	spec := schema.ColumnReadSpec()
+	var rows uint64
+	for _, block := range blocks {
+		if block.GetMaxSeqnum() != maxSeq ||
+			block.GetColumnCount() != blocks[0].GetColumnCount() ||
+			block.GetMetaColumnCount() != blocks[0].GetMetaColumnCount() ||
+			maxSeq >= block.GetMetaColumnCount() || maxSeq > schema.MaxSeqnum() {
+			return false, moerr.NewInvalidInputNoCtx("inconsistent data object block layout")
+		}
+		rows += uint64(block.GetRows())
+		for _, col := range schema.ColDefs {
+			if col.IsPhyAddr() {
+				continue
+			}
+			if col.SeqNum <= maxSeq && block.ColumnMeta(col.SeqNum).DataType() == uint8(col.Type.Oid) {
+				continue
+			}
+			if !historical || spec == nil || spec.Classify(col.SeqNum, maxSeq, false) != objectio.ColVirtualDefault {
+				return false, moerr.NewInvalidInputNoCtxf("invalid data object column sequence %d", col.SeqNum)
+			}
+		}
+	}
+	if rows != uint64(expectedRows) {
+		return false, moerr.NewInvalidInputNoCtx("data object block rows do not match its statistics")
+	}
+	return historical, nil
+}
+
+func (tbl *baseTable) validateCloneObject(ctx context.Context, stats objectio.ObjectStats) error {
+	invalidSource := moerr.NewInvalidInputNoCtx("historical data object is missing source snapshot proof")
+	source := api.GetCloneSource(ctx)
+	if source == nil || tbl.txnTable.createEntry == nil {
+		return invalidSource
+	}
+	store := tbl.txnTable.store
+	snapshot := types.TimestampToTS(source.Snapshot)
+	start := store.txn.GetStartTS()
+	if snapshot.GT(&start) {
+		return invalidSource
+	}
+	db, err := store.catalog.GetDatabaseByID(source.DatabaseID)
+	if err != nil {
+		return invalidSource
+	}
+	relation, err := db.GetTableEntryByID(source.TableID)
+	if err != nil || relation == tbl.txnTable.entry {
+		return invalidSource
+	}
+	schema := relation.GetCommittedSchemaAt(snapshot)
+	if schema == nil || schema.ColumnReadSpec() == nil || !sameAppendColumnLayout(tbl.schema, schema) {
+		return invalidSource
+	}
+	for i, col := range schema.ColDefs {
+		if col.Name != tbl.schema.ColDefs[i].Name {
+			return invalidSource
+		}
+	}
+	name := stats.ObjectName()
+	object, err := relation.GetObjectByID(name.ObjectId(), false)
+	if err != nil || object.IsAppendable() || !object.CreateNode.IsCommitted() || !object.VisibleByTS(snapshot) {
+		return invalidSource
+	}
+	if deleted := object.GetDeleteAt(); !deleted.IsEmpty() && deleted.LE(&snapshot) {
+		return invalidSource
+	}
+	actual := object.GetObjectStats()
+	if !bytes.Equal(actual.ObjectName(), name) || !bytes.Equal(actual.Extent(), stats.Extent()) {
+		return invalidSource
+	}
+	return nil
+}
+
 func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.ObjectStats) (err error) {
 	var pkVecs []*vector.Vector
 	var closeFuncs []func()
@@ -213,6 +318,14 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 			f()
 		}
 	}()
+	if !tbl.isTombstone {
+		published := tbl.txnTable.entry.GetLastestSchema(false)
+		if usesEvolvedLayout(tbl.schema, published) {
+			if err := tbl.validateDataObjectLayout(ctx, stats, published); err != nil {
+				return err
+			}
+		}
+	}
 	if tbl.tableSpace != nil && tbl.tableSpace.isStatsExisted(stats) {
 		return nil
 	}
@@ -241,7 +354,7 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 				var closeFunc func()
 				vectors, closeFunc, err = ioutil.LoadColumns2(
 					ctx,
-					[]uint16{uint16(schema.GetSingleSortKeyIdx())},
+					[]uint16{schema.GetSingleSortKey().SeqNum},
 					nil,
 					tbl.txnTable.store.rt.Fs,
 					loc,

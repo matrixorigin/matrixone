@@ -186,6 +186,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationSchemaRows(bh, sysAccountID, 0)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()

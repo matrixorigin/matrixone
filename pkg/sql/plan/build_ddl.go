@@ -3096,6 +3096,11 @@ func buildCreateTable(
 			// Reattaching the pre-rewrite tableDef here would undo that choice
 			// for data-branch clones and recreate schema-wide name collisions.
 			preserveChecksForCreateLike(p, likeSkeletonDef)
+			if cloneStmt != nil {
+				if err := preserveCloneColumnLayout(ctx.GetContext(), p.GetDdl().GetCreateTable().GetTableDef(), tableDef); err != nil {
+					return nil, err
+				}
+			}
 			if partitionLike {
 				if err := alignPartitionIndexTables(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes); err != nil {
 					return nil, err
