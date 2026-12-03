@@ -177,6 +177,32 @@ func TestGet(t *testing.T) {
 	assert.False(t, errors.Is(err, ErrNotExist))
 	_, err = Get([]byte(`{"s":`), "s")
 	assert.Error(t, err)
+
+	// The last of repeated keys; the whole text is checked; only top-level keys
+	// match, escaped or not; an object or array value is its text.
+	val, err := Get([]byte(`{"k":1, "k" : 2}`), "k")
+	require.NoError(t, err)
+	assert.Equal(t, "2", val.Raw())
+	_, err = Get([]byte(`{"k":1, "x":tru}`), "k")
+	assert.Error(t, err)
+	_, err = Get([]byte(`{"k":1} {}`), "k")
+	assert.Error(t, err)
+	_, err = Get([]byte(`{"o":{"k":1}, "a":[{"k":2}]}`), "k")
+	assert.True(t, errors.Is(err, ErrNotExist))
+	val, err = Get([]byte(`{"\u006b":"v"}`), "k")
+	require.NoError(t, err)
+	assert.Equal(t, `"v"`, val.Raw())
+	val, err = Get([]byte(`{"o" :	{"k": [1, {"z":null}]} , "n":0}`), "o")
+	require.NoError(t, err)
+	assert.Equal(t, `{"k": [1, {"z":null}]}`, val.Raw())
+	val, err = Get([]byte(`{"a":[1,2]}`), "a")
+	require.NoError(t, err)
+	assert.Equal(t, `[1,2]`, val.Raw())
+	for _, s := range []string{`"s"`, `1`, `true`, ``, `nul`} {
+		_, err = Get([]byte(s), "s")
+		assert.Error(t, err, s)
+		assert.False(t, errors.Is(err, ErrNotExist), s)
+	}
 }
 
 type recorder struct {

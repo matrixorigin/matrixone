@@ -47,7 +47,9 @@
 package json
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"strconv"
 
 	"github.com/itchyny/gojq"
@@ -137,19 +139,67 @@ type Value struct {
 	raw RawMessage
 }
 
-// Get returns the value of key in the JSON object data. The error is
-// ErrNotExist when data is an object without key, or null, and a parse error
-// when data is not an object.
+// Get returns the value of key in the JSON object data; of repeated keys, the
+// last. The error is ErrNotExist when data is an object without key, or null,
+// and a parse error when data is not valid JSON or not an object. It reads data
+// with a Tokenizer and builds nothing but the value.
 func Get(data []byte, key string) (Value, error) {
-	var m map[string]RawMessage
-	if err := Unmarshal(data, &m); err != nil {
+	tz := NewTokenizer(data)
+	if !tz.Next() {
+		return Value{}, tokenizerErr(tz)
+	}
+	switch {
+	case tz.Kind() == KindNull:
+		if tz.Next() || tz.Err() != nil {
+			return Value{}, tokenizerErr(tz)
+		}
+		return Value{}, ErrNotExist
+	case tz.Delim() != '{':
+		return Value{}, errNotObject
+	}
+	// end is the input offset after the last token read.
+	end := func() int { return len(data) - tz.Remaining() }
+	var raw []byte
+	for tz.Next() {
+		if !tz.IsKey() || tz.Depth() != 1 {
+			continue
+		}
+		match := string(tz.String()) == key
+		start := end()
+		if !tz.Next() {
+			break
+		}
+		// The value starts after the colon following its key.
+		for start < len(data) && (data[start] == ':' || data[start] == ' ' || data[start] == '\t' ||
+			data[start] == '\n' || data[start] == '\r') {
+			start++
+		}
+		if d := tz.Delim(); d == '{' || d == '[' {
+			for tz.Next() && tz.Depth() > 1 {
+			}
+		}
+		if match {
+			raw = data[start:end()]
+		}
+	}
+	if err := tz.Err(); err != nil {
 		return Value{}, err
 	}
-	raw, ok := m[key]
-	if !ok {
+	if raw == nil {
 		return Value{}, ErrNotExist
 	}
-	return Value{raw: raw}, nil
+	return Value{raw: bytes.Clone(raw)}, nil
+}
+
+const errNotObject = jsonError("json: not an object")
+
+// tokenizerErr is the error a Tokenizer stopped with, or the end of the text
+// where a value was expected.
+func tokenizerErr(tz *Tokenizer) error {
+	if err := tz.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
 // Raw returns the value's JSON text.
