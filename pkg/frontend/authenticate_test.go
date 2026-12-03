@@ -13636,7 +13636,7 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 		return bt.resultSets
 	}
 	result, ok := bt.sql2result[bt.currentSql]
-	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL+" for share" {
+	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
 		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
 	}
 	// Legacy fixture databases have no persisted charset/collation row.
