@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "bit_count_release",
+  "source_table": "t",
+  "create_sql": "create table t (\n    id int primary key, d double,\n    direct bigint generated always as (bit_count(cast(d as double))) stored,\n    nested bigint generated always as ((bit_count(cast(d as double)) + 1) * 2) stored,\n    virtual_bits bigint generated always as (bit_count(cast(d as double)) + 1) virtual\n)",
+  "schema_hash": "34d10ed78c1f8b8e5a010a38ccdeccdb665cbfea6ba0d814cc8cbdb4b329e4f1",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "t",
+      "schema_hash": "34d10ed78c1f8b8e5a010a38ccdeccdb665cbfea6ba0d814cc8cbdb4b329e4f1",
+      "objects": [
+        {
+          "name": "01a2347d-b19d-7ca1-a4f3-bc5fe7ace40c_00000",
+          "stats": "AaI0fbGdfKGk87xf56zkDAAAMDFhMjM0N2QtYjE5ZC03Y2ExLWE0ZjMtYmM1ZmU3YWNlNDBjXzAwMDAwAeYCAADzAQAAHwgAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FhkFAACDDAAAAg==",
+          "tombstone": false,
+          "size": 1305,
+          "sha256": "7b9f140b4ab9ba7d16780fa9fbc5bf147181b93e5ada0e006476e19c0a551879",
+          "fixture_path": "objects/01a2347d-b19d-7ca1-a4f3-bc5fe7ace40c_00000"
+        }
+      ]
+    }
+  ]
+}
