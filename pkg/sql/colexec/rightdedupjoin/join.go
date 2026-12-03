@@ -16,7 +16,6 @@ package rightdedupjoin
 
 import (
 	"bytes"
-	"errors"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -227,7 +226,7 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 				cleanupErr := payload.Close()
 				ctr.mp.Free()
 				ctr.mp = nil
-				return errors.Join(mpool.ErrAllocationAccountInvalid, cleanupErr)
+				return moerr.JoinWithCleanup(mpool.ErrAllocationAccountInvalid, cleanupErr)
 			}
 			engine, engineErr := spillutil.NewSpillEngine(spillutil.SpillEngineConfig{
 				BuildKeyExprs:           rightDedupJoin.Conditions[1],
@@ -239,7 +238,7 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 				Budget:                  budget,
 			}, rightDedupJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				engineErr = errors.Join(engineErr, payload.Close())
+				engineErr = moerr.JoinWithCleanup(engineErr, payload.Close())
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEvalVectors()
@@ -262,7 +261,7 @@ func (rightDedupJoin *RightDedupJoin) build(analyzer process.Analyzer, proc *pro
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				err = errors.Join(err, engine.Cleanup(proc))
+				err = moerr.JoinWithCleanup(err, engine.Cleanup(proc))
 				ctr.spillEngine = nil
 				return err
 			}

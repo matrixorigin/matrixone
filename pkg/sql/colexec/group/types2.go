@@ -233,7 +233,7 @@ func (bkt *spillBucket) free() error {
 		return nil
 	}
 	err := bkt.flushWriter()
-	err = errors.Join(err, bkt.closeFile())
+	err = moerr.JoinWithCleanup(err, bkt.closeFile())
 	var removeErr error
 	if bkt.fileFS != nil {
 		// Cancellation must not prevent deletion of a bucket owned by the query.
@@ -241,7 +241,7 @@ func (bkt *spillBucket) free() error {
 		if errors.Is(removeErr, os.ErrNotExist) || moerr.IsMoErrCode(removeErr, moerr.ErrFileNotFound) {
 			removeErr = nil
 		}
-		err = errors.Join(err, removeErr)
+		err = moerr.JoinWithCleanup(err, removeErr)
 		bkt.fileFS = nil
 	}
 	if bkt.diskToken != nil {

@@ -16,7 +16,6 @@ package dedupjoin
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -466,7 +465,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				cleanupErr := payload.Close()
 				ctr.mp.Free()
 				ctr.mp = nil
-				return errors.Join(mpool.ErrAllocationAccountInvalid, cleanupErr)
+				return moerr.JoinWithCleanup(mpool.ErrAllocationAccountInvalid, cleanupErr)
 			}
 			engine, engineErr := spillutil.NewSpillEngine(spillutil.SpillEngineConfig{
 				BuildKeyExprs:             dedupJoin.Conditions[1],
@@ -489,7 +488,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				Budget:                    budget,
 			}, dedupJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				engineErr = errors.Join(engineErr, payload.Close())
+				engineErr = moerr.JoinWithCleanup(engineErr, payload.Close())
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEvalVectors()
@@ -512,7 +511,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				err = errors.Join(err, engine.Cleanup(proc))
+				err = moerr.JoinWithCleanup(err, engine.Cleanup(proc))
 				ctr.spillEngine = nil
 				return err
 			}

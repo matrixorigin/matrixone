@@ -16,7 +16,6 @@ package hashjoin
 
 import (
 	"bytes"
-	"errors"
 	"math/bits"
 	"slices"
 	"strings"
@@ -553,7 +552,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				cleanupErr := payload.Close()
 				ctr.mp.Free()
 				ctr.mp = nil
-				return errors.Join(mpool.ErrAllocationAccountInvalid, cleanupErr)
+				return moerr.JoinWithCleanup(mpool.ErrAllocationAccountInvalid, cleanupErr)
 			}
 			buildKeyExprs, probeKeyExprs := hashJoin.EqConds[1], hashJoin.EqConds[0]
 			needsProbeForEmptyBuild := hashJoin.EmitUnmatchedProbe() || hashJoin.IsMark()
@@ -576,7 +575,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				engineErr = errors.Join(engineErr, payload.Close())
+				engineErr = moerr.JoinWithCleanup(engineErr, payload.Close())
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEqCondExecutors()
@@ -599,7 +598,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				err = errors.Join(err, engine.Cleanup(proc))
+				err = moerr.JoinWithCleanup(err, engine.Cleanup(proc))
 				ctr.spillEngine = nil
 				return err
 			}

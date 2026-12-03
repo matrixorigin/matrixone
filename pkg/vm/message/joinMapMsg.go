@@ -271,7 +271,7 @@ func (p *SpillBuildPayload) Close() error {
 	var closeErr error
 	for i, file := range p.Files {
 		if file != nil {
-			closeErr = errors.Join(closeErr, file.Close())
+			closeErr = moerr.JoinWithCleanup(closeErr, file.Close())
 			p.Files[i] = nil
 		}
 	}
@@ -438,7 +438,7 @@ func (f *SpillFile) Close() error {
 		if errors.Is(removeErr, os.ErrNotExist) || moerr.IsMoErrCode(removeErr, moerr.ErrFileNotFound) {
 			removeErr = nil
 		}
-		f.closeErr = errors.Join(closeErr, removeErr)
+		f.closeErr = moerr.JoinWithCleanup(closeErr, removeErr)
 		if finish != nil {
 			finish(removeErr == nil)
 		}

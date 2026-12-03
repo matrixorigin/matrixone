@@ -284,7 +284,7 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
-				return errors.Join(moerr.NewInternalError(proc.Ctx, err.Error()), payload.Close())
+				return moerr.JoinWithCleanup(moerr.NewInternalError(proc.Ctx, err.Error()), payload.Close())
 			}
 			ctr.spillBundle = nil
 		}
@@ -385,7 +385,7 @@ func (hashBuild *HashBuild) build(
 			ctr.hashmapBuilder.mapAllocationAccount,
 			true,
 		); err != nil {
-			retErr = errors.Join(retErr, err)
+			retErr = moerr.JoinWithCleanup(retErr, err)
 		}
 	}()
 
@@ -1493,7 +1493,7 @@ func (hashBuild *HashBuild) materializeSerializedRuntimeFilterChunk(
 			encoders[i](component, row, packer)
 		}
 		if err = packer.Err(); err != nil {
-			return nil, 0, false, errors.Join(
+			return nil, 0, false, moerr.JoinWithCleanup(
 				mpool.ErrAllocationAccountInvariant,
 				err,
 			)

@@ -17,7 +17,6 @@ package group
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1153,7 +1152,7 @@ func (ctr *container) loadSpilledData(proc *process.Process, opAnalyzer process.
 					return false, err
 				}
 				if err := bkt.finishWriting(); err != nil {
-					err = errors.Join(err, bkt.free())
+					err = moerr.JoinWithCleanup(err, bkt.free())
 					ctr.currentSpillBkt[i] = nil
 					return false, err
 				}
@@ -1187,7 +1186,7 @@ func (ctr *container) loadSpilledData(proc *process.Process, opAnalyzer process.
 	ctr.spillBkts = ctr.spillBkts[:last]
 	defer func() {
 		spillio.DropReadCache(bkt.file)
-		retErr = errors.Join(retErr, bkt.free())
+		retErr = moerr.JoinWithCleanup(retErr, bkt.free())
 		ctr.freeSpillAggList()
 	}()
 	opStats := opAnalyzer.GetOpStats()
