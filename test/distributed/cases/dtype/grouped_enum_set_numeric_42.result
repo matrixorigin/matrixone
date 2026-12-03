@@ -300,13 +300,17 @@ insert into ambiguous_labels values (1,'1','1'),(2,'',''),(3,null,null);
 select (select a.e) + 0, (select a.s) + 0 from ambiguous_labels a where id=1;
 ➤ (select a.e) + 0[-5,64,0]  ¦  (select a.s) + 0[3,38,0]  𝄀
 2  ¦  2
-select (select a.e) + 0 from ambiguous_labels a group by a.e;
--- @regex("numeric scalar with non-reversible ENUM/SET display", true)
-numeric scalar with non-reversible ENUM/SET display is not yet implemented
+select (select a.e) + 0 from ambiguous_labels a group by a.e order by a.e;
+➤ (select a.e) + 0[-5,64,0]  𝄀
+null  𝄀
+1  𝄀
+2
 select (select a.e in (1,2) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
--- @regex("correlated special IN comparison requires a proven numeric contract", true)
-correlated special IN comparison requires a proven numeric contract is not yet implemented
+from ambiguous_labels a group by a.id,a.e order by a.id;
+➤ (select a.e in (1, 2) from grouped_values as i where i.id = a.id)[-7,1,0]  𝄀
+1  𝄀
+1  𝄀
+null
 select (select a.e in (2,'x') from grouped_values i where i.id=a.id)
 from ambiguous_labels a group by a.id,a.e;
 -- @regex("correlated special IN comparison requires a proven numeric contract", true)
@@ -319,13 +323,17 @@ select 2 in ((select a.e),3) from ambiguous_labels a group by a.e;
 -- @regex("numeric scalar IN list needs a proven lossless shared type", true)
 numeric scalar IN list needs a proven lossless shared type is not yet implemented
 select (select a.e in (select 2) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
--- @regex("numeric correlated value with non-reversible ENUM/SET display", true)
-numeric correlated value with non-reversible ENUM/SET display is not yet implemented
+from ambiguous_labels a group by a.id,a.e order by a.id;
+➤ (select a.e in (select 2) from grouped_values as i where i.id = a.id)[-7,1,0]  𝄀
+1  𝄀
+0  𝄀
+null
 select (select 2 in (select a.e) from grouped_values i where i.id=a.id)
-from ambiguous_labels a group by a.id,a.e;
--- @regex("numeric correlated value with non-reversible ENUM/SET display", true)
-numeric correlated value with non-reversible ENUM/SET display is not yet implemented
+from ambiguous_labels a group by a.id,a.e order by a.id;
+➤ (select 2 in (select a.e) from grouped_values as i where i.id = a.id)[-7,1,0]  𝄀
+1  𝄀
+0  𝄀
+null
 select (select a.e) in (2,'x') from ambiguous_labels a group by a.e;
 -- @regex("numeric scalar IN list needs a proven lossless shared type", true)
 numeric scalar IN list needs a proven lossless shared type is not yet implemented
@@ -346,6 +354,58 @@ from ambiguous_labels a group by a.id,a.e order by a.id;
 1  ¦  1  𝄀
 2  ¦    𝄀
 3  ¦  null
+select a.id, if(a.id=1,(select a.e from grouped_values i where i.id=a.id),'other') as label,
+(select a.e from grouped_values i where i.id=a.id limit 0) as empty_label
+from ambiguous_labels a group by a.id,a.e order by a.id;
+➤ id[4,32,0]  ¦  label[12,-1,0]  ¦  empty_label[12,-1,0]  𝄀
+1  ¦  1  ¦  null  𝄀
+2  ¦  other  ¦  null  𝄀
+3  ¦  other  ¦  null
+create table binary_empty (e enum('A','a','') collate utf8mb4_bin);
+insert into binary_empty values (2),(3),(1),(3);
+select e+0,count(*) from binary_empty group by e order by e;
+➤ e + 0[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+insert ignore into binary_empty values (0);
+insert into binary_empty values (null);
+select hex(e),e+0,count(*) from binary_empty group by e order by e;
+➤ hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  null  ¦  1  𝄀
+  ¦  0  ¦  1  𝄀
+41  ¦  1  ¦  1  𝄀
+61  ¦  2  ¦  1  𝄀
+  ¦  3  ¦  2
+select concat(e,''),count(*) from binary_empty where e+0 in (0,3) group by concat(e,'');
+➤ concat(e, )[12,-1,0]  ¦  count(*)[-5,64,0]  𝄀
+  ¦  3
+select count(*) from (select distinct concat(e,'') from binary_empty where e+0 in (0,3)) d;
+➤ count(*)[-5,64,0]  𝄀
+1
+with g as (select e,count(*) n from binary_empty group by e)
+select e+0,n from g order by 1;
+➤ e + 0[-5,64,0]  ¦  n[-5,64,0]  𝄀
+null  ¦  1  𝄀
+0  ¦  1  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+select d.e+0,count(*) from (select e from binary_empty) d group by d.e order by 1;
+➤ d.e + 0[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  1  𝄀
+0  ¦  1  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+select grouping(e),e+0,count(*) from binary_empty group by e with rollup order by 1,2;
+➤ grouping(e)[-5,64,0]  ¦  e + 0[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+0  ¦  null  ¦  1  𝄀
+0  ¦  0  ¦  1  𝄀
+0  ¦  1  ¦  1  𝄀
+0  ¦  2  ¦  1  𝄀
+0  ¦  3  ¦  2  𝄀
+1  ¦  null  ¦  6
 select cast(e as signed), count(*) from grouped_values group by e order by e+0;
 ➤ cast(e as signed)[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
 null  ¦  1  𝄀

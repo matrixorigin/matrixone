@@ -55,6 +55,7 @@ const (
 	PrepareParamFloat
 	PrepareParamDecimal
 	PrepareParamBoolean
+	PrepareParamFloat32
 )
 
 // Vector represent a column

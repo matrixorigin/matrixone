@@ -42,6 +42,9 @@ func ValidateODKUContext(ctx *plan.PreInsertUkCtx) error {
 	if uint64(c.ChangeCheckAssignmentCount)+uint64(c.AutoUpdateAssignmentCount) > uint64(len(c.UpdateExprs)) {
 		return moerr.NewInternalErrorNoCtx("invalid ODKU update phases")
 	}
+	if uint64(c.InputCheckCount) > uint64(len(c.UpdateChecks)) {
+		return moerr.NewInternalErrorNoCtx("invalid ODKU input check count")
+	}
 	for _, column := range c.ChangeCheckColumns {
 		if column < 0 || int(column) >= len(c.OldColumns) {
 			return moerr.NewInternalErrorNoCtx("invalid ODKU change column")

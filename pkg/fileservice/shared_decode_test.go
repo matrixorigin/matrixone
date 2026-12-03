@@ -1046,6 +1046,148 @@ func TestS3FSSharedDecodeDiskFill(t *testing.T) {
 	}
 }
 
+func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
+	const readers = 8
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+	storage := &blockingReadObjectStorage{
+		ObjectStorage: fs.storage,
+		readStarted:   make(chan struct{}),
+		releaseRead:   make(chan struct{}),
+	}
+	fs.storage = storage
+	releasePrefetch := sync.OnceFunc(func() { close(storage.releaseRead) })
+	decodeGate := make(chan struct{})
+	releaseDecode := sync.OnceFunc(func() { close(decodeGate) })
+	vectors := make([]IOVector, readers+1)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		releasePrefetch()
+		releaseDecode()
+		workers.Wait()
+		for i := range vectors {
+			vectors[i].ReleaseReadResultOnError()
+		}
+	})
+
+	prefetchDone := make(chan error, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		prefetchDone <- fs.PrefetchFile(ctx, "columns")
+	}()
+	select {
+	case <-storage.readStarted:
+	case <-ctx.Done():
+		t.Fatal("prefetch did not reach object storage")
+	}
+	fullPath := fs.diskCache.pathForFile("columns")
+	require.False(t, fs.diskCache.cache.Contains(fullPath))
+	beforeHits := counters.FileService.Cache.Disk.Hit.Load()
+	beforeReads := counters.FileService.Cache.Disk.Read.Load()
+
+	var decodes atomic.Int32
+	loggers := make([]*eventLogger, len(vectors))
+	results := make([]chan error, len(vectors))
+	for i := range vectors {
+		offset := int64(3)
+		decode := CacheOriginalData
+		if i < readers {
+			decode = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				decodes.Add(1)
+				select {
+				case <-decodeGate:
+					return CacheOriginalData(ctx, r, data, allocator)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		} else {
+			offset = 6
+		}
+		vectors[i] = IOVector{FilePath: "columns", Entries: []IOEntry{{
+			Offset: offset, Size: 3, CachedDataSize: 3, ToCacheData: decode,
+			DecodeSharing: DecodeSharing{Codec: "test-copy"},
+		}}}
+		readCtx := WithEventLogger(ctx)
+		loggers[i] = readCtx.Value(EventLoggerKey).(*eventLogger)
+		results[i] = make(chan error, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			results[i] <- fs.Read(readCtx, &vectors[i])
+		}()
+	}
+
+	// Every read passed the initial miss and the entry-file probe and is
+	// waiting for the full-file update. Keep the production wait budget.
+	require.Eventually(t, func() bool {
+		for _, logger := range loggers {
+			logger.mu.Lock()
+			var begins, ends int
+			if logger.events != nil {
+				for _, e := range *logger.events {
+					switch e.ev {
+					case str_disk_cache_wait_update_complete_begin:
+						begins++
+					case str_disk_cache_wait_update_complete_end:
+						ends++
+					}
+				}
+			}
+			logger.mu.Unlock()
+			if begins != 2 || ends != 1 {
+				return false
+			}
+		}
+		return true
+	}, time.Second, 100*time.Microsecond)
+	require.True(t, fs.diskCache.isUpdating(fullPath))
+	require.False(t, fs.diskCache.cache.Contains(fullPath))
+	requireDecodeDrained(t, fs.decodedReads)
+
+	releasePrefetch()
+	await := func(done <-chan error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("read did not complete")
+		}
+	}
+	await(prefetchDone)
+	// A different range of the same file must complete even while the
+	// first range's conversion is still blocked.
+	await(results[readers])
+	waitForSharedDecodeFillParticipants(t, fs.decodedReads, readers)
+	releaseDecode()
+	for _, result := range results[:readers] {
+		await(result)
+	}
+	workers.Wait()
+
+	require.Equal(t, int64(1), storage.readCount.Load())
+	require.Equal(t, int64(2), counters.FileService.Cache.Disk.Hit.Load()-beforeHits)
+	require.Equal(t, int64(2), counters.FileService.Cache.Disk.Read.Load()-beforeReads)
+	require.Equal(t, int32(1), decodes.Load())
+	for i := range vectors {
+		want := "def"
+		if i == readers {
+			want = "ghi"
+		}
+		require.Equal(t, []byte(want), vectors[i].Entries[0].CachedData.Bytes())
+		vectors[i].ReleaseReadResultOnError()
+	}
+	requireDecodeDrained(t, fs.decodedReads)
+	fs.diskCache.updatingPaths.L.Lock()
+	readersRemaining := len(fs.diskCache.updatingPaths.readGenerations)
+	fs.diskCache.updatingPaths.L.Unlock()
+	require.Zero(t, readersRemaining)
+}
+
 func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

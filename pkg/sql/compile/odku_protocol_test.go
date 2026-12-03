@@ -162,7 +162,7 @@ func odkuProtocolLayout() *plan.PreInsertUkCtx {
 		OldColumns:    []*plan.Expr{col(0, 5), col(0, 6), col(0, 7)}, InputColumns: []int32{0, 1, -1},
 		PkColumn: 0, RowIdColumn: 2, UpdateColumns: []int32{1}, UpdateExprs: []*plan.Expr{col(1, 1)},
 		ChangeCheckAssignmentCount: 1, ChangeCheckColumns: []int32{1},
-		InsertChecks: []*plan.Expr{truth}, UpdateChecks: []*plan.Expr{truth},
+		InsertChecks: []*plan.Expr{truth}, UpdateChecks: []*plan.Expr{truth}, InputCheckCount: 1,
 		ActionFinalColumn: 3, SourceOrdinal: col(0, 2),
 		ForeignKeyChecks: []*plan.OdkuForeignKeyCheck{{Columns: []plan.ColRef{{RelPos: 0, ColPos: 1}}, Eligibility: col(1, 4), CheckUpdates: true}},
 		Constraints:      []*plan.OdkuConstraint{{Name: "pk", Types: []plan.Type{{Id: int32(types.T_int32)}}, TargetEligible: true, InputKey: col(0, 0), PriorTarget: col(0, 5), CurrentKey: col(0, 0)}},

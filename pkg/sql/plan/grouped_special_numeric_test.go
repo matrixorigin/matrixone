@@ -104,6 +104,38 @@ func TestGroupedMySQLSpecialNumericContexts(t *testing.T) {
 	}
 }
 
+func TestGroupByEnumWithEmptyMemberUsesOneOrdinalKey(t *testing.T) {
+	for _, labels := range [][]string{{"A", "a", ""}, {"", "a,b"}, {""}} {
+		domain, encoding, err := types.EncodeEnumMembers(labels)
+		require.NoError(t, err)
+		mock := newMySQLSpecialOrderMock()
+		typ := &mock.ctxt.tables["enum_order_t"].Cols[1].Typ
+		typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = domain, encoding, types.EnumCollationUTF8Bin
+
+		groupKey := func(sql string) (*planpb.Plan, *planpb.Expr) {
+			t.Helper()
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			var keys []*planpb.Expr
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_AGG {
+					keys = append(keys, node.GroupBy...)
+				}
+			}
+			require.Len(t, keys, 1)
+			return p, keys[0]
+		}
+		p, key := groupKey("select e as k, e+0, count(*) from enum_order_t group by k having e+0 >= 0 order by k")
+		require.NotNil(t, key.GetCol())
+		require.Equal(t, *typ, key.Typ)
+		require.Empty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+		requireSingleSortKeyType(t, p, types.T_enum)
+
+		_, key = groupKey("select concat(e,''),count(*) from enum_order_t group by concat(e,'')")
+		require.True(t, types.T(key.Typ.Id).IsMySQLString())
+	}
+}
+
 func TestNoFromSpecialScalarInUsesOneRecovery(t *testing.T) {
 	for _, op := range []string{"in", "not in"} {
 		t.Run(op, func(t *testing.T) {
