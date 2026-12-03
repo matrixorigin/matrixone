@@ -939,9 +939,9 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 }
 
 // reseedRenamedPendingInitSQL gives each plugin index of a table the ALTER renamed, or
-// whose column it renamed, and whose job has not run its InitSQL yet, the InitSQL that
-// builds the index from the base table: the plugin's AlterCopyInitSQL for the renamed
-// definition.
+// whose column it renamed, and whose job has not run its InitSQL yet, the same InitSQL for
+// the renamed definition: the plugin's RestoreInitSQL when the job's InitSQL is the
+// RestoreInitSQL of the definition before the rename, otherwise its AlterCopyInitSQL.
 func (s *Scope) reseedRenamedPendingInitSQL(
 	c *Compile,
 	qry *plan.AlterTable,
@@ -951,11 +951,11 @@ func (s *Scope) reseedRenamedPendingInitSQL(
 	tableID uint64,
 	extra *api.SchemaExtra,
 ) error {
-	renamed := false
+	renamed, newName := false, tblName
 	for _, req := range reqs {
 		switch op := req.Operation.(type) {
 		case *api.AlterTableReq_RenameTable:
-			renamed, tblName = true, op.RenameTable.NewName
+			renamed, newName = true, op.RenameTable.NewName
 		case *api.AlterTableReq_RenameCol:
 			renamed = true
 		}
@@ -963,25 +963,42 @@ func (s *Scope) reseedRenamedPendingInitSQL(
 	if !renamed {
 		return nil
 	}
+	oldDef := plan2.DeepCopyTableDef(qry.TableDef, true)
+	oldDef.Name = tblName
 	source := qry.GetCopyTableDef()
 	if source == nil {
 		source = qry.TableDef
 	}
 	def := plan2.DeepCopyTableDef(source, true)
-	def.Name = tblName
+	def.Name = newName
+	oldCctx := newPluginCompileCtx(s, c, tableID, extra, dbSource, dbName, oldDef, nil)
 	cctx := newPluginCompileCtx(s, c, tableID, extra, dbSource, dbName, def, nil)
-	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
-		func(indexName string) (string, error) {
-			group := make(map[string]*plan.IndexDef)
-			var algo string
-			for _, idx := range def.Indexes {
-				if idx.IndexName == indexName && !idx.Unique && indexplugin.IsPluginAlgo(idx.IndexAlgo) {
-					group[idx.IndexAlgoTableType], algo = idx, idx.IndexAlgo
-				}
+	indexGroup := func(d *plan.TableDef, indexName string) (string, map[string]*plan.IndexDef) {
+		group := make(map[string]*plan.IndexDef)
+		var algo string
+		for _, idx := range d.Indexes {
+			if idx.IndexName == indexName && !idx.Unique && indexplugin.IsPluginAlgo(idx.IndexAlgo) {
+				group[idx.IndexAlgoTableType], algo = idx, idx.IndexAlgo
 			}
+		}
+		return algo, group
+	}
+	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
+		func(indexName, oldSQL string) (string, error) {
+			algo, group := indexGroup(def, indexName)
 			p, ok := indexplugin.Get(algo)
 			if !ok {
 				return "", nil
+			}
+			if oldAlgo, oldGroup := indexGroup(oldDef, indexName); oldAlgo == algo {
+				_, restoreSQL, err := p.Compile().RestoreInitSQL(oldCctx, oldGroup)
+				if err != nil {
+					return "", err
+				}
+				if restoreSQL == oldSQL {
+					_, initSQL, err := p.Compile().RestoreInitSQL(cctx, group)
+					return initSQL, err
+				}
 			}
 			_, initSQL, err := p.Compile().AlterCopyInitSQL(cctx, group)
 			return initSQL, err

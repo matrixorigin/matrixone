@@ -180,6 +180,32 @@ select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with optio
 
 -- end t6
 
+-- start t7: a clone renamed before its restore initializer runs, with a control clone (#33278)
+
+create table ivf8(id int primary key, v vecf32(2));
+insert into ivf8 values(1, "[1,2]"), (2, "[3,4]");
+create index idx08 using ivfflat on ivf8(v) lists=1 op_type "vector_l2_ops" ASYNC;
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf8';
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf8_ctl clone ivf8;
+create table ivf8_ren clone ivf8;
+alter table ivf8_ren rename to ivf8_new;
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), from_base64(json_unquote(json_extract(job_spec, '$.InitSQL')))) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+select disable_fault_injection();
+insert into ivf8_ctl values(3, "[5,6]");
+insert into ivf8_new values(3, "[5,6]");
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+-- @wait_expect(5, 60)
+select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
+-- @wait_expect(5, 60)
+select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
+select id from ivf8_new where id > 0 order by l2_distance(v, "[5,6]") + 0 limit 3;
+
+-- end t7
+
 -- drop tables
 
 drop table ivf1_async;
@@ -188,3 +214,6 @@ drop table ivf4;
 drop table ivf5;
 drop table ivf6_new;
 drop table ivf7;
+drop table ivf8;
+drop table ivf8_ctl;
+drop table ivf8_new;

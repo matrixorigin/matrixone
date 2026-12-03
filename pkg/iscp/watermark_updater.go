@@ -467,13 +467,14 @@ func renameSrcTable(
 }
 
 // ReseedPendingInitSQL replaces the InitSQL of each job of the table that has not run
-// its InitSQL yet with seed(index name of the job); an empty seed keeps the job's InitSQL.
+// its InitSQL yet with seed(index name, InitSQL of the job); an empty seed keeps the job's
+// InitSQL.
 func ReseedPendingInitSQL(
 	ctx context.Context,
 	cnUUID string,
 	txn client.TxnOperator,
 	tableID uint64,
-	seed func(indexName string) (string, error),
+	seed func(indexName, initSQL string) (string, error),
 ) error {
 	return runInCallerTxn(ctx, func() error {
 		return reseedPendingInitSQL(ctx, cnUUID, txn, tableID, seed)
@@ -485,7 +486,7 @@ func reseedPendingInitSQL(
 	cnUUID string,
 	txn client.TxnOperator,
 	tableID uint64,
-	seed func(indexName string) (string, error),
+	seed func(indexName, initSQL string) (string, error),
 ) (err error) {
 	tenantID, err := defines.GetAccountId(ctx)
 	if err != nil {
@@ -515,11 +516,15 @@ func reseedPendingInitSQL(
 			if !jobNeedsInitSQL(spec, status) {
 				continue
 			}
-			var initSQL string
-			if initSQL, err = seed(spec.ConsumerInfo.IndexName); err != nil {
+			var oldSQL []byte
+			if oldSQL, err = base64.StdEncoding.DecodeString(spec.ConsumerInfo.InitSQL); err != nil {
 				return false
 			}
-			if initSQL == "" {
+			var initSQL string
+			if initSQL, err = seed(spec.ConsumerInfo.IndexName, string(oldSQL)); err != nil {
+				return false
+			}
+			if initSQL == "" || initSQL == string(oldSQL) {
 				continue
 			}
 			spec.ConsumerInfo.InitSQL = base64.StdEncoding.EncodeToString([]byte(initSQL))

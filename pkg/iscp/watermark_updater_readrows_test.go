@@ -251,7 +251,8 @@ func newTableIDResult(t *testing.T, tableIDBatches, dbIDBatches [][]uint64) (exe
 }
 
 // A rename reseeds the InitSQL of the jobs that have not run it, and leaves the jobs
-// that did, the jobs without InitSQL and the jobs given no seed as they are.
+// that did, the jobs without InitSQL and the jobs given no seed or their own InitSQL as
+// they are.
 func TestReseedPendingInitSQL(t *testing.T) {
 	oldExecWithResult := ExecWithResult
 	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
@@ -314,15 +315,15 @@ func TestReseedPendingInitSQL(t *testing.T) {
 		return executor.Result{}, nil
 	}
 	var seeded []string
-	err := ReseedPendingInitSQL(ctx, "", nil, 42, func(index string) (string, error) {
-		seeded = append(seeded, index)
+	err := ReseedPendingInitSQL(ctx, "", nil, 42, func(index, oldSQL string) (string, error) {
+		seeded = append(seeded, index+":"+oldSQL)
 		if index == "ft" {
 			return "", nil
 		}
 		return "ALTER TABLE `db`.`t_new` ALTER REINDEX `" + index + "` ivfflat FORCE_SYNC", nil
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"ivf", "ft"}, seeded)
+	require.Equal(t, []string{"ivf:ivf_create(old)", "ft:build(old)"}, seeded)
 	require.Len(t, updates, 1)
 	require.Contains(t, updates[0], "'pending'")
 	reseeded := base64.StdEncoding.EncodeToString([]byte("ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"))
@@ -330,7 +331,11 @@ func TestReseedPendingInitSQL(t *testing.T) {
 
 	seedErr := moerr.NewInternalErrorNoCtx("no seed")
 	updates = nil
-	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(string) (string, error) { return "", seedErr })
+	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(string, string) (string, error) { return "", seedErr })
 	require.ErrorIs(t, err, seedErr)
+	require.Empty(t, updates)
+
+	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(_, oldSQL string) (string, error) { return oldSQL, nil })
+	require.NoError(t, err)
 	require.Empty(t, updates)
 }

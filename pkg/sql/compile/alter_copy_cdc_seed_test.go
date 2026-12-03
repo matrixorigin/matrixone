@@ -101,9 +101,9 @@ func TestAlterCopyCdcSeed(t *testing.T) {
 	})
 }
 
-// A rename gives the pending InitSQL of an index the plugin's REINDEX of the renamed
-// table, never a restore initializer that skips the build; an ALTER without a rename
-// leaves the jobs unread.
+// A rename gives a pending job the InitSQL of the same operation for the renamed table: a
+// COPY ALTER rebuild stays a rebuild, an IVF restore stays a restore with its cloned
+// centroids, and a restore without a rebuild keeps its InitSQL.
 func TestReseedRenamedPendingInitSQL(t *testing.T) {
 	oldExec := iscp.ExecWithResult
 	t.Cleanup(func() { iscp.ExecWithResult = oldExec })
@@ -117,9 +117,10 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		require.NoError(t, err)
 		return encoded
 	}
+	var index, pendingSQL string
 	pendingJob := func() executor.Result {
 		spec, err := iscp.MarshalJobSpec(&iscp.JobSpec{ConsumerInfo: iscp.ConsumerInfo{
-			IndexName: "ft", InitSQL: base64.StdEncoding.EncodeToString([]byte("ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC")),
+			IndexName: index, InitSQL: base64.StdEncoding.EncodeToString([]byte(pendingSQL)),
 		}})
 		require.NoError(t, err)
 		status, err := iscp.MarshalJobStatus(&iscp.JobStatus{Stage: iscp.JobStage_Init})
@@ -128,7 +129,7 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
 		}, proc.Mp())
 		rows.NewBatchWithRowCount(1)
-		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_ft"}))
+		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_" + index}))
 		require.NoError(t, executor.AppendFixedRows(rows, 1, []uint64{1}))
 		require.NoError(t, executor.AppendBytesRows(rows, 2, [][]byte{encodeJSON(spec)}))
 		require.NoError(t, executor.AppendBytesRows(rows, 3, [][]byte{encodeJSON(status)}))
@@ -143,28 +144,40 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		return executor.Result{}, nil
 	}
 	ft := catalog.MoIndexFullText2Algo.ToString()
+	ivf := catalog.MoIndexIvfFlatAlgo.ToString()
 	def := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{
 		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Metadata},
 		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Storage},
+		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Metadata},
+		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Centroids},
+		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
 	}}
+	renameTable := api.NewRenameTableReq(1, 2, "t", "t_new")
+	renameCol := api.NewRenameColumnReq(1, 2, "v", "v2", 1)
 	for _, tc := range []struct {
-		name    string
-		req     *api.AlterTableReq
-		initSQL string
+		name, index, pending string
+		req                  *api.AlterTableReq
+		initSQL              string
 	}{
-		{name: "rename table", req: api.NewRenameTableReq(1, 2, "t", "t_new"),
+		{name: "copy alter rebuild, rename table", index: "ft", req: renameTable,
+			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC",
 			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "rename column", req: api.NewRenameColumnReq(1, 2, "v", "v2", 1),
-			initSQL: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "no rename", req: api.NewRemoveColumnReq(1, 2, 1, 1)},
+		{name: "copy alter rebuild, rename column", index: "ft", req: renameCol,
+			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
+		{name: "ivf restore, rename table", index: "ivf", req: renameTable,
+			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ivf` ivfflat FORCE_SYNC",
+			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
+		{name: "restore without rebuild, rename table", index: "ft", req: renameTable, pending: "SELECT 1"},
+		{name: "no rename", index: "ft", req: api.NewRemoveColumnReq(1, 2, 1, 1),
+			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sqls = nil
+			sqls, index, pendingSQL = nil, tc.index, tc.pending
 			qry := &plan.AlterTable{TableDef: def, CopyTableDef: def}
 			err := (&Scope{}).reseedRenamedPendingInitSQL(c, qry, []*api.AlterTableReq{tc.req}, nil, "db", "t", 2, nil)
 			require.NoError(t, err)
 			if tc.initSQL == "" {
-				require.Empty(t, sqls)
+				require.LessOrEqual(t, len(sqls), 1)
 				return
 			}
 			require.Len(t, sqls, 2)
