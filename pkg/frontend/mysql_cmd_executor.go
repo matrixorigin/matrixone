@@ -1352,8 +1352,9 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			}
 			// Rewrites may analyze a role-filtered projection of the table.
 			_, hinted := leadingHintContent(execCtx.sqlOfStmt)
-			if !execCtx.rewriteEnabled && !hinted && obj != nil && obj.PubInfo == nil && obj.SubscriptionName == "" && entry.Table.AtTsExpr == nil &&
-				!ses.GetTxnHandler().InMultiStmtTransactionMode() && currentProtocolVersion(execCtx.proc) >= defines.MORPCVersion13 {
+			if !execCtx.rewriteEnabled && !hinted &&
+				obj != nil && obj.PubInfo == nil && obj.SubscriptionName == "" &&
+				entry.Table.AtTsExpr == nil && !ses.GetTxnHandler().InMultiStmtTransactionMode() {
 				measurement = analyzeIndexMeasurement{table: def, prefixes: plan2.AnalyzeIndexPrefixes(def), visible: len(cols)}
 			}
 		}
