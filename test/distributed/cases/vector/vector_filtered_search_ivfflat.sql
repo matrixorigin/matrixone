@@ -1,4 +1,4 @@
--- IVFFLAT filtered search modes (#28988). mode=pre and mode=iterative search only the
+-- IVFFLAT filtered search modes (#28988, #26241). mode=pre and mode=iterative search only the
 -- rows that pass the filter: inside the index search when INCLUDE columns or the primary
 -- key cover it (iterative), else through the keys of the filtered rows (a membership
 -- join). mode=pre searches the nprobe nearest lists once. mode=iterative probes the
@@ -62,8 +62,13 @@ deallocate prepare s;
 
 -- mode=pre searches the nprobe nearest lists once: the nearest lists hold no qualifying row
 -- @separator:table
--- @regex("round_count=1 ", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:5(?:, 0:5)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:5(?:, 0:5)*)? row_limits=", true)
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
+-- @separator:table
+-- @regex("Adaptive Top", false)
+-- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:5(?:, 0:5)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:5(?:, 0:5)*)? row_limits=", true)
+explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 select group_concat(id order by id) from (select id from t where id in (3, 700, 999) order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 
@@ -72,6 +77,60 @@ select group_concat(id order by id) from (select id from t where id in (3, 700, 
 select count(*) from (select id from t
 where id >= 600 or hex(random_bytes(category + 1)) < '16'
 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre', 'nprobe=10') x;
+
+-- Both explicit modes override the session budget with nprobe=1. Of the nearest
+-- unfiltered candidates only two hit the exact top four for file_id=1.
+create table t_probe(id bigint primary key, file_id int not null, v vecf32(2));
+insert into t_probe select result, 0, cast(concat('[', floor((result - 1) / 256) * 100, ',0]') as vecf32(2)) from generate_series(1, 1024, 1) g;
+create index i_probe using ivfflat on t_probe(v) lists = 4 op_type 'vector_l2_ops';
+insert into t_probe select 2000 + result, 1, cast(concat('[', 8 + result / 100, ',0]') as vecf32(2)) from generate_series(1, 128, 1) g;
+insert into t_probe values (1101,1,'[3.25,0]'),(1102,1,'[4,0]'),(1103,1,'[7,0]'),(1201,2,'[3.5,0]'),(1202,2,'[100,0]'),(1203,2,'[200,0]');
+-- @separator:table
+-- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=\1 bucket_windows=0:1(?:, 0:1)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:1(?:, 0:1)*)? row_limits=", true)
+explain analyze select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
+-- @separator:table
+-- @regex("Adaptive Top", false)
+-- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=\1 bucket_windows=0:1(?:, 0:1)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:1(?:, 0:1)*)? row_limits=", true)
+explain analyze select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=post', 'nprobe=1';
+create temporary table exact_ids(id bigint primary key);
+insert into exact_ids select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=force';
+select group_concat(id order by id) as exact_top4 from exact_ids;
+select count(*) as pre_hits from (select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1') p join exact_ids e on p.id = e.id;
+select count(*) as post_hits from (select id from t_probe where file_id = 1 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=post', 'nprobe=1') p join exact_ids e on p.id = e.id;
+drop temporary table exact_ids;
+
+-- Three membership keys take the exact all-list path in one round.
+-- @separator:table
+-- @regex("Vector Index Search Summary: search_count=([1-9][0-9]*) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:4(?:, 0:4)*(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:4(?:, 0:4)*)? row_limits=", true)
+explain analyze select id from t_probe where file_id = 2 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
+select id from t_probe where file_id = 2 order by l2_distance(v, '[3,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1';
+
+-- Two lists with 129 matches bypass the small-set shortcut. Only id 257 is in
+-- the near list. Insert all rows together before indexing, with 256 closer
+-- distractors in each list, so the 20 unfiltered candidates cannot fill POST's page.
+create table t_auto(id bigint primary key, file_id int not null, v vecf32(2));
+insert into t_auto select result, if(result = 257 or result > 513, 1, 0), cast(concat('[', case when result < 257 then 0 when result = 257 then 10 when result <= 513 then 100 else 110 + (result - 513) / 100 end, ',0]') as vecf32(2)) from generate_series(1, 641, 1) g;
+create index i_auto using ivfflat on t_auto(v) lists = 2 op_type 'vector_l2_ops';
+-- Publish filter statistics before planning AUTO, which can choose FORCE for a tiny estimate.
+-- @regex("returnStr[^\n]*OK", true)
+select mo_ctl('dn', 'flush', 'vector_filtered_search_ivfflat.t_auto');
+-- @regex("\bOK\b", true)
+analyze table t_auto(file_id) fullscan;
+select count(*) as membership_keys from t_auto where file_id = 1;
+select count(*) as post_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=post', 'nprobe=2') p;
+select group_concat(id order by id) as pre_one_list_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1') p;
+select group_concat(id order by id) as force_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=force') f;
+-- @separator:table
+-- @regex("Adaptive Top", true)
+-- @regex("(?s)NProbe: (2)\b.*NProbe: \1\b", true)
+explain select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
+-- The exact-sort table scan in the third child must stay idle.
+-- @separator:table
+-- @regex("Vector Index Search Summary: search_count=([2-9]|[1-9][0-9]+) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:([2-4])(?:, 0:\2)+(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:\2(?:, 0:\2)*)? row_limits=", true)
+-- @regex("Vector Index Execution: search_count=2 readers=", true)
+-- @regex("Sort Key: l2_distance\(t_auto\.v,[^\n]*\n[^\n]*Limit: 4[^\n]*\n[^\n]*Table Scan on vector_filtered_search_ivfflat\.t_auto[^\n]*\n[^\n]*inputRows=0\s+outputRows=0\b", true)
+explain analyze select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
+select group_concat(id order by id) as auto_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1') a;
 
 -- mode=include is an alias of mode=iterative
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
