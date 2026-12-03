@@ -201,18 +201,13 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     return not is_transactional_dml(sql)
 
 
-def sets_session_autocommit(sql) -> bool:
-    """Recognize assignments to the checkout's own autocommit variable."""
-    sql = _statement_text(sql)
-    if not sql:
-        return False
-    leader, pos = _read_word(sql, _skip_space_and_comments(sql, 0))
-    if leader.lower() != 'set':
-        return False
-    pos = _skip_space_and_comments(sql, pos)
+def _set_target_is_session_autocommit(sql: str, pos: int) -> bool:
+    """True when the SET-list item at *pos* assigns the session autocommit."""
     system_variable = sql.startswith('@@', pos)
     if system_variable:
         pos = _skip_space_and_comments(sql, pos + 2)
+    elif sql.startswith('@', pos):
+        return False  # user variable, e.g. SET @autocommit = 1
     name, pos = _read_word(sql, pos)
     pos = _skip_space_and_comments(sql, pos)
     if name.lower() in ('local', 'session'):
@@ -223,6 +218,64 @@ def sets_session_autocommit(sql) -> bool:
         name, pos = _read_word(sql, pos)
         pos = _skip_space_and_comments(sql, pos)
     return name.lower() == 'autocommit' and sql.startswith(('=', ':='), pos)
+
+
+def _next_set_item(sql: str, pos: int):
+    """Index after the next top-level comma of a SET list, or None at the end.
+
+    Quoted strings, backquoted identifiers, parentheses and comments are
+    skipped so commas inside values do not start a new assignment.
+    """
+    n = len(sql)
+    depth = 0
+    while True:
+        pos = _skip_space_and_comments(sql, pos)
+        if pos >= n:
+            return None
+        ch = sql[pos]
+        if ch in '\'"`':
+            pos += 1
+            while pos < n:
+                if sql[pos] == '\\' and ch != '`':
+                    pos += 2
+                    continue
+                if sql[pos] == ch:
+                    if sql.startswith(ch * 2, pos):
+                        pos += 2
+                        continue
+                    break
+                pos += 1
+            pos += 1
+            continue
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth = max(depth - 1, 0)
+        elif ch == ',' and depth == 0:
+            return pos + 1
+        elif ch == ';' and depth == 0:
+            return None
+        pos += 1
+
+
+def sets_session_autocommit(sql) -> bool:
+    """Recognize assignments to the checkout's own autocommit variable.
+
+    MatrixOne's SET accepts a comma-separated assignment list, so every item
+    is checked, e.g. ``SET @probe = 1, autocommit = 1``.
+    """
+    sql = _statement_text(sql)
+    if not sql:
+        return False
+    leader, pos = _read_word(sql, _skip_space_and_comments(sql, 0))
+    if leader.lower() != 'set':
+        return False
+    while pos is not None:
+        pos = _skip_space_and_comments(sql, pos)
+        if _set_target_is_session_autocommit(sql, pos):
+            return True
+        pos = _next_set_item(sql, pos)
+    return False
 
 
 def discard_unrestored_connection(conn):

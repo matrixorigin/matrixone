@@ -159,27 +159,38 @@ def connection_has_server_transaction(connection):
     return isinstance(status, int) and bool(status & _SERVER_STATUS_IN_TRANS)
 
 
-def _session_owns_checkout(transaction, connection):
-    """False when the Session joined a Connection the caller bound to it.
+def _session_owns_checkout(transaction, connection, session=None):
+    """False when the Session joined a transaction the caller already had.
 
     A caller-owned Connection may already carry a server transaction whose
     driver status is stale (PyMySQL/aiomysql do not refresh server_status from
     result-set EOF packets). BEGIN there would make MatrixOne commit the
-    caller's work, so only checkouts the Session itself took from the engine
-    get a server BEGIN. SessionTransaction keeps (conn, trans, should_commit,
+    caller's work. SessionTransaction keeps (conn, trans, should_commit,
     autoclose) per bind in SQLAlchemy 1.4 and 2.0; autoclose is False exactly
-    when the bind was a Connection.
+    when the bind was a Connection. For such a bind the Session started the
+    transaction itself (conn.begin()) only when should_commit is True on a
+    root transaction: joining an active caller transaction yields
+    should_commit=False (1.4, and 2.0's default join mode) or a savepoint.
+    2.0's join_transaction_mode="control_fully" also reports should_commit
+    on a joined transaction, so that mode keeps the conservative no-BEGIN.
     """
     for entry in getattr(transaction, '_connections', {}).values():
         if isinstance(entry, tuple) and len(entry) >= 4 and entry[0] is connection:
-            return bool(entry[3])
+            if entry[3]:
+                return True
+            if not entry[2]:
+                return False
+            if not getattr(entry[1], '_is_root', True):
+                return False
+            mode = getattr(session, 'join_transaction_mode', None)
+            return mode != 'control_fully'
     return True
 
 
-def _begin_server_transaction(connection, sdk_pool, transaction=None):
+def _begin_server_transaction(connection, sdk_pool, transaction=None, session=None):
     if getattr(connection, 'engine', None) is None or connection.engine.pool is not sdk_pool:
         return
-    if transaction is not None and not _session_owns_checkout(transaction, connection):
+    if transaction is not None and not _session_owns_checkout(transaction, connection, session):
         return
     if connection_has_server_transaction(connection):
         return
@@ -196,7 +207,7 @@ def _session_class_after_begin(_session, transaction, connection):
     isolation = connection.get_execution_options().get('isolation_level')
     if isinstance(isolation, str) and isolation.upper() == 'AUTOCOMMIT':
         return
-    _begin_server_transaction(connection, pool, transaction)
+    _begin_server_transaction(connection, pool, transaction, _session)
 
 
 def _track_pool_replacement(engine):
@@ -262,7 +273,7 @@ def start_server_transactions(session, engine):
         if getattr(transaction, 'nested', False):
             return
         # Read the pool now: engine.dispose() replaces it.
-        _begin_server_transaction(connection, sdk_engine.pool, transaction)
+        _begin_server_transaction(connection, sdk_engine.pool, transaction, _session)
 
     event.listen(target, 'after_begin', after_begin)
 

@@ -1613,3 +1613,26 @@ async def test_async_admin_ddl_uses_connect_not_begin(sql):
     engine.begin.assert_not_called()
     assert sql in commands
     assert "BEGIN" not in commands
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("SET @probe = 1, autocommit = 1", True),
+        ("set autocommit = 0, @probe = 1", True),
+        ("SET NAMES utf8mb4, autocommit = 1", True),
+        ("SET @x = (1, 2), @@session.autocommit := 1", True),
+        ("SET @x = 1, /* c */ LOCAL autocommit = 1", True),
+        ("SET @x = 'a, autocommit = 1'", False),
+        ("SET @x = \"it\"\"s, autocommit = 1\"", False),
+        ("SET @x = f(1, autocommit), @y = 2", False),
+        ("SET GLOBAL autocommit = 1, @x = 1", False),
+        ("SET @probe = 1, @autocommit = 1", False),
+        ("SET @probe = 1; SET autocommit = 1", False),
+    ],
+)
+def test_sets_session_autocommit_checks_every_assignment(sql, expected):
+    """#32572 P2: SET lists may assign autocommit after other variables."""
+    from matrixone._utils import sets_session_autocommit
+
+    assert sets_session_autocommit(sql) is expected

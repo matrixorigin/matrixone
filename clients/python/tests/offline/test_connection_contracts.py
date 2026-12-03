@@ -853,3 +853,30 @@ def test_session_does_not_begin_over_caller_owned_connection(tmp_path):
         session.close()
         remaining = [row[0] for row in conn.exec_driver_sql('SELECT id FROM t ORDER BY id')]
         assert remaining == [], remaining
+
+
+@pytest.mark.parametrize('listener', ['session', 'session_class'])
+def test_session_begins_on_fresh_caller_bound_connection(tmp_path, listener):
+    """#32572 P1: a Session bound to an idle caller checkout must still BEGIN."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    from matrixone import _connection_options as options
+
+    sdk = create_engine(
+        'sqlite:///' + str(tmp_path / 'fresh.sqlite'), connect_args={'isolation_level': None}
+    )
+    with sdk.connect() as setup:
+        setup.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+    if listener == 'session_class':
+        options.install_engine_session_transactions(sdk)
+    with sdk.connect() as conn:
+        assert not conn.in_transaction()
+        session = Session(bind=conn)
+        if listener == 'session':
+            options.start_server_transactions(session, sdk)
+        session.execute(text('INSERT INTO t VALUES (1)'))
+        session.rollback()
+        session.close()
+    with sdk.connect() as check:
+        assert check.exec_driver_sql('SELECT COUNT(*) FROM t').scalar() == 0
