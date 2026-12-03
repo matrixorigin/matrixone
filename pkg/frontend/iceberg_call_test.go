@@ -20,7 +20,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
@@ -95,22 +97,60 @@ func TestParseIcebergUnregisterAccessCallForFrontendSelfHandle(t *testing.T) {
 	}
 }
 
-func TestExecuteIcebergRegisterAccessCallCommitsMetadataAtomically(t *testing.T) {
-	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
-	catalogSQL := icebergsql.GetCatalogByNameSQL(0, "tiera") + " for update"
-	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(0), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer stub.Reset()
+type icebergAccessBackgroundExec struct {
+	backgroundExecTest
+	checkContext func(context.Context, string)
+}
 
+func (bh *icebergAccessBackgroundExec) Exec(ctx context.Context, sql string) error {
+	bh.checkContext(ctx, sql)
+	return bh.backgroundExecTest.Exec(ctx, sql)
+}
+
+func setupIcebergAccessCrossAccountTest(t *testing.T) (context.Context, *Session, *icebergAccessBackgroundExec) {
+	t.Helper()
+	const callerUserID = 11
+	const targetAccountID = 9
+	ctx, cancel := context.WithCancel(defines.AttachAccount(context.Background(), sysAccountID, callerUserID, moAdminRoleID))
+	t.Cleanup(cancel)
 	ses := &Session{}
-	ses.SetAccountId(0)
-	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, DefaultRole: moAdminRoleName})
+	ses.SetAccountId(sysAccountID)
+	tenant := &TenantInfo{Tenant: sysAccountName, User: "sysadmin", UserID: callerUserID, DefaultRole: moAdminRoleName}
+	ses.SetTenantInfo(tenant)
+	t.Cleanup(func() {
+		if accountID, err := defines.GetAccountId(ctx); err != nil || accountID != sysAccountID {
+			t.Errorf("caller context account = %d, err = %v", accountID, err)
+		}
+		if ses.GetAccountId() != sysAccountID || ses.GetTenantInfo() != tenant || !tenant.IsMoAdminRole() || tenant.GetUserID() != callerUserID {
+			t.Error("caller session identity changed")
+		}
+	})
+	bh := &icebergAccessBackgroundExec{checkContext: func(txnCtx context.Context, step string) {
+		t.Helper()
+		if accountID, err := defines.GetAccountId(txnCtx); err != nil || accountID != targetAccountID {
+			t.Errorf("%s: transaction account = %d, err = %v, want %d", step, accountID, err, targetAccountID)
+		}
+		if defines.GetUserId(txnCtx) != callerUserID || txnCtx.Value(defines.RoleIDKey{}) != ctx.Value(defines.RoleIDKey{}) || txnCtx.Done() != ctx.Done() {
+			t.Errorf("%s: transaction context lost caller user, role, or cancellation", step)
+		}
+	}}
+	bh.init()
+	stub := gostub.Stub(&NewBackgroundExec, func(txnCtx context.Context, _ FeSession, _ ...*BackgroundExecOption) BackgroundExec {
+		bh.checkContext(txnCtx, "GetBackgroundExec")
+		return bh
+	})
+	t.Cleanup(stub.Reset)
+	return ctx, ses, bh
+}
+
+func TestExecuteIcebergRegisterAccessCallCommitsMetadataAtomically(t *testing.T) {
+	ctx, ses, bh := setupIcebergAccessCrossAccountTest(t)
+	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "tiera") + " for update"
+	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(9), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
 	results, err := executeIcebergRegisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
 		Name:   icebergRegisterAccessProcedure,
 		Target: "tiera",
-		Options: "scope=cluster,account_id=0,external_principal=ci-local,catalog_uri=https://catalog.example/rest," +
+		Options: "scope=cluster,account_id=9,role_id=2,user_id=27,external_principal=ci-local,catalog_uri=https://catalog.example/rest," +
 			"endpoint=localhost,region=us-east-1,bucket=mo-iceberg",
 	})
 	if err != nil {
@@ -126,31 +166,48 @@ func TestExecuteIcebergRegisterAccessCallCommitsMetadataAtomically(t *testing.T)
 		!strings.Contains(bh.executedSQLs[3], "insert into mo_catalog.mo_iceberg_residency_policy") {
 		t.Fatalf("registration did not write both metadata rows:\n%s", strings.Join(bh.executedSQLs, "\n"))
 	}
+	if !strings.Contains(bh.executedSQLs[2], "values (9,7,2,27,'ci-local','{}',11,1)") ||
+		!strings.Contains(bh.executedSQLs[3], "values ('cluster',0,7,") ||
+		!strings.Contains(bh.executedSQLs[3], "'enabled',11,1)") {
+		t.Fatalf("unexpected metadata keys or audit user:\n%s", strings.Join(bh.executedSQLs[2:4], "\n"))
+	}
+}
+
+func TestExecuteIcebergRegisterAccessCallRollsBackWhenCatalogIsMissing(t *testing.T) {
+	ctx, ses, bh := setupIcebergAccessCrossAccountTest(t)
+	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "missing") + " for update"
+	bh.sql2result[catalogSQL] = &MysqlResultSet{}
+	results, err := executeIcebergRegisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
+		Name:   icebergRegisterAccessProcedure,
+		Target: "missing",
+		Options: "scope=cluster,account_id=9,role_id=2,external_principal=ci-local," +
+			"endpoint=localhost,region=us-east-1,bucket=mo-iceberg",
+	})
+	if !moerr.IsMoErrCode(err, moerr.ErrInvalidInput) || !strings.Contains(err.Error(), "iceberg catalog missing does not exist for account 9") {
+		t.Fatalf("expected missing catalog error for the target account, got %v", err)
+	}
+	if results != nil {
+		t.Fatalf("missing catalog returned a committed result: %+v", results)
+	}
+	wantSQL := []string{"begin;", catalogSQL, "rollback;"}
+	if strings.Join(bh.executedSQLs, "\n") != strings.Join(wantSQL, "\n") {
+		t.Fatalf("unexpected rollback SQL:\n%s", strings.Join(bh.executedSQLs, "\n"))
+	}
 }
 
 func TestExecuteIcebergUnregisterAccessCallCommitsAtomicCleanup(t *testing.T) {
-	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
-	catalogSQL := icebergsql.GetCatalogByNameSQL(0, "tiera") + " for update"
+	ctx, ses, bh := setupIcebergAccessCrossAccountTest(t)
+	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "tiera") + " for update"
 	clusterCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'cluster' and account_id = 0 and catalog_id = 7"
-	accountCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'account' and account_id = 0 and catalog_id = 7"
-	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(0), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
+	accountCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'account' and account_id = 9 and catalog_id = 7"
+	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(9), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
 	bh.sql2result[clusterCountSQL] = icebergCallResult([]interface{}{uint64(0)})
 	bh.sql2result[accountCountSQL] = icebergCallResult([]interface{}{uint64(0)})
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer stub.Reset()
 
-	ses := &Session{}
-	ses.SetAccountId(0)
-	ses.SetTenantInfo(&TenantInfo{
-		Tenant:      sysAccountName,
-		User:        rootName,
-		DefaultRole: moAdminRoleName,
-	})
 	results, err := executeIcebergUnregisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
-		Name:   icebergUnregisterAccessProcedure,
-		Target: "tiera",
+		Name:    icebergUnregisterAccessProcedure,
+		Target:  "tiera",
+		Options: "account_id=9",
 	})
 	if err != nil {
 		t.Fatalf("unregister Iceberg access: %v", err)
@@ -162,10 +219,10 @@ func TestExecuteIcebergUnregisterAccessCallCommitsAtomicCleanup(t *testing.T) {
 		"begin;",
 		catalogSQL,
 		"delete from mo_catalog.mo_iceberg_residency_policy where catalog_id = 7 and scope_type = 'cluster' and account_id = 0",
-		"delete from mo_catalog.mo_iceberg_residency_policy where catalog_id = 7 and scope_type = 'account' and account_id = 0",
+		"delete from mo_catalog.mo_iceberg_residency_policy where catalog_id = 7 and scope_type = 'account' and account_id = 9",
 		clusterCountSQL,
 		accountCountSQL,
-		"delete from mo_catalog.mo_iceberg_principal_map where account_id = 0 and catalog_id = 7",
+		"delete from mo_catalog.mo_iceberg_principal_map where account_id = 9 and catalog_id = 7",
 		"commit;",
 	}
 	if strings.Join(bh.executedSQLs, "\n") != strings.Join(wantSQL, "\n") {
@@ -174,25 +231,22 @@ func TestExecuteIcebergUnregisterAccessCallCommitsAtomicCleanup(t *testing.T) {
 }
 
 func TestExecuteIcebergUnregisterAccessCallRollsBackOnCleanupFailure(t *testing.T) {
-	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
-	catalogSQL := icebergsql.GetCatalogByNameSQL(0, "tiera") + " for update"
+	ctx, ses, bh := setupIcebergAccessCrossAccountTest(t)
+	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "tiera") + " for update"
 	deleteSQL := "delete from mo_catalog.mo_iceberg_residency_policy where catalog_id = 7 and scope_type = 'cluster' and account_id = 0"
-	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(0), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
+	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(9), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
 	bh.sql2err[deleteSQL] = errors.New("delete failed")
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer stub.Reset()
 
-	ses := &Session{}
-	ses.SetAccountId(0)
-	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, DefaultRole: moAdminRoleName})
-	_, err := executeIcebergUnregisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
-		Name:   icebergUnregisterAccessProcedure,
-		Target: "tiera",
+	results, err := executeIcebergUnregisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
+		Name:    icebergUnregisterAccessProcedure,
+		Target:  "tiera",
+		Options: "account_id=9",
 	})
 	if err == nil || !strings.Contains(err.Error(), "delete failed") {
 		t.Fatalf("expected cleanup failure, got %v", err)
+	}
+	if results != nil {
+		t.Fatalf("cleanup failure returned a committed result: %+v", results)
 	}
 	wantSQL := []string{"begin;", catalogSQL, deleteSQL, "rollback;"}
 	if strings.Join(bh.executedSQLs, "\n") != strings.Join(wantSQL, "\n") {
@@ -201,25 +255,19 @@ func TestExecuteIcebergUnregisterAccessCallRollsBackOnCleanupFailure(t *testing.
 }
 
 func TestExecuteIcebergUnregisterAccessCallDoesNotReturnCommittedResultWhenCommitFails(t *testing.T) {
-	ctx := context.Background()
-	bh := &backgroundExecTest{}
-	bh.init()
-	catalogSQL := icebergsql.GetCatalogByNameSQL(0, "tiera") + " for update"
+	ctx, ses, bh := setupIcebergAccessCrossAccountTest(t)
+	catalogSQL := icebergsql.GetCatalogByNameSQL(9, "tiera") + " for update"
 	clusterCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'cluster' and account_id = 0 and catalog_id = 7"
-	accountCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'account' and account_id = 0 and catalog_id = 7"
-	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(0), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
+	accountCountSQL := "select count(*) from mo_catalog.mo_iceberg_residency_policy where scope_type = 'account' and account_id = 9 and catalog_id = 7"
+	bh.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(9), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
 	bh.sql2result[clusterCountSQL] = icebergCallResult([]interface{}{uint64(0)})
 	bh.sql2result[accountCountSQL] = icebergCallResult([]interface{}{uint64(0)})
 	bh.sql2err["commit;"] = errors.New("commit failed")
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer stub.Reset()
 
-	ses := &Session{}
-	ses.SetAccountId(0)
-	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, DefaultRole: moAdminRoleName})
 	results, err := executeIcebergUnregisterAccessCall(ctx, ses, IcebergBuiltinProcedureCall{
-		Name:   icebergUnregisterAccessProcedure,
-		Target: "tiera",
+		Name:    icebergUnregisterAccessProcedure,
+		Target:  "tiera",
+		Options: "account_id=9",
 	})
 	if err == nil || !strings.Contains(err.Error(), "commit failed") {
 		t.Fatalf("expected commit failure, got %v", err)

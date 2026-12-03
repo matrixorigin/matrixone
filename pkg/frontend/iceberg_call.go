@@ -195,6 +195,8 @@ func executeIcebergRegisterAccessCall(ctx context.Context, ses FeSession, call I
 		return nil, err
 	}
 
+	// Iceberg metadata tables belong to the catalog's account, even for cluster policies.
+	ctx = defines.AttachAccountId(ctx, targetAccountID)
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 	if err = bh.Exec(ctx, "begin;"); err != nil {
@@ -313,6 +315,7 @@ func executeIcebergUnregisterAccessCall(ctx context.Context, ses FeSession, call
 		return nil, err
 	}
 
+	ctx = defines.AttachAccountId(ctx, targetAccountID)
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 	if err = bh.Exec(ctx, "begin;"); err != nil {
