@@ -432,13 +432,22 @@ func isJSONValuePathIdentifier(key string) bool {
 		return false
 	}
 	for i, r := range key {
-		// MySQL 8.0's identifier table covers BMP letters.
-		if r <= 0xffff && unicode.IsLetter(r) || r == '$' || r == '_' {
+		// MySQL 8.0 tests letters and digits in the utf8mb4 byte
+		// classification table, indexed by the code point's low byte.
+		lo := byte(r)
+		combining := r >= 0x300 && r <= 0x36f
+		letter := lo >= 'A' && lo <= 'Z' || lo >= 'a' && lo <= 'z' || lo >= 0x80 && lo < 0xff
+		if letter && !combining || r == '$' || r == '_' {
 			continue
 		}
-		if i != 0 && (r >= 0x300 && r <= 0x36f ||
-			unicode.IsDigit(r) && r <= 0xffff || unicode.Is(unicode.Pc, r) ||
-			r == 0x200c || r == 0x200d) {
+		if i == 0 {
+			return false
+		}
+		if combining || lo >= '0' && lo <= '9' {
+			continue
+		}
+		switch r {
+		case 0x200c, 0x200d, 0x203f, 0x2040, 0x2054, 0xfe33, 0xfe34, 0xfe4d, 0xfe4e, 0xfe4f, 0xff3f:
 			continue
 		}
 		return false

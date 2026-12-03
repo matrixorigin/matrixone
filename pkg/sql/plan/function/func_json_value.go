@@ -709,11 +709,13 @@ func checkedUnsignedRange(err error, value, max uint64) error {
 
 func parseJSONValueFloat32(e jsonValueExtracted, _ types.Type) (float32, error) {
 	value, err := parseJSONValueFloat64(e, types.T_float64.ToType())
-	narrowed := float32(value)
-	if err != nil || math.IsInf(float64(narrowed), 0) {
+	if err != nil {
 		return 0, moerr.NewOutOfRangeNoCtxf("FLOAT", "JSON_VALUE value %q", e.text)
 	}
-	return narrowed, nil
+	// MySQL narrows the valid double directly. A magnitude outside FLOAT's
+	// finite range can round to infinity at runtime. DEFAULT has its own
+	// bind-time range check.
+	return float32(value), nil
 }
 
 func parseJSONValueFloat64(e jsonValueExtracted, _ types.Type) (float64, error) {

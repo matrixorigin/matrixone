@@ -15,6 +15,8 @@ SIGNED rounds a JSON double to the nearest integer with ties to even and
 requires a complete base-ten integer in a JSON string. Text documents
 use the MySQL 8.0 floating-point decoder for approximate JSON numbers.
 Stored JSON keeps the number domain already present in its binary value.
+FLOAT narrows the decoded double once. A DEFAULT for FLOAT is checked
+against its finite range during binding.
 The binder converts each DEFAULT once and puts the typed value in the plan.
 A typed TIME default converted to DATE or DATETIME uses the session's
 statement date at binding.

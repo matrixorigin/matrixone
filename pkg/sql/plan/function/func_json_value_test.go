@@ -248,6 +248,14 @@ func TestJSONValueMySQLFloatMidpoint(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, float32(1), f, input)
 	}
+	value := jsonValueExtractAtPath([]byte("4e38"), types.T_varchar, path)
+	require.Equal(t, jsonValueOneValue, value.state)
+	narrowed, err := parseJSONValueFloat32(value, types.T_float32.ToType())
+	require.NoError(t, err)
+	require.True(t, math.IsInf(float64(narrowed), 1))
+	_, err = ConvertJSONValueDefault(context.Background(), "4e38", "", types.T_float32.ToType(), nil)
+	require.Error(t, err)
+
 }
 
 func TestJSONValueMySQLTimestampLiteralRounding(t *testing.T) {
@@ -274,6 +282,8 @@ func TestJSONValueMySQLPathMatches(t *testing.T) {
 		{`{"😀":1}`, `$."\ud83d\ude00"`, jsonValueOneValue, "1"},
 		{`{"a/b":2}`, `$."a\/b"`, jsonValueOneValue, "2"},
 		{`{"á":3}`, `$.á`, jsonValueOneValue, "3"},
+		{`{"Ⅳ":4}`, `$.Ⅳ`, jsonValueOneValue, "4"},
+		{`{"a١":5}`, `$.a١`, jsonValueOneValue, "5"},
 	} {
 		t.Run(tc.doc+"/"+tc.path, func(t *testing.T) {
 			path, err := ParseJSONValuePath(ctx, tc.path)
@@ -298,6 +308,8 @@ func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
 	for _, tc := range []struct{ path, position string }{
 		{`$.😀`, "6"},
 		{`$.𠀀`, "6"},
+		{`$.猫`, "5"},
+		{`$.aꠧ`, "6"},
 		{`$."\ud800"`, "10"},
 		{`$."\udc00"`, "10"},
 	} {

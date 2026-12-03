@@ -20,3 +20,6 @@ json_value("1.25", $ returning double)
 1.25
 select json_value('"NaN"', '$' returning double error on error);
 Data truncation: DOUBLE value is out of range in 'json_value'
+select json_value('4e38', '$' returning float default 7 on error) > 1e38 as float_narrowed;
+float_narrowed
+1
