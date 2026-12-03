@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	config "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 )
 
@@ -47,7 +48,7 @@ func TestHybridScanNilWindowAndDeleteAll(t *testing.T) {
 
 	// Stage 1: seal the first object so later appends must use a new carrier,
 	// then free the primary-key range through a committed delete.
-	bat10 := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat10 := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	// MockBatch allocates caller-owned vectors (engine.DefaultAllocator):
 	// neither CreateRelAndAppend nor rel.Append takes the caller batch's
 	// ownership, so close the inputs on every path.
@@ -142,7 +143,7 @@ func TestHybridScanNilWindowAndDeleteAll(t *testing.T) {
 	// the SAME carrier (it is the table's only appendable object), registering
 	// its first AppendNode; the identical object must then scan non-nil with
 	// the committed rows.
-	bat4 := catalog.MockBatch(schema, 4)
+	bat4 := testutils.MockSchemaBatch(schema, 4)
 	defer bat4.Close()
 	txnW, relW := tae.GetRelation()
 	if err := relW.Append(ctx, bat4); err != nil {

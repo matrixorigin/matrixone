@@ -559,22 +559,33 @@ func testNativeViewSchemaRootScopes(t *testing.T, ctx context.Context, cn embed.
 						svc.GetEngine(), proc, statements[0], false, nil, time.Now())
 					defer c.Release()
 					var values []int64
+					var sums []types.Decimal128
 					require.NoError(t, c.Compile(ctx, p, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-						if bat != nil && bat.RowCount() > 0 {
-							if bat.Vecs[0].GetType().Oid != types.T_int64 {
-								return fmt.Errorf("constant source returned type %s", bat.Vecs[0].GetType())
-							}
-							values = append(values, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+						if bat == nil || bat.RowCount() == 0 {
+							return nil
 						}
+						vec := bat.Vecs[0]
+						typ := vec.GetType()
+						if cte {
+							if typ.Oid != types.T_decimal128 || typ.Scale != 0 {
+								return fmt.Errorf("integer SUM returned type %s", typ)
+							}
+							sums = append(sums, vector.MustFixedColWithTypeCheck[types.Decimal128](vec)...)
+							return nil
+						}
+						if typ.Oid != types.T_int64 {
+							return fmt.Errorf("constant source returned type %s", typ)
+						}
+						values = append(values, vector.MustFixedColWithTypeCheck[int64](vec)...)
 						return nil
 					}))
 					_, err = c.Run(0)
 					require.NoError(t, err)
-					want := int64(1)
 					if cte {
-						want = 3
+						require.Equal(t, []types.Decimal128{types.Decimal128FromInt64(3)}, sums)
+					} else {
+						require.Equal(t, []int64{1}, values)
 					}
-					require.Equal(t, []int64{want}, values)
 				})
 			})
 		}

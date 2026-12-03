@@ -401,25 +401,6 @@ func (bc *BindContext) activeRecursiveCteState(cte *CTERef) (CteBindState, bool)
 // anchor again without bound. Only the resolved declaration counts: the same
 // word bound to a different CTE (an inner WITH) or used as a derived-table
 // alias resolves to a different declaration and stays resolvable.
-// cteRefInBinding returns the CTE reference currently bound under the given
-// name on this context or any enclosing context, if any. Self-reference
-// guards compare the resolved declaration with this reference by identity so
-// a same-spelling nested declaration that shadows the binding name stays
-// legal.
-func (bc *BindContext) cteRefInBinding(name string) (*CTERef, bool) {
-	if ref, ok := bc.boundCtes[name]; ok {
-		return ref, true
-	}
-	cur := bc.parent
-	for cur != nil {
-		if ref, ok := cur.boundCtes[name]; ok {
-			return ref, true
-		}
-		cur = cur.parent
-	}
-	return nil, false
-}
-
 func (bc *BindContext) initStmtInBinding(cte *CTERef) bool {
 	for cur := bc; cur != nil; cur = cur.parent {
 		state := cur.cteState
