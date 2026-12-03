@@ -62,13 +62,13 @@ func sortedFKIDs(ids []uint64) []uint64 {
 	return slices.Sorted(maps.Keys(fkIDSet(ids)))
 }
 
-// A root ID authorizes only the certified scalar DROP. Zero retains the broad
-// capability, passed only by callers that have successfully acquired G X.
 type replacementForeignKeyCatalog struct {
 	target       plan2.FkReferKey
 	materialized []*plan.ForeignKeyDef
 }
 
+// A root ID authorizes one exact replacement DROP. Zero retains the broad
+// capability for callers with G X admission.
 type dropLifecycleAdmission struct {
 	rootID            uint64
 	accountID         uint32
@@ -120,12 +120,12 @@ func (c *Compile) borrowedDropLifecycle(targets ...*plan.DropTable) (bool, error
 		return true, nil
 	}
 	if len(targets) != 1 || targets[0] == nil {
-		return false, moerr.NewInternalError(c.proc.Ctx, "invalid scalar DROP lifecycle target")
+		return false, moerr.NewInternalError(c.proc.Ctx, "invalid scoped DROP lifecycle target")
 	}
 	q := targets[0]
 	if q.Database != a.root.database || q.Table != a.root.table || q.TableId != a.rootID ||
 		q.TableDef == nil || plan2.SnapshotTableID(q.TableDef) != a.root.logicalID {
-		return false, moerr.NewInternalError(c.proc.Ctx, "scalar DROP exceeds its admitted root")
+		return false, moerr.NewInternalError(c.proc.Ctx, "scoped DROP exceeds its admitted root")
 	}
 	db, err := c.e.Database(c.proc.Ctx, q.Database, r.owner)
 	if err != nil {
@@ -142,7 +142,7 @@ func (c *Compile) borrowedDropLifecycle(targets ...*plan.DropTable) (bool, error
 	return true, nil
 }
 
-func (c *Compile) scalarDropLifecycle() bool {
+func (c *Compile) scopedDropLifecycle() bool {
 	r, ok := c.proc.Ctx.Value(dropLifecycleKey{}).(*dropLifecycleReceipt)
 	return ok && r.admission.rootID != 0
 }

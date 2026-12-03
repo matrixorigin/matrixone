@@ -5337,6 +5337,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			require.NoError(t, c.compactExpiredAlterDataBranchLineage(now))
 			want := []string{metadataSQL, edgeSQL, snapshotSQL, pitrSQL}
 			if tc.wantDeletes {
+				want = append(want, databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}))
 				want = append(want, tc.wantSQLSuffix...)
 			}
 			require.Equal(t, want, spyExec.executedSQLs)

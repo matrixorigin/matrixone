@@ -15,12 +15,17 @@
 package databranchutils
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
 )
@@ -450,6 +455,52 @@ func ComputeAlterLineageCompactionPlan(
 	sort.Slice(plan.TableIDs, func(i, j int) bool { return plan.TableIDs[i] < plan.TableIDs[j] })
 	sort.Strings(plan.SnapshotNames)
 	return plan
+}
+
+// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
+// catalogs before deleting any edge. Only components still eligible for
+// reclamation after the system owners have been evaluated need tenant reads.
+func CompleteAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string) ([]HistoricalSource, error),
+) (AlterLineageCompactionPlan, error) {
+	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
+	if len(plan.TableIDs) == 0 {
+		return plan, nil
+	}
+	accounts := make(map[string]struct{})
+	for _, id := range dag.ComponentsIDs(plan.TableIDs) {
+		if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
+			accounts[edge.AccountName] = struct{}{}
+		}
+	}
+	if len(accounts) == 0 {
+		return plan, nil
+	}
+	local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)))
+	if err != nil {
+		return AlterLineageCompactionPlan{}, err
+	}
+	if len(local) == 0 {
+		return plan, nil
+	}
+	return ComputeAlterLineageCompactionPlan(dag, edges, append(sources, local...)), nil
+}
+
+func HistoricalSnapshotSourceSQL() string {
+	return fmt.Sprintf(
+		"select ts, level, account_name, database_name, table_name, obj_id from %s.%s where kind = 'user'",
+		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
+	)
+}
+
+func LineageSnapshotAccountsSQL(accounts []string) string {
+	names := make([]string, len(accounts))
+	for i, account := range accounts {
+		names[i] = sqlquote.String(account)
+	}
+	return "select account_id from mo_catalog.mo_account where account_id > 0 and account_name in (" +
+		strings.Join(names, ",") + ") order by account_id"
 }
 
 func (d BranchReclaimDag) connectedComponent(

@@ -151,11 +151,9 @@ func compactExpiredAlterDataBranchLineageBatchWithExecutor(
 			if err != nil {
 				return databranchutils.AlterLineageCompactionPlan{}, err
 			}
-			sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(query, now)
-			if err != nil {
-				return databranchutils.AlterLineageCompactionPlan{}, err
-			}
-			return databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources), nil
+			return completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
+				return txn.Exec(sql, statementOpts.WithAccountID(accountID))
+			})
 		}
 		// The ungated pass is only an empty-work filter. Local RC Snapshot/PITR
 		// publishers do not write G, so a fixed-SI gate write cannot validate

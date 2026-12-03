@@ -370,11 +370,7 @@ func (c *Compile) scalarReplacementProtected(database, table string, physicalID,
 	if err != nil {
 		return false, err
 	}
-	dbName, tableName := sqlquote.String(database), sqlquote.String(table)
-	fkSQL := fmt.Sprintf("select 1 from mo_catalog.mo_foreign_keys where (db_name=%s and table_name=%s) or (refer_db_name=%s and refer_table_name=%s) limit 1", dbName, tableName, dbName, tableName)
-	fk, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-		return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-	}, []string{fkSQL})
+	fk, err := c.replacementHasCatalogForeignKeys(accountID, database, table)
 	if err != nil || fk {
 		return fk, err
 	}
@@ -397,6 +393,14 @@ func (c *Compile) scalarReplacementProtected(database, table string, physicalID,
 	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
 		return c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
 	}, sqls)
+}
+
+func (c *Compile) replacementHasCatalogForeignKeys(accountID uint32, database, table string) (bool, error) {
+	dbName, tableName := sqlquote.String(database), sqlquote.String(table)
+	fkSQL := fmt.Sprintf("select 1 from mo_catalog.mo_foreign_keys where (db_name=%s and table_name=%s) or (refer_db_name=%s and refer_table_name=%s) limit 1", dbName, tableName, dbName, tableName)
+	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
+	}, []string{fkSQL})
 }
 
 func (c *Compile) retryBroadReplacement() error {
