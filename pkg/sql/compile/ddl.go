@@ -939,8 +939,9 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 }
 
 // reseedRenamedPendingInitSQL gives each plugin index of a table the ALTER renamed, or
-// whose column it renamed, and whose job has not run its InitSQL yet, the InitSQL of the
-// plugin's RestoreInitSQL for the renamed definition.
+// whose column it renamed, and whose job has not run its InitSQL yet, the InitSQL that
+// builds the index from the base table: the plugin's AlterCopyInitSQL for the renamed
+// definition.
 func (s *Scope) reseedRenamedPendingInitSQL(
 	c *Compile,
 	qry *plan.AlterTable,
@@ -982,7 +983,7 @@ func (s *Scope) reseedRenamedPendingInitSQL(
 			if !ok {
 				return "", nil
 			}
-			_, initSQL, err := p.Compile().RestoreInitSQL(cctx, group)
+			_, initSQL, err := p.Compile().AlterCopyInitSQL(cctx, group)
 			return initSQL, err
 		})
 }

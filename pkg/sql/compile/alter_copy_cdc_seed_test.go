@@ -102,7 +102,8 @@ func TestAlterCopyCdcSeed(t *testing.T) {
 }
 
 // A rename gives the pending InitSQL of an index the plugin's REINDEX of the renamed
-// table; an ALTER without a rename leaves the jobs unread.
+// table, never a restore initializer that skips the build; an ALTER without a rename
+// leaves the jobs unread.
 func TestReseedRenamedPendingInitSQL(t *testing.T) {
 	oldExec := iscp.ExecWithResult
 	t.Cleanup(func() { iscp.ExecWithResult = oldExec })
@@ -118,7 +119,7 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 	}
 	pendingJob := func() executor.Result {
 		spec, err := iscp.MarshalJobSpec(&iscp.JobSpec{ConsumerInfo: iscp.ConsumerInfo{
-			IndexName: "ivf", InitSQL: base64.StdEncoding.EncodeToString([]byte("ivf_create(old)")),
+			IndexName: "ft", InitSQL: base64.StdEncoding.EncodeToString([]byte("ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC")),
 		}})
 		require.NoError(t, err)
 		status, err := iscp.MarshalJobStatus(&iscp.JobStatus{Stage: iscp.JobStage_Init})
@@ -127,7 +128,7 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
 		}, proc.Mp())
 		rows.NewBatchWithRowCount(1)
-		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_ivf"}))
+		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_ft"}))
 		require.NoError(t, executor.AppendFixedRows(rows, 1, []uint64{1}))
 		require.NoError(t, executor.AppendBytesRows(rows, 2, [][]byte{encodeJSON(spec)}))
 		require.NoError(t, executor.AppendBytesRows(rows, 3, [][]byte{encodeJSON(status)}))
@@ -141,10 +142,10 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		}
 		return executor.Result{}, nil
 	}
+	ft := catalog.MoIndexFullText2Algo.ToString()
 	def := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{
-		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Metadata},
-		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Centroids},
-		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
+		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Metadata},
+		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Storage},
 	}}
 	for _, tc := range []struct {
 		name    string
@@ -152,9 +153,9 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		initSQL string
 	}{
 		{name: "rename table", req: api.NewRenameTableReq(1, 2, "t", "t_new"),
-			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
+			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
 		{name: "rename column", req: api.NewRenameColumnReq(1, 2, "v", "v2", 1),
-			initSQL: "ALTER TABLE `db`.`t` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
+			initSQL: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
 		{name: "no rename", req: api.NewRemoveColumnReq(1, 2, 1, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
