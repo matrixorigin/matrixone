@@ -70,13 +70,13 @@ func TestLowPrecisionFloatColumnSQL(t *testing.T) {
 // guards is decodable for replication by the proven pipeline above, while
 // the fence stays closed for types outside the supported set.
 func TestCopyDecodePinsTheWholeFloatFamily(t *testing.T) {
-	for _, oid := range append([]types.T{types.T_float32, types.T_float64}, lowPrecTypes...) {
+	for _, oid := range append([]types.T{types.T_float32, types.T_float64,
+		types.T_binary, types.T_varbinary, types.T_blob}, lowPrecTypes...) {
 		require.True(t, CopyDecodeSupported(oid),
 			"%s is decoded and rendered by the CDC copy pipeline and must stay admitted", oid)
 	}
 	for _, unsupported := range []types.T{
 		types.T_geometry,
-		types.T_binary,
 		types.T_json,
 		types.T_array_float32,
 		types.T_time,

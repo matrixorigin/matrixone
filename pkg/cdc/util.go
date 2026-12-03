@@ -259,8 +259,15 @@ func makeMysqlConfig(user, password string, ip string, port int, timeout string)
 	// The driver applies Params on every physical connection after the
 	// handshake (and therefore after the server-side init_connect), so each
 	// pooled or reconnected sink session uses the lexical dialect assumed by
-	// convertColIntoSql.
-	cfg.Params = map[string]string{"sql_mode": sinkSessionSQLModeExpr}
+	// convertColIntoSql, and the UTC zone that extractRowFromEveryVector
+	// renders timestamps in: a zone-free UTC literal must be parsed as the
+	// same instant by the target, whatever the server or account default
+	// time zone is (the embedded default is the host's non-UTC zone, and
+	// MySQL targets parse per session).
+	cfg.Params = map[string]string{
+		"sql_mode":  sinkSessionSQLModeExpr,
+		"time_zone": "'+00:00'",
+	}
 	return cfg, nil
 }
 

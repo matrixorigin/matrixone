@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1681,4 +1682,81 @@ func TestCreateMysqlSinker2(t *testing.T) {
 		require.Nil(t, sinker)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
+}
+
+// TestTableChangeStream_PermanentErrorRetiresReaderBeforeAdmission proves,
+// at the stream owner level, exactly what its harness can: after a PERMANENT
+// sinker error (the same fatality class the same-ID drift generation fence
+// exhibits), Run returns the terminal non-retryable error; Wait() joins the
+// retired reader goroutine (the cleanup defers wg.Done, so Wait returning
+// means the reader's one-shot cleanup executed); and that cleanup both
+// persisted the error diagnosis (UpdateWatermarkErrMsg) and requested the
+// cached-watermark removal (RemoveCachedWM) on the harness's STUB updater,
+// releasing the retired reader's runningReaders ownership. The stub carries
+// NO queue semantics (its RemoveCachedWM neither drains nor waits), so this
+// witness deliberately claims NOTHING about drain ordering or ForceFlush:
+// the queue barrier is proven separately by
+// TestWatermarkUpdater_ForceFlushWaitsForEarlierGuardedProgressWrite, and
+// the LIVE embed fixture observes the real runtime updater's own per-key
+// retirement transition (GetFromCache resolving to ErrNoWatermarkFound once
+// the terminal cleanup's RemoveCachedWM has drained and removed the entry)
+// as its freeze-sampling barrier.
+func TestTableChangeStream_PermanentErrorRetiresReaderBeforeAdmission(t *testing.T) {
+	runningReaders := &sync.Map{}
+	updater := newWatermarkUpdaterStub()
+	h := newTableStreamHarness(
+		t,
+		withHarnessRunningReaders(runningReaders),
+		withHarnessWatermarkUpdater(updater),
+	)
+	defer h.Close()
+	zero := types.TS{}
+	_, _ = updater.GetOrAddCommitted(context.Background(), h.Stream().watermarkKey, &zero)
+
+	sinkerErr := moerr.NewInternalError(h.Context(), "permanent generation fence")
+	h.Sinker().setError(sinkerErr)
+	snapshot := createTestBatch(t, h.MP(), types.BuildTS(1, 0), []int32{1})
+	h.SetCollectBatches([]changeBatch{
+		{insert: snapshot, hint: engine.ChangesHandle_Snapshot},
+		{insert: nil, hint: engine.ChangesHandle_Tail_done},
+	})
+
+	ar := h.NewActiveRoutine()
+	runErr := h.RunStream(ar)
+
+	// The permanent error is terminal and unambiguous:
+	require.Error(t, runErr)
+	require.Equal(t, sinkerErr, runErr)
+	require.False(t, h.Stream().GetRetryable(),
+		"the permanent generation fence must retire, not pause, this reader")
+
+	// The reader-goroutine completion: Wait returns only after the reader
+	// goroutine's cleanup fully finished (the cleanup defers wg.Done, so
+	// this is the ACTUAL retirement completion, not the caller-side
+	// bounded stop wait).
+	h.Stream().Wait()
+
+	// Cleanup execution, observed on the stub updater (no queue semantics:
+	// this check records only THAT the cleanup persisted the diagnosis and
+	// removed the cached entry, not any drain ordering): the durable error
+	// diagnosis was written (UpdateWatermarkErrMsg), and the cached
+	// watermark entry for this key is gone (RemoveCachedWM).
+	updater.mu.Lock()
+	errMsgCount := len(updater.errMsgs)
+	keyStr := updater.keyString(h.Stream().watermarkKey)
+	_, cachedEntry := updater.watermarks[keyStr]
+	updater.mu.Unlock()
+	require.NotZero(t, errMsgCount,
+		"the retired reader must have persisted its durable error diagnosis before retirement")
+	require.False(t, cachedEntry,
+		"the retired reader's cached watermark entry must be removed by its completed cleanup")
+
+	// The retired reader's ownership is released: the runningReaders key can
+	// no longer resolve this stream instance (the registry cleanup ran
+	// before Wait returned); the reader admission seal itself - and the
+	// drained removal on the REAL updater - are the embed fixture's live
+	// GetFromCache transition, not this stub.
+	_, owned := runningReaders.Load(h.Stream().runningReaderKey)
+	require.False(t, owned,
+		"the retired reader must release its running-readers ownership before Wait returns")
 }

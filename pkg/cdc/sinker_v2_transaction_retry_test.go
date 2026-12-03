@@ -573,3 +573,402 @@ func TestMysqlSinkerPreservesClassifiedErrorCauses(t *testing.T) {
 	require.IsType(t, &moerr.Error{}, normalizeMysqlSinkerError(unknown))
 	require.Nil(t, normalizeMysqlSinkerError(nil))
 }
+
+// transientGuardTarget answers the same real guarded reads as
+// signatureGuardTarget, and can fail either read ONCE at a chosen level -
+// the query itself (queryError non-nil) or the row iteration after the first
+// row (rowError non-nil) - separating the two wrap sites the revalidation
+// fence owns: the supported-query error and the row iteration/close error.
+// The layout field serves the MySQL information_schema branch, so BOTH
+// backend read paths are driven through the real mysqlSinker2 boundary.
+type transientGuardTarget struct {
+	mu        sync.Mutex
+	identity  uint64
+	signature [][]driver.Value
+	layout    [][]driver.Value
+	queryErr  error
+	rowErr    error
+	forLayout bool
+	begins    int
+	commits   int
+	rollbacks int
+	exec      int
+	dmlSQL    []string
+	allSQL    []string
+	events    []string
+}
+
+type transientGuardConnector struct{ state *transientGuardTarget }
+
+func (c transientGuardConnector) Connect(context.Context) (driver.Conn, error) {
+	return &transientGuardConn{state: c.state}, nil
+}
+func (c transientGuardConnector) Driver() driver.Driver { return transientGuardDriver{} }
+
+type transientGuardDriver struct{}
+
+func (transientGuardDriver) Open(string) (driver.Conn, error) { return nil, driver.ErrSkip }
+
+type transientGuardConn struct{ state *transientGuardTarget }
+
+func (*transientGuardConn) Prepare(string) (driver.Stmt, error)      { return nil, driver.ErrSkip }
+func (*transientGuardConn) Close() error                             { return nil }
+func (*transientGuardConn) CheckNamedValue(*driver.NamedValue) error { return nil }
+func (c transientGuardConn) Begin() (driver.Tx, error) {
+	c.state.mu.Lock()
+	c.state.begins++
+	c.state.mu.Unlock()
+	return transientGuardTx{state: c.state}, nil
+}
+
+func (c transientGuardConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	s := c.state
+	switch {
+	case strings.Contains(query, "INNODB_TABLES"):
+		// The MySQL-backend physical identity guard: the same known
+		// identity row the admission captured.
+		return &guardResultRows{cols: []string{"server_uuid", "TABLE_ID"}, rows: [][]driver.Value{{"uuid", int64(42)}}}, nil
+	case strings.Contains(query, "SELECT 1 FROM"):
+		// The MySQL-path connection validation probe: an empty result row
+		// set confirms the target is reachable without side effects.
+		return &guardResultRows{cols: []string{"1"}}, nil
+	case strings.Contains(query, "mo_cdc_target_identity"):
+		return &guardResultRows{cols: []string{"id"}, rows: [][]driver.Value{{s.identity}}}, nil
+	case strings.Contains(query, "mo_cdc_target_generation_signature"):
+		s.mu.Lock()
+		if s.queryErr != nil && !s.forLayout {
+			errToReturn := s.queryErr
+			s.queryErr = nil
+			s.mu.Unlock()
+			return nil, errToReturn
+		}
+		rows := s.signature
+		rowErr := s.rowErr
+		s.rowErr = nil
+		s.mu.Unlock()
+		if rowErr != nil {
+			return &guardErrorRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows, err: rowErr}, nil
+		}
+		return &guardResultRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows}, nil
+	case strings.Contains(query, "information_schema.columns"):
+		s.mu.Lock()
+		s.forLayout = true
+		if s.queryErr != nil {
+			errToReturn := s.queryErr
+			s.queryErr = nil
+			s.mu.Unlock()
+			return nil, errToReturn
+		}
+		rows := s.layout
+		rowErr := s.rowErr
+		s.rowErr = nil
+		s.mu.Unlock()
+		if rowErr != nil {
+			return &guardErrorRows{cols: []string{"column_name", "extra"}, rows: rows, err: rowErr}, nil
+		}
+		return &guardResultRows{cols: []string{"column_name", "extra"}, rows: rows}, nil
+	}
+	return nil, fmt.Errorf("unexpected query: %s", query)
+}
+
+func (c transientGuardConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	// Decode the product's ACTUAL SQL envelope: the production executor
+	// (v2FakeSql, sinker_v2_executor.go) ships the real assembled DML inside
+	// the reuse-query named argument while the statement text is the
+	// v2FakeSql placeholder, so observing only `query` would never see the
+	// row statement. Extract the named-arg buffer, then classify THE REAL
+	// statement (decodeDMLEnvelope also strips the pipeline's leading
+	// timestamp comment prefix): the placeholder alone is NEVER a DML.
+	effective := query
+	for _, arg := range args {
+		if arg.Name == mysql.ReuseQueryBuf {
+			if buf, ok := arg.Value.([]byte); ok {
+				effective = string(buf)
+			}
+		}
+	}
+	c.state.mu.Lock()
+	c.state.exec++
+	c.state.allSQL = append(c.state.allSQL, effective)
+	if kind, isDML := decodeDMLEnvelope(effective); isDML {
+		c.state.dmlSQL = append(c.state.dmlSQL, kind)
+		c.state.events = append(c.state.events, "dml:"+kind)
+	}
+	c.state.mu.Unlock()
+	return guardExecResult{}, nil
+}
+
+type transientGuardTx struct{ state *transientGuardTarget }
+
+func (x transientGuardTx) Commit() error {
+	x.state.mu.Lock()
+	x.state.commits++
+	x.state.events = append(x.state.events, fmt.Sprintf("commit:%d", x.state.commits))
+	x.state.mu.Unlock()
+	return nil
+}
+func (x transientGuardTx) Rollback() error {
+	x.state.mu.Lock()
+	x.state.rollbacks++
+	x.state.mu.Unlock()
+	return nil
+}
+
+// guardErrorRows yields its rows normally and then reports the typed error
+// through the final Next call, so the error surfaces from the ROW ITERATION
+// boundary rather than the query boundary.
+type guardErrorRows struct {
+	cols []string
+	rows [][]driver.Value
+	err  error
+	idx  int
+}
+
+func (r *guardErrorRows) Columns() []string { return r.cols }
+func (r *guardErrorRows) Close() error      { return nil }
+func (r *guardErrorRows) Next(dest []driver.Value) error {
+	if r.idx < len(r.rows) {
+		copy(dest, r.rows[r.idx])
+		r.idx++
+		return nil
+	}
+	if r.err != nil {
+		err := r.err
+		r.err = nil
+		return err
+	}
+	return io.EOF
+}
+
+// decodeDMLEnvelope classifies the statement the sinker actually executed,
+// which may carry a leading generated comment envelope before the DML verb:
+// strip any leading /* ... */ block, then require a row-statement verb.
+// Anything else is NOT a DML observation.
+func decodeDMLEnvelope(q string) (string, bool) {
+	s := strings.TrimLeft(strings.TrimSpace(q), "\x00")
+	if strings.HasPrefix(s, "/*") {
+		end := strings.Index(s, "*/")
+		if end < 0 {
+			return "", false
+		}
+		s = strings.TrimSpace(s[end+2:])
+	}
+	for _, kind := range []string{"INSERT", "REPLACE", "DELETE", "UPDATE"} {
+		if strings.HasPrefix(s, kind) {
+			return kind, true
+		}
+	}
+	return "", false
+}
+
+// TestTransientRevalidationErrorReplaysSameInterval proves the finding-2
+// contract at the real transaction-manager boundary: a TYPED transient
+// raised from either actual guarded read - at query level or at row level,
+// on the MatrixOne signature path and the MySQL information_schema layout
+// path - rolls the sink transaction back, leaves the tracked watermark
+// pinned at the interval start, and stays CLASSIFIED RETRYABLE (the typed
+// cause preserved by the %w wraps); the retried SAME interval then
+// admits, executes and commits, and only then acknowledges to. The
+// permanent drift control stays with the existing fence test above.
+func TestTransientRevalidationErrorReplaysSameInterval(t *testing.T) {
+	ordinary := [][]driver.Value{
+		{int64(0), "id", "O", int64(1), int64(7)},
+		{int64(1), "v", "O", int64(1), int64(8)},
+	}
+	layoutOrdinary := [][]driver.Value{
+		{"id", ""},
+		{"v", ""},
+	}
+	def := &plan.TableDef{Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}}, Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0}}
+
+	run := func(t *testing.T, sinkType string, queryFailErr, rowFailErr error, layoutRows bool) {
+		// The admission-composed identity for this backend: the MO guard
+		// reads the identity CALL and composes mo:<id>; the MySQL guard
+		// reads @@server_uuid + TABLE_ID and composes mysql:<uuid>:<id>.
+		sinkIdent := "mo:42"
+		if layoutRows {
+			sinkIdent = "mysql:uuid:42"
+		}
+		state := &transientGuardTarget{identity: 42, signature: ordinary, layout: layoutOrdinary,
+			queryErr: queryFailErr, rowErr: rowFailErr}
+		db := sql.OpenDB(transientGuardConnector{state})
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		executor := &Executor{conn: db, retryTimes: 1, retryDuration: time.Minute}
+		executor.initRetryPolicy()
+		executor.retryPolicy.Backoff = nil
+		builder, err := NewCDCStatementBuilder("sink", "t", def, 1024, false, omitGeneratedContractFor(def))
+		require.NoError(t, err)
+		ar := NewCdcActiveRoutine()
+		dbTbl := &DbTableInfo{
+			SourceDbName: "src", SourceTblName: "t",
+			SinkDbName: "sink", SinkTblName: "t",
+			TargetSinkType: sinkType,
+			TargetIdentity: sinkIdent,
+			GenerationContract: &CDCTargetGenerationContract{
+				Copy:                []bool{true, true},
+				TargetClass:         []byte{CDCColumnOrdinary, CDCColumnOrdinary},
+				TargetNames:         []string{"id", "v"},
+				TargetDigest:        []uint64{7, 8},
+				ProjectionSensitive: true,
+			},
+		}
+		sinker := NewMysqlSinker2(executor, 1, "task", dbTbl, nil, builder, ar)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		mp, err := mpool.NewMPool(t.Name(), 0, mpool.NoFixed)
+		require.NoError(t, err)
+		t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		done := make(chan struct{})
+		go func() { defer close(done); sinker.Run(ctx, ar) }()
+		t.Cleanup(func() { sinker.Close(); cancel(); <-done })
+		updater := newMockWatermarkUpdater()
+		state.mu.Lock()
+		updater.onPublish = func() {
+			state.mu.Lock()
+			state.events = append(state.events, "watermark")
+			state.mu.Unlock()
+		}
+		state.mu.Unlock()
+		tm := NewTransactionManager(sinker, updater, 1, "task", "src", "t")
+		from, to := types.BuildTS(10, 0), types.BuildTS(20, 0)
+		updater.watermarks[updater.keyString(tm.watermarkKey)] = from
+		_ = layoutRows
+
+		// First application: the guarded read fails with the typed transient.
+		beginErr := tm.BeginTransaction(ctx, from, to)
+		var firstErr error
+		if beginErr != nil {
+			firstErr = beginErr
+		} else {
+			sinker.sendCommand(NewInsertBatchCommand(buildBatch(t, mp, []int32{1}, to), mp, from, to))
+			sinker.SendDummy()
+			firstErr = sinker.Error()
+			if firstErr == nil {
+				commitErr := tm.CommitTransaction(ctx)
+				require.NoError(t, commitErr)
+			}
+		}
+		require.Error(t, firstErr, "the injected transient must surface")
+		retryable, classified := ClassifyRetryableError(firstErr)
+		require.True(t, classified, "the wrapped transient stays classified: sinkType=%s firstErr=%v", sinkType, firstErr)
+		require.True(t, retryable, "the typed transient stays retryable: sinkType=%s firstErr=%v", sinkType, firstErr)
+		state.mu.Lock()
+		begins, commits, rollbacks := state.begins, state.commits, state.rollbacks
+		state.mu.Unlock()
+		require.Empty(t, state.dmlSQL,
+			"no decoded row DML may reach the sink for a failed guarded read: dml=%q events=%q",
+			state.dmlSQL, state.events)
+		require.Zero(t, commits, "a failed interval must never commit")
+		require.GreaterOrEqual(t, rollbacks, 1, "a failed interval must roll back")
+		require.False(t, updater.updateCalled, "a failed interval must not reach the watermark owner")
+		require.Equal(t, from, updater.watermarks[updater.keyString(tm.watermarkKey)],
+			"the watermark must stay pinned at the interval start")
+		require.NotContainsf(t, state.events, "watermark",
+			"a failed interval must never publish a watermark: trace=%q", state.events)
+		_ = begins
+
+		// The FAKE DRIVER below answers the guarded reads and records every
+		// effective statement bytes from the Executor's named reuse-buffer
+		// argument; the separate MOCK UPDATER owns the watermark publication
+		// state, so the event trace observes both real seams.
+		// Second application of the SAME interval: the guard now succeeds,
+		// the batch executes, the transaction commits, and only then the
+		// watermark acknowledges to. A terminal BEGIN failure stops the
+		// first sinker (it ran to completion above), and the real stream
+		// retry re-establishes a FRESH sinker session bound to the SAME
+		// watermark owner and the SAME target state - so the replay below
+		// constructs that fresh sinker exactly as the production retry does.
+		executor2 := &Executor{conn: db, retryTimes: 1, retryDuration: time.Minute}
+		executor2.initRetryPolicy()
+		executor2.retryPolicy.Backoff = nil
+		builder2, bErr := NewCDCStatementBuilder("sink", "t", def, 1024, false, omitGeneratedContractFor(def))
+		require.NoError(t, bErr)
+		ar2 := NewCdcActiveRoutine()
+		sinker2 := NewMysqlSinker2(executor2, 1, "task", dbTbl, nil, builder2, ar2)
+		done2 := make(chan struct{})
+		go func() { defer close(done2); sinker2.Run(ctx, ar2) }()
+		t.Cleanup(func() { sinker2.Close(); <-done2 })
+		tm2 := NewTransactionManager(sinker2, updater, 1, "task", "src", "t")
+		require.NoError(t, tm2.BeginTransaction(ctx, from, to))
+		sinker2.sendCommand(NewInsertBatchCommand(buildBatch(t, mp, []int32{1}, to), mp, from, to))
+		sinker2.SendDummy()
+		require.NoError(t, sinker2.Error())
+		require.NoError(t, tm2.CommitTransaction(ctx))
+		state.mu.Lock()
+		commitsAfter := state.commits
+		beginsAfter := state.begins
+		execAfter := state.exec
+		seenDml := append([]string(nil), state.dmlSQL...)
+		seenAll := append([]string(nil), state.allSQL...)
+		state.mu.Unlock()
+		require.NotEmpty(t, seenAll,
+			"the retried interval must execute against the target: executed=%q builder_dml=%q begins_after=%d commits_after=%d exec=%d",
+			seenAll, seenDml, beginsAfter, commitsAfter, execAfter)
+		require.Positive(t, commitsAfter, "the retried interval must commit")
+		require.True(t, updater.updateCalled, "only a committed interval acknowledges")
+		require.Equal(t, to, updater.watermarks[updater.keyString(tm.watermarkKey)],
+			"the watermark advances to the committed interval endpoint")
+		// The deterministic acknowledgement order observed through the
+		// shared event trace fed by the fake driver (DML, commit) and the
+		// watermark publication callback: row DML executes first, the
+		// transaction commits second, and only then the watermark publishes
+		// the interval endpoint.
+		state.mu.Lock()
+		trace := append([]string(nil), state.events...)
+		seenAllCopy := append([]string(nil), state.allSQL...)
+		state.mu.Unlock()
+		dmlAt, commitAt, wmAt := -1, -1, -1
+		dmlCount, commitCount, wmCount := 0, 0, 0
+		for i, ev := range trace {
+			switch {
+			case strings.HasPrefix(ev, "dml:"):
+				dmlAt = i
+				dmlCount++
+			case strings.HasPrefix(ev, "commit:"):
+				commitAt = i
+				commitCount++
+			case ev == "watermark":
+				wmAt = i
+				wmCount++
+			}
+		}
+		// EXACT COUNTS, EXACT STATEMENT, EXACT ORDER: the retried range
+		// [10-0, 20-0) may deliver exactly ONE real row DML - the genuine
+		// writable-key ODKU upsert for id=1 carrying this interval's
+		// comment - then exactly ONE driver Commit and exactly ONE updater
+		// watermark publication to=20-0. The reserved 5-byte header and
+		// the interval comment are part of the observed bytes, so a wrong
+		// statement, a duplicated execution or an out-of-order publication
+		// all fail here.
+		require.Equalf(t, 1, dmlCount, "exactly one row DML: trace=%q", trace)
+		require.Equalf(t, 1, commitCount, "exactly one driver Commit: trace=%q", trace)
+		require.Equalf(t, 1, wmCount, "exactly one watermark publication: trace=%q", trace)
+		expectedEffective := "\x00\x00\x00\x00\x00/* [" + from.ToString() + ", " + to.ToString() + ") */ " +
+			"INSERT INTO `sink`.`t` (`id`) VALUES (1) ON DUPLICATE KEY UPDATE `id`=VALUES(`id`);"
+		require.Lenf(t, seenAllCopy, 1, "exactly one effective statement may reach the target: %q", seenAllCopy)
+		require.Equalf(t, expectedEffective, seenAllCopy[0],
+			"the observed statement must be the exact genuine guarded INSERT with the expected interval comment and the writable-key ODKU: got=%q", seenAllCopy[0])
+		require.Truef(t, dmlAt >= 0 && commitAt > dmlAt && wmAt > commitAt,
+			"the observed order must be DML then COMMIT then watermark publication: trace=%q", trace)
+		require.Equalf(t, to, updater.watermarks[updater.keyString(tm.watermarkKey)],
+			"the publication must carry the interval endpoint to")
+		// EMIT the observed evidence of this passing case so the raw log
+		// carries the exact statement bytes, the full event trace and the
+		// published watermark.
+		t.Logf("variant sink=%s: statement=%q trace=%q watermark=%s",
+			sinkType, seenAllCopy[0], trace, to.ToString())
+	}
+
+	t.Run("mo signature query transient", func(t *testing.T) {
+		run(t, CDCSinkType_MO, moerr.NewTxnNeedRetryNoCtx(), nil, false)
+	})
+	t.Run("mo signature row transient", func(t *testing.T) {
+		run(t, CDCSinkType_MO, nil, moerr.NewTxnNeedRetryNoCtx(), false)
+	})
+	t.Run("mysql layout query transient", func(t *testing.T) {
+		run(t, "mysql", &gomysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}, nil, true)
+	})
+	t.Run("mysql layout row transient", func(t *testing.T) {
+		run(t, "mysql", nil, &gomysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}, true)
+	})
+}
