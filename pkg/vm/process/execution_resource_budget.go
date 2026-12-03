@@ -1208,6 +1208,28 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	return min(g.cap-used, b.aggregateCap-aggregateUsed), nil
 }
 
+// AvailableSpillDisk observes the smaller remaining query and CN spill-disk
+// allowances in one snapshot. It is a planning hint, not a reservation:
+// actual spill writes must still be admitted against the live budget.
+func (g *ExecutionResourceGeneration) AvailableSpillDisk() (uint64, error) {
+	if g == nil || g.budget == nil {
+		return 0, ErrExecutionResourceInvalid
+	}
+	b := g.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return 0, ErrExecutionResourceClosed
+	}
+	if g.spillDiskUsed >= g.spillDiskCap || b.spillDiskUsed >= b.spillDiskCap {
+		return 0, nil
+	}
+	return min(
+		g.spillDiskCap-g.spillDiskUsed,
+		b.spillDiskCap-b.spillDiskUsed,
+	), nil
+}
+
 // Peak reports the maximum physically owned bytes observed by this
 // generation. It is observational only; admission and release remain owned by
 // AllocationAccount-backed MPool allocations.

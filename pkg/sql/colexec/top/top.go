@@ -360,6 +360,34 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 	}
 
 	if len(ctr.cmps) == 0 {
+		// A large LIMIT is only an upper bound. When the query or shared CN spill
+		// storage is below the resident window, keep a small first batch in memory
+		// only if that complete window can still be admitted. Byte admission then
+		// migrates growing results before they exceed the window. A small LIMIT
+		// reaches spill mode only after resident recovery admission failed, so do
+		// not reverse that memory-driven decision here.
+		if ctr.limit > topSpillThreshold && ctr.spilling && ctr.budget != nil &&
+			uint64(bat.RowCount()) <= topSpillThreshold {
+			spillAvailable, err := ctr.budget.AvailableSpillDisk()
+			if err != nil {
+				return err
+			}
+			window := ctr.residentWindow()
+			if spillAvailable < window {
+				memoryAvailable, err := ctr.budget.AvailableMemory()
+				if err != nil {
+					return err
+				}
+				// Resident compaction allocates the replacement batch before it
+				// releases the old one. Require the same overlap headroom used by
+				// Prepare, rather than only one resident window.
+				residentTarget := min(topResidentRecoveryTarget,
+					topRecoveryMul(window, 2))
+				if memoryAvailable >= residentTarget {
+					ctr.spilling = false
+				}
+			}
+		}
 		// Types can prove the fixed-width fast path. Everything else uses
 		// actual winner-byte admission, not unconditional full-input spilling.
 		if !ctr.spilling {
