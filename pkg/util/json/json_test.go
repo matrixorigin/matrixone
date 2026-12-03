@@ -284,6 +284,11 @@ func TestTokenizer(t *testing.T) {
 		_, err := tokens(t, s)
 		assert.Equal(t, io.ErrUnexpectedEOF, err, s)
 	}
+	// Any invalid text is an error by the time Next returns false.
+	for _, s := range []string{`[01]`, `{"a":-}`, `{"a":1.}`, `{"a":1e+}`, `{"a":"\u012G"}`, `{"a":"\h"}`, "[\"\x01\"]", `[nul]`, `[tru]`} {
+		_, err := tokens(t, s)
+		assert.Error(t, err, s)
+	}
 	// A wrong token sequence.
 	for _, s := range []string{`[1 2]`, `{"a" 1}`, `{"a":1 "b":2}`, `{1:2}`, `[1,]`, `{"a":1,}`, `{} {}`, `]`,
 		`[}`, `{]`, `{"a":}`, `[:]`, `,`, `1 2`} {

@@ -31,6 +31,16 @@
 // keep, and its benchmarks with that tag. Nothing outside this package
 // changes.
 //
+// A Tokenizer reads one JSON text a token at a time. Next moves to the next
+// value or delimiter [ ] { }; commas and colons are consumed and checked.
+// Delim, Kind, IsKey, Depth, Bool, String and Raw describe the token; String
+// unescapes a string and replaces each byte of invalid UTF-8 with U+FFFD, as
+// encoding/json does. Remaining is the number of input bytes after the token.
+// Err is what stopped Next: nil at the end of the text, io.ErrUnexpectedEOF
+// when the text ends inside its value, or another error for invalid text.
+// Any invalid text is an error, at the latest when Next would return false at
+// the end of the text.
+//
 // This file holds the parts that do not depend on the backend. It must not
 // import other MatrixOne packages: everything, including moerr, depends on
 // this package.

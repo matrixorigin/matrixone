@@ -1846,23 +1846,51 @@ type parser struct {
 	done     bool // the top-level value is complete
 	maxDepth int
 	depthErr error
+
+	// index maps the keys of a wide object on the stack to their positions,
+	// so a duplicate key is found without scanning the keys; nil for the
+	// others.
+	index []map[string]int
+
+	// cancel makes the parser return ctx.Err() once ctx is done, checking
+	// every jsonParseItems tokens or jsonParseChunk bytes. The text is not
+	// validated first, so any invalid text is an invalid input error, and
+	// the writer sorts object keys, cancellably.
+	cancel    bool
+	items     int
+	nextCheck int
+	cancelErr error
 }
+
+// wideObject is the key count from which an object's keys are indexed.
+const wideObject = 8
 
 func (p *parser) do() (Node, error) {
 	p.stack = make([]*Group, 0, 2)
 	p.tz = json.NewTokenizer(p.src)
-	for p.tz.Next() && p.token() {
+	p.nextCheck = jsonParseChunk
+	for p.tz.Next() && p.checkCancel() && p.token() {
 	}
 	err := p.tz.Err()
-	if err == nil && p.depthErr == nil {
+	if err == nil && p.depthErr == nil && p.cancelErr == nil {
 		return p.top, nil
 	}
 	for _, g := range p.stack {
 		g.free()
 	}
 	var z Node
+	if p.cancelErr != nil {
+		p.top.Free()
+		p.top = Node{}
+		return z, p.cancelErr
+	}
 	if p.depthErr != nil {
 		return z, p.depthErr
+	}
+	if p.cancel {
+		p.top.Free()
+		p.top = Node{}
+		return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json text at byte %d", len(p.src)-p.tz.Remaining())
 	}
 	sequence := errors.Is(err, json.ErrTokenSequence)
 	if p.done {
@@ -1879,6 +1907,23 @@ func (p *parser) do() (Node, error) {
 	// Truncated text, and a malformed token, are an unexpected EOF: callers
 	// such as the JSONLINE reader tell the two apart by the text.
 	return z, io.ErrUnexpectedEOF
+}
+
+// checkCancel counts the token and, when cancellable, checks the context once
+// per jsonParseItems tokens or jsonParseChunk bytes. It returns false once the
+// context is done.
+func (p *parser) checkCancel() bool {
+	if !p.cancel {
+		return true
+	}
+	p.items++
+	if pos := len(p.src) - p.tz.Remaining(); p.items >= jsonParseItems || pos >= p.nextCheck {
+		p.items, p.nextCheck = 0, pos+jsonParseChunk
+		if p.cancelErr = p.ctx.Err(); p.cancelErr != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // token adds the tokenizer's current token to the document. It returns false
@@ -1924,6 +1969,7 @@ func (p *parser) openGroup(obj bool) bool {
 	g := reuse.Alloc[Group](nil)
 	g.Obj = obj
 	p.stack = append(p.stack, g)
+	p.index = append(p.index, nil)
 	return true
 }
 
@@ -1931,8 +1977,11 @@ func (p *parser) closeGroup() {
 	n := len(p.stack) - 1
 	g := p.stack[n]
 	p.stack = p.stack[:n]
+	p.index[n] = nil
+	p.index = p.index[:n]
 
-	if g.Obj {
+	// A cancellable parse leaves the keys to the writer's cancellable sort.
+	if g.Obj && !p.cancel {
 		g.sortKeys()
 	}
 
@@ -1943,15 +1992,35 @@ func (p *parser) closeGroup() {
 	p.appendToLastGroup(Node{g})
 }
 
+// appendToLastGroup adds n to the innermost open container. In an object, a
+// repeated key keeps its first position and takes the last value.
 func (p *parser) appendToLastGroup(n Node) {
-	g := p.stack[len(p.stack)-1]
+	top := len(p.stack) - 1
+	g := p.stack[top]
 	if !g.Obj || len(g.Keys) <= 1 {
 		g.Values = append(g.Values, n)
 		return
 	}
 
 	last := len(g.Keys) - 1
-	dupIdx := slices.Index(g.Keys[:last], g.Keys[last])
+	dupIdx := -1
+	if last < wideObject {
+		dupIdx = slices.Index(g.Keys[:last], g.Keys[last])
+	} else {
+		index := p.index[top]
+		if index == nil {
+			index = make(map[string]int, 2*wideObject)
+			for i, k := range g.Keys[:last] {
+				index[k] = i
+			}
+			p.index[top] = index
+		}
+		if i, ok := index[g.Keys[last]]; ok {
+			dupIdx = i
+		} else {
+			index[g.Keys[last]] = last
+		}
+	}
 	if dupIdx < 0 {
 		g.Values = append(g.Values, n)
 		return

@@ -108,10 +108,8 @@ func (e *Encoder) SetIndent(prefix, indent string) { e.e.SetIndent(prefix, inden
 // default.
 func (e *Encoder) SetEscapeHTML(on bool) { e.e.SetEscapeHTML(on) }
 
-// Tokenizer reads one JSON text a token at a time without copying it. It
-// returns values and the delimiters [ ] { }; commas and colons are consumed and
-// checked. It checks the token sequence, and each token's grammar as far as the
-// backend does; use Valid for a full check.
+// Tokenizer reads one JSON text a token at a time without copying it; see
+// json.go for the contract.
 type Tokenizer struct {
 	t     sjson.Tokenizer
 	stack []byte // the open containers, '[' or '{'
@@ -121,6 +119,10 @@ type Tokenizer struct {
 	isKey bool
 	depth int
 	err   error
+	// valid is Valid of the text: segmentio's tokenizer does not check every
+	// rule of the grammar, so a text it reads to the end is still an error
+	// when it is invalid.
+	valid bool
 }
 
 // The tokenizer states: what the next token may be.
@@ -147,6 +149,7 @@ func (t *Tokenizer) Reset(b []byte) {
 	t.stack = t.stack[:0]
 	t.state = tzValue
 	t.delim, t.kind, t.isKey, t.depth, t.err = 0, KindInvalid, false, 0, nil
+	t.valid = Valid(b)
 }
 
 func (t *Tokenizer) fail(err error) bool {
@@ -178,6 +181,9 @@ func (t *Tokenizer) Next() bool {
 			}
 			if t.state != tzEnd {
 				return t.fail(io.ErrUnexpectedEOF)
+			}
+			if !t.valid {
+				return t.fail(errInvalidText)
 			}
 			return false
 		}

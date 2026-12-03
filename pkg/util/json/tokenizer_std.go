@@ -28,8 +28,8 @@ import (
 // Backend is the name of the compiled backend.
 const Backend = "std"
 
-// Tokenizer reads one JSON text a token at a time; see the default backend
-// for the contract. This one is built on Decoder.Token, so it copies.
+// Tokenizer reads one JSON text a token at a time; see json.go for the
+// contract. This one is built on Decoder.Token, so it copies.
 type Tokenizer struct {
 	data  []byte
 	d     *json.Decoder

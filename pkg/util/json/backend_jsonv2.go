@@ -40,6 +40,7 @@ var tokenizerOptions = []jsontext.Options{
 // contract.
 type Tokenizer struct {
 	d     jsontext.Decoder
+	buf   bytes.Buffer // wraps the input, which jsontext then reads in place
 	data  []byte
 	raw   []byte // the token's text, for a value
 	delim byte
@@ -59,8 +60,8 @@ func NewTokenizer(b []byte) *Tokenizer {
 
 // Reset makes t read b from its start.
 func (t *Tokenizer) Reset(b []byte) {
-	// jsontext reads a bytes.Buffer's bytes in place.
-	t.d.Reset(bytes.NewBuffer(b), tokenizerOptions...)
+	t.buf = *bytes.NewBuffer(b)
+	t.d.Reset(&t.buf, tokenizerOptions...)
 	t.data = b
 	t.raw, t.delim, t.kind, t.isKey, t.depth, t.done, t.err = nil, 0, KindInvalid, false, 0, false, nil
 }

@@ -2053,6 +2053,7 @@ func vmJSONQueries(nq, dim int, withNull bool) string {
 // The account admits the bound of the configuration parse before the parse allocates: a
 // configuration beyond the account is refused with little Go heap allocation, binary or JSON.
 func TestVectorMatmulConfigAdmittedBeforeParse(t *testing.T) {
+	skipWithAllocatingTokenizer(t)
 	const limit = 64 << 10
 	for _, oid := range []types.T{types.T_array_float32, types.T_array_float8} {
 		typ := types.New(oid, 8192, 0)
@@ -2103,7 +2104,9 @@ func TestVectorMatmulParseBoundLimits(t *testing.T) {
 		var err error
 		alloc := vmGoAlloc(func() { _, err = vectorMatmulParseBound(tc.raw, typ) })
 		require.ErrorContains(t, err, tc.want)
-		require.Less(t, alloc, uint64(16<<10))
+		if json.Backend != "std" { // the json_std Tokenizer allocates per token
+			require.Less(t, alloc, uint64(16<<10))
+		}
 		_, parseErr := parseVectorMatmulConfig(tc.raw, typ)
 		require.ErrorContains(t, parseErr, tc.want)
 	}
@@ -2119,24 +2122,39 @@ func TestVectorMatmulParseBoundDimension(t *testing.T) {
 	require.ErrorContains(t, err, "vector ops between different dimensions")
 }
 
-// The bound reads neither the options nor the queries' values: it allocates nothing for
-// large options, escaped strings included, or for large queries.
-func TestVectorMatmulParseBoundAllocatesNothing(t *testing.T) {
-	var opts strings.Builder
-	opts.WriteString(`{"metric":"cosine"`)
-	for i := 0; i < 20000; i++ {
-		opts.WriteString(`,"k` + strconv.Itoa(i) + `":"v\nalue \u00e9"`)
+// skipWithAllocatingTokenizer skips a test of allocations under the json_std backend,
+// whose Tokenizer allocates for every token.
+func skipWithAllocatingTokenizer(t *testing.T) {
+	if json.Backend == "std" {
+		t.Skip("the json_std Tokenizer allocates per token")
 	}
-	opts.WriteString(`}`)
+}
+
+// The bound reads neither the options nor the queries' values: its allocations, a JSON
+// tokenizer's few, do not grow with large options, escaped strings included, or with
+// large queries.
+func TestVectorMatmulParseBoundAllocationsIndependentOfSize(t *testing.T) {
+	skipWithAllocatingTokenizer(t)
+	options := func(keys int) string {
+		var opts strings.Builder
+		opts.WriteString(`{"metric":"cosine"`)
+		for i := 0; i < keys; i++ {
+			opts.WriteString(`,"k` + strconv.Itoa(i) + `":"v\nalue \u00e9"`)
+		}
+		opts.WriteString(`}`)
+		return opts.String()
+	}
 	typ := types.New(types.T_array_float32, 64, 0)
-	for _, raw := range [][]byte{
-		EncodeVectorMatmulConfig(4, vmJSONQueries(64, 64, false), opts.String(), false),
-		EncodeVectorMatmulBinaryConfig(4, make([]byte, 64*64*4), opts.String(), false),
-	} {
+	allocs := func(raw []byte) float64 {
 		var err error
-		require.Zero(t, testing.AllocsPerRun(5, func() { _, err = vectorMatmulParseBound(raw, typ) }))
+		n := testing.AllocsPerRun(5, func() { _, err = vectorMatmulParseBound(raw, typ) })
 		require.NoError(t, err)
+		return n
 	}
+	small := allocs(EncodeVectorMatmulConfig(4, vmJSONQueries(64, 1, false), options(1), false))
+	require.LessOrEqual(t, small, float64(8))
+	require.Equal(t, small, allocs(EncodeVectorMatmulConfig(4, vmJSONQueries(64, 64, false), options(20000), false)))
+	require.Zero(t, allocs(EncodeVectorMatmulBinaryConfig(4, make([]byte, 64*64*4), options(20000), false)))
 }
 
 // Large options beyond the account are refused before they are read.
@@ -2301,7 +2319,9 @@ func TestVectorMatmulJSONRows(t *testing.T) {
 		{"[[1,2],[3,4]]", 2, []int{2, 2}, true, nil},
 		{"[[1,null],[null,2,null]]", 2, []int{2, 3}, true, []int{1, 0}},
 		{"[[1,2], null, [3]]", 3, []int{2, 1, 1}, true, []int{-1, -2, -1}},
-		{`[["null", 1], [nullx]]`, 2, []int{2, 1}, true, []int{-1, -1}},
+		{`[["null", 1], [null]]`, 2, []int{2, 1}, true, []int{-1, 0}},
+		{`[[1], [nullx]]`, 0, nil, false, nil},
+		{`[[1], [tru]]`, 0, nil, false, nil},
 		{" [ [ 1 , 2.5e3 ] , [ -3 ] ] ", 2, []int{2, 1}, true, nil},
 		{"[]", 0, nil, true, nil},
 		{"[[]]", 1, []int{0}, true, nil},
