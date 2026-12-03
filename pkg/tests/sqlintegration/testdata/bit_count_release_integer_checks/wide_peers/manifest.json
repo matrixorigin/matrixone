@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "binding_proof",
+  "source_table": "wide_peers",
+  "create_sql": "CREATE TABLE wide_peers (\n    id INT PRIMARY KEY, s SMALLINT, u SMALLINT UNSIGNED, z BIGINT, w BIGINT UNSIGNED,\n    d DOUBLE, b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,\n    CHECK ((32768 \u003e s) AND (65536 \u003e u) AND NOT (s \u003c=\u003e -32769)\n        AND (z \u003e= -9223372036854775808) AND (w \u003c= 18446744073709551615)\n        AND BIT_COUNT(CAST(d AS DOUBLE)) = 1))",
+  "schema_hash": "ea9522230d0b8cf963be79f93fbc17fce97355b85ef905549d2a1d27ddfffe1c",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "wide_peers",
+      "schema_hash": "ea9522230d0b8cf963be79f93fbc17fce97355b85ef905549d2a1d27ddfffe1c",
+      "objects": [
+        {
+          "name": "01a23a17-2d95-7014-a0a9-d2c987d62dd1_00000",
+          "stats": "AaI6Fy2VcBSgqdLJh9Yt0QAAMDFhMjNhMTctMmQ5NS03MDE0LWEwYTktZDJjOTg3ZDYyZGQxXzAwMDAwAagDAABMAgAADwoAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FjQGAACLDwAAAg==",
+          "tombstone": false,
+          "size": 1588,
+          "sha256": "353dff342bfd8fe0b9e125acf894218770df720d8146fe0beb612ab658ec5e38",
+          "fixture_path": "objects/01a23a17-2d95-7014-a0a9-d2c987d62dd1_00000"
+        }
+      ]
+    }
+  ]
+}
