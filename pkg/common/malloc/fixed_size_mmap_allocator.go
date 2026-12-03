@@ -32,8 +32,8 @@ const (
 
 type fixedSizeMmapAllocator struct {
 	size uint64
-	// buffer1 buffers objects
-	buffer1 chan unsafe.Pointer
+	// Hot mappings keep their last exposed prefix as len and full mapping as cap.
+	buffer1 chan []byte
 	// buffer2 buffers MADV_DONTNEED objects
 	buffer2 chan unsafe.Pointer
 
@@ -41,14 +41,13 @@ type fixedSizeMmapAllocator struct {
 }
 
 type fixedSizeMmapDeallocatorArgs struct {
-	length uint64
-	ptr    unsafe.Pointer
+	mapping []byte
 }
 
 func (f fixedSizeMmapDeallocatorArgs) As(trait Trait) bool {
 	if info, ok := trait.(*MmapInfo); ok {
-		info.Addr = f.ptr
-		info.Length = f.length
+		info.Addr = unsafe.Pointer(unsafe.SliceData(f.mapping))
+		info.Length = uint64(cap(f.mapping))
 		return true
 	}
 	return false
@@ -81,36 +80,35 @@ func NewFixedSizeMmapAllocator(
 
 	ret = &fixedSizeMmapAllocator{
 		size:    size,
-		buffer1: make(chan unsafe.Pointer, num1),
+		buffer1: make(chan []byte, num1),
 		buffer2: make(chan unsafe.Pointer, buffer2Cap),
 
 		deallocatorPool: NewClosureDeallocatorPool(
 			func(hints Hints, args *fixedSizeMmapDeallocatorArgs) {
-
+				mapping := args.mapping
 				if hints&DoNotReuse > 0 {
-					slice := unsafe.Slice((*byte)(args.ptr), args.length)
-					unmapChan <- slice
+					unmapChan <- mapping[:cap(mapping)]
 					return
 				}
 
 				select {
 
-				case ret.buffer1 <- args.ptr:
+				case ret.buffer1 <- mapping:
 					// buffer in buffer1
 
 				default:
 
-					ret.freeMem(args.ptr)
+					ptr := unsafe.Pointer(unsafe.SliceData(mapping))
+					ret.freeMem(ptr)
 
 					select {
 
-					case ret.buffer2 <- args.ptr:
+					case ret.buffer2 <- ptr:
 						// buffer in buffer2
 
 					default:
 						// Both buffers full, free immediately
-						slice := unsafe.Slice((*byte)(args.ptr), args.length)
-						unmapChan <- slice
+						unmapChan <- mapping[:cap(mapping)]
 
 					}
 
@@ -138,13 +136,11 @@ func (f *fixedSizeMmapAllocator) Allocate(hints Hints, clearSize uint64) (slice 
 
 	select {
 
-	case ptr := <-f.buffer1:
-		// from buffer1
-		slice = unsafe.Slice((*byte)(ptr), f.size)
-		if backing < f.size {
-			// A previous use of this mapping may have touched its tail. Discard
-			// those pages before handing out a buffer with a smaller charge.
-			if err := unix.Madvise(slice[backing:], unix.MADV_DONTNEED); err != nil {
+	case mapping := <-f.buffer1:
+		slice = mapping[:cap(mapping)]
+		if backing < uint64(len(mapping)) {
+			// Pages beyond the previous exposed prefix are already clean.
+			if err := unix.Madvise(mapping[backing:], unix.MADV_DONTNEED); err != nil {
 				unmapMemory(slice)
 				slice, err = mmapMemory(int(f.size))
 				if err != nil {
@@ -177,7 +173,6 @@ func (f *fixedSizeMmapAllocator) Allocate(hints Hints, clearSize uint64) (slice 
 	}
 
 	return slice[:backing:backing], f.deallocatorPool.Get(fixedSizeMmapDeallocatorArgs{
-		ptr:    unsafe.Pointer(unsafe.SliceData(slice)),
-		length: f.size,
+		mapping: slice[:backing],
 	}), nil
 }
