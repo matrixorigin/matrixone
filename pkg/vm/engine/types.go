@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -1136,10 +1137,11 @@ type Relation interface {
 
 	AlterTable(context.Context, *ConstraintDef, []*api.AlterTableReq) error
 
-	// Support renaming tables within explicit transactions (CN worspace)
-	TableRenameInTxn(ctx context.Context, constraint [][]byte) error
+	// RenameAsReplacement publishes an ALTER COPY replica with the source name and owner.
+	RenameAsReplacement(ctx context.Context, source Relation) error
 
 	GetTableID(context.Context) uint64
+	GetTableIdentity() defines.TableIdentity
 
 	// GetTableName returns the name of the table.
 	GetTableName() string

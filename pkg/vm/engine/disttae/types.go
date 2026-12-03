@@ -53,7 +53,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1818,7 +1817,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) (err error) {
 		afterEntries  int
 	)
 	defer func() {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debug(
 				"RollbackLastStatement",
 				zap.String("txn", txn.op.Txn().DebugString()),
@@ -2167,6 +2166,7 @@ type txnTable struct {
 	sync.Mutex
 
 	accountId uint32
+	owner     uint32
 	tableId   uint64
 	version   uint32
 	tableName string

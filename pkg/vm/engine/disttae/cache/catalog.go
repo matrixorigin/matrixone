@@ -23,7 +23,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -604,7 +603,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		}
 
 		if item.Ts.Greater(qry.Ts) {
-			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version {
+			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version ||
+				(qry.Owner != nil && item.Owner != *qry.Owner) {
 				find = true
 			}
 		}
@@ -685,6 +685,7 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
 	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_ACCOUNT_ID_IDX + MO_OFF))
+	owners := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_OWNER_IDX + MO_OFF))
 	names := bat.GetVector(catalog.MO_TABLES_REL_NAME_IDX + MO_OFF)
 	ids := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_REL_ID_IDX + MO_OFF))
 	databaseIds := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_RELDATABASE_ID_IDX + MO_OFF))
@@ -724,6 +725,7 @@ func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 		item.CPKey = append(item.CPKey, pks.GetBytesAt(i)...)
 		item.ExtraInfo = api.MustUnmarshalTblExtra(extraInfos.GetBytesAt(i))
 		item.LogicalId = logicalIds[i]
+		item.Owner = owners[i]
 		f(item)
 	}
 }
@@ -1069,6 +1071,23 @@ func cloneGeneratedCol(v *plan.GeneratedCol) *plan.GeneratedCol {
 	return proto.Clone(v).(*plan.GeneratedCol)
 }
 
+func cloneCompoundKeyColumn(cols []*plan.ColDef, name string) *plan.ColDef {
+	for _, col := range cols {
+		if col.Name == name {
+			// The projection constructs fresh scalar metadata. Copy its
+			// expression-bearing fields so the key and column own them separately.
+			key := *col
+			if col.Default != nil {
+				key.Default = plan.CopyDefaultInto(new(plan.Default), col.Default)
+			}
+			key.OnUpdate = cloneOnUpdate(col.OnUpdate)
+			key.GeneratedCol = cloneGeneratedCol(col.GeneratedCol)
+			return &key
+		}
+	}
+	panic("Unable to find target column from predefined table columns")
+}
+
 // buildCanonicalDefs validates persisted metadata before publishing an engine schema.
 // It does not construct planner columns or retain planner-owned objects.
 func buildCanonicalDefs(item *TableItem, columns []engine.TableDef) []engine.TableDef {
@@ -1215,10 +1234,10 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	}
 
 	if primarykey != nil && primarykey.PkeyColName == catalog.CPrimaryKeyColName {
-		primarykey.CompPkeyCol = plan2.GetColDefFromTable(cols, catalog.CPrimaryKeyColName)
+		primarykey.CompPkeyCol = cloneCompoundKeyColumn(cols, catalog.CPrimaryKeyColName)
 	}
 	if clusterByDef != nil && util.JudgeIsCompositeClusterByColumn(clusterByDef.Name) {
-		clusterByDef.CompCbkeyCol = plan2.GetColDefFromTable(cols, clusterByDef.Name)
+		clusterByDef.CompCbkeyCol = cloneCompoundKeyColumn(cols, clusterByDef.Name)
 	}
 
 	checks := make([]*plan.CheckDef, len(tblItem.ExtraInfo.GetChecks()))

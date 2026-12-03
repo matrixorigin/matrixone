@@ -13433,6 +13433,220 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 	require.Same(t, originalAST, cw.GetAst())
 }
 
+// A prepared SHOW VARIABLES keeps its ? markers in the stored AST. EXECUTE
+// installs that execution's parameter source bindings on the statement
+// wrapper, and the ordinary frontend predicate evaluator resolves the marker
+// shapes it supports -- comparisons, BETWEEN ranges, LIKE ESCAPE -- with the
+// current execution's values. Rebinding a stored statement resolves new
+// rows, a miss or SQL NULL selects no rows, ordinary statements keep the
+// binder's marker gate, markers beyond the installed bindings fail on the
+// explicit bound slot count, and the stored AST still carries its original
+// markers afterward.
+func TestShowVariablesWherePreparedMarker(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+
+	parse := func(sql string) *tree.ShowVariables {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		showVars, ok := stmt.(*tree.ShowVariables)
+		require.True(t, ok)
+		require.NotNil(t, showVars.Where)
+		return showVars
+	}
+
+	// textParam is what SQL EXECUTE ... USING installs for a user variable:
+	// a text-transported value carrying its session source type.
+	textParam := func(v any) plan.ParamValue {
+		return plan.ParamValue{Value: v, HasSourceType: true, SourceType: types.T_text.ToType()}
+	}
+
+	// show executes one prepared statement through the per-execution state
+	// the EXECUTE machinery installs for a queryless frontend SHOW: the
+	// process parameter vector, the source bindings with their explicit slot
+	// count, and the typed per-slot parameters the expression executor
+	// consumes.
+	show := func(ps *PrepareStmt, cw *TxnComputationWrapper, vars *tree.ShowVariables, values ...plan.ParamValue) error {
+		vec := vector.NewVec(types.T_text.ToType(), ses.proc.Mp())
+		for _, pv := range values {
+			isNull := pv.Value == nil
+			payload := []byte("")
+			if !isNull {
+				switch v := pv.Value.(type) {
+				case string:
+					payload = []byte(v)
+				case []byte:
+					payload = v
+				default:
+					t.Fatalf("unsupported value %T", pv.Value)
+				}
+			}
+			require.NoError(t, vector.AppendBytes(vec, payload, isNull, ses.proc.Mp()))
+		}
+		ses.proc.SetPrepareParams(vec)
+		raw := make([]any, len(values))
+		for i := range values {
+			raw[i] = values[i]
+		}
+		bindings, err := preparedExecutionBindingsInto(ctx, &ps.bindings, raw, nil, nil)
+		if err != nil {
+			return err
+		}
+		if err := installTypedPrepareParams(ses.proc, bindings, &ps.typedParams); err != nil {
+			return err
+		}
+		cw.paramVals = raw
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		return doShowVariables(ses, ec, vars)
+	}
+
+	rows := func() [][]any {
+		return ses.GetMysqlResultSet().Data
+	}
+
+	// One prepared handle owns one wrapper and one PrepareStmt, exactly as
+	// EXECUTE installs it; every execution re-installs the current values.
+	ps := &PrepareStmt{}
+	cw := &TxnComputationWrapper{preparedStmt: ps}
+	ec.cw = cw
+
+	varsCmp := parse("show variables where Variable_name = ?")
+	require.NoError(t, show(ps, cw, varsCmp, textParam("autocommit")))
+	first := rows()
+	require.Len(t, first, 1)
+	require.Equal(t, "autocommit", first[0][0])
+
+	// Rebinding the same stored statement resolves the new value: no stale
+	// filter from the previous execution.
+	require.NoError(t, show(ps, cw, varsCmp, textParam("max_allowed_packet")))
+	second := rows()
+	require.Len(t, second, 1)
+	require.Equal(t, "max_allowed_packet", second[0][0])
+
+	require.NoError(t, show(ps, cw, varsCmp, textParam("no_such_variable_zz9")))
+	require.Empty(t, rows())
+
+	// SQL NULL follows the existing SHOW predicate contract and selects no rows.
+	require.NoError(t, show(ps, cw, varsCmp, textParam(nil)))
+	require.Empty(t, rows())
+
+	// An ordinary statement has no EXECUTE installation: the binder's marker
+	// gate rejects ? exactly as before the prepared improvements.
+	ec.cw = nil
+	ses.proc.SetPrepareParams(nil)
+	ses.SetMysqlResultSet(&MysqlResultSet{})
+	err := doShowVariables(ses, ec, varsCmp)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "only prepare statement can use ? expr")
+
+	// A BETWEEN range keeps both markers in the stored AST and binds both.
+	psRange := &PrepareStmt{}
+	cwRange := &TxnComputationWrapper{preparedStmt: psRange}
+	ec.cw = cwRange
+	varsRange := parse("show variables where Variable_name between ? and ?")
+	require.NoError(t, show(psRange, cwRange, varsRange, textParam("autocommit"), textParam("autocommit")))
+	betweenRows := rows()
+	require.Len(t, betweenRows, 1)
+	require.Equal(t, "autocommit", betweenRows[0][0])
+
+	// A parametrized ESCAPE now follows the engine's execute-time constant
+	// specialization: the bound value reaches the like runtime as the same
+	// constant the plan-level fill materializes, so a valid escape returns
+	// the row exactly like the literal form, a different rebind changes the
+	// pattern match on the same stored AST and handle, and a genuinely
+	// invalid multi-character escape still fails the engine's existing
+	// escape validation before a later valid rebind succeeds again.
+	psEsc := &PrepareStmt{}
+	cwEsc := &TxnComputationWrapper{preparedStmt: psEsc}
+	ec.cw = cwEsc
+	varsEsc := parse("show variables where Variable_name like 'auto!commit' escape ?")
+	require.NoError(t, show(psEsc, cwEsc, varsEsc, textParam("!")))
+	escRows := rows()
+	require.Len(t, escRows, 1)
+	require.Equal(t, "autocommit", escRows[0][0])
+
+	// Another escape bound on the same handle unescapes nothing: no row.
+	require.NoError(t, show(psEsc, cwEsc, varsEsc, textParam("/")))
+	require.Empty(t, rows())
+
+	err = show(psEsc, cwEsc, varsEsc, textParam("##"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "Incorrect arguments to ESCAPE")
+
+	require.NoError(t, show(psEsc, cwEsc, varsEsc, textParam("!")))
+	require.Len(t, rows(), 1)
+
+	// A strongly typed non-ESCAPE operand keeps its typed ParamRef execution:
+	// only the constant-required ESCAPE operand is specialized, so the chosen
+	// ABS overload still reads the bound scalar type and the row matches the
+	// direct literal control. The SQL EXECUTE carrier transmits the value as
+	// text while the variable's SourceType owns the type, exactly as the
+	// runtime diagnostic that exposed the all-position rewrite.
+	psAbs := &PrepareStmt{}
+	cwAbs := &TxnComputationWrapper{preparedStmt: psAbs}
+	ec.cw = cwAbs
+	varsAbs := parse("show variables where Variable_name = 'autocommit' and abs(?) = 7")
+	typedNeg := plan.ParamValue{
+		Value: "-7", HasSourceType: true, SourceType: types.T_int64.ToType(),
+	}
+	require.NoError(t, show(psAbs, cwAbs, varsAbs, typedNeg))
+	absRows := rows()
+	require.Len(t, absRows, 1)
+	require.Equal(t, "autocommit", absRows[0][0])
+
+	// Markers nested inside the ESCAPE operand keep their bound scalar type:
+	// the operand folds to the same constant the direct literal form produces,
+	// so the chosen ABS overload still reads an integer and the witness row
+	// matches, on the same stored AST and handle as the simple escape case.
+	psEscNeg := &PrepareStmt{}
+	cwEscNeg := &TxnComputationWrapper{preparedStmt: psEscNeg}
+	ec.cw = cwEscNeg
+	varsEscNeg := parse("show variables where Variable_name like 'max!_allowed!_packet' escape substring('!/', abs(?), 1)")
+	typedNegEsc := plan.ParamValue{
+		Value: "-1", HasSourceType: true, SourceType: types.T_int64.ToType(),
+	}
+	require.NoError(t, show(psEscNeg, cwEscNeg, varsEscNeg, typedNegEsc))
+	negEscRows := rows()
+	require.Len(t, negEscRows, 1)
+	require.Equal(t, "max_allowed_packet", negEscRows[0][0])
+
+	// The same evaluator binds the direct literal escape and returns the row.
+	ec.cw = nil
+	ses.proc.SetPrepareParams(nil)
+	ses.SetMysqlResultSet(&MysqlResultSet{})
+	require.NoError(t, doShowVariables(ses, ec, parse("show variables where Variable_name like 'autocommit' escape '!'")))
+	literalRows := rows()
+	require.Len(t, literalRows, 1)
+	require.Equal(t, "autocommit", literalRows[0][0])
+
+	// Markers beyond the installed bindings fail on the explicit bound slot
+	// count instead of reading a foreign slot.
+	psShort := &PrepareStmt{}
+	cwShort := &TxnComputationWrapper{preparedStmt: psShort}
+	ec.cw = cwShort
+	err = show(psShort, cwShort, varsRange, textParam("autocommit"))
+	require.Error(t, err)
+	require.ErrorContains(t, err, "prepared parameter ordinal 2 has no source binding")
+	ec.cw = nil
+
+	// The stored ASTs were never rewritten: their markers survive execution.
+	cmp, ok := varsCmp.Where.Expr.(*tree.ComparisonExpr)
+	require.True(t, ok)
+	_, isMarker := cmp.Right.(*tree.ParamExpr)
+	require.True(t, isMarker)
+	_, isRange := varsRange.Where.Expr.(*tree.RangeCond)
+	require.True(t, isRange)
+	escComparison, ok := varsEsc.Where.Expr.(*tree.ComparisonExpr)
+	require.True(t, ok)
+	_, escMarker := escComparison.Escape.(*tree.ParamExpr)
+	require.True(t, escMarker)
+}
+
 // The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL
 // predicate: an untyped NULL or a false number selects no rows, a true
 // number selects every row, as in a query's WHERE.

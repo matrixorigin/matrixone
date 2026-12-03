@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -505,7 +506,7 @@ func TestValid(t *testing.T) {
 			state, ok := c.getCommitState(string([]byte{}))
 			require.True(t, ok)
 			require.Equal(t, committingState, state.state)
-			require.Equal(t, uint32(1), state.inflight)
+			require.Equal(t, refs.LockedCount(1), state.inflight)
 		})
 }
 
@@ -550,7 +551,7 @@ func TestCleanCommitStateKeepsInflightCommit(t *testing.T) {
 
 			state, ok := a.getCtl("s1").getCommitState(string(txnID))
 			require.True(t, ok)
-			require.Equal(t, uint32(1), state.inflight)
+			require.Equal(t, refs.LockedCount(1), state.inflight)
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit([]pb.OrphanTxn{{
 				Service: "s1",
 				Txn:     [][]byte{txnID},

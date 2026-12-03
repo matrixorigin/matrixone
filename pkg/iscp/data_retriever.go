@@ -78,8 +78,7 @@ func (d *ISCPData) Done() {
 	if d == nil {
 		return
 	}
-	newRefcnt := d.refcnt.Add(-1)
-	if newRefcnt == 0 {
+	if d.refcnt.TryRelease() {
 		if d.insertBatch != nil {
 			d.insertBatch.Close()
 			d.insertBatch = nil

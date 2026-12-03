@@ -90,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -223,7 +226,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                make(map[int32]*TableDef),
 		tag2NodeID:               make(map[int32]int32),
 		isPrepareStatement:       isPrepareStatement,
-		deleteNode:               make(map[uint64]int32),
+		deleteSteps:              make(map[deleteSourceKey]int32),
 		skipStats:                skipStats,
 		optimizationHistory:      make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -316,12 +319,12 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 			}
 			if expr != nil {
 				// Format the expression using FormatExpr for better readability
-				option := FormatOption{
+				option := util.FormatOption{
 					ExpandVec:       false,
 					ExpandVecMaxLen: 0,
 					MaxDepth:        7, // Limit depth to avoid overly long output
 				}
-				exprStr = FormatExpr(expr, option)
+				exprStr = util.FormatExpr(expr, option)
 			}
 		}
 		if exprStr != "" {

@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -60,7 +60,7 @@ func (s *metaScanState) start(tf *TableFunction, proc *process.Process, nthRow i
 	}
 
 	// read meta's data
-	bats, closeCB, err := reader.LoadAllColumns(proc.Ctx, idxs, common.DefaultAllocator)
+	bats, closeCB, err := reader.LoadAllColumns(proc.Ctx, idxs, engine.DefaultAllocator)
 	if err != nil {
 		return err
 	}

@@ -42,6 +42,9 @@ func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
+		// Disk-backed Raft needs room for race-runner scheduling delays
+		// when both surviving voters are required for quorum.
+		configs[i].RTTMillisecond = 100
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "export")
 		configs[i].FS = vfs.Default

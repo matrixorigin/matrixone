@@ -178,16 +178,8 @@ func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag 
 	filterList := make([]*plan.Expr, 0, len(tableDef.Checks))
 	for _, check := range tableDef.Checks {
 		checkExpr := substituteColRefsInExpr(check.Check, tableColProjList, 0)
-		passExpr, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
-			"coalesce",
-			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
-		)
-		if err != nil {
-			return nil, err
-		}
-		passExpr, err = guardConstraintByEligibility(
-			builder.GetContext(), passExpr, targetEligible)
+		passExpr, err := guardConstraintByEligibility(
+			builder.GetContext(), checkExpr, targetEligible)
 		if err != nil {
 			return nil, err
 		}

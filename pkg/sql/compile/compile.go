@@ -111,7 +111,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -647,6 +646,7 @@ func (c *Compile) clear() {
 	c.disableDropAutoIncrement = false
 	c.skipDataBranchReclaim = false
 	c.keepAutoIncrement = 0
+	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
 	c.skipIndexTaskRegistration = false
@@ -10460,7 +10460,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	return partialResults, partialResultTypes, columnMap
 }
 
-func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int) error {
+func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
 	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
@@ -10478,18 +10478,33 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		var colMeta objectio.ColumnMeta
+		var zm objectio.ZoneMap
+		if name != "starcount" {
+			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
+			if err != nil {
+				return err
+			}
+			if name != "count" {
+				zm = colMeta.ZoneMap()
+				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
+					continue
+				}
+				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
+				}
+			}
+		}
 		switch name {
 		case "starcount":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 		case "count":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
+			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min", "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			colMeta := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)]))
-			if err := mergeZoneMapPartial(name == "min", colMeta.ZoneMap(), blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}
@@ -10533,7 +10548,7 @@ func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, 
 	if isMin {
 		want = -1
 	}
-	if compute.CompareGeneric(bound, *partial, t) == want {
+	if types.CompareValue(bound, *partial) == want {
 		*partial = bound
 	}
 	return nil

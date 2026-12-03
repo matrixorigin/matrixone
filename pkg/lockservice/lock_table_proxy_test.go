@@ -1792,7 +1792,7 @@ func TestProxyHandoffPreservesEveryTableOnSameOwner(t *testing.T) {
 			}
 			owner.mu.RLock()
 			for _, table := range tables {
-				require.Equal(t, uint64(1), owner.mu.lockTableRef[0][table],
+				require.Equal(t, 1, owner.mu.lockTableRef[0][table],
 					"handoff must transfer the drain reference with physical ownership")
 			}
 			owner.mu.RUnlock()

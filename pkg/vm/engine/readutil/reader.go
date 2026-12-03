@@ -37,12 +37,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -73,10 +73,8 @@ func (mixin *withFilterMixin) tryUpdateTombstoneColumns(cols []string) {
 	mixin.columns.seqnums = []uint16{0, 1}
 	mixin.columns.colTypes = []types.Type{
 		types.T_Rowid.ToType(),
-		plan2.ExprType2Type(&pkCol.Typ)}
-
-	mixin.columns.colTypes[1].Scale = pkCol.Typ.Scale
-	mixin.columns.colTypes[1].Width = pkCol.Typ.Width
+		types.MustTypeFromPlan(pkCol.Typ),
+	}
 
 	if len(cols) == len(objectio.TombstoneAttrs_TN_Created) {
 		mixin.columns.seqnums = append(mixin.columns.seqnums, 2)
@@ -132,7 +130,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 			mixin.columns.seqnums[i] = objectio.SEQNUM_COMMITTS
 			mixin.columns.colTypes[i] = types.T_TS.ToType()
 		} else {
-			if plan2.GetSortOrderByName(mixin.tableDef, column) == 0 {
+			if sqlutil.GetSortOrderByName(mixin.tableDef, column) == 0 {
 				mixin.columns.indexOfFirstSortedColumn = i
 			}
 			colIdx := mixin.tableDef.Name2ColIndex[column]
@@ -143,9 +141,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 				// primary key is in the cols
 				pkPos = i
 			}
-			mixin.columns.colTypes[i] = plan2.ExprType2Type(&colDef.Typ)
-			mixin.columns.colTypes[i].Scale = colDef.Typ.Scale
-			mixin.columns.colTypes[i].Width = colDef.Typ.Width
+			mixin.columns.colTypes[i] = types.MustTypeFromPlan(colDef.Typ)
 		}
 	}
 
@@ -288,7 +284,8 @@ type withFilterMixin struct {
 type reader struct {
 	withFilterMixin
 
-	source engine.DataSource
+	source   engine.DataSource
+	readSpec *objectio.ColumnReadSpec
 
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
@@ -584,7 +581,11 @@ func NewReader(
 			name:       tableDef.Name,
 			filterHint: filterHint,
 		},
-		source: source,
+		source:   source,
+		readSpec: objectio.NewColumnReadSpecFromTableDef(tableDef),
+	}
+	if remote, ok := source.(*RemoteDataSource); ok {
+		remote.readSpec = r.readSpec
 	}
 	r.columns.phyAddrPos = -1
 	r.filterState.expr = expr
@@ -942,7 +943,7 @@ func (r *reader) read(
 					zap.String("ts", r.ts.DebugString()),
 					zap.Duration("duration", time.Since(start)),
 					zap.Error(err),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("blk", blkStr),
 				)
 			}
@@ -954,13 +955,13 @@ func (r *reader) read(
 			case engine.InMem:
 				buf.WriteString(fmt.Sprintf("[InMem] Source %v || Data %v",
 					r.source.String(),
-					common.MoBatchToString(outBatch, 5),
+					batch.MoBatchToString(outBatch, 5),
 				),
 				)
 			case engine.Persisted:
 				if outBatch.RowCount() > 0 {
 					buf.WriteString(fmt.Sprintf("[Blk] Info %v || Data %v",
-						blkInfo.String(), common.MoBatchToString(outBatch, 5)),
+						blkInfo.String(), batch.MoBatchToString(outBatch, 5)),
 					)
 				}
 			}
@@ -1069,6 +1070,7 @@ func (r *reader) read(
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
 		statsCtx, numRead, numHit = prepareGatherStats(ctx)
 	}
+	statsCtx = objectio.WithColumnReadSpec(statsCtx, r.readSpec)
 
 	policy := fileservice.GetFileServicePolicy(ctx)
 

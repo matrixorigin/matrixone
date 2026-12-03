@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 )
@@ -98,7 +98,7 @@ func (s *taskScheduler) ScheduleTxnTask(
 func (s *taskScheduler) ScheduleMultiScopedTxnTask(
 	ctx *tasks.Context,
 	taskType tasks.TaskType,
-	scopes []common.ID,
+	scopes []model.ID,
 	factory tasks.TxnTaskFactory) (task tasks.Task, err error) {
 	task = NewScheduledTxnTask(ctx, s.db, taskType, scopes, factory)
 	err = s.Schedule(task)
@@ -108,7 +108,7 @@ func (s *taskScheduler) ScheduleMultiScopedTxnTask(
 func (s *taskScheduler) ScheduleMultiScopedTxnTaskWithObserver(
 	ctx *tasks.Context,
 	taskType tasks.TaskType,
-	scopes []common.ID,
+	scopes []model.ID,
 	factory tasks.TxnTaskFactory,
 	observers ...base.Observer) (task tasks.Task, err error) {
 	task = NewScheduledTxnTask(ctx, s.db, taskType, scopes, factory)
@@ -121,7 +121,7 @@ func (s *taskScheduler) ScheduleMultiScopedTxnTaskWithObserver(
 	return
 }
 
-func (s *taskScheduler) CheckAsyncScopes(scopes []common.ID) (err error) {
+func (s *taskScheduler) CheckAsyncScopes(scopes []model.ID) (err error) {
 	dispatcher := s.Dispatchers[tasks.DataCompactionTask].(*asyncJobDispatcher)
 	dispatcher.Lock()
 	defer dispatcher.Unlock()
@@ -131,7 +131,7 @@ func (s *taskScheduler) CheckAsyncScopes(scopes []common.ID) (err error) {
 func (s *taskScheduler) ScheduleMultiScopedFn(
 	ctx *tasks.Context,
 	taskType tasks.TaskType,
-	scopes []common.ID,
+	scopes []model.ID,
 	fn tasks.FuncT) (task tasks.Task, err error) {
 	task = tasks.NewMultiScopedFnTask(ctx, taskType, scopes, fn)
 	err = s.Schedule(task)
@@ -152,7 +152,7 @@ func (s *taskScheduler) ScheduleFn(ctx *tasks.Context, taskType tasks.TaskType, 
 	return
 }
 
-func (s *taskScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scope *common.ID, fn func() error) (task tasks.Task, err error) {
+func (s *taskScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scope *model.ID, fn func() error) (task tasks.Task, err error) {
 	task = tasks.NewScopedFnTask(ctx, taskType, scope, fn)
 	err = s.Schedule(task)
 	return

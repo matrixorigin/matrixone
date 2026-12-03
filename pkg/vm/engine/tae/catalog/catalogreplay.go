@@ -29,9 +29,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -150,7 +150,7 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 		tbl.InsertLocked(un)
 		err = db.AddEntryLocked(tbl, un.GetTxn(), true)
 		if err != nil {
-			logutil.Warn(catalog.SimplePPString(common.PPL3))
+			logutil.Warn(catalog.SimplePPString(model.PPL3))
 			panic(err)
 		}
 		cmd.applyCommitFn = func() {
@@ -365,6 +365,9 @@ func requireReplayFields(bat replayBatch, row int, names ...string) error {
 	return nil
 }
 
+// The synthetic timestamp identifies catalog nodes reconstructed from a checkpoint.
+var checkpointCatalogTS = types.BuildTS(42424242, 0)
+
 // ReplayFromSysTableObjects rebuilds the catalog without retaining raw system
 // table batches. Only owned schemas and their lookup by table identity remain
 // live while columns are read. Replay tasks do not borrow scanner buffers.
@@ -392,8 +395,7 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 	}
 
 	// Keep checkpoint-created entries before WAL operations that may drop them.
-	panguEpoch := types.BuildTS(42424242, 0)
-	txnNode := &txnbase.TxnMVCCNode{Start: panguEpoch, Prepare: panguEpoch, End: panguEpoch}
+	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
 	if err = scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
 		bat := replayBatch{rows, dbTbl.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
@@ -660,7 +662,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tid)
@@ -668,7 +670,7 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	objID := stats.ObjectName().ObjectId()
@@ -800,7 +802,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	rel, err := db.GetTableEntryByID(tbid)
@@ -808,7 +810,7 @@ func (catalog *Catalog) onReplayCheckpointObject(
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
 		}
-		logutil.Info(catalog.SimplePPString(common.PPL3))
+		logutil.Info(catalog.SimplePPString(model.PPL3))
 		panic(err)
 	}
 	newObject := func() *ObjectEntry {

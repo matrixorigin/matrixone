@@ -107,6 +107,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -650,6 +651,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainBuilds = t.LocalDomainBuilds
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
+		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -809,7 +811,9 @@ func isAssertExpressionList(exprs []*plan.Expr) bool {
 	}
 	for _, expr := range exprs {
 		function := expr.GetF()
-		if function == nil || function.GetFunc().GetObjName() != "_check_constraint_assert" {
+		switch function.GetFunc().GetObjName() {
+		case "_check_constraint_assert", "_not_null_assert":
+		default:
 			return false
 		}
 	}
@@ -946,7 +950,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.IsNewUpdate = preCtx.IsNewUpdate
 	op.EstimatedRowCount = 0
 	if preCtx.HasAutoCol && nodes[node.Children[0]].Stats != nil {
-		op.EstimatedRowCount = plan2.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
+		op.EstimatedRowCount = plan.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
 	}
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
@@ -3002,12 +3006,7 @@ func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	if left && len(node.RuntimeFilterProbeList) > 0 {
 		arg.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 	}
@@ -3028,12 +3027,7 @@ func constructShuffleArgForGroup(bucketNum int32, node *plan.Node) *shuffle.Shuf
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	return arg
 }
 

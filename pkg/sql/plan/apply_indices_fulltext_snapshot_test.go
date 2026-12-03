@@ -14,15 +14,17 @@
 
 package plan
 
-// ScanSnapshot propagation into the fulltext2 index search scan built by the covered
-// fast path (#27941).
-
 import (
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
+	// ScanSnapshot propagation into the fulltext2 index search scan built by the covered
+	// fast path (#27941).
+
 	ft2plan "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -423,7 +425,7 @@ func TestFulltext2PeeledIncludeFiltersStayOnBaseScans(t *testing.T) {
 					continue
 				}
 				baseScans++
-				require.Contains(t, FormatExprs(node.FilterList, FormatOption{}), "base_id",
+				require.Contains(t, sqlutil.FormatExprs(node.FilterList, sqlutil.FormatOption{}), "base_id",
 					"base scan %d must re-check the peeled include predicate", node.NodeId)
 			}
 			require.Equal(t, tc.baseScans, baseScans)
@@ -474,7 +476,7 @@ func TestFulltext2ScoreLimitParityWithIncludeFilters(t *testing.T) {
 			}
 			for _, node := range query.Nodes {
 				if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef.GetName() == "ft" {
-					require.Contains(t, FormatExprs(node.FilterList, FormatOption{}), "base_id")
+					require.Contains(t, sqlutil.FormatExprs(node.FilterList, sqlutil.FormatOption{}), "base_id")
 				}
 			}
 		})

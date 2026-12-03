@@ -17,13 +17,13 @@ package merge
 import (
 	"iter"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 const (
-	constMaxMemCap = 12 * common.Const1GBytes // max original memory for an object
+	constMaxMemCap = 12 * mpool.GB // max original memory for an object
 )
 
 func resourceAvailable(

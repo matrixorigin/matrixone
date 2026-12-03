@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -192,7 +193,7 @@ func TestMemoExpressionLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		root := executor.(*memoRootExpressionExecutor)
 		require.Len(t, root.states, 1)
-		require.Equal(t, 2, root.states[0].refs)
+		require.Equal(t, refs.LockedCount(2), root.states[0].refs)
 
 		check := func(v *vector.Vector, want int64) {
 			require.Equal(t, types.Type{Oid: types.T_int64, Size: 8}, *v.GetType())

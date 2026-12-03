@@ -21,6 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -157,7 +159,7 @@ func (builder *QueryBuilder) applyRegularIndexMerge(
 		if !candidate.covering {
 			inputRows := regularIndexBackfillInputRows(base.baseRows, rows)
 			probeRows := inputRows
-			sortedPK := GetSortOrder(node.TableDef, pk) == 0
+			sortedPK := sqlutil.GetSortOrder(node.TableDef, pk) == 0
 			if !sortedPK || builder.optimizerHints != nil && builder.optimizerHints.blockFilter == 2 {
 				probeRows = base.baseRows
 			}

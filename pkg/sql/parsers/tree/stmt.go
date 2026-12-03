@@ -798,6 +798,8 @@ func IsIgnoreStatement(statement Statement) bool {
 		return stmt.IsIgnore()
 	case *Update:
 		return stmt.Ignore
+	case *Delete:
+		return stmt.Ignore
 	case *Load:
 		return isLoadDataIgnore(stmt)
 	default:

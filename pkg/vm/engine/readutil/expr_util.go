@@ -18,17 +18,15 @@ import (
 	"context"
 	"strings"
 
-	"go.uber.org/zap"
-
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"go.uber.org/zap"
 )
 
 func candidateColumnDefinition(expr *plan.Expr, table *plan.TableDef) *plan.ColDef {
@@ -151,8 +149,8 @@ func ConstructInExpr(
 			return nil, err
 		}
 	}
-	colExpr := NewColumnExpr(0, plan2.MakePlan2Type(colVec.GetType()), colName)
-	return plan2.MakeInExpr(
+	colExpr := NewColumnExpr(0, colVec.GetType().PlanType(), colName)
+	return sqlutil.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(length),
@@ -204,7 +202,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 	} else {
 		pos = tableDef.Name2ColIndex[name]
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		// ColPos is local to the scan (and can be a metadata-only slot),
 		// while tableDef is the full relation schema. Validate the name used
 		// for resolution instead of indexing this schema with ColPos.
@@ -214,7 +212,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 				zap.String("col-name", name),
 				zap.Int32("scan-col-pos", colPos),
 				zap.Int32("relation-col-pos", pos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -252,13 +250,13 @@ func evalValue(
 
 	colName := col.Col.Name
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colName == "" {
 			logutil.Error(
 				"Bad-ColExpr",
 				zap.String("col-name", colName),
 				zap.String("pk-name", pkName),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -276,14 +274,14 @@ func evalValue(
 		colPos = tblDef.Name2ColIndex[colName[idx+1:]]
 	}
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colPos != col.Col.ColPos {
 			logutil.Error(
 				"Bad-ColExpr",
 				zap.String("col-name", colName),
 				zap.Int32("col-actual-pos", col.Col.ColPos),
 				zap.Int32("col-expected-pos", colPos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -387,7 +385,7 @@ func getConstBytesFromExpr(exprs []*plan.Expr) ([][]byte, bool) {
 			vals[idx] = nil
 			vals[idx] = append(vals[idx], fExpr.Fold.Data...)
 		} else {
-			logutil.Warnf("const folded val expr is not a fold expr: %s\n", plan2.FormatExpr(exprs[idx], plan2.FormatOption{}))
+			logutil.Warnf("const folded val expr is not a fold expr: %s\n", sqlutil.FormatExpr(exprs[idx], sqlutil.FormatOption{}))
 			return nil, false
 		}
 	}
@@ -421,7 +419,7 @@ func mustColVecValueFromBinaryFuncExpr(expr *plan.Expr_F) (*plan.Expr_Col, []byt
 			return colExpr, fExpr.Fold.Data, ok
 		}
 
-		logutil.Warnf("const folded val expr is not a vec expr: %s\n", plan2.FormatExpr(valExpr, plan2.FormatOption{}))
+		logutil.Warnf("const folded val expr is not a vec expr: %s\n", sqlutil.FormatExpr(valExpr, sqlutil.FormatOption{}))
 		return nil, nil, false
 	}
 
@@ -436,7 +434,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 	}
 
 	containerType := typ.ToType()
-	exprType := plan2.MakePlan2Type(&containerType)
+	exprType := containerType.PlanType()
 
 	return &plan.Expr{
 		Typ: exprType,
@@ -453,7 +451,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	argTypes := make([]types.Type, len(args))
 	for i, arg := range args {
-		argTypes[i] = plan2.MakeTypeByPlan2Expr(arg)
+		argTypes[i] = types.MustTypeFromPlan(arg.Typ)
 	}
 
 	finfo, err := function.GetFunctionByName(context.TODO(), name, argTypes)
@@ -464,7 +462,7 @@ func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	retTyp := finfo.GetReturnType()
 
 	return &plan.Expr{
-		Typ: plan2.MakePlan2Type(&retTyp),
+		Typ: retTyp.PlanType(),
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: &plan.ObjectRef{
@@ -500,7 +498,7 @@ func MakeInExprForTest[T any](
 				Args: []*plan.Expr{
 					arg0,
 					{
-						Typ: plan2.MakePlan2Type(vec.GetType()),
+						Typ: vec.GetType().PlanType(),
 						Expr: &plan.Expr_Vec{
 							Vec: &plan.LiteralVec{
 								Len:  int32(len(vals)),

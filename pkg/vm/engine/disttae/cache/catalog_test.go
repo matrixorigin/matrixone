@@ -41,9 +41,14 @@ func TestCompositePrimaryKeyDoesNotReferenceProjectedColumn(t *testing.T) {
 	wire, err := constraint.MarshalBinary()
 	require.NoError(t, err)
 	projection, defs := getTableDef(&TableItem{Constraint: wire}, buildCanonicalDefs(&TableItem{Constraint: wire}, []engine.TableDef{
-		&engine.AttributeDef{Attr: engine.Attribute{Name: catalog.CPrimaryKeyColName}},
+		&engine.AttributeDef{Attr: engine.Attribute{
+			Name:    catalog.CPrimaryKeyColName,
+			Default: &plan.Default{OriginString: "original"},
+		}},
 	}))
 	require.NotNil(t, projection.Pkey.CompPkeyCol)
+	projection.Pkey.CompPkeyCol.Default.OriginString = "changed"
+	require.Equal(t, "original", projection.Cols[0].Default.OriginString)
 	for _, def := range defs {
 		if c, ok := def.(*engine.ConstraintDef); ok {
 			pk := c.Cts[0].(*engine.PrimaryKeyDef).Pkey
@@ -470,6 +475,7 @@ func TestHasNewerVersion(t *testing.T) {
 		Name:       "t",
 		Id:         3,
 		Version:    2,
+		Owner:      19,
 		Ts:         timestamp.Timestamp{PhysicalTime: 200},
 	})
 
@@ -485,6 +491,13 @@ func TestHasNewerVersion(t *testing.T) {
 		AccountId: 1, DatabaseId: 2, Name: "t", TableId: 3, Version: 1,
 		Ts: timestamp.Timestamp{PhysicalTime: 300},
 	}))
+	// An owner-only change invalidates the relation even when its schema is unchanged.
+	owner := uint32(0)
+	q := &TableChangeQuery{AccountId: 1, DatabaseId: 2, Name: "t", TableId: 3,
+		Version: 2, Ts: timestamp.Timestamp{PhysicalTime: 100}, Owner: &owner}
+	require.True(t, cc.HasNewerVersion(q))
+	owner = 19
+	require.False(t, cc.HasNewerVersion(q))
 }
 
 func TestHasNewerVersionDetectsDatabaseRecreation(t *testing.T) {

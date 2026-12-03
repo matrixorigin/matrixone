@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
@@ -68,12 +69,12 @@ func TestInvalidatedRemoteBindRejectsNewTxnUntilOldCleanup(t *testing.T) {
 		oldRef := source.mu.remoteBindRefs[makeRemoteBindKey(bind)]
 		source.mu.RUnlock()
 		require.True(t, oldRef.invalidated)
-		require.Equal(t, uint64(1), oldRef.refs)
+		require.Equal(t, refs.LockedCount(1), oldRef.refs)
 		require.False(t, source.acquireRemoteBindRef(bind))
 		source.mu.RLock()
 		oldRef = source.mu.remoteBindRefs[makeRemoteBindKey(bind)]
 		source.mu.RUnlock()
-		require.Equal(t, uint64(1), oldRef.refs,
+		require.Equal(t, refs.LockedCount(1), oldRef.refs,
 			"the ref owner must reject direct acquisition of its tombstone")
 
 		republished, err := source.getLockTableWithCreate(
@@ -111,7 +112,7 @@ func TestInvalidatedRemoteBindRejectsNewTxnUntilOldCleanup(t *testing.T) {
 		source.mu.RLock()
 		oldRef = source.mu.remoteBindRefs[makeRemoteBindKey(bind)]
 		source.mu.RUnlock()
-		require.Equal(t, uint64(1), oldRef.refs,
+		require.Equal(t, refs.LockedCount(1), oldRef.refs,
 			"failed admission must not join the invalidated tombstone")
 
 		require.NoError(t, source.Unlock(ctx, oldTxnID, timestamp.Timestamp{}))

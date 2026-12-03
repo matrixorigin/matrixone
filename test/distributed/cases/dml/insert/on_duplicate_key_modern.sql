@@ -381,8 +381,9 @@ drop table if exists t_odku_fk_parent;
 drop table if exists t_odku_action_check;
 create table t_odku_action_check(id int primary key, v int, constraint ck_action check(v >= 0));
 insert into t_odku_action_check values (1, 1);
-insert into t_odku_action_check values (1, -1), (1, 2)
-  on duplicate key update v = values(v);
+-- Valid inputs, but the first UPDATE fails CHECK before the second can repair it.
+insert into t_odku_action_check values (1, 5), (1, 6)
+  on duplicate key update v = values(v) - 6;
 select * from t_odku_action_check;
 insert into t_odku_action_check values (2, -1), (2, 2)
   on duplicate key update v = values(v);
@@ -393,9 +394,47 @@ insert into t_odku_action_check values (1, 3), (1, 4)
 select * from t_odku_action_check;
 drop table t_odku_action_check;
 
+-- Constraints on the offered row apply even when duplicate arbitration would
+-- discard or repair the offending value. A valid sibling must roll back too.
+drop table if exists t_odku_offer;
+create table t_odku_offer (
+  id int primary key,
+  x int,
+  y int not null,
+  v int,
+  constraint ck_offer check (x > 0)
+);
+insert into t_odku_offer values (1, 1, 1, 10);
+insert into t_odku_offer values (2, 1, 2, 30), (1, -1, 2, 40)
+  on duplicate key update x = 1, v = values(v);
+insert into t_odku_offer values (1, 1, null, 50)
+  on duplicate key update v = values(v);
+select * from t_odku_offer order by id;
+-- SQL UNKNOWN passes CHECK. The NULL in the nullable CHECK column is legal.
+insert into t_odku_offer values (2, null, 3, 60)
+  on duplicate key update v = values(v);
+select * from t_odku_offer order by id;
+drop table t_odku_offer;
+
+-- A reused prepared statement must validate the actual parameter value even
+-- when a composite unique key would resolve to a different primary key.
+drop table if exists t_odku_offer_uk;
+create table t_odku_offer_uk (
+  id int primary key, a int, b int, x int not null, v int, unique key (a,b)
+);
+insert into t_odku_offer_uk values (1, 3, 4, 9, 10);
+prepare odku_offer from 'insert into t_odku_offer_uk values (2,3,4,?,20) on duplicate key update v=v+1';
+set @odku_value = 1;
+execute odku_offer using @odku_value;
+set @odku_value = null;
+execute odku_offer using @odku_value;
+select * from t_odku_offer_uk order by id;
+deallocate prepare odku_offer;
+drop table t_odku_offer_uk;
+
 -- A group created by this statement remains insert-originated at its final
--- image. An unrelated CHECK or FK must not lose eligibility merely because
--- the last duplicate action changed only another constrained column.
+-- image. The first offered row must pass CHECK even if the last duplicate
+-- action changes only another constrained column.
 drop table if exists t_odku_final_insert_check;
 create table t_odku_final_insert_check(
   id int primary key,
@@ -412,6 +451,7 @@ insert into t_odku_final_insert_check values (2, 1, 0), (2, 10, 1)
 select id, pid, v from t_odku_final_insert_check;
 drop table t_odku_final_insert_check;
 
+-- An unrelated FK stays eligible for a row created by the current statement.
 drop table if exists t_odku_final_insert_fk_child;
 drop table if exists t_odku_final_insert_fk_parent;
 create table t_odku_final_insert_fk_parent(id int primary key);

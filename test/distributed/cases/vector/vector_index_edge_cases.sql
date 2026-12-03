@@ -67,14 +67,18 @@ LIMIT 3;
 -- Test Case 4: EXPLAIN to verify plan differences
 -- ============================================================================
 
--- EXPLAIN for case without filter (no over-fetch)
--- @separator:table
+-- Retain bounded indexed search while admitting NULLs from the base table.
+-- @regex("Vector Index Scan on idx_vec_edge", true)
+-- @regex("Candidate Limit: 3", true)
+-- @regex("Filter Cond: [^\n]*embedding IS NULL", true)
 EXPLAIN SELECT id, name, score FROM test_vector_edge_cases
 ORDER BY l2_distance(embedding, '[0.863103449344635,0.6232981085777283,0.3308980166912079,0.06355834752321243,0.3109823167324066,0.32518333196640015,0.7296061515808105,0.6375574469566345,0.8872127532958984,0.472214937210083,0.11959424614906311,0.7132447957992554,0.7607850432395935,0.5612772107124329,0.7709671854972839,0.49379560351371765]')
 LIMIT 3;
 
--- EXPLAIN for case with filter (should show over-fetch)
--- @separator:table
+-- The residual SQL predicate must also qualify the NULL branch.
+-- @regex("Vector Index Scan on idx_vec_edge", true)
+-- @regex("Candidate Limit: 3", true)
+-- @regex("Filter Cond: [^\n]*embedding IS NULL[^\n]*score >= 4", true)
 EXPLAIN SELECT id, name, score FROM test_vector_edge_cases
 WHERE score >= 4.0
 ORDER BY l2_distance(embedding, '[0.863103449344635,0.6232981085777283,0.3308980166912079,0.06355834752321243,0.3109823167324066,0.32518333196640015,0.7296061515808105,0.6375574469566345,0.8872127532958984,0.472214937210083,0.11959424614906311,0.7132447957992554,0.7607850432395935,0.5612772107124329,0.7709671854972839,0.49379560351371765]')

@@ -53,6 +53,7 @@ type snapshotScanReaderConfig struct {
 	attrs          []string
 	seqnums        []uint16
 	colTypes       []types.Type
+	readSpec       *objectio.ColumnReadSpec
 	blockFilter    objectio.BlockReadFilter
 	filterSeqnum   uint16
 	filterType     types.Type
@@ -97,9 +98,9 @@ func ScanSnapshotWithCurrentRanges(
 		return moerr.NewInternalErrorNoCtx("snapshot scan requires a non-nil mpool")
 	}
 
-	tbl, err := unwrapTxnTable(rel)
-	if err != nil {
-		return err
+	tbl := unwrapTxnTable(rel)
+	if tbl == nil {
+		return moerr.NewInternalErrorNoCtxf("snapshot scan requires disttae relation, got %T", rel)
 	}
 
 	eng, ok := tbl.eng.(*Engine)
@@ -110,6 +111,7 @@ func ScanSnapshotWithCurrentRanges(
 		)
 	}
 
+	var err error
 	var pState *logtailreplay.PartitionState
 	if relData == nil {
 		pState, err = tbl.getPartitionState(ctx)
@@ -460,6 +462,7 @@ func readSnapshotWithSource(
 	mp *mpool.MPool,
 	onBatch func(*batch.Batch) error,
 ) error {
+	ctx = objectio.WithColumnReadSpec(objectio.WithoutColumnReadSpec(ctx), cfg.readSpec)
 	readerOpts := []readutil.ReaderOption{
 		readutil.WithColumns(cfg.seqnums, cfg.colTypes),
 	}
@@ -507,6 +510,7 @@ func buildSnapshotScanReaderConfig(
 		attrs:    attrs,
 		seqnums:  attrsToSeqnums(attrs, tableDef),
 		colTypes: colTypes,
+		readSpec: objectio.NewColumnReadSpecFromTableDef(tableDef),
 	}
 
 	blockFilter, filterSeqnum, filterType, ok, err := buildSnapshotBlockFilter(tableDef, filterExpr, mp)
@@ -522,17 +526,14 @@ func buildSnapshotScanReaderConfig(
 	return cfg, nil
 }
 
-func unwrapTxnTable(rel engine.Relation) (*txnTable, error) {
+func unwrapTxnTable(rel engine.Relation) *txnTable {
 	switch tbl := rel.(type) {
 	case *txnTable:
-		return tbl, nil
+		return tbl
 	case *txnTableDelegate:
-		return tbl.origin, nil
+		return tbl.origin
 	default:
-		return nil, moerr.NewInternalErrorNoCtxf(
-			"snapshot scan requires disttae relation, got %T",
-			rel,
-		)
+		return nil
 	}
 }
 

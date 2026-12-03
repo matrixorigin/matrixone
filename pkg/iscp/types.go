@@ -18,11 +18,11 @@ import (
 	"bytes"
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -110,7 +110,7 @@ type IterationContext struct {
 }
 
 type ISCPData struct {
-	refcnt atomic.Int32
+	refcnt refs.Count
 
 	// SourceTableID identifies the source relation that produced this batch.
 	// Zero preserves the legacy single-table shape.

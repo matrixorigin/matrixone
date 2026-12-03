@@ -25,12 +25,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
@@ -201,7 +201,7 @@ func TestIVFFlushPreservesPartitionOwnership(t *testing.T) {
 
 func objectIDOnSecondPartition(t *testing.T, id types.Objectid) types.Objectid {
 	t.Helper()
-	for plan2.IVFObjectIDHashToRange(id, 2) != 1 {
+	for shuffle.IVFObjectIDHashToRange(id, 2) != 1 {
 		id[0]++
 		if id[0] == 0 {
 			t.Fatal("deterministic fixture could not find a partition-1 object ID")

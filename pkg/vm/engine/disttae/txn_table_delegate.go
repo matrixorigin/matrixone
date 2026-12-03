@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/fagongzi/goetty/v2/buf"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -71,6 +73,7 @@ func newTxnTableWithItem(
 	tbl := &txnTable{
 		db:            db,
 		accountId:     item.AccountId,
+		owner:         item.Owner,
 		tableId:       item.Id,
 		version:       item.Version,
 		tableName:     item.Name,
@@ -1030,14 +1033,8 @@ func (tbl *txnTableDelegate) UpdateConstraint(
 	return tbl.origin.UpdateConstraint(ctx, c)
 }
 
-func (tbl *txnTableDelegate) TableRenameInTxn(
-	ctx context.Context,
-	constraint [][]byte,
-) error {
-	if tbl.combined.is {
-		return tbl.combined.tbl.TableRenameInTxn(ctx, constraint)
-	}
-	return tbl.origin.TableRenameInTxn(ctx, constraint)
+func (tbl *txnTableDelegate) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return tbl.origin.RenameAsReplacement(ctx, source)
 }
 
 func (tbl *txnTableDelegate) GetTableID(
@@ -1047,6 +1044,13 @@ func (tbl *txnTableDelegate) GetTableID(
 		return tbl.combined.tbl.GetTableID(ctx)
 	}
 	return tbl.origin.GetTableID(ctx)
+}
+
+func (tbl *txnTableDelegate) GetTableIdentity() defines.TableIdentity {
+	if tbl.combined.is {
+		return tbl.combined.tbl.GetTableIdentity()
+	}
+	return tbl.origin.GetTableIdentity()
 }
 
 func (tbl *txnTableDelegate) GetTableName() string {
@@ -1302,16 +1306,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	}
 
 	e := tbl.origin.db.getEng()
-	idx := -1
-	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {
-		if indexID == tbl.origin.tableId {
-			idx = i
-			break
-		}
+	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
+	if idx < 0 {
+		return nil, moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", tbl.origin.tableId, tbl.parent.GetTableName())
 	}
-	if idx == -1 {
-		panic("BUG: index table not found in main table")
-	}
+	parent := tbl.parent.GetTableDef(proc.Ctx)
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
@@ -1324,11 +1323,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
-		_, _, r, err = e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
-			r.GetExtraInfo().IndexTables[idx],
-		)
+		id, err := partitionservice.IndexTableID(proc.Ctx, parent, r.GetTableDef(proc.Ctx), r.GetExtraInfo().GetIndexTables(), idx)
+		if err != nil {
+			return nil, err
+		}
+		_, _, r, err = e.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
 		if err != nil {
 			return nil, err
 		}

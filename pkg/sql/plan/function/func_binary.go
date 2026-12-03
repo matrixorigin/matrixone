@@ -48,8 +48,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/format"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
@@ -6683,7 +6681,7 @@ func FormatWith2Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			val, err := format.GetNumberFormat(string(v1), string(v2), "en_US")
+			val, err := getNumberFormat(string(v1), string(v2), "en_US")
 			if err != nil {
 				return err
 			}
@@ -6815,14 +6813,14 @@ func FormatWith3Args(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 		} else {
 			if null3 {
 				appendLocaleUnknownWarning(proc, "NULL")
-				val, err = format.GetNumberFormat(string(v1), string(v2), "en_US")
+				val, err = getNumberFormat(string(v1), string(v2), "en_US")
 			} else {
 				locale := functionUtil.QuickBytesToStr(v3)
-				if !format.IsValidLocale(locale) {
+				if !isValidLocale(locale) {
 					appendLocaleUnknownWarning(proc, locale)
 					locale = "en_US"
 				}
-				val, err = format.GetNumberFormat(string(v1), string(v2), locale)
+				val, err = getNumberFormat(string(v1), string(v2), locale)
 			}
 			if err != nil {
 				return err
@@ -6868,7 +6866,7 @@ func formatWithNumericFirst(
 			switch {
 			case nullLocale:
 				appendLocaleUnknownWarning(proc, "NULL")
-			case format.IsValidLocale(string(localeBytes)):
+			case isValidLocale(string(localeBytes)):
 				localeValue = string(localeBytes)
 			default:
 				appendLocaleUnknownWarning(proc, functionUtil.QuickBytesToStr(localeBytes))
@@ -6877,9 +6875,9 @@ func formatWithNumericFirst(
 
 		var formatted string
 		if exact {
-			formatted, err = format.GetNumberFormatExact(number, string(scaleValue), localeValue)
+			formatted, err = getNumberFormatExact(number, string(scaleValue), localeValue)
 		} else {
-			formatted, err = format.GetNumberFormat(number, string(scaleValue), localeValue)
+			formatted, err = getNumberFormat(number, string(scaleValue), localeValue)
 		}
 		if err != nil {
 			return err
@@ -10418,7 +10416,7 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	// Precision: the result is materialized as []float32 (metric.PairwiseDistance* is
 	// float32-out by construction), which is the domain the scalar path answers in for float32
 	// elements. The two are not guaranteed bit-identical for Metric_L2Distance: this path
-	// resolves L2DistanceSq[float32] and takes the root, while the scalar moarray.L2Distance
+	// resolves L2DistanceSq[float32] and takes the root, while the scalar arrayL2Distance
 	// calls metric.L2Distance[T]; both sum in float32, in an order that can differ, so a
 	// result can differ by one float32 ULP, the rounding this domain already carries. For float64 the resolver
 	// wraps the kernel in a float64->float32 cast: `l1_distance(vecf64_col, '[16777217]')`
@@ -10508,7 +10506,7 @@ func InnerProductArray[T types.RealNumbers](ivecs []*vector.Vector, result vecto
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.InnerProduct[T](_v1, _v2)
+		return arrayInnerProduct[T](_v1, _v2)
 	})
 }
 
@@ -10522,7 +10520,7 @@ func CosineSimilarityArray[T types.RealNumbers](ivecs []*vector.Vector, result v
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.CosineSimilarity[T](_v1, _v2)
+		return arrayCosineSimilarity[T](_v1, _v2)
 	})
 }
 
@@ -10540,7 +10538,7 @@ func L2DistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L2Distance[T](_v1, _v2)
+		return arrayL2Distance[T](_v1, _v2)
 	})
 }
 
@@ -10563,7 +10561,7 @@ func L1DistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L1Distance[T](_v1, _v2)
+		return arrayL1Distance[T](_v1, _v2)
 	})
 }
 
@@ -11692,6 +11690,310 @@ func StWithin(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 	})
 }
 
+// geometryPayloadValidateShapeForEmpty validates the real shape and
+// coordinates of a payload whose row is about to take the empty-NULL branch.
+// Legacy materialized text must still satisfy the established serialization
+// parser: invalid coordinates or a pseudo-empty shape (for example POINT())
+// surface their error instead of collapsing into SQL NULL. Historical ring
+// structure stays accepted, per the serialization parser's own
+// compatibility contract. For a WGS 84 (SRID 4326) operation, both operands
+// additionally run the established geodetic coordinate check before the
+// empty shortcut may return SQL NULL — the same owned validation the
+// nonempty geodetic path applies at its measurement boundary — so an
+// out-of-range longitude/latitude keeps its typed range error instead of
+// hiding behind the empty shortcut; valid empty geometries carry no
+// coordinates and pass that check. Planar (SRID 0) WKB payloads were already
+// fully parsed while computing the emptiness verdict (geo.ReadWKB /
+// geo.ReadWKBFloat32 inside geometryPayloadEmptinessOnce), so nothing extra
+// is needed for them.
+func geometryPayloadValidateShapeForEmpty(payload []byte, decoded geo.Geometry, srid uint32) error {
+	if payloadIsWKB(payload) {
+		g := decoded
+		if g == nil {
+			var err error
+			g, err = geo.ReadWKB(payload)
+			if err != nil {
+				g, err = geo.ReadWKBFloat32(payload)
+				if err != nil {
+					return moerr.NewInvalidInputNoCtx("invalid geometry payload")
+				}
+			}
+		}
+		if srid != geo.SRIDWGS84 {
+			return nil
+		}
+		return geo.ValidateGeodeticCoordinates(g)
+	}
+	s, _, _, err := decodeGeometryPayload(payload)
+	if err != nil {
+		return err
+	}
+	g, err := geo.ParseWKTForSerialization(s)
+	if err != nil {
+		return moerr.NewInvalidInputNoCtx("invalid geometry payload")
+	}
+	if srid == geo.SRIDWGS84 {
+		return geo.ValidateGeodeticCoordinates(g)
+	}
+	return nil
+}
+
+// geometryPayloadEmptinessOnce is the relation-predicate emptiness
+// classification. Native WKB (float64, or the float32 GEOMETRY32 form) is
+// decoded at most once per evaluated operand and classified on the decoded
+// values: no WKB-to-WKT round trip and no per-child re-decode of a whole
+// collection. The decoded geometry is also returned so the empty branch can
+// reuse it for coordinate validation without a second parse. Legacy text
+// keeps the established text classification, whose decode is cheap string
+// work (a nil geometry is returned for text). Error classes and verdicts
+// match the previous geometryDistancePayloadEmpty path for every payload
+// class (see geometryDecodedEmptiness).
+func geometryPayloadEmptinessOnce(payload []byte) (bool, geo.Geometry, error) {
+	if !payloadIsWKB(payload) {
+		empty, err := geometryDistancePayloadEmpty(payload)
+		return empty, nil, err
+	}
+	g, err := geo.ReadWKB(payload)
+	if err != nil {
+		g, err = geo.ReadWKBFloat32(payload)
+		if err != nil {
+			return false, nil, moerr.NewInvalidInputNoCtx("invalid geometry payload")
+		}
+	}
+	empty, err := geometryDecodedEmptiness(g)
+	return empty, g, err
+}
+
+// geometryDecodedEmptiness mirrors the established text classification's
+// verdicts on an already-decoded geometry. Typed empty MULTI* members are
+// examined directly on the decoded values, which matches that classification's
+// behavior of typing a bare EMPTY member into an empty child before
+// recursing. Geometry collection children are well-typed, so they recurse
+// without error; the nesting bound is enforced by the WKB readers themselves
+// (depth > 64 fails the decode with the same wrapped invalid-input error as
+// before).
+func geometryDecodedEmptiness(g geo.Geometry) (bool, error) {
+	switch v := g.(type) {
+	case geo.Point:
+		return v.IsEmpty, nil
+	case geo.LineString:
+		return len(v.Points) == 0, nil
+	case geo.Polygon:
+		return len(v.Rings) == 0, nil
+	case geo.MultiPoint:
+		for _, member := range v.Points {
+			if !member.IsEmpty {
+				return false, nil
+			}
+		}
+		return true, nil
+	case geo.MultiLineString:
+		for _, member := range v.Lines {
+			if len(member.Points) != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
+	case geo.MultiPolygon:
+		for _, member := range v.Polygons {
+			if len(member.Rings) != 0 {
+				return false, nil
+			}
+		}
+		return true, nil
+	case geo.GeometryCollection:
+		for _, member := range v.Geometries {
+			empty, err := geometryDecodedEmptiness(member)
+			if err != nil {
+				return false, err
+			}
+			if !empty {
+				return false, nil
+			}
+		}
+		return true, nil
+	default:
+		return false, moerr.NewInvalidInputNoCtx("invalid geometry payload")
+	}
+}
+
+// stBinaryGeometryRelation evaluates a binary spatial relation predicate row
+// by row. Per the MySQL 8.0 object-shape contract for spatial relation
+// functions, a row whose either operand is a valid empty geometry yields SQL
+// NULL instead of a predicate result. Both evaluated operands run the
+// established decode first, mirroring ST_DISTANCE's two-sided ordering, and
+// the empty branch additionally validates the real shape/coordinates of both
+// operands, so a malformed payload keeps its original error instead of
+// collapsing into NULL. Folding keeps the row-driven error ordering of the
+// opBinary WithErrorCheck template that used to serve these predicates, now
+// that the select list no longer skips rows: every row is driven through
+// this function, a constant pair is fetched and evaluated exactly once per
+// batch and that verdict is broadcast to all rows, and a one-sided constant
+// is fetched once and validated lazily at its first non-NULL row, avoiding
+// repeated reparse of the same payload.
+func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, srid uint32, predicate func([]byte, []byte) (bool, error)) error {
+	left := vector.GenerateFunctionStrParameter(ivecs[0])
+	right := vector.GenerateFunctionStrParameter(ivecs[1])
+	rs := vector.MustFunctionResult[bool](result)
+
+	// relationOfPair validates both operands through the established decode
+	// before the emptiness decision, then runs the selected predicate kernel.
+	relationOfPair := func(v1, v2 []byte) (bool, bool, error) {
+		emptyLeft, decodedLeft, err := geometryPayloadEmptinessOnce(v1)
+		if err != nil {
+			return false, false, err
+		}
+		emptyRight, decodedRight, err := geometryPayloadEmptinessOnce(v2)
+		if err != nil {
+			return false, false, err
+		}
+		if emptyLeft || emptyRight {
+			// Both operands must be valid and at least one of them empty
+			// before the row may become SQL NULL. Each operand's decode from
+			// the emptiness step — including the float32 fallback result —
+			// is reused here, so no second parse happens.
+			if err := geometryPayloadValidateShapeForEmpty(v1, decodedLeft, srid); err != nil {
+				return false, false, err
+			}
+			if err := geometryPayloadValidateShapeForEmpty(v2, decodedRight, srid); err != nil {
+				return false, false, err
+			}
+			return false, true, nil
+		}
+		r, err := geometryPredicateBySRID(srid, v1, v2, predicate)
+		if err != nil {
+			return false, false, err
+		}
+		return r, false, nil
+	}
+
+	c1, c2 := ivecs[0].IsConst(), ivecs[1].IsConst()
+
+	if c1 && c2 {
+		v1, n1 := left.GetStrValue(0)
+		v2, n2 := right.GetStrValue(0)
+		if n1 || n2 {
+			for i := uint64(0); i < uint64(length); i++ {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		// The pair is invariant across the batch: evaluate it exactly once
+		// and broadcast that verdict to all rows.
+		r, isNull, err := relationOfPair(v1, v2)
+		if err != nil {
+			return err
+		}
+		for i := uint64(0); i < uint64(length); i++ {
+			rowNull := isNull
+			if err := rs.Append(r, rowNull); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if c1 != c2 {
+		// One-sided constant: fetch the constant operand once and validate it
+		// lazily at its first evaluated row. Operand order into the predicate
+		// kernel is preserved.
+		constParam, varParam := left, right
+		constIsLeft := c1
+		if c2 {
+			constParam, varParam = right, left
+		}
+		cv, cn := constParam.GetStrValue(0)
+		if cn {
+			for i := uint64(0); i < uint64(length); i++ {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		constEmpty, constValidated := false, false
+		var constDecoded geo.Geometry
+		constShapeValidated := false
+		var constShapeErr error
+		for i := uint64(0); i < uint64(length); i++ {
+			vv, vn := varParam.GetStrValue(i)
+			if vn {
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if !constValidated {
+				emptyConst, decodedConst, err := geometryPayloadEmptinessOnce(cv)
+				if err != nil {
+					return err
+				}
+				constEmpty, constDecoded, constValidated = emptyConst, decodedConst, true
+			}
+			emptyVar, decodedVar, err := geometryPayloadEmptinessOnce(vv)
+			if err != nil {
+				return err
+			}
+			if constEmpty || emptyVar {
+				// A row that takes the empty branch needs both operands valid
+				// and at least one of them empty before it may become SQL
+				// NULL. The constant side's decoded geometry is cached at its
+				// first evaluated row and fully validated at most once per
+				// batch; the varying operand reuses its per-row decode.
+				if !constShapeValidated {
+					constShapeErr = geometryPayloadValidateShapeForEmpty(cv, constDecoded, srid)
+					constShapeValidated = true
+				}
+				if constShapeErr != nil {
+					return constShapeErr
+				}
+				if err := geometryPayloadValidateShapeForEmpty(vv, decodedVar, srid); err != nil {
+					return err
+				}
+				if err := rs.Append(false, true); err != nil {
+					return err
+				}
+				continue
+			}
+			var v1, v2 []byte
+			if constIsLeft {
+				v1, v2 = cv, vv
+			} else {
+				v1, v2 = vv, cv
+			}
+			r, err := geometryPredicateBySRID(srid, v1, v2, predicate)
+			if err != nil {
+				return err
+			}
+			if err := rs.Append(r, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		v1, n1 := left.GetStrValue(i)
+		v2, n2 := right.GetStrValue(i)
+		if n1 || n2 {
+			if err := rs.Append(false, true); err != nil {
+				return err
+			}
+			continue
+		}
+		r, isNull, err := relationOfPair(v1, v2)
+		if err != nil {
+			return err
+		}
+		if err := rs.Append(r, isNull); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func StIntersects(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	emptyBatch, err := checkBinaryGeometryTypeSRID("ST_INTERSECTS", ivecs, length)
 	if err != nil {
@@ -11701,9 +12003,7 @@ func StIntersects(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 		return nil
 	}
 	srid := sridFromTypeWidth(ivecs[0].GetType().Width)
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryPredicateBySRID(srid, v1, v2, geometryIntersects)
-	})
+	return stBinaryGeometryRelation(ivecs, result, length, srid, geometryIntersects)
 }
 
 func StDisjoint(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -11715,9 +12015,7 @@ func StDisjoint(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 		return nil
 	}
 	srid := sridFromTypeWidth(ivecs[0].GetType().Width)
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](ivecs, result, proc, length, func(v1, v2 []byte) (bool, error) {
-		return geometryPredicateBySRID(srid, v1, v2, geometryDisjoint)
-	})
+	return stBinaryGeometryRelation(ivecs, result, length, srid, geometryDisjoint)
 }
 
 func StTouches(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -14805,7 +15103,7 @@ func L2DistanceSqArray[T types.RealNumbers](ivecs []*vector.Vector, result vecto
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.L2DistanceSq[T](_v1, _v2)
+		return arrayL2DistanceSq[T](_v1, _v2)
 	})
 }
 
@@ -14823,7 +15121,7 @@ func CosineDistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vec
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (out float64, err error) {
 		_v1 := types.BytesToArray[T](v1)
 		_v2 := types.BytesToArray[T](v2)
-		return moarray.CosineDistance[T](_v1, _v2)
+		return arrayCosineDistance[T](_v1, _v2)
 	})
 }
 
@@ -14844,12 +15142,22 @@ func CosineDistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vec
 func arrayDistanceNarrow[T types.ArrayElement](
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
 	m metric.MetricType, sqrtResult bool) error {
-	kernel, err := metric.ResolveDistanceFn[T, float64](m)
+	score, err := narrowSQLDistance[T](m, sqrtResult)
 	if err != nil {
 		return err
 	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (float64, error) {
-		d, e := kernel(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
+		return score(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
+	})
+}
+
+func narrowSQLDistance[T types.ArrayElement](m metric.MetricType, sqrtResult bool) (func([]T, []T) (float64, error), error) {
+	kernel, err := metric.ResolveDistanceFn[T, float64](m)
+	if err != nil {
+		return nil, err
+	}
+	return func(v1, v2 []T) (float64, error) {
+		d, e := kernel(v1, v2)
 		if e != nil {
 			return 0, e
 		}
@@ -14859,13 +15167,13 @@ func arrayDistanceNarrow[T types.ArrayElement](
 		// The narrow kernels accumulate in float32 and return a raw non-finite value
 		// when the magnitude overflows the element domain (they do not check -- see
 		// metric/metric_nonfinite_contract_test.go). This per-row consumer boundary is
-		// where that is rejected, matching moarray's f32/f64 scalar path (#29496).
+		// where that is rejected, matching the f32/f64 scalar path (#29496).
 		return metric.CheckFiniteDist(d, metric.MetricWhat(m))
-	})
+	}, nil
 }
 
 // arrayDistanceViaF32 is retained only for cosine_similarity, whose float32
-// downcast corner-case handling (see moarray.CosineSimilarity) has no integer-
+// downcast corner-case handling (see arrayCosineSimilarity) has no integer-
 // kernel equivalent. Operands are upcast to []float32 and run through the f32
 // kernel.
 func arrayDistanceViaF32[T types.ArrayElement](
@@ -14899,7 +15207,7 @@ func CosineDistanceArrayViaF32[T types.ArrayElement](ivecs []*vector.Vector, res
 }
 
 func CosineSimilarityArrayViaF32[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return arrayDistanceViaF32[T](ivecs, result, proc, length, moarray.CosineSimilarity[float32])
+	return arrayDistanceViaF32[T](ivecs, result, proc, length, arrayCosineSimilarity[float32])
 }
 
 func castBinaryArrayToInt(array []uint8) int64 {

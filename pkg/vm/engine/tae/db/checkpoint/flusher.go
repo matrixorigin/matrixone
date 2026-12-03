@@ -24,13 +24,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -644,7 +646,7 @@ func (flusher *flushImpl) collectTableMemUsage(entry *logtail.DirtyTreeEntry, la
 		return b.asize - a.asize // sort by asize desc
 	})
 
-	pressure := float64(totalSize) / float64(common.RuntimeOverallFlushMemCap.Load())
+	pressure := float64(totalSize) / float64(RuntimeOverallFlushMemCap.Load())
 	if pressure > 1.0 {
 		pressure = 1.0
 	}
@@ -691,7 +693,7 @@ func (flusher *flushImpl) collectTableMemUsage(entry *logtail.DirtyTreeEntry, la
 		logutil.Info(
 			"flusher.collect.mem.usage",
 			zap.Float64("pressure", pressure),
-			zap.String("size", common.HumanReadableBytes(totalSize)),
+			zap.String("size", units.BytesSize(float64(totalSize))),
 		)
 	} else {
 		flusher.logThrottleMu.Unlock()
@@ -815,7 +817,7 @@ func (flusher *flushImpl) fireFlushTabletailWithPolicy(
 			chunk = chunk[:0] // remove the placeholder
 		}
 		// The factory captures this slice; keep each admitted chunk immutable.
-		scopes := make([]common.ID, 0, len(chunk)+len(readyTombstones))
+		scopes := make([]model.ID, 0, len(chunk)+len(readyTombstones))
 		for _, meta := range chunk {
 			scopes = append(scopes, *meta.AsCommonID())
 		}
@@ -904,11 +906,11 @@ func (flusher *flushImpl) checkFlushConditionAndFire(
 				return true
 			}
 			// this table is too large, flush it
-			if asize+dsize > int(common.FlushMemCapacity.Load()) {
+			if asize+dsize > int(FlushMemCapacity.Load()) {
 				return true
 			}
 			// unflushed data is too large, flush it
-			if asize > common.Const1MBytes {
+			if asize > mpool.MB {
 				if pressureDraw < 0 {
 					pressureDraw = rand.Float64()
 				}
@@ -923,8 +925,8 @@ func (flusher *flushImpl) checkFlushConditionAndFire(
 			logutil.Info(
 				"flusher.table.tail",
 				zap.String("name", table.GetLastestSchemaLocked(false).Name),
-				zap.String("size", common.HumanReadableBytes(asize+dsize)),
-				zap.String("dsize", common.HumanReadableBytes(dsize)),
+				zap.String("size", units.BytesSize(float64(asize+dsize))),
+				zap.String("dsize", units.BytesSize(float64(dsize))),
 				zap.Duration("count-down", time.Until(table.Stats.GetFlushDeadline())),
 				zap.Bool("ready", ready),
 			)
@@ -988,7 +990,7 @@ func (flusher *flushImpl) ForceFlushWithInterval(
 	if flushInterval <= 0 {
 		flushInterval = cfg.ForceFlushCheckInterval
 	}
-	if err = common.RetryWithInterval(
+	if err = util.RetryWithInterval(
 		ctx,
 		op,
 		flushInterval,
@@ -1052,7 +1054,7 @@ func (flusher *flushImpl) FlushTable(
 
 	cfg := flusher.mutableCfg.Load()
 
-	err = common.RetryWithInterval(
+	err = util.RetryWithInterval(
 		ctx,
 		op,
 		cfg.ForceFlushCheckInterval,

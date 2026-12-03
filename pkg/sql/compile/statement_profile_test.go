@@ -40,6 +40,8 @@ func TestInternalStatementProfile(t *testing.T) {
 		{"replace into t select 10/0", "Replace", tree.QueryTypeDML, false},
 		{"update t set a=10/0", "Update", tree.QueryTypeDML, false},
 		{"update ignore t set a=10/0", "Update", tree.QueryTypeDML, true},
+		{"delete from t where 1/a=1", "Delete", tree.QueryTypeDML, false},
+		{"delete ignore from t where 1/a=1", "Delete", tree.QueryTypeDML, true},
 		{"load data infile 'x' ignore into table t", "Load", tree.QueryTypeDML, true},
 		{"load data infile 'x' into table t ignore 1 lines", "Load", tree.QueryTypeDML, false},
 		{"select 10/0", "Select", tree.QueryTypeDQL, false},
