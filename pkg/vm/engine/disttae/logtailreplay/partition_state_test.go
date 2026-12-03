@@ -3172,6 +3172,11 @@ func TestTombstoneReplayReclamationBoundaries(t *testing.T) {
 				expected = append(expected, rowIDs[3])
 			}
 			checkRows(expected)
+			// An activation can re-deliver row deletes after the ordinary
+			// stream has already retired their appendable tombstone object.
+			state.HandleRowsDelete(t.Context(), encoded, packer, pool)
+			replay()
+			checkRows(expected)
 			entry.DeleteTime = types.TS{}
 			replay()
 			checkRows(expected)

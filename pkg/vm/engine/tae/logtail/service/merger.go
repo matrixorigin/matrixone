@@ -38,6 +38,17 @@ func newLogtailMerger(l ...*LogtailPhase) *logtailMerger {
 	return &lm
 }
 
+func mergeActivationPhases(first, second LogtailPhase) (logtail.TableLogtail, func()) {
+	// A checkpoint in (first.Ts, target] seals the entire earlier prefix.
+	// A single pull to target would return only commands after that checkpoint.
+	// Replaying the old prefix into the already-live partition can resurrect
+	// rows which the normal stream has already flushed.
+	if second.tail.CkpLocation != "" {
+		first.tail.Commands = nil
+	}
+	return newLogtailMerger(&first, &second).Merge()
+}
+
 // Merge merges all instances and return one logtail.TableLogtail
 // and a callback function.
 func (m *logtailMerger) Merge() (logtail.TableLogtail, func()) {

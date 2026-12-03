@@ -575,7 +575,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 		// causing logic err of the objects' visibility(dead object back to life!!).
 		//
 		// if this happened, just skip this object will be fine,
-		if !old.DeleteTime.IsEmpty() {
+		if !old.DeleteTime.IsEmpty() && objEntry.DeleteTime.IsEmpty() {
 			return
 		}
 	}
@@ -858,7 +858,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 			// causing logic err of the objects' visibility(dead object back to life!!).
 			//
 			// if this happened, just skip this object will be fine,
-			if !old.DeleteTime.IsEmpty() {
+			if !old.DeleteTime.IsEmpty() && objEntry.DeleteTime.IsEmpty() {
 				continue
 			}
 		}

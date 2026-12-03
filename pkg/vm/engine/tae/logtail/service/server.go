@@ -1092,10 +1092,10 @@ func (s *LogtailServer) sendActivation(ctx context.Context, p1 *catalogActivatio
 			)
 			return
 		}
-		merged, mergedCloseCB := newLogtailMerger(
-			&LogtailPhase{tail: p1.tails[i], closeCB: p1.takeCloseCB(i)},
-			&LogtailPhase{tail: phase2Tail, closeCB: closeCB},
-		).Merge()
+		merged, mergedCloseCB := mergeActivationPhases(
+			LogtailPhase{tail: p1.tails[i], closeCB: p1.takeCloseCB(i)},
+			LogtailPhase{tail: phase2Tail, closeCB: closeCB},
+		)
 		allCloseCBs = append(allCloseCBs, mergedCloseCB)
 
 		if !isEmptyLogtail(merged) {
@@ -1103,6 +1103,12 @@ func (s *LogtailServer) sendActivation(ctx context.Context, p1 *catalogActivatio
 		}
 	}
 
+	// The stream may have filtered its final event. Order the target through
+	// normal CN apply before the ACK, just as for a read barrier.
+	if err := act.session.TrySendProgressResponse(sendCtx, targetTS); err != nil {
+		activationErr = err
+		return
+	}
 	// Transfer cleanup ownership to the response path.
 	responseCB := composeCloseCallback(allCloseCBs...)
 	allCloseCBs = nil

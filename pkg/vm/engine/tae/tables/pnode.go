@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -299,12 +300,6 @@ func (node *persistedNode) ScanDataInRange(
 		return nil
 	}
 
-	readSchema := meta.GetTable().GetLastestSchema(meta.IsTombstone)
-	colIdxes := make([]int, 0, len(readSchema.ColDefs))
-	for i := range readSchema.ColDefs {
-		colIdxes = append(colIdxes, i)
-	}
-
 	id := meta.AsCommonID()
 	id.SetBlockOffset(0)
 	location, err := node.object.buildMetalocation(0)
@@ -315,6 +310,29 @@ func (node *persistedNode) ScanDataInRange(
 		return nil
 	}
 
+	readSchema := meta.GetTable().GetLastestSchema(meta.IsTombstone)
+	// A flushed appendable keeps its write schema. An ALTER after end
+	// must not change either the columns or the version of a historical pull.
+	if !meta.IsTombstone && readSchema.Version != 0 {
+		reader, err := objectio.NewObjectReaderWithStr(location.Name().String(), node.object.GetFs())
+		if err != nil {
+			return err
+		}
+		header, err := reader.ReadHeader(ctx, mp)
+		if err != nil {
+			return err
+		}
+		if version := header.SchemaVersion(); version != readSchema.Version {
+			readSchema = meta.GetTable().GetVersionSchema(version)
+			if readSchema == nil {
+				return moerr.NewInternalErrorf(ctx, "table %d has no schema of version %d", meta.GetTable().ID, version)
+			}
+		}
+	}
+	colIdxes := make([]int, len(readSchema.ColDefs))
+	for i := range colIdxes {
+		colIdxes[i] = i
+	}
 	vecs, _, _, err := LoadPersistedColumnData(
 		ctx, readSchema, node.object.rt, id, colIdxes, location, mp, nil, true,
 	)
