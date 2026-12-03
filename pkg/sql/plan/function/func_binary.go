@@ -11692,24 +11692,48 @@ func StWithin(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc 
 
 // geometryPayloadValidateShapeForEmpty validates the real shape and
 // coordinates of a payload whose row is about to take the empty-NULL branch.
-// Native WKB payloads were already fully parsed while computing the emptiness
-// verdict (geo.ReadWKB / geo.ReadWKBFloat32 inside the once-per-operand
-// decode in geometryPayloadEmptinessOnce), so nothing extra is needed for
-// them. Legacy materialized text must still satisfy the established
-// serialization parser: invalid coordinates or a pseudo-empty shape (for
-// example POINT()) surface their error instead of collapsing into SQL NULL.
-// Historical ring structure stays accepted, per the serialization parser's
-// own compatibility contract.
-func geometryPayloadValidateShapeForEmpty(payload []byte) error {
+// Legacy materialized text must still satisfy the established serialization
+// parser: invalid coordinates or a pseudo-empty shape (for example POINT())
+// surface their error instead of collapsing into SQL NULL. Historical ring
+// structure stays accepted, per the serialization parser's own
+// compatibility contract. For a WGS 84 (SRID 4326) operation, both operands
+// additionally run the established geodetic coordinate check before the
+// empty shortcut may return SQL NULL — the same owned validation the
+// nonempty geodetic path applies at its measurement boundary — so an
+// out-of-range longitude/latitude keeps its typed range error instead of
+// hiding behind the empty shortcut; valid empty geometries carry no
+// coordinates and pass that check. Planar (SRID 0) WKB payloads were already
+// fully parsed while computing the emptiness verdict (geo.ReadWKB /
+// geo.ReadWKBFloat32 inside geometryPayloadEmptinessOnce), so nothing extra
+// is needed for them.
+func geometryPayloadValidateShapeForEmpty(payload []byte, decoded geo.Geometry, srid uint32) error {
 	if payloadIsWKB(payload) {
-		return nil
+		g := decoded
+		if g == nil {
+			var err error
+			g, err = geo.ReadWKB(payload)
+			if err != nil {
+				g, err = geo.ReadWKBFloat32(payload)
+				if err != nil {
+					return moerr.NewInvalidInputNoCtx("invalid geometry payload")
+				}
+			}
+		}
+		if srid != geo.SRIDWGS84 {
+			return nil
+		}
+		return geo.ValidateGeodeticCoordinates(g)
 	}
 	s, _, _, err := decodeGeometryPayload(payload)
 	if err != nil {
 		return err
 	}
-	if _, err := geo.ParseWKTForSerialization(s); err != nil {
+	g, err := geo.ParseWKTForSerialization(s)
+	if err != nil {
 		return moerr.NewInvalidInputNoCtx("invalid geometry payload")
+	}
+	if srid == geo.SRIDWGS84 {
+		return geo.ValidateGeodeticCoordinates(g)
 	}
 	return nil
 }
@@ -11718,22 +11742,26 @@ func geometryPayloadValidateShapeForEmpty(payload []byte) error {
 // classification. Native WKB (float64, or the float32 GEOMETRY32 form) is
 // decoded at most once per evaluated operand and classified on the decoded
 // values: no WKB-to-WKT round trip and no per-child re-decode of a whole
-// collection. Legacy text keeps the established text classification, whose
-// decode is cheap string work. Error classes and verdicts match the previous
-// geometryDistancePayloadEmpty path for every payload class (see
-// geometryDecodedEmptiness).
-func geometryPayloadEmptinessOnce(payload []byte) (bool, error) {
+// collection. The decoded geometry is also returned so the empty branch can
+// reuse it for coordinate validation without a second parse. Legacy text
+// keeps the established text classification, whose decode is cheap string
+// work (a nil geometry is returned for text). Error classes and verdicts
+// match the previous geometryDistancePayloadEmpty path for every payload
+// class (see geometryDecodedEmptiness).
+func geometryPayloadEmptinessOnce(payload []byte) (bool, geo.Geometry, error) {
 	if !payloadIsWKB(payload) {
-		return geometryDistancePayloadEmpty(payload)
+		empty, err := geometryDistancePayloadEmpty(payload)
+		return empty, nil, err
 	}
 	g, err := geo.ReadWKB(payload)
 	if err != nil {
 		g, err = geo.ReadWKBFloat32(payload)
 		if err != nil {
-			return false, moerr.NewInvalidInputNoCtx("invalid geometry payload")
+			return false, nil, moerr.NewInvalidInputNoCtx("invalid geometry payload")
 		}
 	}
-	return geometryDecodedEmptiness(g)
+	empty, err := geometryDecodedEmptiness(g)
+	return empty, g, err
 }
 
 // geometryDecodedEmptiness mirrors the established text classification's
@@ -11796,36 +11824,38 @@ func geometryDecodedEmptiness(g geo.Geometry) (bool, error) {
 // established decode first, mirroring ST_DISTANCE's two-sided ordering, and
 // the empty branch additionally validates the real shape/coordinates of both
 // operands, so a malformed payload keeps its original error instead of
-// collapsing into NULL. Folding matches the opBinary WithErrorCheck template
-// that used to serve these predicates: a fully skipped batch performs no
-// evaluation, constant pairs are fetched and evaluated exactly once per
-// batch, and a one-sided constant is fetched once and validated lazily at its
-// first evaluated row, avoiding repeated reparse of the same payload while
-// keeping the template's row-driven error ordering.
-func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, srid uint32, predicate func([]byte, []byte) (bool, error)) error {
+// collapsing into NULL. Folding keeps the row-driven error ordering of the
+// opBinary WithErrorCheck template that used to serve these predicates, now
+// that the select list no longer skips rows: every row is driven through
+// this function, a constant pair is fetched and evaluated exactly once per
+// batch and that verdict is broadcast to all rows, and a one-sided constant
+// is fetched once and validated lazily at its first non-NULL row, avoiding
+// repeated reparse of the same payload.
+func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, srid uint32, predicate func([]byte, []byte) (bool, error)) error {
 	left := vector.GenerateFunctionStrParameter(ivecs[0])
 	right := vector.GenerateFunctionStrParameter(ivecs[1])
 	rs := vector.MustFunctionResult[bool](result)
 
-
 	// relationOfPair validates both operands through the established decode
 	// before the emptiness decision, then runs the selected predicate kernel.
 	relationOfPair := func(v1, v2 []byte) (bool, bool, error) {
-		emptyLeft, err := geometryPayloadEmptinessOnce(v1)
+		emptyLeft, decodedLeft, err := geometryPayloadEmptinessOnce(v1)
 		if err != nil {
 			return false, false, err
 		}
-		emptyRight, err := geometryPayloadEmptinessOnce(v2)
+		emptyRight, decodedRight, err := geometryPayloadEmptinessOnce(v2)
 		if err != nil {
 			return false, false, err
 		}
 		if emptyLeft || emptyRight {
 			// Both operands must be valid and at least one of them empty
-			// before the row may become SQL NULL.
-			if err := geometryPayloadValidateShapeForEmpty(v1); err != nil {
+			// before the row may become SQL NULL. Each operand's decode from
+			// the emptiness step — including the float32 fallback result —
+			// is reused here, so no second parse happens.
+			if err := geometryPayloadValidateShapeForEmpty(v1, decodedLeft, srid); err != nil {
 				return false, false, err
 			}
-			if err := geometryPayloadValidateShapeForEmpty(v2); err != nil {
+			if err := geometryPayloadValidateShapeForEmpty(v2, decodedRight, srid); err != nil {
 				return false, false, err
 			}
 			return false, true, nil
@@ -11850,15 +11880,14 @@ func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResu
 			}
 			return nil
 		}
-		// The pair is invariant across the batch: evaluate it exactly once.
-		// Masked rows still receive the NULL the selection expects, like the
-		// template that writes the folded value and nulls masked rows.
+		// The pair is invariant across the batch: evaluate it exactly once
+		// and broadcast that verdict to all rows.
 		r, isNull, err := relationOfPair(v1, v2)
 		if err != nil {
 			return err
 		}
 		for i := uint64(0); i < uint64(length); i++ {
-			rowNull := isNull || (masked && selectList.Contains(i))
+			rowNull := isNull
 			if err := rs.Append(r, rowNull); err != nil {
 				return err
 			}
@@ -11885,9 +11914,11 @@ func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResu
 			return nil
 		}
 		constEmpty, constValidated := false, false
+		var constDecoded geo.Geometry
 		constShapeValidated := false
 		var constShapeErr error
-		for i := uint64(0); i < uint64(length); i++ {			vv, vn := varParam.GetStrValue(i)
+		for i := uint64(0); i < uint64(length); i++ {
+			vv, vn := varParam.GetStrValue(i)
 			if vn {
 				if err := rs.Append(false, true); err != nil {
 					return err
@@ -11895,30 +11926,30 @@ func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResu
 				continue
 			}
 			if !constValidated {
-				emptyConst, err := geometryPayloadEmptinessOnce(cv)
+				emptyConst, decodedConst, err := geometryPayloadEmptinessOnce(cv)
 				if err != nil {
 					return err
 				}
-				constEmpty, constValidated = emptyConst, true
+				constEmpty, constDecoded, constValidated = emptyConst, decodedConst, true
 			}
-			emptyVar, err := geometryPayloadEmptinessOnce(vv)
+			emptyVar, decodedVar, err := geometryPayloadEmptinessOnce(vv)
 			if err != nil {
 				return err
 			}
 			if constEmpty || emptyVar {
 				// A row that takes the empty branch needs both operands valid
 				// and at least one of them empty before it may become SQL
-				// NULL. The constant side is fully validated at most once
-				// per batch; the varying operand is validated per evaluated
-				// row.
+				// NULL. The constant side's decoded geometry is cached at its
+				// first evaluated row and fully validated at most once per
+				// batch; the varying operand reuses its per-row decode.
 				if !constShapeValidated {
-					constShapeErr = geometryPayloadValidateShapeForEmpty(cv)
+					constShapeErr = geometryPayloadValidateShapeForEmpty(cv, constDecoded, srid)
 					constShapeValidated = true
 				}
 				if constShapeErr != nil {
 					return constShapeErr
 				}
-				if err := geometryPayloadValidateShapeForEmpty(vv); err != nil {
+				if err := geometryPayloadValidateShapeForEmpty(vv, decodedVar, srid); err != nil {
 					return err
 				}
 				if err := rs.Append(false, true); err != nil {
@@ -11943,7 +11974,8 @@ func stBinaryGeometryRelation(ivecs []*vector.Vector, result vector.FunctionResu
 		return nil
 	}
 
-	for i := uint64(0); i < uint64(length); i++ {		v1, n1 := left.GetStrValue(i)
+	for i := uint64(0); i < uint64(length); i++ {
+		v1, n1 := left.GetStrValue(i)
 		v2, n2 := right.GetStrValue(i)
 		if n1 || n2 {
 			if err := rs.Append(false, true); err != nil {
@@ -11971,7 +12003,7 @@ func StIntersects(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 		return nil
 	}
 	srid := sridFromTypeWidth(ivecs[0].GetType().Width)
-	return stBinaryGeometryRelation(ivecs, result, length, selectList, srid, geometryIntersects)
+	return stBinaryGeometryRelation(ivecs, result, length, srid, geometryIntersects)
 }
 
 func StDisjoint(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -11983,7 +12015,7 @@ func StDisjoint(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 		return nil
 	}
 	srid := sridFromTypeWidth(ivecs[0].GetType().Width)
-	return stBinaryGeometryRelation(ivecs, result, length, selectList, srid, geometryDisjoint)
+	return stBinaryGeometryRelation(ivecs, result, length, srid, geometryDisjoint)
 }
 
 func StTouches(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {

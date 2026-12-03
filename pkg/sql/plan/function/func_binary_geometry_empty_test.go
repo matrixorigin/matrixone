@@ -209,7 +209,9 @@ func runStRelationSridCase(
 func TestStRelationEmptyWithSRID(t *testing.T) {
 	geom0 := types.T_geometry.ToType()
 	geom4326 := types.T_geometry.ToType()
-	geom4326.Width = 4326
+	// Width encodes SRID as width-1 (sridFromTypeWidth), so WGS 84 geometry
+	// types use Width 4327 for SRID 4326 (Width 4326 would encode SRID 4325).
+	geom4326.Width = 4327
 
 	t.Run("wgs84 empty is null", func(t *testing.T) {
 		runStRelationSridCase(t, "intersects 4326 empty", StIntersects,
@@ -222,13 +224,18 @@ func TestStRelationEmptyWithSRID(t *testing.T) {
 			[]bool{false}, []bool{true}, false)
 	})
 	t.Run("wgs84 regular pairs keep results", func(t *testing.T) {
+		// Under the actual WGS 84 geodesic evaluation the previous exact
+		// on-line fixture (LINESTRING(0 0,2 2) vs POINT(1 1)) is not robust —
+		// it evaluated to false once the test used the real SRID-4326 path —
+		// so the regular controls use a polygon interior point and a
+		// well-separated point instead.
 		runStRelationSridCase(t, "intersects 4326 regular", StIntersects,
 			geom4326, geom4326,
-			[]string{"LINESTRING(0 0,2 2)"}, []string{"POINT(1 1)"},
+			[]string{"POLYGON((0 0,2 0,2 2,0 2,0 0))"}, []string{"POINT(1 1)"},
 			[]bool{true}, []bool{false}, false)
 		runStRelationSridCase(t, "disjoint 4326 regular", StDisjoint,
 			geom4326, geom4326,
-			[]string{"LINESTRING(0 0,2 2)"}, []string{"POINT(5 5)"},
+			[]string{"POLYGON((0 0,2 0,2 2,0 2,0 0))"}, []string{"POINT(5 5)"},
 			[]bool{true}, []bool{false}, false)
 	})
 	t.Run("mismatched srids still fail the guard", func(t *testing.T) {
@@ -240,6 +247,54 @@ func TestStRelationEmptyWithSRID(t *testing.T) {
 			geom0, geom4326,
 			[]string{"POINT(0 0)"}, []string{"POINT(1 1)"},
 			[]bool{false}, []bool{false}, true)
+	})
+	t.Run("wgs84 invalid coordinates with empty keep typed errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			fn     executeLogicOfOverload
+			left   []string
+			right  []string
+			errMsg string
+		}{
+			{name: "intersects empty left invalid longitude", fn: StIntersects,
+				left: []string{"POINT EMPTY"}, right: []string{"POINT(181 0)"},
+				errMsg: "SRID 4326 longitude 181 is out of range [-180, 180]"},
+			{name: "intersects empty right invalid longitude", fn: StIntersects,
+				left: []string{"POINT(181 0)"}, right: []string{"POINT EMPTY"},
+				errMsg: "SRID 4326 longitude 181 is out of range [-180, 180]"},
+			{name: "disjoint empty left invalid longitude", fn: StDisjoint,
+				left: []string{"POINT EMPTY"}, right: []string{"POINT(181 0)"},
+				errMsg: "SRID 4326 longitude 181 is out of range [-180, 180]"},
+			{name: "disjoint empty right invalid longitude", fn: StDisjoint,
+				left: []string{"POINT(181 0)"}, right: []string{"POINT EMPTY"},
+				errMsg: "SRID 4326 longitude 181 is out of range [-180, 180]"},
+			{name: "intersects empty left invalid latitude", fn: StIntersects,
+				left: []string{"POINT EMPTY"}, right: []string{"POINT(0 91)"},
+				errMsg: "SRID 4326 latitude 91 is out of range [-90, 90]"},
+			{name: "intersects empty right invalid latitude", fn: StIntersects,
+				left: []string{"POINT(0 91)"}, right: []string{"POINT EMPTY"},
+				errMsg: "SRID 4326 latitude 91 is out of range [-90, 90]"},
+			{name: "disjoint empty left invalid latitude", fn: StDisjoint,
+				left: []string{"POINT EMPTY"}, right: []string{"POINT(0 91)"},
+				errMsg: "SRID 4326 latitude 91 is out of range [-90, 90]"},
+			{name: "disjoint empty right invalid latitude", fn: StDisjoint,
+				left: []string{"POINT(0 91)"}, right: []string{"POINT EMPTY"},
+				errMsg: "SRID 4326 latitude 91 is out of range [-90, 90]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				inputs := []FunctionTestInput{
+					NewFunctionTestInput(geom4326, tc.left, []bool{false}),
+					NewFunctionTestInput(geom4326, tc.right, []bool{false}),
+				}
+				expect := NewFunctionTestResult(types.T_bool.ToType(), false,
+					[]bool{false}, []bool{false})
+				fcTC := NewFunctionTestCase(proc, inputs, expect, tc.fn)
+				s, errInfo := fcTC.RunAndFree()
+				require.False(t, s, tc.name)
+				require.Contains(t, errInfo, tc.errMsg)
+			})
+		}
 	})
 }
 
@@ -352,61 +407,6 @@ func TestStRelationEmptySelectionAndConstants(t *testing.T) {
 		require.Contains(t, info, "invalid geometry payload")
 	})
 
-	t.Run("partial arbitrary mask keeps selected row semantics", func(t *testing.T) {
-		// Rows 0/1 are masked off; only row 2 is evaluated. SelectList carries
-		// the inverted sense: false marks a row as skipped.
-		proc := testutil.NewProcess(t)
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(geom,
-				[]string{"POINT(0 0)", "POINT(0 0)", "POINT(0 0)"},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(geom,
-				[]string{"POINT(0 0)", "POINT EMPTY", "POINT(0 0)"},
-				[]bool{false, false, false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, true}, []bool{true, true, false})
-		mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, false, true}}
-		fcTC := NewFunctionTestCase(proc, inputs, expect, StIntersects).WithSelectList(mask)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, info)
-	})
-	t.Run("masked rows do not swallow a selected malformed error", func(t *testing.T) {
-		// Only the malformed row 2 is evaluated; the mask must not hide it.
-		proc := testutil.NewProcess(t)
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(geom,
-				[]string{"POINT(0 0)", "POINT(0 0)", "GEOMETRYCOLLECTION("},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(geom,
-				[]string{"POINT(0 0)", "POINT(0 0)", "POINT(0 0)"},
-				[]bool{false, false, false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{false, false, false})
-		mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, false, true}}
-		fcTC := NewFunctionTestCase(proc, inputs, expect, StIntersects).WithSelectList(mask)
-		s, info := fcTC.RunAndFree()
-		require.False(t, s)
-		require.Contains(t, info, "invalid geometry payload")
-	})
-	t.Run("fully masked batch performs no evaluation", func(t *testing.T) {
-		// AllNull mask: even malformed payloads stay unevaluated and the batch
-		// is all NULL, like the replaced template's fast path.
-		proc := testutil.NewProcess(t)
-		inputs := []FunctionTestInput{
-			NewFunctionTestInput(geom,
-				[]string{"GEOMETRYCOLLECTION(", "POINT(0 0)"}, []bool{false, false}),
-			NewFunctionTestInput(geom,
-				[]string{"POINT(0 0)", "GEOMETRYCOLLECTION("}, []bool{false, false}),
-		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false}, []bool{true, true})
-		mask := &FunctionSelectList{AllNull: true}
-		fcTC := NewFunctionTestCase(proc, inputs, expect, StIntersects).WithSelectList(mask)
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, info)
-	})
 	t.Run("nullable flat vectors keep null semantics", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		inputs := []FunctionTestInput{
@@ -587,7 +587,7 @@ func TestStRelationBoundedWkbEmptinessScan(t *testing.T) {
 	// error presence/class whenever either errors.
 	parity := func(t *testing.T, payload string) {
 		t.Helper()
-		once, onceErr := geometryPayloadEmptinessOnce([]byte(payload))
+		once, _, onceErr := geometryPayloadEmptinessOnce([]byte(payload))
 		ref, refErr := geometryDistancePayloadEmpty([]byte(payload))
 		if onceErr != nil || refErr != nil {
 			require.Error(t, onceErr, "new classification must error exactly when the established one does")
