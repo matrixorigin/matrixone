@@ -1378,7 +1378,8 @@ func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef
 // estimates without reclassifying the subtrees or recomputing Boolean row estimates.
 func estimateScanBranchBlockSelectivity(expr *plan.Expr, colName string, s *pb.StatsInfo, builder *QueryBuilder) float64 {
 	fn := expr.GetF()
-	switch fn.GetFunc().GetObjName() {
+	op := fn.GetFunc().GetObjName()
+	switch op {
 	case "and":
 		selectivity := 1.0
 		for _, arg := range fn.Args {
@@ -1394,13 +1395,38 @@ func estimateScanBranchBlockSelectivity(expr *plan.Expr, colName string, s *pb.S
 			}
 		}
 		return selectivity
-	default:
-		if extractColRefInFilter(expr) == nil {
-			return 1
-		}
-		estimateExprSelectivity(expr, builder, s)
-		return calcBlockSelectivityUsingShuffleRange(s, colName, expr)
 	}
+	if extractColRefInFilter(expr) == nil {
+		return 1
+	}
+	sel := estimateExprSelectivity(expr, builder, s)
+	if op == "between" || op == "in_range" {
+		sel = rangeScanBoundSelectivity(fn, s, colName, sel)
+	}
+	return calcBlockSelectivityUsingShuffleRange(s, colName, expr, sel)
+}
+
+// A block intersects [lo, hi] if blockMax >= lo and blockMin <= hi.
+// Use the more selective bound, just as for the explicit conjunction.
+func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName string, fallback float64) float64 {
+	if s == nil || fn.Args[0].GetCol() == nil {
+		return fallback
+	}
+	minValue, hasMin := s.MinValMap[colName]
+	maxValue, hasMax := s.MaxValMap[colName]
+	typ := types.T(fn.Args[0].Typ.Id)
+	lo, hasLo := rangeLiteralAsFloat64(fn.Args[1], typ)
+	hi, hasHi := rangeLiteralAsFloat64(fn.Args[2], typ)
+	if !hasMin || !hasMax || maxValue < minValue || !hasLo || !hasHi || lo >= hi {
+		return fallback
+	}
+	var open uint32
+	if len(fn.Args) == 4 {
+		open = fn.Args[3].GetLit().GetU8Val()
+	}
+	lower := estimateIntervalSelectivity(minValue, maxValue, lo, true, open&1 == 0, 0, false, false)
+	upper := estimateIntervalSelectivity(minValue, maxValue, 0, false, false, hi, true, open&2 == 0)
+	return min(lower, upper)
 }
 
 // harsh estimate of block selectivity, will improve it in the future
@@ -1414,7 +1440,7 @@ func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableD
 func estimateColumnBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, col *plan.ColRef) float64 {
 	if col != nil && col.ColPos >= 0 && int(col.ColPos) < len(tableDef.Cols) {
 		sortOrder := GetSortOrder(tableDef, col.ColPos)
-		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr)
+		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr, expr.Selectivity)
 		switch sortOrder {
 		case 0:
 			blocksel = math.Min(blocksel, 0.2)
@@ -3703,8 +3729,7 @@ func getOverlap(s *pb.StatsInfo, colname string) float64 {
 	return s.ShuffleRangeMap[colname].Overlap
 }
 
-func calcBlockSelectivityUsingShuffleRange(s *pb.StatsInfo, colname string, expr *plan.Expr) float64 {
-	sel := expr.Selectivity
+func calcBlockSelectivityUsingShuffleRange(s *pb.StatsInfo, colname string, expr *plan.Expr, sel float64) float64 {
 	if fn := expr.GetF(); fn != nil {
 		switch fn.Func.ObjName {
 		case "isnull", "is_null", "prefix_eq", "prefix_in", "prefix_between", "prefix_in_range": //special handle

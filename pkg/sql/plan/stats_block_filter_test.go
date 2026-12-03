@@ -17,6 +17,8 @@ package plan
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -67,6 +69,22 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	require.Equal(t, 1.0, scan)
 	require.InDelta(t, 5e-5, pruning, 1e-12)
 
+	// The optimizer can fold two open bounds into one IN_RANGE expression.
+	stats.MinValMap = map[string]float64{"k": 0}
+	stats.MaxValMap = map[string]float64{"k": 1e9}
+	fusedRange := func(lo int64) *planpb.Expr {
+		fused := makeInRangeExpr(col(1), bound(lo), bound(lo+10), 3)
+		fused.Selectivity = 1e-8
+		return fused
+	}
+	union := bind("or", fusedRange(500_000_000), fusedRange(750_000_000))
+	union.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(union, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	delete(stats.MinValMap, "k")
+	scan, pruning = estimateScanFilterBlockSelectivity(union, table, stats, nil)
+	require.Equal(t, pruning, scan)
+
 	// Ordered point probes still estimate a small union of blocks.
 	a, b := bind("=", col(0), bound(10)), bind("=", col(0), bound(20))
 	a.Selectivity, b.Selectivity = 0.001, 0.001
@@ -87,8 +105,9 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats), scan)
 }
 
-func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+func newRangeORPlanContext(tb testing.TB) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
+	tb.Helper()
+	mock := NewMockCompilerContext(false, newPlanTestProcess(tb))
 	table := mock.tables["nation"]
 	table.TblId = 42001
 	mock.objects["nation"].Obj = int64(table.TblId)
@@ -99,31 +118,75 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 	stats.ShuffleRangeMap["n_regionkey"] = &statsinfo.ShuffleRange{Overlap: 0.99}
 	cache := NewStatsCache()
 	cache.Set(table.TblId, stats)
-	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
+	return &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
 		MockCompilerContext: mock, statsCache: cache,
-	}}
+	}}, stats
+}
 
-	stmt, err := mysql.ParseOne(ctx.GetContext(), `select n_regionkey from nation
-		where (n_regionkey > 499999990 and n_regionkey < 500000000)
-		   or (n_regionkey > 749999990 and n_regionkey < 750000000)`, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
-	var scan *planpb.Node
-	for _, node := range p.GetQuery().Nodes {
-		if node.NodeType == planpb.Node_TABLE_SCAN {
-			scan = node
-			break
-		}
+func BenchmarkPlanRangeOR(b *testing.B) {
+	for _, arms := range []int{10, 200} {
+		b.Run(fmt.Sprintf("arms=%d", arms), func(b *testing.B) {
+			ctx, _ := newRangeORPlanContext(b)
+			ranges := make([]string, arms)
+			for i := range ranges {
+				lo := (1_000_000_000 / (arms + 1)) * (i + 1)
+				ranges[i] = fmt.Sprintf("(n_regionkey > %d and n_regionkey < %d)", lo, lo+10)
+			}
+			sql := "select n_regionkey from nation where " + strings.Join(ranges, " or ")
+			b.ReportAllocs()
+			for b.Loop() {
+				stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, err = BuildPlan(ctx, stmt, false, nil)
+				stmt.Free()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
-	require.NotNil(t, scan)
-	require.GreaterOrEqual(t, scan.Stats.BlockNum, int32(stats.BlockNumber))
-	require.Equal(t, stats.TableCnt, scan.Stats.Cost)
-	require.Less(t, scan.Stats.Outcnt, 1.0)
-	require.Len(t, scan.FilterList, 1)
-	require.Len(t, scan.BlockFilterList, 1, "object overlap must not discard block zonemap pruning")
-	require.True(t, blockFilterSemanticallyEquivalent(scan.FilterList[0], scan.BlockFilterList[0]))
+}
+
+func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
+	ctx, stats := newRangeORPlanContext(t)
+	for _, tc := range []struct {
+		name, predicate string
+		broadScan       bool
+	}{
+		{"open ranges", "(n_regionkey > 499999990 and n_regionkey < 500000000) or (n_regionkey > 749999990 and n_regionkey < 750000000)", true},
+		{"closed ranges", "(n_regionkey between 499999991 and 499999999) or (n_regionkey between 749999991 and 749999999)", true},
+		{"domain edges", "(n_regionkey between 1 and 9) or (n_regionkey between 999999991 and 999999999)", false},
+		{"point ranges", "(n_regionkey between 499999991 and 499999991) or (n_regionkey between 749999991 and 749999991)", false},
+		{"single range", "n_regionkey between 499999991 and 499999999", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			var scan *planpb.Node
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_TABLE_SCAN {
+					scan = node
+					break
+				}
+			}
+			require.NotNil(t, scan)
+			if tc.broadScan {
+				require.GreaterOrEqual(t, scan.Stats.BlockNum, int32(stats.BlockNumber))
+				require.Equal(t, stats.TableCnt, scan.Stats.Cost)
+			} else {
+				require.EqualValues(t, 1, scan.Stats.BlockNum)
+			}
+			require.Less(t, scan.Stats.Outcnt, 1.0)
+			require.Len(t, scan.FilterList, 1)
+			require.Len(t, scan.BlockFilterList, 1, "object overlap must not discard block zonemap pruning")
+			require.True(t, blockFilterSemanticallyEquivalent(scan.FilterList[0], scan.BlockFilterList[0]))
+		})
+	}
 }
 
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
