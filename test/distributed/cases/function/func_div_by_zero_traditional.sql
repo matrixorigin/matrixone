@@ -282,6 +282,14 @@ EXECUTE div_warning USING @d;
 SHOW WARNINGS;
 DEALLOCATE PREPARE div_warning;
 
+-- A strict DELETE is atomic. IGNORE removes matches on both sides of the zero divisor.
+SET SESSION sql_mode = 'TRADITIONAL';
+DELETE FROM src WHERE n/d>=2 ORDER BY id;
+SELECT id FROM src ORDER BY id;
+DELETE IGNORE FROM src WHERE n/d>=2 ORDER BY id;
+SHOW WARNINGS;
+SELECT id FROM src ORDER BY id;
+
 DROP DATABASE div_zero_traditional;
 SELECT COUNT(*) AS leftover_tables FROM information_schema.tables WHERE table_schema='div_zero_traditional';
 SET SESSION sql_mode = DEFAULT;

@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // mergeGatherChunk bounds the per-call scratch of the column gathers.
@@ -61,7 +60,7 @@ func (o *mergeOrder) add(batIdx int, row int64) error {
 // The order must not hold more rows than the layout. ctx is checked before each
 // chunk; on cancellation the partial output is released.
 func (o *mergeOrder) gather(
-	ctx context.Context, bats []*containers.Batch, toLayout []uint32, vpool DisposableVecPool,
+	ctx context.Context, bats []*batch.BatchWithDeletes, toLayout []uint32, vpool DisposableVecPool,
 ) ([]*batch.Batch, []func(), error) {
 	ret := make([]*batch.Batch, len(toLayout))
 	rfs := make([]func(), len(toLayout))
@@ -76,7 +75,7 @@ func (o *mergeOrder) gather(
 	scratch := min(total, mergeGatherChunk)
 	rows := make([]int64, scratch)
 	srcs := make([]*vector.Vector, scratch)
-	cnBat := containers.ToCNBatch(bats[0])
+	cnBat := bats[0].AsBatch()
 	mp := vpool.GetMPool()
 	start := 0
 	for b, size := range toLayout {

@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -32,20 +33,12 @@ import (
 	cos "github.com/tencentyun/cos-go-sdk-v5"
 )
 
-// NewQCloudSDKWithTransportForTest is test-only so an external test package can
-// exercise a real LOAD consumer without a fileservice -> external import cycle.
-func NewQCloudSDKWithTransportForTest(transport http.RoundTripper) *QCloudSDK {
+func newQCloudSDKWithTransport(transport http.RoundTripper) *QCloudSDK {
 	client := cos.NewClient(&cos.BaseURL{BucketURL: &url.URL{Scheme: "https", Host: "cos.invalid"}},
 		&http.Client{Transport: transport})
 	client.Conf.EnableCRC = false
 	client.Conf.RetryOpt.Count = 0
 	return &QCloudSDK{name: "cos-close-test", client: client}
-}
-
-// NewQCloudFileServiceWithTransportForTest supplies the real cache-free S3FS
-// stream wrappers as well as the COS adapter to the external consumer test.
-func NewQCloudFileServiceWithTransportForTest(transport http.RoundTripper) *S3FS {
-	return &S3FS{name: "etl", storage: NewQCloudSDKWithTransportForTest(transport), ioMerger: NewIOMerger()}
 }
 
 type qcloudCloseBody struct {
@@ -122,7 +115,7 @@ func TestQCloudSDKCloseDoesNotReadResponse(t *testing.T) {
 			}
 			body := newQCloudCloseBody(t, strings.NewReader(payload))
 			body.closeErr = tc.closeErr
-			sdk := NewQCloudSDKWithTransportForTest(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			sdk := newQCloudSDKWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, wantRange, req.Header.Get("Range"))
 				if tc.identity == "etag" {
 					require.Equal(t, `"etag"`, req.Header.Get("If-Match"))
@@ -190,7 +183,7 @@ func TestQCloudSDKReadErrorClose(t *testing.T) {
 				source = qcloudCloseContextReader{ctx: ctx, Reader: strings.NewReader("unread tail")}
 			}
 			body := newQCloudCloseBody(t, source)
-			sdk := NewQCloudSDKWithTransportForTest(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			sdk := newQCloudSDKWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				return qcloudCloseResponse(req, body, 16), nil
 			}))
 			reader, err := sdk.Read(ctx, "object", nil, nil)
@@ -244,7 +237,7 @@ func TestQCloudSDKRetryCloseDoesNotReadResponse(t *testing.T) {
 			first := newQCloudCloseBody(t, io.MultiReader(strings.NewReader("bc"), &qcloudCloseRetryError{}, strings.NewReader("defgh")))
 			second := newQCloudCloseBody(t, strings.NewReader("defgh"))
 			var ranges []string
-			sdk := NewQCloudSDKWithTransportForTest(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			sdk := newQCloudSDKWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				ranges = append(ranges, req.Header.Get("Range"))
 				if len(ranges) == 1 {
 					return qcloudCloseResponse(req, first, 7), nil
@@ -290,6 +283,52 @@ func TestQCloudSDKRetryCloseDoesNotReadResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS3FSReadCOSStreamCloseDoesNotDrain(t *testing.T) {
+	const content = "row,value\nremaining data\n"
+	const offset = 3
+	body := &qcloudCloseBody{Reader: strings.NewReader(content[offset:])}
+	var closed atomic.Bool // S3FS may also close the response in a finalizer.
+	gets := 0
+	sdk := newQCloudSDKWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		gets++
+		require.Equal(t, "bytes=3-", req.Header.Get("Range"))
+		responseBody := &readCloser{
+			r: body,
+			closeFunc: func() error {
+				closed.Store(true)
+				return nil
+			},
+		}
+		return qcloudCloseResponse(req, responseBody, len(content)-offset), nil
+	}))
+	ctx := t.Context()
+	fs := &S3FS{name: "etl", storage: sdk, ioMerger: NewIOMerger()}
+	t.Cleanup(func() { fs.Close(ctx) })
+	var stream io.ReadCloser
+	defer func() {
+		if stream != nil && !closed.Load() {
+			_ = stream.Close()
+		}
+	}()
+	require.NoError(t, fs.Read(ctx, &IOVector{
+		FilePath: "etl:/probe.csv", Policy: SkipAllCache,
+		Entries: []IOEntry{{Offset: offset, Size: -1, ReadCloserForRead: &stream}},
+	}))
+	require.NotNil(t, stream)
+	got := make([]byte, 2)
+	_, err := io.ReadFull(stream, got)
+	require.NoError(t, err)
+	require.Equal(t, content[offset:offset+len(got)], string(got))
+	require.Equal(t, len(got), body.bytes, "the probe must leave an unread tail")
+	require.False(t, closed.Load())
+	reads := body.reads
+	require.NoError(t, stream.Close())
+	require.True(t, closed.Load())
+	require.Equal(t, 1, gets)
+	require.Equal(t, reads, body.reads, "close must not read the COS response")
+	require.Equal(t, len(got), body.bytes)
 }
 
 func TestQCloudSDKCloseReleasesUnfinishedHTTPResponse(t *testing.T) {

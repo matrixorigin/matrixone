@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -338,7 +337,7 @@ func vectorScalarOp[T types.RealNumbers](ivecs []*vector.Vector, result vector.F
 				return err
 			}
 		} else {
-			out, err := moarray.ScalarOp[T](types.BytesToArray[T](vec), op, float64(sca))
+			out, err := arrayScalarOp[T](types.BytesToArray[T](vec), op, float64(sca))
 			if err != nil {
 				return err
 			}
@@ -1131,7 +1130,7 @@ func plusFnArray[T types.RealNumbers](v1, v2 []byte) ([]byte, error) {
 	_v1 := types.BytesToArray[T](v1)
 	_v2 := types.BytesToArray[T](v2)
 
-	r, err := moarray.Add(_v1, _v2)
+	r, err := arrayAdd(_v1, _v2)
 	if err != nil {
 		return nil, err
 	}
@@ -1144,7 +1143,7 @@ func minusFnArray[T types.RealNumbers](v1, v2 []byte) ([]byte, error) {
 	_v1 := types.BytesToArray[T](v1)
 	_v2 := types.BytesToArray[T](v2)
 
-	r, err := moarray.Subtract(_v1, _v2)
+	r, err := arraySubtract(_v1, _v2)
 	if err != nil {
 		return nil, err
 	}
@@ -1157,7 +1156,7 @@ func multiFnArray[T types.RealNumbers](v1, v2 []byte) ([]byte, error) {
 	_v1 := types.BytesToArray[T](v1)
 	_v2 := types.BytesToArray[T](v2)
 
-	r, err := moarray.Multiply(_v1, _v2)
+	r, err := arrayMultiply(_v1, _v2)
 	if err != nil {
 		return nil, err
 	}
@@ -1170,7 +1169,7 @@ func divFnArray[T types.RealNumbers](v1, v2 []byte) ([]byte, error) {
 	_v1 := types.BytesToArray[T](v1)
 	_v2 := types.BytesToArray[T](v2)
 
-	r, err := moarray.Divide(_v1, _v2)
+	r, err := arrayDivide(_v1, _v2)
 	if err != nil {
 		return nil, err
 	}

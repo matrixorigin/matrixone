@@ -108,10 +108,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			// NOT evaluates its operand with MySQL numeric truth, so the
 			// stored ENUM ordinal or SET bitmap must survive both the display
 			// wrapper and the display-typed reference a GROUP BY flattening
-			// leaves behind. Unrelated operands pass through unchanged.
+			// leaves behind. Unrelated operands pass through unchanged. The
+			// provenance recovery needs the BindContext machinery; the
+			// structural fallback belongs only to binders that synthesize
+			// their own display wrappers (opted-in CHECK and generated-column
+			// binding), so every other BindContext-free caller keeps the
+			// default bind path exactly as it was.
 			expr, err = b.mysqlSpecialBooleanTruthyOperand(b.GetContext(), expr)
 			if err != nil {
 				return
+			}
+			if b.generatedColBinderDisplayOptIn() {
+				if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); injected {
+					expr = raw
+				}
 			}
 			// NOT binds through the expression-plan entry, whose checker only
 			// consults the general implicit-cast table - base keeps no
@@ -2784,7 +2794,7 @@ func mysqlNumericPrefixFunctionArg(name string, idx, argCount int, source, targe
 
 func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool) {
 	if b.ctx == nil {
-		return Type{}, false
+		return b.numericColumnTypeForPersistedExpressionBinder(astExpr)
 	}
 	ctx := b.ctx
 	for ctx != nil {
@@ -2794,6 +2804,34 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		ctx = ctx.parent
 		for ctx != nil && ctx.binder == nil {
 			ctx = ctx.parent
+		}
+	}
+	return Type{}, false
+}
+
+// numericColumnTypeForPersistedExpressionBinder resolves a column's declared
+// type for the display-opt-in persisted-expression binder (CHECK constraints
+// and generated columns), which binds without a BindContext but carries the
+// table's own column types. The resolution is ENUM/SET-aware only so
+// unrelated numeric expressions keep their historical generic discovery, and
+// no-opt-in persisted binders (functional indices, raw-era rebind) resolve
+// nothing at all — their bindings stay byte-identical to the pre-change
+// behavior.
+func (b *baseBinder) numericColumnTypeForPersistedExpressionBinder(astExpr *tree.UnresolvedName) (Type, bool) {
+	if astExpr.NumParts > 1 {
+		return Type{}, false
+	}
+	persisted, ok := b.impl.(interface {
+		persistedExpressionColumnTypes() ([]string, []plan.Type)
+	})
+	if !ok {
+		return Type{}, false
+	}
+	names, types := persisted.persistedExpressionColumnTypes()
+	col := astExpr.ColName()
+	for i, c := range names {
+		if i < len(types) && c == col && isEnumOrSetPlanType(&types[i]) {
+			return types[i], true
 		}
 	}
 	return Type{}, false
@@ -4895,8 +4933,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 				expr, err = b.bindTimestampAddSecondSourceAst(arg, depth)
-			} else if target, integerContext := function.IntegerArgumentTarget(name, idx); integerContext &&
-				!(function.LegacySpecialConsumers(b.GetContext()) && (name == "format" || name == "makedate" || name == "maketime")) {
+			} else if target, ok := function.IntegerArgumentTarget(name, idx); ok && !usesReleasedIntegerArguments(b.GetContext(), name) {
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 				expr, err = b.bindIntegerArgumentAst(arg, depth, target)
@@ -8730,8 +8767,7 @@ func bindFuncExprImplByPlanExpr(
 	// DUMP/LOAD verifies old SQL origins against their historical physical
 	// signature. AST-level suppression alone is insufficient: this second
 	// binding pass would insert new private INT64 casts into the old tree.
-	if !function.LegacySpecialConsumers(ctx) ||
-		(name != "format" && name != "makedate" && name != "maketime") {
+	if !usesReleasedIntegerArguments(ctx, name) {
 		args, err = bindIntegerFunctionArguments(ctx, name, args)
 		if err != nil {
 			return nil, err
@@ -9737,7 +9773,9 @@ func bindFuncExprImplByPlanExpr(
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(ctx, otherType, colType, otherExpr)
 						}
-						return integerDomainFits(otherOid, colOid)
+						// v4.2 compared an integer expression to a column in the
+						// column's domain even when the expression could be wider.
+						return integerDomainFits(otherOid, colOid) || function.ReleasedRandomBytesForTableDump(ctx)
 					}
 
 					if colOid.IsInteger() && otherOid.IsDecimal() {

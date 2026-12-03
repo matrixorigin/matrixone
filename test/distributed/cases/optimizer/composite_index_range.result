@@ -231,6 +231,11 @@ select mo_ctl('dn','flush',concat(database(),'.',@idx_a));
 
 create table t_ctl (k int primary key, a int, b int);
 insert into t_ctl select * from t;
+select t.k from t force index for order by(idx_ab)
+join (select 6 as k union all select 8) j on t.k=j.k
+order by t.a,t.b,t.k limit 1;
+➤ k[4,32,0]  𝄀
+6
 select k,a,b from t force index(idx_ab) where a=9 and b>90 order by k;
 ➤ k[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
 7  ¦  9  ¦  91  𝄀
@@ -330,13 +335,13 @@ select k from t force index(idx_ab) where a=9 and b>null order by k;
 select k from t_ctl where a=9 and b>null order by k;
 ➤ k[4,32,0]
 select sum(k) from t force index(idx_ab) where a=9 and b>90;
-➤ sum(k)[-5,64,0]  𝄀
+➤ sum(k)[3,32,0]  𝄀
 34
 select sum(k) from t_ctl where a=9 and b>90;
-➤ sum(k)[-5,64,0]  𝄀
+➤ sum(k)[3,32,0]  𝄀
 34
 select sum(k) from t where a=9 and b>90;
-➤ sum(k)[-5,64,0]  𝄀
+➤ sum(k)[3,32,0]  𝄀
 34
 explain analyze select sum(k) from t force index(idx_ab) where a=9 and b>90;
 -- @regex("Index Table Scan on t[.]idx_ab[^\r\n]*\r?\n[^\r\n]*Analyze:[^\r\n]*\binputBlocks=2\s+inputRows=4\b", true)

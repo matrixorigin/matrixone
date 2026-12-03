@@ -17,9 +17,9 @@ package docfilter
 import (
 	"fmt"
 	"math"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -219,7 +219,7 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 }
 
 type sharedMemoryRelease struct {
-	refs    atomic.Int32
+	refs    refs.Count
 	release func()
 }
 
@@ -239,7 +239,7 @@ func (l *sharedMemoryRelease) share() {
 }
 
 func (l *sharedMemoryRelease) free() {
-	if l != nil && l.refs.Add(-1) == 0 {
+	if l != nil && l.refs.TryRelease() {
 		l.release()
 		l.release = nil
 	}

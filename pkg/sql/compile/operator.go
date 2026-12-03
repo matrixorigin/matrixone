@@ -650,6 +650,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainBuilds = t.LocalDomainBuilds
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
+		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -729,6 +730,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupColTypes = t.DedupColTypes
 		op.DedupKeyExprs = t.DedupKeyExprs
 		op.AuxiliaryRowIdColIdx = t.AuxiliaryRowIdColIdx
+		op.UpdateRowChecks = t.UpdateRowChecks
+		op.Parents = t.Parents
+		op.CheckInsertFK = t.CheckInsertFK
 		op.UpdateColIdxList = t.UpdateColIdxList
 		op.UpdateColExprList = t.UpdateColExprList
 		op.HasODKUAffectedRows = t.HasODKUAffectedRows
@@ -806,7 +810,9 @@ func isAssertExpressionList(exprs []*plan.Expr) bool {
 	}
 	for _, expr := range exprs {
 		function := expr.GetF()
-		if function == nil || function.GetFunc().GetObjName() != "_check_constraint_assert" {
+		switch function.GetFunc().GetObjName() {
+		case "_check_constraint_assert", "_not_null_assert":
+		default:
 			return false
 		}
 	}
@@ -1681,6 +1687,8 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 	arg.ODKUGeneratedAutoIncrementCol = -1
 	if node.DedupJoinCtx != nil {
 		arg.DedupBuildKeepLast = node.DedupJoinCtx.DedupBuildKeepLast
+		arg.UpdateRowChecks = node.DedupJoinCtx.UpdateRowChecks
+		arg.CheckInsertFK = node.DedupJoinCtx.CheckInsertFk
 		arg.UpdateColIdxList = node.DedupJoinCtx.UpdateColIdxList
 		arg.UpdateColExprList = node.DedupJoinCtx.UpdateColExprList
 		if node.DedupJoinCtx.AuxiliaryRowIdCol != nil {

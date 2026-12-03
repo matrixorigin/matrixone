@@ -301,7 +301,7 @@ func (rightDedupJoin *RightDedupJoin) newEmptyJoinMap(proc *process.Process) (*m
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
 	return hashbuild.NewAccountedEmptyJoinMap(
-		keyWidth,
+		keyWidth, false,
 		rightDedupJoin.allocationAccount,
 		proc.Mp(),
 	)

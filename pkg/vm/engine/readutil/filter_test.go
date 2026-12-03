@@ -44,8 +44,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -2004,7 +2002,7 @@ func TestConstructBlockPKFilter(t *testing.T) {
 
 					describe := func() string {
 						return fmt.Sprintf("lb: %v, ub: %v\nbaseFilter: %v\ninputVec: %v",
-							lb, ub, basePKFilter.String(), common.MoVectorToString(inputVec, 100))
+							lb, ub, basePKFilter.String(), vector.MoVectorToString(inputVec, 100))
 					}
 					defer func() {
 						if r := recover(); r != nil {
@@ -2013,7 +2011,7 @@ func TestConstructBlockPKFilter(t *testing.T) {
 						}
 					}()
 
-					cacheVectors := containers.Vectors{*inputVec}
+					cacheVectors := []*vector.Vector{inputVec}
 					sel1 := readSearchRows(blkPKFilter.SortedSearchFunc, cacheVectors)
 					sel2 := readSearchRows(blkPKFilter.UnSortedSearchFunc, cacheVectors)
 
@@ -2199,7 +2197,7 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 		require.NotNil(t, combined.UnSortedSearchFunc, ty.String())
 
 		sortedResults := make([][]int64, 0, len(singleSorted))
-		sortedCache := containers.Vectors{*sortedVec}
+		sortedCache := []*vector.Vector{sortedVec}
 		for _, fn := range singleSorted {
 			sortedResults = append(sortedResults, readSearchRows(fn, sortedCache))
 		}
@@ -2207,7 +2205,7 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 		require.Equal(t, expectedSorted, readSearchRows(combined.SortedSearchFunc, sortedCache), ty.String())
 
 		unsortedResults := make([][]int64, 0, len(singleUnsort))
-		unsortedCache := containers.Vectors{*unsortedVec}
+		unsortedCache := []*vector.Vector{unsortedVec}
 		for _, fn := range singleUnsort {
 			unsortedResults = append(unsortedResults, readSearchRows(fn, unsortedCache))
 		}
@@ -2663,7 +2661,7 @@ func TestConstructBlockPKFilterGuardsCachedVarlenSearch(t *testing.T) {
 	for _, value := range []string{"z", "needle", "a"} {
 		require.NoError(t, vector.AppendBytes(unordered, []byte(value), false, mp))
 	}
-	require.Equal(t, []int64{1}, readSearchRows(fake.DecideSearchFunc(true), containers.Vectors{*unordered}))
+	require.Equal(t, []int64{1}, readSearchRows(fake.DecideSearchFunc(true), []*vector.Vector{unordered}))
 	unordered.Free(mp)
 
 	withBF, err := ConstructBlockPKFilter(
@@ -2884,7 +2882,7 @@ func TestMergeFiltersPrefersExactPointsToPrefix(t *testing.T) {
 			for _, value := range []string{"a1", "a2", "b1"} {
 				require.NoError(t, vector.AppendBytes(input, []byte(value), false, mp))
 			}
-			require.Equal(t, []int64{0, 1}, readSearchRows(block.DecideSearchFunc(true), containers.Vectors{*input}))
+			require.Equal(t, []int64{0, 1}, readSearchRows(block.DecideSearchFunc(true), []*vector.Vector{input}))
 		}()
 	}
 	// If the set extends beyond the prefix, its selectivity is unknown. Keep
@@ -3502,7 +3500,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 
 		// Test the search function
 		// Use the same vector for both positions (PK column) to cover optimized path.
-		cacheVectors := containers.Vectors{*inputVec, *inputVec}
+		cacheVectors := []*vector.Vector{inputVec, inputVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		// Should return indices of values that exist in BF: [10, 20, 30] -> indices [1, 3, 5] (allow false positives)
 		assertOffsetsInRange(t, result, inputVec.Length())
@@ -3539,7 +3537,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 		require.True(t, readFilter.Valid)
 		require.NotNil(t, readFilter.UnSortedSearchFunc)
 
-		cacheVectors := containers.Vectors{*inputVec}
+		cacheVectors := []*vector.Vector{inputVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		assertOffsetsInRange(t, result, inputVec.Length())
 		assertContainsAll(t, result, []int64{1, 3, 5})
@@ -3578,7 +3576,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 		require.True(t, readFilter.Valid)
 		require.NotNil(t, readFilter.UnSortedSearchFunc)
 
-		cacheVectors := containers.Vectors{*inputVec}
+		cacheVectors := []*vector.Vector{inputVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		require.Len(t, result, 1)
 		require.Equal(t, int64(3), result[0])
@@ -3629,7 +3627,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 			vector.AppendFixed(lastColVec, lastVal, false, mp)
 		}
 		defer lastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *lastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, lastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		// Should return all indices [0, 1, 2] since all last columns match (allow false positives)
 		assertOffsetsInRange(t, result, len(tuples))
@@ -3677,7 +3675,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 			vector.AppendFixed(lastColVec, lastVal, false, mp)
 		}
 		defer lastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *lastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, lastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		// Should return indices containing [0, 2] for values 100 and 300
 		// Note: BloomFilter may have false positives, so we check that it contains the expected indices
@@ -3724,7 +3722,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 			vector.AppendFixed(lastColVec, lastVal, false, mp)
 		}
 		defer lastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *lastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, lastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		// Should ideally be empty; BloomFilter may return false positives, but offsets must stay within range
 		assertOffsetsInRange(t, result, len(tuples))
@@ -3782,7 +3780,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 			vector.AppendFixed(lastColVec, lastVal, false, mp)
 		}
 		defer lastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *lastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, lastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		require.NotNil(t, result)
 		require.Contains(t, result, int64(0), "Should contain index 0 (value 100)")
@@ -3829,7 +3827,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 			vector.AppendFixed(lastColVec, lastVal, false, mp)
 		}
 		defer lastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *lastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, lastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		assertOffsetsInRange(t, result, len(tuples))
 		assertContainsAll(t, result, []int64{0, 1})
@@ -3863,7 +3861,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 		// For empty vector, optimization path should return nil
 		emptyLastColVec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer emptyLastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*compositePKVec, *emptyLastColVec}
+		cacheVectors := []*vector.Vector{compositePKVec, emptyLastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		require.Nil(t, result)
 	})
@@ -3900,7 +3898,7 @@ func TestConstructBlockPKFilterWithBloomFilter(t *testing.T) {
 		// For invalid data, optimization path should return nil
 		invalidLastColVec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer invalidLastColVec.Free(mp)
-		cacheVectors := containers.Vectors{*vec, *invalidLastColVec}
+		cacheVectors := []*vector.Vector{vec, invalidLastColVec}
 		result := readSearchRows(readFilter.UnSortedSearchFunc, cacheVectors)
 		// Should return nil or empty since extraction fails
 		require.Empty(t, result)
@@ -3939,7 +3937,7 @@ func TestConstructBlockPKFilterBloomFailOpen(t *testing.T) {
 		filter, err := ConstructBlockPKFilter(false, BasePKFilter{}, bf)
 		require.NoError(t, err)
 		empty := vector.NewVec(types.T_int64.ToType(), mp)
-		result := readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*pk, *empty})
+		result := readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{pk, empty})
 		require.Equal(t, []int64{0, 2}, result)
 		require.Equal(t, 1, bf.calls)
 	})
@@ -3951,7 +3949,7 @@ func TestConstructBlockPKFilterBloomFailOpen(t *testing.T) {
 		secondary := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(secondary, int64(1), false, mp))
 		defer secondary.Free(mp)
-		result := readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*pk, *secondary})
+		result := readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{pk, secondary})
 		require.Equal(t, []int64{0, 1, 2}, result)
 		require.Zero(t, bf.calls)
 	})
@@ -3960,7 +3958,7 @@ func TestConstructBlockPKFilterBloomFailOpen(t *testing.T) {
 		bf := &testMembershipFilter{hits: []uint8{1}}
 		filter, err := ConstructBlockPKFilter(false, BasePKFilter{}, bf)
 		require.NoError(t, err)
-		result := readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*pk})
+		result := readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{pk})
 		require.Equal(t, []int64{0, 1, 2}, result)
 		require.Equal(t, 1, bf.calls)
 	})
@@ -4083,8 +4081,8 @@ func TestConstructBlockPKFilterIntersectsPrimaryKeyAndBloomFilter(t *testing.T) 
 		unsorted := makePK(5, 3, 1, 4, 2)
 		defer sorted.Free(mp)
 		defer unsorted.Free(mp)
-		require.Equal(t, []int64{2, 3}, readSearchRows(filter.SortedSearchFunc, containers.Vectors{*sorted}))
-		require.Equal(t, []int64{3}, readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*unsorted}))
+		require.Equal(t, []int64{2, 3}, readSearchRows(filter.SortedSearchFunc, []*vector.Vector{sorted}))
+		require.Equal(t, []int64{3}, readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{unsorted}))
 		require.Equal(t, 2, bf.calls)
 	})
 
@@ -4103,7 +4101,7 @@ func TestConstructBlockPKFilterIntersectsPrimaryKeyAndBloomFilter(t *testing.T) 
 		}
 		pk := makePK(1, 2, 3)
 		defer pk.Free(mp)
-		require.Empty(t, readSearchRows(filter.SortedSearchFunc, containers.Vectors{*pk}))
+		require.Empty(t, readSearchRows(filter.SortedSearchFunc, []*vector.Vector{pk}))
 		require.Zero(t, bf.calls)
 	})
 
@@ -4116,7 +4114,7 @@ func TestConstructBlockPKFilterIntersectsPrimaryKeyAndBloomFilter(t *testing.T) 
 		}
 		pk := makePK(1, 2, 3, 4, 5)
 		defer pk.Free(mp)
-		require.Equal(t, []int64{1, 2, 3}, readSearchRows(filter.SortedSearchFunc, containers.Vectors{*pk}))
+		require.Equal(t, []int64{1, 2, 3}, readSearchRows(filter.SortedSearchFunc, []*vector.Vector{pk}))
 	})
 }
 
@@ -4271,7 +4269,7 @@ func TestConstructBasePKFilterOrFallbackRetainsMergedDisjunct(t *testing.T) {
 				pk := vector.NewVec(types.T_int64.ToType(), mp)
 				t.Cleanup(func() { pk.Free(mp) })
 				require.NoError(t, vector.AppendFixedList(pk, []int64{1, 2, 3, 10}, nil, mp))
-				require.Equal(t, []int64{1, 2, 3}, readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*pk}))
+				require.Equal(t, []int64{1, 2, 3}, readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{pk}))
 				pk.Free(mp)
 				require.NotNil(t, filter.Cleanup)
 				filter.Cleanup()
@@ -4983,9 +4981,9 @@ func TestConstructBlockPKFilterInvalidCompositePrefix(t *testing.T) {
 	for _, exact := range []bool{false, true} {
 		for _, secondary := range []bool{false, true} {
 			t.Run(fmt.Sprintf("exact=%v/secondary=%v", exact, secondary), func(t *testing.T) {
-				vectors := containers.Vectors{*keys}
+				vectors := []*vector.Vector{keys}
 				if secondary {
-					vectors = append(vectors, *ids)
+					vectors = append(vectors, ids)
 				}
 				bf := &testMembershipFilter{hits: []uint8{1, 0, 1}, exact: exact, probe: func(v *vector.Vector) {
 					if secondary {
@@ -5022,8 +5020,8 @@ func TestConstructBlockPKFilterValidEmptyEquality(t *testing.T) {
 	if filter.Cleanup != nil {
 		defer filter.Cleanup()
 	}
-	require.Equal(t, []int64{0}, readSearchRows(filter.SortedSearchFunc, containers.Vectors{*keys}))
-	require.Equal(t, []int64{0}, readSearchRows(filter.UnSortedSearchFunc, containers.Vectors{*keys}))
+	require.Equal(t, []int64{0}, readSearchRows(filter.SortedSearchFunc, []*vector.Vector{keys}))
+	require.Equal(t, []int64{0}, readSearchRows(filter.UnSortedSearchFunc, []*vector.Vector{keys}))
 }
 
 func TestCompileFilterExprCharComparisonDomain(t *testing.T) {

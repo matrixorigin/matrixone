@@ -28,8 +28,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 	walentry "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/entry"
@@ -131,7 +131,7 @@ func TestCloseCancelsCheckpointTruncate(t *testing.T) {
 		}))
 	d := NewLogServiceDriver(&cfg)
 	d.replayState.Store(newReplayState(true, nil, driver.ReplayMode_ReplayForWrite, nil))
-	d.recordSequenceNumbers(1, common.ClosedInterval{Start: 1, End: 1})
+	d.recordSequenceNumbers(1, intervals.ClosedInterval{Start: 1, End: 1})
 	require.NoError(t, d.Truncate(1))
 	select {
 	case <-started:
@@ -163,7 +163,7 @@ func TestCloseCancelsCheckpointTruncateClientCreation(t *testing.T) {
 		}))
 	d := NewLogServiceDriver(&cfg)
 	d.replayState.Store(newReplayState(true, nil, driver.ReplayMode_ReplayForWrite, nil))
-	d.recordSequenceNumbers(1, common.ClosedInterval{Start: 1, End: 1})
+	d.recordSequenceNumbers(1, intervals.ClosedInterval{Start: 1, End: 1})
 	require.NoError(t, d.Truncate(1))
 	select {
 	case <-started:

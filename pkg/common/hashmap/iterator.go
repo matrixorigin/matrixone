@@ -61,6 +61,14 @@ func rowHasNull(vecs []*vector.Vector, row int) bool {
 	return false
 }
 
+// KeyNeedsNaNCheck reports whether SQL equality must exclude NaN from a hash key.
+func KeyNeedsNaNCheck(oid types.T) bool {
+	// typeswitch:partial Only FLOAT, DOUBLE and these four vector encodings carry NaNs handled by the join iterator.
+	return oid == types.T_float32 || oid == types.T_float64 ||
+		oid == types.T_array_float32 || oid == types.T_array_float64 ||
+		oid == types.T_array_bf16 || oid == types.T_array_float16
+}
+
 // markNonMatchingNaNs removes non-reflexive FLOAT keys from an equality
 // hashmap without conflating them with SQL NULL. The underlying map sees a
 // zero ring value; finishNonMatchingKeys restores the non-NULL state with no
@@ -80,9 +88,7 @@ func markNonMatchingNaNs(
 			continue
 		}
 		oid := vec.GetType().Oid
-		if oid != types.T_float32 && oid != types.T_float64 &&
-			oid != types.T_array_float32 && oid != types.T_array_float64 &&
-			oid != types.T_array_bf16 && oid != types.T_array_float16 {
+		if !KeyNeedsNaNCheck(oid) {
 			continue
 		}
 

@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -210,7 +211,7 @@ type JoinMap struct {
 	valid            bool
 	hasNullKey       bool
 	rowCnt           int64 // for debug purpose
-	refCnt           int64
+	refCnt           refs.Count
 	mpool            *mpool.MPool
 	// batchesMP is the pool the retained batches were created with; nil means
 	// mpool.
@@ -542,7 +543,7 @@ func (jm *JoinMap) GetRefCount() int64 {
 	if jm == nil {
 		return 0
 	}
-	return atomic.LoadInt64(&jm.refCnt)
+	return int64(jm.refCnt.Load())
 }
 
 func (jm *JoinMap) GetRowCount() int64 {
@@ -605,7 +606,7 @@ func (jm *JoinMap) NewIterator() hashmap.Iterator {
 }
 
 func (jm *JoinMap) IncRef(cnt int32) {
-	atomic.AddInt64(&jm.refCnt, int64(cnt))
+	jm.refCnt.Add(cnt)
 }
 
 func (jm *JoinMap) IsValid() bool {
@@ -723,7 +724,7 @@ func (jm *JoinMap) FreeMemory() {
 }
 
 func (jm *JoinMap) Free() {
-	if atomic.AddInt64(&jm.refCnt, -1) != 0 {
+	if !jm.refCnt.TryRelease() {
 		return
 	}
 	jm.FreeMemory()

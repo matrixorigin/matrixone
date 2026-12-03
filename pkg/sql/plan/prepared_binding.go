@@ -115,6 +115,16 @@ func withPreparedSourceBindings(ctx context.Context, bindings []PreparedSourceBi
 	return context.WithValue(ctx, preparedSourceBindingsKey{}, state)
 }
 
+// WithPreparedExecutionBindings exposes one execution's prepared source
+// bindings and current values to a frontend-owned statement evaluator whose
+// binder binds directly from the stored AST. Only an EXECUTE installation
+// supplies bindings, so ordinary statements keep the binder's marker gate;
+// the bindings carry the explicit bound slot count, and markers outside it
+// fail cleanly in the binder's ordinal check.
+func WithPreparedExecutionBindings(ctx context.Context, bindings []PreparedSourceBinding, values []any) context.Context {
+	return withPreparedSourceBindings(ctx, bindings, values)
+}
+
 func preparedBindingState(ctx context.Context) *preparedSourceBindingState {
 	if ctx == nil {
 		return nil

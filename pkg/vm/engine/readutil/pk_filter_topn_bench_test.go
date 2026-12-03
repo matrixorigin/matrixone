@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,8 +102,8 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 								output.Vecs[i] = vector.NewVec(typ, mp)
 							}
 							b.Cleanup(func() { output.Clean(mp) })
-							cacheVectors := containers.NewVectors(len(fixture.columns) + 1)
-							b.Cleanup(func() { cacheVectors.Free(mp) })
+							cacheBat := batch.NewWithVectors(len(fixture.columns) + 1)
+							b.Cleanup(func() { cacheBat.FreeColumns(mp) })
 							top := &objectio.IndexReaderTopOp{
 								ColPos: 1, Limit: 10, Typ: types.T_array_float32,
 								NumVec: types.ArrayToBytes([]float32{0, 0}), MetricType: metric.Metric_L2sqDistance,
@@ -116,7 +115,7 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 									fixture.ctx, &fixture.info, &membershipTopNBenchSource{},
 									fixture.columns, fixture.columnTypes, -1, timestamp.Timestamp{},
 									fixture.filterColumns, fixture.filterTypes, filter, top,
-									fileservice.Policy(0), "membership-topn-benchmark", output, cacheVectors, mp, fixture.fs,
+									fileservice.Policy(0), "membership-topn-benchmark", output, cacheBat, mp, fixture.fs,
 								)
 							}
 							// Warm both the persisted-column cache and real callback's reused offsets.

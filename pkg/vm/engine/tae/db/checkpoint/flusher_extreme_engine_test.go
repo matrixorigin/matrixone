@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func TestPartialFlushBusyTombstoneKeepsDeleteAcrossRestart(t *testing.T) {
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 2
 	engine.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 3)
+	rows := testutils.MockSchemaBatch(schema, 3)
 	t.Cleanup(rows.Close)
 
 	setupTxn, finishSetup := flushProgressTxn(t, ctx, engine)

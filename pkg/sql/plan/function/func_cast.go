@@ -10648,7 +10648,6 @@ func arrayToArray[I types.ArrayElement, O types.ArrayElement](
 			// All 25 vector-pair casts route through the float32 bridge:
 			// upcast the source element type to []float32, then narrow to the
 			// target element type (int8 rounds+clamps; bf16/f16 round-to-even).
-			// This replaces moarray.Cast[I,O], which only handled float pairs.
 			_v := types.BytesToArray[I](v)
 			f32 := types.ToFloat32Array[I](_v)
 			if f64, ok := any(_v).([]float64); ok && to.GetType().Oid != types.T_array_float32 {

@@ -226,6 +226,12 @@ func DeepCopyPreInsertUkCtx(ctx *plan.PreInsertUkCtx) *plan.PreInsertUkCtx {
 		KeyTypes:                     keyTypes,
 		KeyTypeCounts:                slices.Clone(ctx.KeyTypeCounts),
 		KeyDiagnosticExprs:           slices.Clone(ctx.KeyDiagnosticExprs),
+		InsertForeignKeys:            deepCopyODKUForeignKeys(ctx.InsertForeignKeys),
+	}
+
+	if ctx.InsertAdmitted != nil {
+		col := *ctx.InsertAdmitted
+		newCtx.InsertAdmitted = &col
 	}
 
 	for i, exprs := range ctx.KeyDiagnosticExprs {
@@ -276,6 +282,8 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		OldColList:            slices.Clone(ctx.OldColList),
 		UpdateColIdxList:      slices.Clone(ctx.UpdateColIdxList),
 		UpdateColExprList:     DeepCopyExprList(ctx.UpdateColExprList),
+		UpdateRowChecks:       DeepCopyExprList(ctx.UpdateRowChecks),
+		CheckInsertFk:         ctx.CheckInsertFk,
 		OldColCaptureList:     slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast:    ctx.DedupBuildKeepLast,
 		UpdateCheckColIdxList: slices.Clone(ctx.UpdateCheckColIdxList),
@@ -314,16 +322,27 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		col := *ctx.AuxiliaryRowIdCol
 		newCtx.AuxiliaryRowIdCol = &col
 	}
-	newCtx.ForeignKeyChecks = make([]plan.ODKUForeignKeyCheck, len(ctx.ForeignKeyChecks))
-	for i, check := range ctx.ForeignKeyChecks {
-		newCtx.ForeignKeyChecks[i].ColIdxList = slices.Clone(check.ColIdxList)
+	newCtx.ForeignKeyChecks = deepCopyODKUForeignKeys(ctx.ForeignKeyChecks)
+	return newCtx
+}
+
+func deepCopyODKUForeignKeys(checks []plan.ODKUForeignKeyCheck) []plan.ODKUForeignKeyCheck {
+	out := slices.Clone(checks)
+	for i, check := range checks {
+		out[i].ColIdxList = slices.Clone(check.ColIdxList)
+		if check.ParentScan != nil {
+			out[i].ParentScan = DeepCopyNode(check.ParentScan)
+			out[i].ParentKeys = DeepCopyExprList(check.ParentKeys)
+			out[i].ChildKeys = DeepCopyExprList(check.ChildKeys)
+			out[i].OfferedCols = slices.Clone(check.OfferedCols)
+		}
 		if check.EligibilityCol != nil {
 			col := *check.EligibilityCol
-			newCtx.ForeignKeyChecks[i].EligibilityCol = &col
+			out[i].EligibilityCol = &col
 		}
 	}
 
-	return newCtx
+	return out
 }
 
 func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
@@ -733,6 +752,16 @@ func CloneTableDefForPlan(table *plan.TableDef, withCols bool) *plan.TableDef {
 	return &cloned
 }
 
+func deepCopyCheckDef(check *plan.CheckDef) *plan.CheckDef {
+	if check == nil {
+		return nil
+	}
+	copy := *check
+	copy.Check = DeepCopyExpr(check.Check)
+	copy.XXX_unrecognized = slices.Clone(check.XXX_unrecognized)
+	return &copy
+}
+
 func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 	if table == nil {
 		return nil
@@ -776,12 +805,8 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		newTable.Fkeys[idx] = DeepCopyFkey(fkey)
 	}
 
-	for idx, col := range table.Checks {
-		newTable.Checks[idx] = &plan.CheckDef{
-			Name:      col.Name,
-			Check:     DeepCopyExpr(col.Check),
-			OriginSql: col.OriginSql,
-		}
+	for idx, check := range table.Checks {
+		newTable.Checks[idx] = deepCopyCheckDef(check)
 	}
 
 	for idx, prop := range table.Props {

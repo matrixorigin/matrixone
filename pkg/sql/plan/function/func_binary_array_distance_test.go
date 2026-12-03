@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
 	"github.com/stretchr/testify/require"
 )
 
@@ -223,7 +222,7 @@ func TestBatchArrayDistanceSync_Float64RoundsToF32Domain(t *testing.T) {
 
 	const beyondF32 = 16777217.0
 	// Vector distances are a float32 domain for every base type (#29040 / #29050). The batch (SIMD)
-	// path is float32-only, so a float64 base falls to the per-row moarray path -- which now ALSO
+	// path is float32-only, so a float64 base falls to the per-row scalar path -- which now ALSO
 	// rounds into the float32 domain, so a value beyond float32's integer range collapses to
 	// 16777216 and the scalar matches what a vector index returns.
 	want := float64(float32(beyondF32)) // 16777216
@@ -246,9 +245,9 @@ func TestBatchArrayDistanceSync_Float64RoundsToF32Domain(t *testing.T) {
 			var got float64
 			switch tc.m {
 			case metric.Metric_L1Distance:
-				got, err = moarray.L1Distance[float64]([]float64{0}, []float64{beyondF32})
+				got, err = arrayL1Distance[float64]([]float64{0}, []float64{beyondF32})
 			default:
-				got, err = moarray.L2Distance[float64]([]float64{0}, []float64{beyondF32})
+				got, err = arrayL2Distance[float64]([]float64{0}, []float64{beyondF32})
 			}
 			require.NoError(t, err)
 			require.Equal(t, want, got, "float64 base rounds into the float32 distance domain")
@@ -274,7 +273,7 @@ func TestBatchArrayDistanceSync_DimMismatchDeclines(t *testing.T) {
 	require.False(t, ok)
 
 	// The per-row path then produces the documented error.
-	_, scalarErr := moarray.L1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
+	_, scalarErr := arrayL1Distance[float32]([]float32{1, 2, 3}, []float32{1, 2})
 	require.Error(t, scalarErr)
 	require.Contains(t, scalarErr.Error(), "invalid input")
 	require.Contains(t, scalarErr.Error(), "(3, 2)")

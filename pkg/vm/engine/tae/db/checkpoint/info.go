@@ -20,11 +20,11 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
 
@@ -60,8 +60,8 @@ type RunnerReader interface {
 	GetDirtyCollector() logtail.Collector
 }
 
-func (r *runner) collectCheckpointMetadata(start, end types.TS) (*containers.Batch, error) {
-	bat := makeRespBatchFromSchema(CheckpointSchema)
+func (r *runner) collectCheckpointMetadata(start, end types.TS) (*batch.BatchWithDeletes, error) {
+	bat := NewMetadataBatch()
 	appendEntries := func(entries []*CheckpointEntry, isIncremental bool, typ EntryType) error {
 		for _, entry := range entries {
 			if !entry.IsFinished() && !entry.end.Equal(&end) {
@@ -82,7 +82,7 @@ func (r *runner) collectCheckpointMetadata(start, end types.TS) (*containers.Bat
 				{CheckpointAttr_Type, int8(typ)},
 				{CheckpointAttr_TableIDLocation, []byte(entry.tableIDLocation)},
 			} {
-				vec := bat.GetVectorByName(col.attr)
+				vec := MetadataVector(bat, col.attr)
 				if err := vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
 					return err
 				}

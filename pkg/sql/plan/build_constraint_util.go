@@ -118,13 +118,36 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 	ignoreMode bool,
 	targetEligible *plan.Expr,
 ) (int32, error) {
-	if len(tableDef.Checks) == 0 {
-		return lastNodeID, nil
-	}
-	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+	filterList, err := bindRowCheckPredicates(builder, tableDef, inputTag, lookupColPos, targetEligible)
+	if err != nil {
 		return 0, err
 	}
 
+	if len(filterList) == 0 {
+		return lastNodeID, nil
+	}
+	nodeType := plan.Node_ASSERT
+	if ignoreMode {
+		nodeType = plan.Node_FILTER
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:        nodeType,
+		Children:        []int32{lastNodeID},
+		FilterList:      filterList,
+		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
+		FilterIsBarrier: ignoreMode,
+	}, bindCtx), nil
+}
+
+func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag int32,
+	lookupColPos func(string) (int32, bool), targetEligible *plan.Expr,
+) ([]*plan.Expr, error) {
+	if len(tableDef.Checks) == 0 {
+		return nil, nil
+	}
+	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+		return nil, err
+	}
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
 		if col.Name == catalog.Row_ID {
@@ -132,7 +155,7 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 		}
 		colPos, ok := lookupColPos(col.Name)
 		if !ok {
-			return 0, moerr.NewInternalErrorf(
+			return nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for check constraint",
 				tableDef.Name,
@@ -154,18 +177,10 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 	filterList := make([]*plan.Expr, 0, len(tableDef.Checks))
 	for _, check := range tableDef.Checks {
 		checkExpr := substituteColRefsInExpr(check.Check, tableColProjList, 0)
-		passExpr, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
-			"coalesce",
-			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
-		)
+		passExpr, err := guardConstraintByEligibility(
+			builder.GetContext(), checkExpr, targetEligible)
 		if err != nil {
-			return 0, err
-		}
-		passExpr, err = guardConstraintByEligibility(
-			builder.GetContext(), passExpr, targetEligible)
-		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		errMsg := makePlan2StringConstExprWithType(
 			fmt.Sprintf("Check constraint '%s' is violated", check.Name),
@@ -176,22 +191,12 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 			[]*plan.Expr{passExpr, errMsg},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		filterList = append(filterList, assertExpr)
 	}
 
-	nodeType := plan.Node_ASSERT
-	if ignoreMode {
-		nodeType = plan.Node_FILTER
-	}
-	return builder.appendNode(&plan.Node{
-		NodeType:        nodeType,
-		Children:        []int32{lastNodeID},
-		FilterList:      filterList,
-		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
-		FilterIsBarrier: ignoreMode,
-	}, bindCtx), nil
+	return filterList, nil
 }
 
 // guardConstraintByEligibility makes a row outside a constraint's mutation

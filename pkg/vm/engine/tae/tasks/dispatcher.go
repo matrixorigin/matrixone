@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 var (
@@ -68,7 +68,7 @@ func (d *BaseDispatcher) Close() error {
 	return nil
 }
 
-type ScopedTaskSharder = func(scope *common.ID) int
+type ScopedTaskSharder = func(scope *model.ID) int
 type BaseScopedDispatcher struct {
 	handlers []TaskHandler
 	sharder  ScopedTaskSharder
@@ -92,7 +92,7 @@ func (d *BaseScopedDispatcher) AddHandle(h TaskHandler) {
 	d.handlers = append(d.handlers, h)
 }
 
-func (d *BaseScopedDispatcher) roundRobinSharder(scope *common.ID) int {
+func (d *BaseScopedDispatcher) roundRobinSharder(scope *model.ID) int {
 	curr := atomic.AddUint64(&d.curr, uint64(1))
 	return int(curr)
 }

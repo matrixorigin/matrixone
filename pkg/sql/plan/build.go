@@ -245,18 +245,8 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 				return nil, returningNotSupported(builder, feature)
 			}
 		}
-		// ON DUPLICATE KEY UPDATE is fully handled by the modern path; it must
-		// never fall back to the legacy ODKU operator. Three cases still fall
-		// back: ordinary plain INSERT (e.g. inserting into a system index table);
-		// the degenerate ODKU on a table with no primary/unique key (no dedup key to
-		// represent the upsert; legacy treats it as a plain INSERT and preserves
-		// the prepared-statement parameters); and INSERT IGNORE into a writable
-		// non-Iceberg external table (issue #32512). resolveSingleTable raises
-		// the external-table sentinel only for writable non-Iceberg targets
-		// (read-only targets fail with InvalidInput, Iceberg mappings with their
-		// own sentinel), and an ODKU list keeps external INSERT IGNORE on the
-		// modern rejection, so keying the sentinel admits exactly this one
-		// legacy-supported shape.
+		// Strict keyless ODKU and ordinary internal inserts retain their legacy
+		// write path. Keyless IGNORE applies row constraints on the modern path.
 		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) &&
 			((len(stmt.GetOnDuplicateUpdate()) == 0 && !stmt.IsIgnore()) ||
 				err.Error() == noPkOnDupUpdateMsg ||
@@ -913,6 +903,8 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 		return buildShowGrants(stmt, ctx)
 	case *tree.ShowVariables:
 		return buildShowVariables(stmt, ctx)
+	case *tree.ShowCollation:
+		return buildShowCollation(stmt, ctx)
 	case *tree.ShowStatus:
 		return buildShowStatus(stmt, ctx)
 	case *tree.ShowProcessList:
@@ -1156,6 +1148,22 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				{Typ: typ, Name: "Variable_name"},
 				{Typ: typ, Name: "Value"},
 			}
+		case plan.DataDefinition_SHOW_COLLATION:
+			// The frontend executes SHOW COLLATION without a query plan, but a
+			// binary-protocol client reads COM_STMT_PREPARE metadata before any
+			// EXECUTE: mirror doShowCollation's seven result columns, in order,
+			// so the prepare response advertises the schema execution emits
+			// instead of zero columns.
+			showCollationStrType := makeGeneratedPlan2Type(types.T_varchar, 1024, 0, false)
+			return []*ColDef{
+				{Typ: showCollationStrType, Name: "Collation"},
+				{Typ: showCollationStrType, Name: "Charset"},
+				{Typ: makeGeneratedPlan2Type(types.T_int64, 21, 0, false), Name: "Id"},
+				{Typ: showCollationStrType, Name: "Default"},
+				{Typ: showCollationStrType, Name: "Compiled"},
+				{Typ: makeGeneratedPlan2Type(types.T_int32, 11, 0, false), Name: "Sortlen"},
+				{Typ: showCollationStrType, Name: "Pad_attribute"},
+			}
 		case plan.DataDefinition_CREATE_TABLE:
 			return nil
 		default:
@@ -1260,6 +1268,9 @@ func findResultColumnSourceAtNode(
 
 	if node.NodeType == plan.Node_JOIN {
 		return findResultColumnSourceAtJoin(query, node, ref, visited, preferLocal)
+	}
+	if node.NodeType == plan.Node_UNION_ALL && node.ExtraOptions == ivfNullCandidateUnionOption {
+		return resultColumnSourceFromIvfNullCandidateUnion(query, node, ref, visited)
 	}
 
 	if !isResultColumnTransparentNode(node.NodeType) || len(node.Children) == 0 {

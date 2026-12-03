@@ -2,9 +2,7 @@
 # file	function	family	count	members they miss. Fix or tag an entry, then regenerate; never add one.
 pkg/cdc/sinker_v2.go	cdcTargetColumnTypeMatches	float chain	1	T_bf16,T_float16,T_float4,T_float8
 pkg/common/hashmap/iterator.go	markNonMatchingNaNs	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/common/hashmap/iterator.go	markNonMatchingNaNs	float chain	1	T_bf16,T_float16,T_float4,T_float8
 pkg/common/hashmap/iterator.go	markNonMatchingNaNs	vector	1	T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/common/hashmap/iterator.go	markNonMatchingNaNs	vector chain	1	T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/common/hashmap/keycodec/keycodec.go	AppendCanonicalValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/common/hashmap/keycodec/keycodec.go	AppendCanonicalValue	vector	1	T_array_int8,T_array_uint8
 pkg/common/hashmap/keycodec/keycodec.go	CanonicalBytesAt	float	1	T_bf16,T_float16,T_float4,T_float8
@@ -25,9 +23,6 @@ pkg/container/arrowbridge/bind.go	selectLoadConversion	temporal chain	3	T_date,T
 pkg/container/types/types.go	GetArrayElementSize	vector	1	T_array_float4,T_array_float8
 pkg/container/vector/utils.go	typeCompatible	decimal chain	1	T_decimal256
 pkg/container/vector/vector.go	GetSumValue	decimal	1	T_decimal128,T_decimal256
-pkg/container/vector/vector.go	InplaceSort	vector	1	T_array_float4,T_array_float8
-pkg/container/vector/vector.go	InplaceSortAndCompact	vector	1	T_array_float4,T_array_float8
-pkg/container/vector/vector.go	supportsInplaceSort	vector	1	T_array_float4,T_array_float8
 pkg/container/vector/vector.go	validateVectorBinary	vector	1	T_array_float4,T_array_float8
 pkg/frontend/computation_wrapper.go	isInetNtoaTemporalOrJSONSourceType	temporal	1	T_year
 pkg/frontend/computation_wrapper.go	preparedJSONGenericConcreteTypeSupported	float	1	T_bf16,T_float16,T_float4,T_float8
@@ -176,8 +171,6 @@ pkg/sql/colexec/fill/fill.go	setLinearInterpolatedValue	float	1	T_bf16,T_float16
 pkg/sql/colexec/fill/fill.go	setValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/colexec/fill/fill.go	setValue	temporal	1	T_year
 pkg/sql/colexec/group/exec2.go	GetKeyWidth	vector chain	1	T_array_float32,T_array_float4,T_array_float64,T_array_float8,T_array_int8,T_array_uint8
-pkg/sql/colexec/hashbuild/hashmap.go	hasNonReflexiveFloatKey	float chain	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/colexec/hashbuild/hashmap.go	hasNonReflexiveFloatKey	vector chain	1	T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/sql/colexec/hashjoin/join.go	asofTemporalValue	temporal	1	T_year
 pkg/sql/colexec/hashjoin/join.go	isAsofTemporalType	temporal	1	T_year
 pkg/sql/colexec/lock_range.go	SupportsTotalLockTableRange	float	1	T_bf16,T_float16,T_float4,T_float8
@@ -276,7 +269,6 @@ pkg/sql/plan/cte_reuse.go	cteAggregateIsTotal	decimal	1	T_decimal256
 pkg/sql/plan/cte_reuse.go	cteAggregateIsTotal	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/expr_opt.go	compositeRangeOrderPreserving	temporal	1	T_year
 pkg/sql/plan/expr_opt.go	numericComparisonWitness	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/sql/plan/flatten_subquery.go	correlatedPaginationPartitionTypeSupported	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/arithmetic.go	divOperatorSupports	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/arithmetic.go	divOperatorSupports	temporal	1	T_date,T_datetime,T_time,T_timestamp
 pkg/sql/plan/function/arithmetic.go	divOperatorSupports	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
@@ -650,14 +642,6 @@ pkg/vm/engine/readutil/pk_filter.go	supportedPKInType	float	1	T_bf16,T_float16,T
 pkg/vm/engine/readutil/pk_filter.go	supportedPKInType	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/vm/engine/readutil/pk_filter.go	validEncodedBasePKValue	float	1	T_bf16,T_float16,T_float4,T_float8
 pkg/vm/engine/readutil/pk_filter.go	validEncodedBasePKValue	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/vm/engine/tae/containers/mock.go	MockVector	decimal	1	T_decimal256
-pkg/vm/engine/tae/containers/mock.go	MockVector	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/vm/engine/tae/containers/mock.go	MockVector	temporal	1	T_year
-pkg/vm/engine/tae/containers/mock.go	MockVector	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
-pkg/vm/engine/tae/containers/mock.go	MockVector2	decimal	1	T_decimal256
-pkg/vm/engine/tae/containers/mock.go	MockVector2	float	1	T_bf16,T_float16,T_float4,T_float8
-pkg/vm/engine/tae/containers/mock.go	MockVector2	temporal	1	T_year
-pkg/vm/engine/tae/containers/mock.go	MockVector2	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8
 pkg/vm/engine/tae/index/temporal_filter.go	makeMixedTemporalMatcher	temporal	1	T_date,T_time,T_year
 pkg/vm/engine/tae/index/zm.go	AnyIn	decimal	1	T_decimal256
 pkg/vm/engine/tae/index/zm.go	AnyIn	vector	1	T_array_bf16,T_array_float16,T_array_float4,T_array_float8,T_array_int8,T_array_uint8

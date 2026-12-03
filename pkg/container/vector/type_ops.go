@@ -15,6 +15,8 @@
 package vector
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -63,13 +65,93 @@ type typeOps struct {
 	// text and appends it (see TextAppender).
 	textAppender func(t types.Type, opts types.TextParseOptions) (TextAppendFunc, error)
 
+	// sort orders the non-null rows of v ascending after its NULL rows and
+	// returns the number of rows kept: all of them, or, when compact is set,
+	// one NULL and one row per distinct value (see sortColumn). nil for a
+	// type whose rows are not sorted in place.
+	sort func(v *Vector, compact bool) int
+	// anyInRange reports whether a row of v, which has no NULL, is in
+	// [lo, hi], given as raw bytes.
+	anyInRange func(v *Vector, lo, hi []byte) bool
+	// sqlCompare resolves the row order o, whose type is this one (see
+	// SQLCompare).
+	sqlCompare func(o sqlOrder) SQLCompare
+
 	// constructors of per-type functions
 	unionAll    func(mp *mpool.MPool) func(v, w *Vector) error              // getUnionAllFunction
 	appendBytes func(vec *Vector) func([]byte, bool, *mpool.MPool) error    // MakeAppendBytesFunc
 	newResult   func(typ types.Type, mp *mpool.MPool) FunctionResultWrapper // NewFunctionResultWrapper
 }
 
-// fixedOps are the operations for a type id whose elements are T.
+// orderedOps are fixedOps for elements the language orders.
+func orderedOps[T types.OrderedT]() typeOps {
+	ops := fixedOps[T]()
+	ops.sort = func(v *Vector, compact bool) int {
+		if compact {
+			return sortColumn(v, slices.Sort[[]T], slices.Compact[[]T])
+		}
+		return sortColumn(v, slices.Sort[[]T], nil)
+	}
+	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
+		return anyInRangeOrdered(MustFixedColNoTypeCheck[T](v), types.DecodeFixed[T](lo), types.DecodeFixed[T](hi))
+	}
+	ops.sqlCompare = orderedSQLCompare[T]
+	return ops
+}
+
+// floatOps are orderedOps for a native float, whose NaNs the language does not
+// order: asc and desc are its SQL orders.
+func floatOps[T float32 | float64](asc, desc func(x, y T) int) typeOps {
+	ops := orderedOps[T]()
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return fixedSQLCompare(o, asc, desc)
+	}
+	return ops
+}
+
+// comparedOps are fixedOps for elements ordered by compare; desc is its
+// reverse.
+func comparedOps[T types.FixedSizeT](compare, desc func(x, y T) int) typeOps {
+	ops := fixedOps[T]()
+	ops.sort = func(v *Vector, compact bool) int {
+		return sortColumnFunc(v, compact, compare)
+	}
+	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
+		return anyInRangeFunc(MustFixedColNoTypeCheck[T](v), types.DecodeFixed[T](lo), types.DecodeFixed[T](hi), compare)
+	}
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return fixedSQLCompare(o, compare, desc)
+	}
+	return ops
+}
+
+// lowPrecOps are comparedOps for a low-precision float, ordered by value.
+func lowPrecOps[T types.LowPrecFloat]() typeOps {
+	compare := types.LowPrecFloatCompare[T]
+	ops := comparedOps(compare, func(x, y T) int { return compare(y, x) })
+	ops.sqlCompare = lowPrecSQLCompare[T]
+	ops.sort = func(v *Vector, compact bool) int {
+		sort := func(col []T) { slices.SortFunc(col, types.LowPrecFloatCompare[T]) }
+		if !compact {
+			return sortColumn(v, sort, nil)
+		}
+		// as for the native floats, +0 and -0 are one value and no NaN
+		// equals another
+		return sortColumn(v, sort, func(col []T) []T {
+			return slices.CompactFunc(col, func(x, y T) bool { return x.ToFloat32() == y.ToFloat32() })
+		})
+	}
+	return ops
+}
+
+// unsortedOps are ops of a type whose rows are not sorted in place.
+func unsortedOps(ops typeOps) typeOps {
+	ops.sort = nil
+	return ops
+}
+
+// fixedOps are the operations for a type id whose elements are T, without an
+// order.
 func fixedOps[T types.FixedSizeT]() typeOps {
 	return typeOps{
 		supported: true,
@@ -183,6 +265,23 @@ func varlenOps() typeOps {
 			return AppendBytes(v, val, false, mp)
 		}, nil
 	}
+	ops.sort = func(v *Vector, compact bool) int {
+		area := v.area
+		return sortColumnFunc(v, compact, func(x, y types.Varlena) int {
+			return bytes.Compare(x.GetByteSlice(area), y.GetByteSlice(area))
+		})
+	}
+	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
+		col, area := MustVarlenaRawData(v)
+		for i := range col {
+			val := col[i].GetByteSlice(area)
+			if bytes.Compare(val, lo) >= 0 && bytes.Compare(val, hi) <= 0 {
+				return true
+			}
+		}
+		return false
+	}
+	ops.sqlCompare = stringSQLCompare
 	ops.unionAll = unionAllVarlen
 	ops.appendBytes = func(vec *Vector) func([]byte, bool, *mpool.MPool) error {
 		return func(v []byte, isNull bool, mp *mpool.MPool) error {
@@ -199,16 +298,44 @@ func jsonOps() typeOps {
 	ops.exportFromRaw = func(raw []byte) any {
 		return types.DecodeJson(slices.Clone(raw))
 	}
+	ops.sqlCompare = jsonSQLCompare
 	return ops
 }
 
 // arrayOps are varlenOps for a vector of T elements, whose exported value is
-// the []T of the row.
-func arrayOps[T types.ArrayElement]() typeOps {
+// the []T of the row. Rows are ordered by compare.
+func arrayOps[T types.ArrayElement](compare func(x, y []T) int) typeOps {
 	ops := varlenOps()
+	ops.sort = func(v *Vector, compact bool) int {
+		area := v.area
+		return sortColumnFunc(v, compact, func(x, y types.Varlena) int {
+			return compare(types.GetArray[T](&x, area), types.GetArray[T](&y, area))
+		})
+	}
+	ops.anyInRange = func(v *Vector, lo, hi []byte) bool {
+		col, area := MustVarlenaRawData(v)
+		low, high := types.BytesToArray[T](lo), types.BytesToArray[T](hi)
+		for i := range col {
+			val := types.GetArray[T](&col[i], area)
+			if compare(val, low) >= 0 && compare(val, high) <= 0 {
+				return true
+			}
+		}
+		return false
+	}
 	ops.exportFromRaw = func(raw []byte) any {
 		return types.BytesToArray[T](slices.Clone(raw))
 	}
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		return arraySQLCompare(o, compare)
+	}
+	return ops
+}
+
+// blockScaledOps are varlenOps for a block-scaled vector, not sorted in place.
+func blockScaledOps() typeOps {
+	ops := unsortedOps(varlenOps())
+	ops.sqlCompare = blockScaledSQLCompare
 	return ops
 }
 
@@ -221,40 +348,40 @@ type typeOpsRow struct {
 // typeOpsRows has one row per supported type id. Adding a type means adding
 // its row here (or to typeOpsUnsupported).
 var typeOpsRows = []typeOpsRow{
-	{types.T_bool, fixedOps[bool]()},
-	{types.T_bit, fixedOps[uint64]()},
+	{types.T_bool, comparedOps(types.BoolAscCompare, types.BoolDescCompare)},
+	{types.T_bit, orderedOps[uint64]()},
 
-	{types.T_int8, fixedOps[int8]()},
-	{types.T_int16, fixedOps[int16]()},
-	{types.T_int32, fixedOps[int32]()},
-	{types.T_int64, fixedOps[int64]()},
-	{types.T_uint8, fixedOps[uint8]()},
-	{types.T_uint16, fixedOps[uint16]()},
-	{types.T_uint32, fixedOps[uint32]()},
-	{types.T_uint64, fixedOps[uint64]()},
+	{types.T_int8, orderedOps[int8]()},
+	{types.T_int16, orderedOps[int16]()},
+	{types.T_int32, orderedOps[int32]()},
+	{types.T_int64, orderedOps[int64]()},
+	{types.T_uint8, orderedOps[uint8]()},
+	{types.T_uint16, orderedOps[uint16]()},
+	{types.T_uint32, orderedOps[uint32]()},
+	{types.T_uint64, orderedOps[uint64]()},
 
-	{types.T_float32, fixedOps[float32]()},
-	{types.T_float64, fixedOps[float64]()},
-	{types.T_bf16, fixedOps[types.BF16]()},
-	{types.T_float16, fixedOps[types.Float16]()},
-	{types.T_float8, fixedOps[types.Float8]()},
-	{types.T_float4, fixedOps[types.Float4]()},
+	{types.T_float32, floatOps(types.Float32OrderAscCompare, types.Float32OrderDescCompare)},
+	{types.T_float64, floatOps(types.Float64OrderAscCompare, types.Float64OrderDescCompare)},
+	{types.T_bf16, lowPrecOps[types.BF16]()},
+	{types.T_float16, lowPrecOps[types.Float16]()},
+	{types.T_float8, lowPrecOps[types.Float8]()},
+	{types.T_float4, lowPrecOps[types.Float4]()},
 
-	{types.T_decimal64, fixedOps[types.Decimal64]()},
-	{types.T_decimal128, fixedOps[types.Decimal128]()},
-	{types.T_decimal256, fixedOps[types.Decimal256]()},
+	{types.T_decimal64, comparedOps(types.Decimal64AscCompare, types.Decimal64DescCompare)},
+	{types.T_decimal128, comparedOps(types.Decimal128AscCompare, types.Decimal128DescCompare)},
+	{types.T_decimal256, comparedOps(types.Decimal256AscCompare, types.Decimal256DescCompare)},
 
-	{types.T_date, fixedOps[types.Date]()},
-	{types.T_time, fixedOps[types.Time]()},
-	{types.T_datetime, fixedOps[types.Datetime]()},
-	{types.T_timestamp, fixedOps[types.Timestamp]()},
-	{types.T_year, fixedOps[types.MoYear]()},
+	{types.T_date, orderedOps[types.Date]()},
+	{types.T_time, orderedOps[types.Time]()},
+	{types.T_datetime, orderedOps[types.Datetime]()},
+	{types.T_timestamp, orderedOps[types.Timestamp]()},
+	{types.T_year, orderedOps[types.MoYear]()},
 
-	{types.T_enum, fixedOps[types.Enum]()},
-	{types.T_uuid, fixedOps[types.Uuid]()},
-	{types.T_TS, fixedOps[types.TS]()},
-	{types.T_Rowid, fixedOps[types.Rowid]()},
-	{types.T_Blockid, fixedOps[types.Blockid]()},
+	{types.T_enum, orderedOps[types.Enum]()},
+	{types.T_uuid, comparedOps(types.UuidAscCompare, types.UuidDescCompare)},
+	{types.T_TS, comparedOps(types.TxntsAscCompare, types.TxntsDescCompare)},
+	{types.T_Rowid, comparedOps(types.RowidAscCompare, types.RowidDescCompare)},
+	{types.T_Blockid, unsortedOps(comparedOps(types.BlockidAscCompare, types.BlockidDescCompare))},
 
 	{types.T_char, varlenOps()},
 	{types.T_varchar, varlenOps()},
@@ -266,14 +393,14 @@ var typeOpsRows = []typeOpsRow{
 	{types.T_datalink, varlenOps()},
 	{types.T_geometry, varlenOps()},
 	{types.T_geometry32, varlenOps()},
-	{types.T_array_float32, arrayOps[float32]()},
-	{types.T_array_float64, arrayOps[float64]()},
-	{types.T_array_bf16, arrayOps[types.BF16]()},
-	{types.T_array_float16, arrayOps[types.Float16]()},
-	{types.T_array_int8, arrayOps[int8]()},
-	{types.T_array_uint8, arrayOps[uint8]()},
-	{types.T_array_float8, varlenOps()},
-	{types.T_array_float4, varlenOps()},
+	{types.T_array_float32, arrayOps(types.OrderedArrayCompare[float32])},
+	{types.T_array_float64, arrayOps(types.OrderedArrayCompare[float64])},
+	{types.T_array_bf16, arrayOps(types.LowPrecArrayCompare[types.BF16])},
+	{types.T_array_float16, arrayOps(types.LowPrecArrayCompare[types.Float16])},
+	{types.T_array_int8, arrayOps(types.OrderedArrayCompare[int8])},
+	{types.T_array_uint8, arrayOps(types.OrderedArrayCompare[uint8])},
+	{types.T_array_float8, blockScaledOps()},
+	{types.T_array_float4, blockScaledOps()},
 }
 
 // typeOpsUnsupported are the type ids no vector operation here supports:
@@ -317,6 +444,40 @@ func SupportsAny(oid types.T) bool {
 	return vectorTypeOps[oid].supported
 }
 
+// AnyInRange reports whether a row of vec is in [lo, hi], given as the raw
+// bytes of two values of its type. vec must have no NULL. NaN sorts before
+// every number; a varlena row other than a numeric vector is ordered by its
+// bytes. It panics for a type SupportsAny rejects.
+func AnyInRange(vec *Vector, lo, hi []byte) bool {
+	ops, ok := opsOf(vec)
+	if !ok {
+		panic(moerr.NewInternalErrorNoCtxf("AnyInRange: unsupported type %s", vec.typ.String()))
+	}
+	return ops.anyInRange(vec, lo, hi)
+}
+
+func anyInRangeOrdered[T types.OrderedT](col []T, lo, hi T) bool {
+	if lo != lo || hi != hi {
+		// a NaN bound: the operators do not order it
+		return anyInRangeFunc(col, lo, hi, cmp.Compare[T])
+	}
+	for _, val := range col {
+		if val >= lo && val <= hi {
+			return true
+		}
+	}
+	return false
+}
+
+func anyInRangeFunc[T any](col []T, lo, hi T, compare func(x, y T) int) bool {
+	for _, val := range col {
+		if compare(val, lo) >= 0 && compare(val, hi) <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // SetAny sets row i of vec to val, which must be the Go type that stores
 // vec's type ([]byte for a varlena type). It does not change the row's NULL
 // bit. It returns an error for a type SupportsAny rejects, or when vec cannot
@@ -327,6 +488,31 @@ func SetAny(vec *Vector, i int, val any, mp *mpool.MPool) error {
 		return moerr.NewInternalErrorNoCtxf("SetAny: unsupported type %s", vec.typ.String())
 	}
 	return ops.setAny(vec, i, val, mp)
+}
+
+// UpdateAny sets row i of vec to val as SetAny does and clears its NULL bit,
+// or, if isNull, makes the row NULL. It returns an error for a const or
+// read-only vector, a row vec does not have, or a type SupportsAny rejects.
+func UpdateAny(vec *Vector, i int, val any, isNull bool, mp *mpool.MPool) error {
+	if vec.IsConst() {
+		return moerr.NewInternalErrorNoCtx("update to const vector")
+	}
+	if !SupportsAny(vec.typ.Oid) {
+		return moerr.NewInternalErrorNoCtxf("UpdateAny: unsupported type %s", vec.typ.String())
+	}
+	if i < 0 || i >= vec.length {
+		return moerr.NewInternalErrorNoCtxf("update of row %d of %d", i, vec.length)
+	}
+	if isNull {
+		return vec.TrySetNull(uint64(i))
+	}
+	if err := SetAny(vec, i, val, mp); err != nil {
+		return err
+	}
+	if vec.nsp.Contains(uint64(i)) {
+		vec.UnsetNull(uint64(i))
+	}
+	return nil
 }
 
 // AppendRaw appends a value given as its raw bytes: the value's memory for a

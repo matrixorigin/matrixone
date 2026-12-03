@@ -17,10 +17,10 @@ package tables
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -31,7 +31,7 @@ func ReadMergeSettingsBatchForPromotion(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	txn txnif.AsyncTxn,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	defer func() {
 		if err != nil && bat != nil {
 			bat.Close()
@@ -74,7 +74,7 @@ func scanMergeSettingsBlockForPromotion(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	txn txnif.AsyncTxn,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	schema *catalog.Schema,
 	colIdxes []int,
 	blkID *objectio.Blockid,
@@ -89,7 +89,7 @@ func scanMergeSettingsBlockForPromotion(
 	}
 	_, offset := blkID.Offsets()
 	if err = obj.GetObjectData().Scan(
-		ctx, bat, txn, schema, offset, colIdxes, common.MergeAllocator,
+		ctx, bat, txn, schema, offset, colIdxes, engine.MergeAllocator,
 	); err != nil || *bat == nil {
 		return err
 	}
@@ -98,7 +98,7 @@ func scanMergeSettingsBlockForPromotion(
 	for it.Next() {
 		tombstone := it.Item()
 		if err = tombstone.GetObjectData().FillBlockTombstones(
-			ctx, txn, blkID, &(*bat).Deletes, uint64(deleteStartOffset), common.MergeAllocator,
+			ctx, txn, blkID, &(*bat).Deletes, uint64(deleteStartOffset), engine.MergeAllocator,
 		); err != nil {
 			return err
 		}

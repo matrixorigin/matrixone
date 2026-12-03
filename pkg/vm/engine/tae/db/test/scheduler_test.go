@@ -19,9 +19,9 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -40,7 +40,7 @@ func TestCheckpoint1(t *testing.T) {
 	schema := catalog.MockSchema(13, 12)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	{
 		txn, _ := db.StartTxn(nil)
@@ -94,7 +94,7 @@ func TestCheckpoint2(t *testing.T) {
 	schema2 := catalog.MockSchema(4, 2)
 	schema2.Extra.BlockMaxRows = 10
 	schema2.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*2))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*2))
 	defer bat.Close()
 	bats := bat.Split(10)
 	var (
@@ -155,7 +155,7 @@ func TestSchedule1(t *testing.T) {
 	schema := catalog.MockSchema(13, 12)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	{
 		txn, _ := db.StartTxn(nil)
@@ -166,6 +166,6 @@ func TestSchedule1(t *testing.T) {
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
 	testutil.CompactBlocks(t, 0, db, "db", schema, false)
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 	db.Close()
 }

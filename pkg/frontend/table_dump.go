@@ -30,7 +30,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -69,6 +68,7 @@ const (
 	tableDumpMaxObjects               = 250_000
 	tableDumpMaxBlocks                = 1_000_000
 	tableDumpMaxAutoIncr              = tableDumpMaxRelations * 16
+	tableDumpMaxChecks                = 16_384
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -77,15 +77,17 @@ const (
 )
 
 type tableDumpManifest struct {
-	Version          int                 `json:"version"`
-	SourceDatabase   string              `json:"source_database"`
-	SourceTable      string              `json:"source_table"`
-	CreateSQL        string              `json:"create_sql,omitempty"`
-	SchemaHash       string              `json:"schema_hash"`
-	BoundExpressions []byte              `json:"bound_expressions,omitempty"`
-	ExpressionHash   string              `json:"expression_hash,omitempty"`
-	MetadataOnly     bool                `json:"metadata_only"`
-	Relations        []tableDumpRelation `json:"relations"`
+	Version                 int                            `json:"version"`
+	SourceDatabase          string                         `json:"source_database"`
+	SourceTable             string                         `json:"source_table"`
+	CreateSQL               string                         `json:"create_sql,omitempty"`
+	SchemaHash              string                         `json:"schema_hash"`
+	BoundExpressions        []byte                         `json:"bound_expressions,omitempty"`
+	CheckOrdinals           sqlplan.TableDumpCheckOrdinals `json:"check_ordinals,omitempty"`
+	ExpressionHash          string                         `json:"expression_hash,omitempty"`
+	IndexVisibilityRecorded bool                           `json:"index_visibility_recorded,omitempty"`
+	MetadataOnly            bool                           `json:"metadata_only"`
+	Relations               []tableDumpRelation            `json:"relations"`
 }
 
 type tableDumpRelation struct {
@@ -186,7 +188,7 @@ func getTableForDump(ctx context.Context, ses *Session, table *tree.TableName) (
 	}
 	rel, err := db.Relation(ctx, tableName, nil)
 	if err != nil {
-		return "", "", nil, err
+		return dbName, tableName, nil, err
 	}
 	def := rel.GetTableDef(ctx)
 	if def == nil {
@@ -252,8 +254,8 @@ func getTableDumpRelations(
 	ses *Session,
 	dbName string,
 	master engine.Relation,
+	def *plan.TableDef,
 ) ([]tableDumpRelationRef, error) {
-	def := master.GetTableDef(ctx)
 	if def == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
@@ -468,21 +470,18 @@ func tableDumpManifestCreateSQL(
 	ctx context.Context,
 	def *plan.TableDef,
 	resolve sqlplan.LegacyTinyTextTableResolver,
-) (string, error) {
+) (string, sqlplan.TableDumpCheckOrdinals, error) {
 	if def == nil {
-		return "", moerr.NewInternalErrorNoCtx("table definition is unavailable")
+		return "", nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
-	needsLegacyCollationRebuild := tableDumpHasLegacyTextMetadata(def)
-	needsLegacyBlobRebuild := tableDumpHasLegacyUnboundedBlob(def)
-	if (!sqlplan.LegacyTinyTextCreateSQLNeedsRebuild(def) && !needsLegacyCollationRebuild && !needsLegacyBlobRebuild) ||
-		!canReconstructTableSchema(def) {
-		return def.Createsql, nil
+	if !canReconstructTableSchema(def) {
+		return def.Createsql, nil, nil
 	}
 	clone := sqlplan.CloneTableDefForPlan(def, true)
 	if err := sqlplan.RecoverLegacyTinyText(ctx, clone, resolve); err != nil {
-		return "", moerr.NewInternalErrorNoCtxf("cannot normalize table schema: %v", err)
+		return "", nil, moerr.NewInternalErrorNoCtxf("cannot normalize table schema: %v", err)
 	}
-	if needsLegacyCollationRebuild {
+	if tableDumpHasLegacyTextMetadata(def) {
 		// CharsetLegacy was persisted before the charset field had semantics, but
 		// its text ordering was bytewise. A bare historical CREATE statement is
 		// no longer replay-safe now that newly authored text defaults to
@@ -491,20 +490,42 @@ func tableDumpManifestCreateSQL(
 		// partially migrated column overrides.
 		normalizeTableDumpLegacyTextMetadata(clone)
 	}
-	canonical, _, err := sqlplan.ConstructCreateTableSQL(nil, clone, nil, false, nil)
+	ordinals := preserveTableDumpAnonymousChecks(ctx, clone)
+	clone.Createsql = ""
+	canonical, err := sqlplan.ConstructCreateTableSQLForDump(clone)
 	if err != nil {
-		return "", moerr.NewInternalErrorNoCtxf("cannot reconstruct table schema: %v", err)
+		return "", nil, moerr.NewInternalErrorNoCtxf("cannot reconstruct table schema: %v", err)
 	}
-	return canonical, nil
+	return canonical, ordinals, nil
 }
 
-func tableDumpHasLegacyUnboundedBlob(def *plan.TableDef) bool {
-	for _, col := range def.Cols {
-		if col != nil && types.T(col.Typ.Id) == types.T_blob && col.Typ.Width == 0 {
-			return true
+func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) sqlplan.TableDumpCheckOrdinals {
+	var ordinals sqlplan.TableDumpCheckOrdinals
+	if len(def.Checks) == 0 {
+		return nil
+	}
+	def.Checks = slices.Clone(sqlplan.RecoverGeneratedCheckOrdinals(ctx, def).Checks)
+	for i, check := range def.Checks {
+		ordinal := check.GetGeneratedNameOrdinal()
+		if ordinal == 0 {
+			continue
+		}
+		releasedName := strings.HasPrefix(check.Name, "__mo_chk_") && check.Name == sqlplan.LegacyGeneratedCheckName(ordinal)
+		if releasedName || ordinal != uint32(i+1) {
+			if ordinals == nil {
+				ordinals = make(sqlplan.TableDumpCheckOrdinals, len(def.Checks))
+			}
+			ordinals[i] = ordinal
+		}
+		// Keep the released spelling in the archive so the reader can verify
+		// the source fingerprint, including mixed old and new generated names.
+		if !releasedName {
+			copy := *check
+			copy.Name = ""
+			def.Checks[i] = &copy
 		}
 	}
-	return false
+	return ordinals
 }
 
 func tableDumpHasLegacyTextMetadata(def *plan.TableDef) bool {
@@ -923,8 +944,13 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.SchemaHash)
 		case "bound_expressions":
 			err = decoder.Decode(&manifest.BoundExpressions)
+		case "check_ordinals":
+			var count int
+			manifest.CheckOrdinals, err = decodeTableDumpArray[uint32](decoder, "check_ordinals", &count, tableDumpMaxChecks)
 		case "expression_hash":
 			err = decoder.Decode(&manifest.ExpressionHash)
+		case "index_visibility_recorded":
+			err = decoder.Decode(&manifest.IndexVisibilityRecorded)
 		case "metadata_only":
 			err = decoder.Decode(&manifest.MetadataOnly)
 		case "relations":
@@ -1072,7 +1098,7 @@ func decodeTableDumpRelation(
 		case "logical_schema_hash":
 			err = decoder.Decode(&relation.LogicalSchemaHash)
 		case "auto_increment":
-			relation.AutoIncrement, err = decodeTableDumpAutoIncrement(decoder, autoIncrCount)
+			relation.AutoIncrement, err = decodeTableDumpArray[tableDumpAutoIncr](decoder, "auto_increment", autoIncrCount, tableDumpMaxAutoIncr)
 		case "objects":
 			relation.Objects, err = decodeTableDumpObjects(decoder, objectCount)
 		default:
@@ -1091,10 +1117,10 @@ func decodeTableDumpRelation(
 	return relation, nil
 }
 
-func decodeTableDumpAutoIncrement(
+func decodeTableDumpArray[T any](
 	decoder *json.Decoder,
-	autoIncrCount *int,
-) ([]tableDumpAutoIncr, error) {
+	field string, count *int, limit int,
+) ([]T, error) {
 	start, err := decoder.Token()
 	if err != nil {
 		return nil, err
@@ -1103,17 +1129,17 @@ func decodeTableDumpAutoIncrement(
 		return nil, nil
 	}
 	if start != json.Delim('[') {
-		return nil, moerr.NewInvalidInputNoCtx("table dump auto_increment must be a JSON array")
+		return nil, moerr.NewInvalidInputNoCtxf("table dump %s must be a JSON array", field)
 	}
-	state := make([]tableDumpAutoIncr, 0)
+	state := make([]T, 0)
 	for decoder.More() {
-		if *autoIncrCount >= tableDumpMaxAutoIncr {
+		if *count >= limit {
 			return nil, moerr.NewInvalidInputNoCtxf(
-				"table dump contains more than %d auto-increment columns", tableDumpMaxAutoIncr,
+				"table dump contains more than %d %s entries", limit, field,
 			)
 		}
-		(*autoIncrCount)++
-		var item tableDumpAutoIncr
+		(*count)++
+		var item T
 		if err = decoder.Decode(&item); err != nil {
 			return nil, err
 		}
@@ -1123,7 +1149,7 @@ func decodeTableDumpAutoIncrement(
 		if err != nil {
 			return nil, err
 		}
-		return nil, moerr.NewInvalidInputNoCtx("invalid table dump auto_increment array")
+		return nil, moerr.NewInvalidInputNoCtxf("invalid table dump %s array", field)
 	}
 	return state, nil
 }
@@ -1293,11 +1319,19 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	if err = validateTableDumpSchema(def); err != nil {
 		return err
 	}
-	refs, err := getTableDumpRelations(ctx, ses, dbName, rel)
+	if len(def.GetIndexes()) != 0 {
+		def, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), def)
+		if err != nil {
+			return err
+		}
+	}
+	// Old catalogs can retain CHECK syntax they never enforced. Both the
+	// archive and an existing target must describe the live constraints.
+	refs, err := getTableDumpRelations(ctx, ses, dbName, rel, def)
 	if err != nil {
 		return err
 	}
-	manifestCreateSQL, err := tableDumpManifestCreateSQL(
+	manifestCreateSQL, ordinals, err := tableDumpManifestCreateSQL(
 		ctx, def, tableDumpLegacyTinyTextResolver(ses, dbName, nil),
 	)
 	if err != nil {
@@ -1309,8 +1343,9 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 
 	manifest := &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: dbName, SourceTable: tableName,
-		CreateSQL: manifestCreateSQL, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
-		Relations: make([]tableDumpRelation, 0, len(refs)),
+		CreateSQL: manifestCreateSQL, CheckOrdinals: ordinals, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
+		IndexVisibilityRecorded: len(def.Indexes) != 0,
+		Relations:               make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
 		var sensitive bool
@@ -1709,88 +1744,138 @@ var lockTableDumpLoadTargets = func(
 	return nil
 }
 
-// tableDumpReleasedPowerSchemaHash reconstructs the released fingerprint
+// tableDumpReleasedSchemaHash reconstructs the released fingerprint
 // for v1 LOAD or for a bound re-dump of a released table. The original DDL
 // must confirm the implicit table collation or automatic CHECK name.
-func tableDumpReleasedPowerSchemaHash(ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string) (string, error) {
+func tableDumpReleasedSchemaHash(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string, sqlMode string,
+) (string, error) {
+	return tableDumpReleasedSchemaHashWithCollationProof(ctx, target, manifest, checkAliases, sqlMode, nil)
+}
+
+func tableDumpReleasedSchemaHashWithCollationProof(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string, sqlMode string, legacyCollation *bool,
+) (string, error) {
 	if !canReconstructTableSchema(target) {
 		return "", nil
 	}
-	sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL)
+	sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, sqlMode)
 	if sourceDDL == nil {
 		return "", nil
 	}
 	defer sourceDDL.Free()
-	targetDDL := parseTableDumpCreateDeclaration(ctx, target.Createsql)
+	targetDDL := parseTableDumpCreateDeclaration(ctx, target.Createsql, sqlMode)
 	if targetDDL == nil {
 		return "", nil
 	}
 	defer targetDDL.Free()
-	sourceMatches := tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable)
-	targetMatches := tableDumpCreateTableMatches(&targetDDL.Table, target.DbName, target.Name)
-	sourceNames, sourceImplicit := collectTableDumpCheckDeclarations(sourceDDL)
-	targetNames, targetImplicit := collectTableDumpCheckDeclarations(targetDDL)
-	if len(sourceNames) != len(target.Checks) || len(targetNames) != len(target.Checks) {
+	sourceMatches := sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable)
+	targetMatches := sqlplan.MatchesCatalogTableName(&targetDDL.Table, target.DbName, target.Name)
+	if (!sourceMatches && !tableDumpOrdinaryRenameDeclaration(&sourceDDL.Table, manifest.SourceDatabase)) ||
+		(!targetMatches && !tableDumpOrdinaryRenameDeclaration(&targetDDL.Table, target.DbName)) {
+		return "", nil
+	}
+	sourceNames, sourceImplicit := sqlplan.TableDumpCheckDeclarations(sourceDDL)
+	targetNames, targetImplicit := sqlplan.TableDumpCheckDeclarations(targetDDL)
+	// LIKE can persist the CREATE skeleton without CHECK text while copying
+	// each bound CHECK and its generated ordinal into the live catalog.
+	checksOmitted := len(targetNames) == 0 && len(target.Checks) != 0
+	if len(sourceNames) != len(target.Checks) || (!checksOmitted && len(targetNames) != len(target.Checks)) {
 		return "", nil
 	}
 	legacy := *target
 	legacy.Checks = make([]*plan.CheckDef, len(target.Checks))
 	var renderedTargetNames map[int]bool
-	var sourceCompositeShow bool
-	renamed := false
+	legacyShowProof, durableTargetName := false, false
+	sourceCompositeShow, renamed := false, false
+	targetOwner := string(targetDDL.Table.ObjectName)
 	for i, check := range target.Checks {
 		if check == nil {
 			return "", nil
 		}
-		releasedName := fmt.Sprintf("__mo_chk_%d", i+1)
-		currentName := fmt.Sprintf("%s_chk_%d", target.Name, i+1)
-		if !strings.EqualFold(sourceNames[i], targetNames[i]) {
+		releasedName := sqlplan.LegacyGeneratedCheckName(uint32(i + 1))
+		sourceLegacyGenerated := manifest.CheckOrdinals.IsLegacyGenerated(i, sourceNames[i])
+		generatedForTarget := tableDumpHasGeneratedCheckName(target.Name, check, i+1)
+		var targetName string
+		if checksOmitted {
+			if check.GeneratedNameOrdinal == 0 || !generatedForTarget {
+				return "", nil
+			}
+		} else {
+			targetName = targetNames[i]
+		}
+		renderedGenerated := check.GeneratedNameOrdinal != 0 && generatedForTarget &&
+			(strings.EqualFold(targetName, check.Name) || !targetMatches &&
+				strings.EqualFold(targetName, sqlplan.AutoCheckConstraintName(targetOwner, int(check.GeneratedNameOrdinal))))
+		targetAnonymous := targetName == "" || renderedGenerated
+		if !strings.EqualFold(sourceNames[i], targetName) {
 			switch {
-			case sourceNames[i] == "" && targetNames[i] == releasedName && check.Name == releasedName:
-				// The release's SHOW CREATE explicitly spelled the anonymous
-				// name. Verify the entire declaration after removing this label.
-				if renderedTargetNames == nil {
-					renderedTargetNames = make(map[int]bool)
-				}
-				renderedTargetNames[i] = true
+			case sourceNames[i] == "" && renderedGenerated,
+				sourceLegacyGenerated && targetAnonymous && generatedForTarget:
+				// TRUNCATE and LIKE can retain a SHOW CREATE spelling for a
+				// generated name. The live ordinal proves its origin.
+			case sourceNames[i] == "" && targetName == releasedName && check.Name == releasedName:
+				// Older SHOW CREATE has no durable marker. Prove the entire
+				// declaration after removing the rendered label.
+				legacyShowProof = true
 			case manifest.Version == tableDumpBoundFormatVersion && !sourceImplicit &&
-				sourceNames[i] == releasedName && targetNames[i] == "" &&
-				(check.Name == currentName || check.Name == releasedName):
+				sourceNames[i] == releasedName && targetAnonymous &&
+				(generatedForTarget || check.Name == releasedName):
 				// A v3 replayable SHOW CREATE for a packed composite key
 				// must be proved below against the complete old declaration.
 				sourceCompositeShow = true
 			default:
 				return "", nil
 			}
+			durableTargetName = durableTargetName || renderedGenerated
+			if renderedGenerated || targetName == releasedName {
+				if renderedTargetNames == nil {
+					renderedTargetNames = make(map[int]bool)
+				}
+				renderedTargetNames[i] = true
+			}
 		}
 		copy := *check
-		if targetNames[i] == "" && check.Name == currentName && (sourceNames[i] == "" || sourceCompositeShow && sourceNames[i] == releasedName) {
+		key := strings.ToLower(check.Name)
+		if alias := checkAliases[key]; alias != "" {
+			// Rename matching has already proved the source identity. Change
+			// only the fingerprint copy, keeping the live name for DDL proof.
+			copy.Name = alias
+		} else if targetAnonymous && generatedForTarget &&
+			(sourceNames[i] == "" || sourceLegacyGenerated || sourceCompositeShow && sourceNames[i] == releasedName) {
 			copy.Name = releasedName
+			if sourceLegacyGenerated {
+				copy.Name = sourceNames[i]
+			}
 			if checkAliases != nil {
-				checkAliases[strings.ToLower(check.Name)] = copy.Name
+				checkAliases[key] = copy.Name
 			}
 			renamed = true
 		}
 		legacy.Checks[i] = &copy
 	}
-	if !sourceMatches || !targetMatches || len(renderedTargetNames) != 0 {
-		// Older RENAME retained the original CREATE name. Compare complete
-		// declarations, allowing only separately witnessed identity changes.
-		if (!sourceMatches && !tableDumpOrdinaryRenameDeclaration(&sourceDDL.Table, manifest.SourceDatabase)) ||
-			(!targetMatches && !tableDumpOrdinaryRenameDeclaration(&targetDDL.Table, target.DbName)) ||
-			!sameTableDumpRenameDeclaration(sourceDDL, targetDDL, target, renderedTargetNames) {
-			return "", nil
-		}
+	// A retained target SHOW name can attest its old table owner after
+	// RENAME. A stale source header or markerless SHOW still needs full DDL
+	// equivalence. The catalog fingerprints verify the live target below.
+	if (!sourceMatches || !targetMatches && !durableTargetName && !checksOmitted || legacyShowProof) &&
+		!sameTableDumpRenameDeclaration(sourceDDL, targetDDL, target, renderedTargetNames) {
+		return "", nil
 	}
 	if sourceCompositeShow && !tableDumpMatchesReleasedCompositeShow(ctx, &legacy, sourceDDL) {
 		return "", nil
 	}
-	if !sourceImplicit && targetImplicit && manifest.Version == tableDumpBoundFormatVersion {
+	// The CHECK-free LIKE skeleton can also spell the table default explicitly.
+	targetCanUseReleasedCollation := targetImplicit || checksOmitted
+	if !sourceImplicit && targetCanUseReleasedCollation && manifest.Version == tableDumpBoundFormatVersion {
 		// Some v3 writers rendered SHOW CREATE for the legacy packed
 		// carrier. Accept only that complete, independently reproduced DDL.
 		sourceImplicit = sourceCompositeShow || tableDumpMatchesReleasedCompositeShow(ctx, target, sourceDDL)
 	}
-	if sourceImplicit && targetImplicit && tableDumpV1CollationIndependent(target) {
+	// Only a collation-independent live definition can use the released hash.
+	if sourceImplicit && targetCanUseReleasedCollation && tableDumpV1CollationIndependent(target) {
+		if legacyCollation != nil {
+			*legacyCollation = true
+		}
 		legacy.DefaultCharset = uint32(types.CharsetLegacy)
 		if manifest.Version == tableDumpFormatVersion && tableDumpNativeCompositePK(target) {
 			legacy.Cols = append([]*plan.ColDef(nil), target.Cols...)
@@ -1812,8 +1897,10 @@ func tableDumpReleasedPowerSchemaHash(ctx context.Context, target *plan.TableDef
 
 // A compatibility match requires the same full fingerprint in the header
 // and in the main relation. Index relations keep their normal checks.
-func tableDumpReleasedPowerMainHash(ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string) (string, error) {
-	hash, err := tableDumpReleasedPowerSchemaHash(ctx, target, manifest, checkAliases)
+func tableDumpReleasedMainHash(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, checkAliases map[string]string, sqlMode string,
+) (string, error) {
+	hash, err := tableDumpReleasedSchemaHash(ctx, target, manifest, checkAliases, sqlMode)
 	if hash == "" || hash != manifest.SchemaHash || err != nil {
 		return "", err
 	}
@@ -1831,6 +1918,329 @@ func tableDumpMainRelationHasHash(manifest *tableDumpManifest, hash string) bool
 		}
 	}
 	return false
+}
+
+func tableDumpHasGeneratedCheckName(table string, check *plan.CheckDef, ordinal int) bool {
+	if generated := check.GetGeneratedNameOrdinal(); generated != 0 {
+		ordinal = int(generated)
+	}
+	return check.GetName() == sqlplan.AutoCheckConstraintName(table, ordinal)
+}
+
+func matchTableDumpRenamedChecks(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, declaredNames []string, mode string,
+) (tableDumpSchemaMatch, error) {
+	if len(target.Checks) != len(declaredNames) {
+		return tableDumpSchemaMatch{}, nil
+	}
+	verification := *target
+	checks := sqlplan.RecoverGeneratedCheckOrdinals(ctx, target).Checks
+	var aliases map[string]string
+	for i, name := range declaredNames {
+		check := checks[i]
+		ordinal := int(manifest.CheckOrdinals.ForCheck(i))
+		sourceName := sqlplan.AutoCheckConstraintName(manifest.SourceTable, ordinal)
+		if name != "" {
+			if !manifest.CheckOrdinals.IsLegacyGenerated(i, name) {
+				continue
+			}
+			sourceName = name
+		}
+		if check.GetGeneratedNameOrdinal() == 0 || check.Name == sourceName || !tableDumpHasGeneratedCheckName(target.Name, check, ordinal) {
+			continue
+		}
+		if aliases == nil {
+			aliases = make(map[string]string)
+			verification.Checks = slices.Clone(target.Checks)
+		}
+		copy := *check
+		copy.Name = sourceName
+		verification.Checks[i] = &copy
+		aliases[strings.ToLower(check.Name)] = copy.Name
+	}
+	if aliases == nil {
+		return tableDumpSchemaMatch{}, nil
+	}
+	hash, err := tableSchemaHashWithResolver(ctx, &verification, nil)
+	if err != nil {
+		return tableDumpSchemaMatch{}, err
+	}
+	if hash == manifest.SchemaHash && tableDumpMainRelationHasHash(manifest, hash) {
+		match := ordinaryTableDumpSchemaMatch(manifest, hash)
+		match.checkAliases = aliases
+		return match, nil
+	}
+	// A re-dump can carry both the source CHECK names and a released
+	// collation. Verify that complete source schema against the same hashes.
+	return matchTableDumpReleasedSchema(ctx, target, manifest, aliases, mode)
+}
+
+// tableDumpReleasedV1Fingerprint deterministically reproduces the released v1
+// fingerprint emission from a recovered binding. The exact format was
+// measured byte-for-byte from the supported release binary's own DUMP
+// fingerprint path and proven against a released artifact's manifest hash.
+// The renderer is restricted to the shape family it can prove — ordinary
+// user tables whose salient identity is fully emitted (column order, names,
+// types, ENUM/SET members, nullability, generated expression text, and the
+// primary key). Any field outside the proven family — default or on-update
+// expressions, column comments, auto-increment, table comments or extra
+// table properties, secondary indexes, checks, foreign keys, partitions,
+// views, table functions, cluster or external tables, unprovable column
+// types, or composite keys — refuses with an empty fingerprint, so the
+// strict 20301 schema gate keeps applying unchanged and no two distinct
+// target schemas can emit the same text.
+func tableDumpReleasedV1Fingerprint(recovered *plan.TableDef) (string, error) {
+	if recovered == nil {
+		return "", nil
+	}
+	emission, ok := tableDumpReleasedV1Emission(recovered)
+	if !ok {
+		return "", nil
+	}
+	sum := sha256.Sum256([]byte(emission))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// tableDumpReleasedV1Emission renders the proven portion of the released v1
+// canonical CREATE TABLE emission. ok is false whenever any field of the
+// definition is outside the proven family.
+func tableDumpReleasedV1Emission(def *plan.TableDef) (string, bool) {
+	if def == nil || def.TableType == catalog.SystemClusterRel ||
+		def.TableType == catalog.SystemExternalRel || def.Partition != nil ||
+		len(def.Fkeys) != 0 || def.ViewSql != nil || def.TblFunc != nil ||
+		len(def.Indexes) != 0 || len(def.Checks) != 0 {
+		return "", false
+	}
+	// Table-level collation fencing: freshly created implicit-family tables
+	// carry the zero (legacy) CollationVersion, while ALTER TABLE ... DEFAULT
+	// COLLATE routes set a fenced revision (V1 for unicode defaults) while the
+	// per-column Charset bytes stay equal — the release fingerprint never
+	// recorded that revision, and a live mismatch proved reachable through
+	// that route, so a fenced table refuses rather than conflating equal
+	// identity with a differing effective revision.
+	if def.CollationVersion != 0 {
+		return "", false
+	}
+	for _, meta := range def.Defs {
+		if meta == nil {
+			continue
+		}
+		properties, ok := meta.Def.(*plan.TableDef_DefType_Properties)
+		if !ok {
+			// Def entries the released emission renders outside the column
+			// and primary-key blocks are already refused above; anything
+			// else is unproven here.
+			return "", false
+		}
+		for _, kv := range properties.Properties.Properties {
+			if kv.Key == catalog.SystemRelAttr_Comment && kv.Value != "" {
+				// The released fingerprint includes the table comment.
+				return "", false
+			}
+			if kv.Key != catalog.SystemRelAttr_Comment &&
+				kv.Key != catalog.SystemRelAttr_Kind &&
+				kv.Key != catalog.SystemRelAttr_CreateSQL &&
+				kv.Key != catalog.PropSchemaExtra {
+				// The released emission would render this table property; this
+				// renderer cannot transcribe it, so refuse.
+				return "", false
+			}
+		}
+	}
+	var out strings.Builder
+	out.WriteString("CREATE TABLE `__table_dump_target__` (")
+	rendered := 0
+	pkName := ""
+	pkCount := 0
+	for _, col := range def.Cols {
+		if col == nil || col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if col.Default == nil ||
+			(col.OnUpdate != nil && col.OnUpdate.Expr != nil) ||
+			col.Comment != "" || col.Typ.AutoIncr {
+			return "", false
+		}
+		typeText, ok := tableDumpReleasedV1TypeText(&col.Typ)
+		if !ok {
+			return "", false
+		}
+		line := &strings.Builder{}
+		fmt.Fprintf(line, "  %s ", sqlquote.Ident(col.GetOriginCaseName()))
+		line.WriteString(typeText)
+		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
+			if !col.Default.NullAbility {
+				line.WriteString(" NOT NULL")
+			}
+			fmt.Fprintf(line, " GENERATED ALWAYS AS (%s)", col.GeneratedCol.OriginString)
+			if col.GeneratedCol.IsStored {
+				line.WriteString(" STORED")
+			} else {
+				line.WriteString(" VIRTUAL")
+			}
+		} else {
+			explicitDefault := len(col.Default.OriginString) > 0 &&
+				!strings.EqualFold(col.Default.OriginString, "null")
+			if explicitDefault {
+				return "", false
+			}
+			if !col.Default.NullAbility {
+				line.WriteString(" NOT NULL")
+			} else {
+				line.WriteString(" DEFAULT NULL")
+			}
+		}
+		if rendered == 0 {
+			out.WriteString("\n")
+		} else {
+			out.WriteString(",\n")
+		}
+		out.WriteString(line.String())
+		rendered++
+		if col.Primary {
+			pkCount++
+			pkName = col.Name
+		}
+	}
+	if rendered == 0 || pkCount != 1 || (def.Pkey != nil && len(def.Pkey.Names) > 1) {
+		return "", false
+	}
+	fmt.Fprintf(&out, ",\n  PRIMARY KEY (%s)", sqlquote.Ident(pkName))
+	out.WriteString("\n)")
+	return out.String(), true
+}
+
+// tableDumpReleasedV1TypeText renders the proven column type strings of the
+// released v1 emission: int32 integers, sized varchar members, ENUM
+// declarations carrying their member lists, and SET declarations (stored as
+// unsigned-64 bitmap containers with the full member list). Types outside
+// the proven family refuse rather than guessing the released transcription.
+func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
+	switch types.T(typ.Id) {
+	case types.T_int32:
+		// The released emission renders int32 columns as plain `int`; Scale is
+		// not emission-salient for the type (live definitions carry the unset
+		// marker -1), so it is neither rendered nor a refusal reason. Member
+		// lists on an integer column stay refused.
+		if typ.Enumvalues != "" {
+			return "", false
+		}
+		return "int", true
+	case types.T_varchar:
+		if typ.Scale != 0 || typ.Enumvalues != "" || typ.Width < 0 ||
+			typ.CollationVersion != 0 {
+			return "", false
+		}
+		// The released emission rendered its own text columns clause-less:
+		// the release catalog tracked no per-column collation (SHOW FULL
+		// COLUMNS reported Collation NULL), its effective comparisons were
+		// bytewise, and its server default registered utf8mb4_bin — while a
+		// historical explicit utf8mb4_bin declaration carried a distinct
+		// scale marker (UTF8MB4BinColumnScale) that made the release emit
+		// " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin". That marker no
+		// longer exists in current identity bytes: current columns carry
+		// only the collation identity, and this system's own replay owner
+		// maps the bytewise legacy text that the release emitted clause-less
+		// to the utf8mb4_bin identity. Only the proven clause-less
+		// era-default family may reproduce the released fingerprint, so the
+		// utf8mb4_bin identity renders clause-less and every other
+		// effective identity — including the general_ci label that would
+		// change the table's comparison regime — is unproven and refuses.
+		// The CollationVersion stays pinned to the proven state because the
+		// planner compares type identity as the (Charset, CollationVersion)
+		// pair: equal Charset bytes under a fenced revision are a differing
+		// effective revision and refuse.
+		if typ.Charset != uint32(types.CharsetUTF8MB4Bin) {
+			return "", false
+		}
+		return fmt.Sprintf("varchar(%d)", typ.Width), true
+	case types.T_enum:
+		return tableDumpReleasedV1MemberListType("enum", typ)
+	case types.T_uint64:
+		return tableDumpReleasedV1MemberListType("set", typ)
+	default:
+		return "", false
+	}
+}
+
+func tableDumpReleasedV1MemberListType(keyword string, typ *plan.Type) (string, bool) {
+	if typ.Scale != 0 || typ.Enumvalues == "" {
+		return "", false
+	}
+	members := strings.Split(typ.Enumvalues, ",")
+	for _, member := range members {
+		if len(member) == 0 || strings.ContainsAny(member, "'`,\\") {
+			return "", false
+		}
+	}
+	return fmt.Sprintf("%s('%s')", keyword, strings.Join(members, "','")), true
+}
+
+// tableDumpRecoveredBindingMainHash proves that the recovered pre-label legacy
+// binding reproduces the released v1 manifest's schema fingerprint, with the
+// source's table-default identity authenticated before acceptance. A v1
+// writer stored the manifest hash over exactly the binding recovered by
+// RecoverTableDumpV1Bindings, so the load is accepted only when the recovered
+// binding hashes to the manifest's schema hash — under the current fingerprint
+// contract or the released v1 emission — and the manifest's main relation
+// carries that same fingerprint, and the target's effective table default is
+// identity-equal to the source's. Any other target schema never reproduces a
+// foreign manifest fingerprint and keeps the strict 20301 rejection; nothing
+// is waived globally.
+func tableDumpRecoveredBindingMainHash(
+	ctx context.Context,
+	recovered *plan.TableDef,
+	manifest *tableDumpManifest,
+) (string, error) {
+	if recovered == nil {
+		return "", nil
+	}
+	hash, err := tableSchemaHash(recovered)
+	if err != nil {
+		return "", err
+	}
+	currentMatched := hash == manifest.SchemaHash
+	if !currentMatched {
+		released, releaseErr := tableDumpReleasedV1Fingerprint(recovered)
+		if releaseErr != nil {
+			return "", releaseErr
+		}
+		hash = released
+	}
+	if hash == "" || hash != manifest.SchemaHash {
+		return "", nil
+	}
+	if !tableDumpMainRelationHasHash(manifest, hash) {
+		return "", nil
+	}
+	if !currentMatched && !tableDumpReleasedV1DefaultMatches(recovered) {
+		return "", nil
+	}
+	return hash, nil
+}
+
+// tableDumpReleasedV1DefaultMatches proves the target's effective table
+// default is the measured release-family default, and only for the lossy
+// released fingerprint. The release-era writer persisted no table-default
+// identity of its own — its DDL build assigned no DefaultCharset and
+// discarded charset/collate table options entirely (an option-declaring
+// source dumps the identical released fingerprint), its catalog reported
+// every per-column Collation as NULL, and its effective text comparisons
+// were bytewise with the server default utf8mb4_bin. On this system the
+// era's bytewise default text replays as the utf8mb4_bin identity (the
+// same mapping the SHOW CREATE replay owner documents for bytewise legacy
+// text), so a lossy released archive may restore only into a target whose
+// table default and text columns are that measured family; a general_ci
+// default would impose a different, unauthorized comparison regime, a
+// bin-default target with explicitly general_ci columns mixes identities,
+// and both keep the strict 20301 rejection before any write. A previously
+// accepted restore into a general_ci-default target does not authorize
+// the regime change: the archival numeric results (ordinals, bitmaps,
+// generated values) were never collation evidence. The canonical current
+// fingerprint never reaches this check: it already authenticates
+// DefaultCharset bit-exactly.
+func tableDumpReleasedV1DefaultMatches(recovered *plan.TableDef) bool {
+	return recovered != nil && recovered.DefaultCharset == uint32(types.CharsetUTF8MB4Bin)
 }
 
 // Released regular packed indexes stored the same serialized tuples under
@@ -1906,7 +2316,7 @@ func tableDumpMatchesReleasedCompositeShow(ctx context.Context, target *plan.Tab
 	if err != nil {
 		return false
 	}
-	ddl := parseTableDumpCreateDeclaration(ctx, sql)
+	ddl := parseTableDumpCreateDeclaration(ctx, sql, "")
 	if ddl == nil {
 		return false
 	}
@@ -1955,18 +2365,20 @@ func tableDumpReleasedIndexSchemaMatches(
 		return ordinaryMatch, nil
 	}
 	suffix, secondary := strings.CutPrefix(dump.SourceTable, catalog.SecondaryIndexTableNamePrefix)
-	releasedName := secondary && tableDumpCanonicalUUIDv7(suffix)
-	switch version {
-	case tableDumpFormatVersion:
+	releasedName := secondary && sqlplan.IsCanonicalUUIDv7(suffix)
+	switch {
+	case version == tableDumpFormatVersion && dump.LogicalSchemaHash == "":
 		// The released v1 writer used the raw catalog declaration, before
 		// modern SHOW CREATE started spelling its legacy collation tags.
 		masterPK := sqlplan.FindColumn(master.Cols, master.GetPkey().GetPkeyColName())
-		if !releasedName || dump.LogicalSchemaHash != "" || masterPK.Typ.AutoIncr {
+		if !releasedName || masterPK.Typ.AutoIncr {
 			return false, nil
 		}
 		hash, err := tableDumpV1UndecoratedPackedHash(released)
 		return err == nil && hash == dump.SchemaHash, err
-	case tableDumpBoundFormatVersion:
+	case version == tableDumpFormatVersion || version == tableDumpBoundFormatVersion:
+		// A current dump of an upgraded packed index records both fingerprints
+		// with the released physical carrier tag, regardless of expression format.
 		physical, err := tableSchemaHashWithResolver(ctx, released, nil)
 		if err != nil {
 			return false, err
@@ -1997,9 +2409,9 @@ func tableDumpV1UndecoratedPackedHash(def *plan.TableDef) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func parseTableDumpCreateDeclaration(ctx context.Context, sql string) *tree.CreateTable {
+func parseTableDumpCreateDeclaration(ctx context.Context, sql, mode string) *tree.CreateTable {
 	// Keep the original identifier spelling for the internal UUID check.
-	stmt, err := mysql.ParseOne(ctx, sql, 0)
+	stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
 	if err != nil {
 		return nil
 	}
@@ -2009,29 +2421,6 @@ func parseTableDumpCreateDeclaration(ctx context.Context, sql string) *tree.Crea
 		return nil
 	}
 	return create
-}
-
-func collectTableDumpCheckDeclarations(create *tree.CreateTable) (names []string, implicitCharset bool) {
-	for _, def := range create.Defs {
-		switch def := def.(type) {
-		case *tree.CheckIndex:
-			names = append(names, def.ConstraintSymbol)
-		case *tree.ColumnTableDef:
-			for _, attr := range def.Attributes {
-				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
-					names = append(names, check.Name)
-				}
-			}
-		}
-	}
-	implicitCharset = true
-	for _, option := range create.Options {
-		switch option.(type) {
-		case *tree.TableOptionCharset, *tree.TableOptionCollate:
-			implicitCharset = false
-		}
-	}
-	return names, implicitCharset
 }
 
 func tableDumpOrdinaryRenameDeclaration(table *tree.TableName, database string) bool {
@@ -2228,29 +2617,6 @@ func tableDumpPrimaryKeyColumns(defs tree.TableDefs) ([]string, *tree.PrimaryKey
 	return names, tablePK
 }
 
-// The released COPY implementation left its internal CREATE in the catalog
-// after renaming the relation. It used this qualified, canonical UUIDv7 name.
-func tableDumpCreateTableMatches(table *tree.TableName, database, name string) bool {
-	actual := string(table.ObjectName)
-	if strings.EqualFold(actual, name) {
-		return true
-	}
-	if database == "" || !table.ExplicitSchema || table.AtTsExpr != nil || table.IcebergRef != nil ||
-		!strings.EqualFold(string(table.SchemaName), database) {
-		return false
-	}
-	prefix := name + "_copy_"
-	if len(actual) != len(prefix)+36 || !strings.EqualFold(actual[:len(prefix)], prefix) {
-		return false
-	}
-	return tableDumpCanonicalUUIDv7(actual[len(prefix):])
-}
-
-func tableDumpCanonicalUUIDv7(suffix string) bool {
-	id, err := uuid.Parse(suffix)
-	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122 && id.String() == suffix
-}
-
 func tableDumpV1CollationIndependentType(typ types.T) bool {
 	// These domains compare native values or bytes independent of the
 	// default text collation.
@@ -2299,7 +2665,7 @@ func tableDumpV1CollationIndependentExpression(expr *plan.Expr) bool {
 		return true
 	}
 	typ := types.T(expr.Typ.Id)
-	if !tableDumpV1CollationIndependentType(typ) && typ != types.T_any {
+	if !tableDumpV1CollationIndependentType(typ) && typ != types.T_any && typ != types.T_blob {
 		return false
 	}
 	if fn := expr.GetF(); fn != nil {
@@ -2322,14 +2688,222 @@ func tableDumpV1CollationIndependentExpression(expr *plan.Expr) bool {
 	return tableDumpV1CollationIndependentExpression(expr.GetLit().GetSrc())
 }
 
+// The parser has already verified a self-contained CREATE TABLE. Rewrite
+// only its header so the original definitions, literals and options are read
+// under the same SQL mode during planning and execution.
+func tableDumpTargetSQL(sql, mode, database, table string) string {
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+	defer mysql.PutScanner(scanner)
+	if tok, _ := scanner.Scan(); tok != mysql.CREATE {
+		return ""
+	}
+	if tok, _ := scanner.Scan(); tok != mysql.TABLE {
+		return ""
+	}
+	for scanner.Pos < len(sql) {
+		token, _ := scanner.Scan()
+		switch token {
+		case '(':
+			if !scanner.CommentFlag {
+				return "CREATE TABLE " + sqlquote.QualifiedIdent(database, table) + " " + sql[scanner.Pos-1:]
+			}
+			return ""
+		case 0, ';', mysql.LEX_ERROR:
+			return ""
+		}
+	}
+	return ""
+}
+
+type tableDumpDDLPlanContext struct {
+	sqlplan.CompilerContext
+	proc *process.Process
+	ctx  context.Context
+	mode string
+	sql  string
+}
+
+func (c *tableDumpDDLPlanContext) GetContext() context.Context  { return c.ctx }
+func (c *tableDumpDDLPlanContext) GetRootSql() string           { return c.sql }
+func (c *tableDumpDDLPlanContext) GetProcess() *process.Process { return c.proc }
+
+func (c *tableDumpDDLPlanContext) ResolveVariable(name string, system, global bool) (any, error) {
+	if system && !global && strings.EqualFold(name, "sql_mode") {
+		return c.mode, nil
+	}
+	return c.CompilerContext.ResolveVariable(name, system, global)
+}
+
+type tableDumpSchemaMatch struct {
+	hash           string
+	checkAliases   map[string]string
+	released       bool
+	randomBytesEra sqlplan.TableDumpV1RandomBytesEra
+}
+
+func ordinaryTableDumpSchemaMatch(manifest *tableDumpManifest, hash string) tableDumpSchemaMatch {
+	match := tableDumpSchemaMatch{hash: hash}
+	if manifest.Version == tableDumpFormatVersion {
+		for _, relation := range manifest.Relations {
+			if relation.Role == "main" && strings.EqualFold(relation.SourceTable, manifest.SourceTable) &&
+				relation.SchemaHash == hash && relation.LogicalSchemaHash == hash {
+				// The logical main fingerprint was introduced with the
+				// current binder. The v4.2 writer recorded only SchemaHash.
+				match.randomBytesEra = sqlplan.TableDumpV1RandomBytesCurrent
+				break
+			}
+		}
+	}
+	return match
+}
+
+// Use the same fingerprint proofs for a proposed CREATE and the live target.
+// Compatibility still requires the matching fingerprint on the main relation.
+func matchTableDumpMainSchema(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, hash, mode string,
+) (tableDumpSchemaMatch, error) {
+	if hash == manifest.SchemaHash && tableDumpMainRelationHasHash(manifest, hash) {
+		match := ordinaryTableDumpSchemaMatch(manifest, hash)
+		if manifest.Version == tableDumpFormatVersion && match.randomBytesEra == sqlplan.TableDumpV1RandomBytesUnknown &&
+			target.DefaultCharset == uint32(types.CharsetLegacy) && tableDumpHasBoundExpressions(target) {
+			// An upgraded original can match directly and still carry a
+			// separately provable release binding.
+			released, err := matchTableDumpReleasedSchema(ctx, target, manifest, nil, mode)
+			if err != nil {
+				return tableDumpSchemaMatch{}, err
+			}
+			match.randomBytesEra = released.randomBytesEra
+		}
+		return match, nil
+	}
+	if len(target.Checks) != 0 {
+		names := sqlplan.TableCheckDeclarationNames(ctx, manifest.CreateSQL, manifest.SourceDatabase, manifest.SourceTable)
+		match, err := matchTableDumpRenamedChecks(ctx, target, manifest, names, mode)
+		if err != nil || match.hash != "" {
+			return match, err
+		}
+	}
+	return matchTableDumpReleasedSchema(ctx, target, manifest, nil, mode)
+}
+
+func matchTableDumpReleasedSchema(
+	ctx context.Context, target *plan.TableDef, manifest *tableDumpManifest, aliases map[string]string, mode string,
+) (tableDumpSchemaMatch, error) {
+	if manifest.Version != tableDumpFormatVersion && manifest.Version != tableDumpBoundFormatVersion {
+		return tableDumpSchemaMatch{}, nil
+	}
+	if aliases == nil {
+		aliases = make(map[string]string)
+	}
+	var legacyCollation bool
+	hash, err := tableDumpReleasedSchemaHashWithCollationProof(ctx, target, manifest, aliases, mode, &legacyCollation)
+	if err != nil || hash == "" || hash != manifest.SchemaHash || !tableDumpMainRelationHasHash(manifest, hash) {
+		return tableDumpSchemaMatch{}, err
+	}
+	match := tableDumpSchemaMatch{hash: hash, checkAliases: aliases, released: true}
+	if legacyCollation && manifest.Version == tableDumpFormatVersion {
+		match.randomBytesEra = sqlplan.TableDumpV1RandomBytesReleased
+	}
+	return match, nil
+}
+
+func createTableDumpTarget(ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string) (string, error) {
+	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
+	lower := parserLowerCaseTableNames(ses)
+	parent := ses.GetTxnCompileCtx()
+	proc := parent.GetProcess().NewViewBindingProcess(ctx)
+	defer proc.Free()
+	proc.WarningSink = &process.WarningProbe{}
+	proc.SetStmtProfile(nil)
+	compiler := tableDumpDDLPlanContext{CompilerContext: parent, proc: proc, ctx: ctx}
+	// Default folding reads the process resolver as well as the compiler.
+	// Isolate both from the restoring session, just as the background CREATE is.
+	proc.SetResolveVariableFunc(compiler.ResolveVariable)
+	for _, mode := range sqlplan.TableDumpParserModesForOrigin(manifest.CreateSQL) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		node, err := mysql.ParseOneWithSQLMode(ctx, manifest.CreateSQL, lower, mode)
+		if err != nil {
+			continue
+		}
+		create, ok := node.(*tree.CreateTable)
+		valid := ok && sqlplan.IsTableDumpTargetDefinition(create)
+		node.Free()
+		if !valid {
+			return "", moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
+		}
+		sql := tableDumpTargetSQL(manifest.CreateSQL, mode, dbName, tableName)
+		if sql == "" {
+			continue
+		}
+		candidate, err := mysql.ParseOneWithSQLMode(ctx, sql, lower, mode)
+		if err != nil {
+			continue
+		}
+		compiler.mode, compiler.sql = mode, sql
+		proc.GetSessionInfo().SqlMode = mode
+		refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
+		planned, err := sqlplan.BuildPlan(&compiler, candidate, false, nil)
+		candidate.Free()
+		if err != nil {
+			continue
+		}
+		def := planned.GetDdl().GetCreateTable().GetTableDef()
+		if !canReconstructTableSchema(def) {
+			continue
+		}
+		def.DbName = dbName
+		def.Createsql = sql
+		hash, err := tableSchemaHashWithResolver(ctx, def, nil)
+		if err != nil {
+			return "", err
+		}
+		match, err := matchTableDumpMainSchema(ctx, def, manifest, hash, mode)
+		if err != nil {
+			return "", err
+		}
+		if match.hash == "" && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
+			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(&compiler, def)
+			if recoverErr == nil {
+				match.hash, err = tableDumpRecoveredBindingMainHash(ctx, recovered, manifest)
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+		if match.hash != "" {
+			exec := ses.GetShareTxnBackgroundExec(ctx, false)
+			defer exec.Close()
+			return mode, exec.ExecWithSQLMode(ctx, sql, mode)
+		}
+	}
+	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+}
+
+// A pre-reconciliation writer could use the visibility recorded on the index
+// constraint instead of the effective value in mo_indexes. Only try its hash
+// when the target still carries a different persisted visibility.
+func tableDumpUsesLegacyIndexVisibility(stored, reconciled *plan.TableDef) bool {
+	for i, index := range stored.Indexes {
+		old, _ := catalog.GetIndexVisibility(index)
+		current, _ := catalog.GetIndexVisibility(reconciled.Indexes[i])
+		if old != current {
+			return true
+		}
+	}
+	return false
+}
+
 func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (err error) {
-	dbName, _, rel, err := getTableForDump(ctx, ses, stmt.Table)
-	if err != nil {
+	dbName, tableName, rel, err := getTableForDump(ctx, ses, stmt.Table)
+	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}
-	targetDef := rel.GetTableDef(ctx)
-	if err = validateTableDumpSchema(targetDef); err != nil {
-		return err
+	if rel != nil {
+		if err = validateTableDumpSchema(rel.GetTableDef(ctx)); err != nil {
+			return err
+		}
 	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
 	if err != nil {
@@ -2345,76 +2919,107 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 			return moerr.NewInvalidInputNoCtx("table dump is incomplete: READY marker is missing")
 		}
 	}
-	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel)
+	var ddlMode string
+	if rel == nil {
+		if ddlMode, err = createTableDumpTarget(ctx, ses, manifest, dbName, tableName); err != nil {
+			return err
+		}
+		_, _, rel, err = getTableForDump(ctx, ses, stmt.Table)
+		if err != nil {
+			return err
+		}
+	}
+	storedTarget := rel.GetTableDef(ctx)
+	targetDef := storedTarget
+	if len(storedTarget.GetIndexes()) != 0 {
+		targetDef, err = sqlplan.TableDefWithIndexVisibility(ses.GetTxnCompileCtx(), rel.GetTableID(ctx), storedTarget)
+		if err != nil {
+			return err
+		}
+	}
+	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, targetDef)
 	if err != nil {
 		return err
 	}
 	if err = validateTableDumpRelations(ctx, targetRefs); err != nil {
 		return err
 	}
+	match, err := matchTableDumpMainSchema(ctx, targetDef, manifest, targetRefs[0].SchemaHash, ddlMode)
+	if err != nil {
+		return err
+	}
+	if match.hash == "" && !manifest.IndexVisibilityRecorded && tableDumpUsesLegacyIndexVisibility(storedTarget, targetDef) {
+		// Keep the effective catalog metadata for LOAD. The old fingerprint
+		// is usable only as a witness for an archive written before reconciliation.
+		legacyHash, err := tableSchemaHashWithResolver(ctx, storedTarget, tableDumpLegacyTinyTextResolver(ses, dbName, nil))
+		if err != nil {
+			return err
+		}
+		match, err = matchTableDumpMainSchema(ctx, storedTarget, manifest, legacyHash, ddlMode)
+		if err != nil {
+			return err
+		}
+	}
 	var restoredDef *plan.TableDef
 	var restoreExpressions bool
-	var releasedHash string
 	var releasedPower bool
-	var checkAliases map[string]string
 	if manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(targetDef) {
-		restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1Bindings(ses.GetTxnCompileCtx(), targetDef)
+		restoredDef, releasedPower, err = sqlplan.RecoverTableDumpV1BindingsForEra(
+			ses.GetTxnCompileCtx(), targetDef, match.randomBytesEra,
+		)
 		if err != nil {
 			return err
 		}
 		restoreExpressions = restoredDef != nil
-		if releasedPower && targetRefs[0].SchemaHash != manifest.SchemaHash {
-			releasedHash, err = tableDumpReleasedPowerMainHash(ctx, targetDef, manifest, nil)
+		if match.hash == "" && restoreExpressions {
+			match.hash, err = tableDumpRecoveredBindingMainHash(ctx, restoredDef, manifest)
 			if err != nil {
 				return err
 			}
 		}
 	}
-	if manifest.Version == tableDumpBoundFormatVersion && targetRefs[0].SchemaHash != manifest.SchemaHash {
-		checkAliases = make(map[string]string)
-		releasedHash, err = tableDumpReleasedPowerMainHash(ctx, targetDef, manifest, checkAliases)
-		if err != nil {
-			return err
-		}
-	}
-	if targetRefs[0].SchemaHash != manifest.SchemaHash && releasedHash == "" {
+	if match.hash == "" {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
 	}
+	targetRefs[0].SchemaHash = match.hash
+	targetRefs[0].LogicalSchemaHash = match.hash
 	if manifest.Version == tableDumpLegacyBoundFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
-		releasedBindings := manifest.Version == tableDumpBoundFormatVersion && releasedHash != ""
-		restoredDef, restoreExpressions, err = tableDumpRestoredExpressionsWithCheckAliases(
-			targetDef, manifest.BoundExpressions, manifest.ExpressionHash, checkAliases, releasedBindings)
-		if err != nil && !releasedBindings && manifest.Version == tableDumpBoundFormatVersion &&
-			tableDumpNativeCompositePK(targetDef) && tableDumpMainRelationHasHash(manifest, targetRefs[0].SchemaHash) {
-			sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL)
-			if sourceDDL != nil {
-				releasedBindings = tableDumpCreateTableMatches(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
-					tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
-				sourceDDL.Free()
+		restored, err := prepareTableDumpRestoredExpressions(
+			targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, false)
+		releasedBindings := false
+		if err != nil && manifest.Version == tableDumpBoundFormatVersion {
+			// A released schema fingerprint can reflect only an old CHECK name
+			// or collation. Use the ordinary expression proof whenever it fits.
+			releasedBindings = match.released
+			if !releasedBindings && tableDumpNativeCompositePK(targetDef) &&
+				tableDumpMainRelationHasHash(manifest, match.hash) {
+				sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, ddlMode)
+				if sourceDDL != nil {
+					releasedBindings = sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
+						tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
+					sourceDDL.Free()
+				}
 			}
 			if releasedBindings {
-				restoredDef, restoreExpressions, err = tableDumpRestoredExpressionsWithCheckAliases(
-					targetDef, manifest.BoundExpressions, manifest.ExpressionHash, checkAliases, true)
+				restored, err = prepareTableDumpRestoredExpressions(
+					targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, true)
 			}
 		}
 		if err != nil {
 			return err
 		}
-		if releasedBindings || manifest.Version == tableDumpBoundFormatVersion && len(targetDef.Indexes) != 0 {
-			releasedPower, err = sqlplan.ProveTableDumpReleasedPower(ses.GetTxnCompileCtx(), targetDef, restoredDef)
+		restoredDef, restoreExpressions = restored.definition, restored.changed
+		if manifest.Version == tableDumpBoundFormatVersion && (match.released || releasedBindings || len(targetDef.Indexes) != 0) {
+			releasedPower, err = sqlplan.ProveTableDumpReleasedPower(ses.GetTxnCompileCtx(), restored.bindingScope, restoredDef)
 			if err != nil {
 				return err
 			}
 			if releasedBindings && !releasedPower {
 				return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
 			}
-		} else if _, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), targetDef, restoredDef); err != nil {
+		} else if _, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), restored.bindingScope, restoredDef); err != nil {
 			return err
 		}
-	}
-	if releasedHash != "" {
-		targetRefs[0].SchemaHash = releasedHash
-		targetRefs[0].LogicalSchemaHash = releasedHash
 	}
 	if len(targetRefs) != len(manifest.Relations) {
 		return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")
@@ -2479,7 +3084,7 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 			return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")
 		}
 		matches := tableDumpRelationSchemaMatches(targetRef.tableDumpRelation, relationDump)
-		if releasedPower && relationDump.Role == "index" {
+		if relationDump.Role == "index" && (releasedPower || !matches) {
 			matches, err = tableDumpReleasedIndexSchemaMatches(
 				ctx, targetDef, targetRef.relation.GetTableDef(ctx), targetRef.tableDumpRelation, relationDump, manifest.Version)
 			if err != nil {

@@ -315,12 +315,14 @@ func Prefix(prefix []byte) PrimaryKeyMatchSpec {
 				return false
 			}
 
-			if p.specHint.isDelIter != p.iter.Item().Deleted {
-				continue
-			}
-
 			item := p.iter.Item()
-			return bytes.HasPrefix(item.Bytes, prefix)
+			// Both insertions and tombstones share the same ordered key range.
+			if !bytes.HasPrefix(item.Bytes, prefix) {
+				return false
+			}
+			if item.Deleted == p.specHint.isDelIter {
+				return true
+			}
 		}
 	}
 

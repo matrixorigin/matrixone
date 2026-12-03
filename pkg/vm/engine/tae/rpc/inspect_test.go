@@ -23,12 +23,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -65,7 +66,7 @@ func TestMergeCommand(t *testing.T) {
 	schema.Name = "test1"
 	table, err := testutil.CreateRelation2(ctx, asyncTxn, database, schema)
 	require.NoError(t, err)
-	vector := containers.MakeVector(types.T_varchar.ToType(), nil)
+	vector := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
 	{
 		id := objectio.NewObjectid()
 		stats := objectio.NewObjectStatsWithObjectID(&id, false, true, false)
@@ -385,6 +386,32 @@ func TestParseObjectsToMergeTasks(t *testing.T) {
 			errContains: "invalid num",
 		},
 		{
+			name:        "largest object number",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_65535"},
+			expectCount: 1,
+		},
+		{
+			name:        "number above uint16",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_65536"},
+			expectError: true,
+			errContains: "invalid num",
+		},
+		{
+			name:        "negative number",
+			objects:     []string{"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_-1"},
+			expectError: true,
+			errContains: "invalid num",
+		},
+		{
+			name: "duplicate object with different spelling",
+			objects: []string{
+				"018f27b6-c6e1-7bef-a1e8-0f639ddedeef_1",
+				"018F27B6-C6E1-7BEF-A1E8-0F639DDEDEEF_00001",
+			},
+			expectError: true,
+			errContains: "duplicate object",
+		},
+		{
 			name:        "empty objects",
 			objects:     []string{},
 			expectError: false,
@@ -403,6 +430,7 @@ func TestParseObjectsToMergeTasks(t *testing.T) {
 			if tt.expectError {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errContains)
+				require.Nil(t, result)
 			} else {
 				require.NoError(t, err)
 				require.Len(t, result, tt.expectCount)

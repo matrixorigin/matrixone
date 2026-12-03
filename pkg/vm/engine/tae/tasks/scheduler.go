@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	iops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 	ops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/worker"
 )
@@ -39,13 +39,13 @@ type Scheduler interface {
 type TaskScheduler interface {
 	Scheduler
 	ScheduleTxnTask(ctx *Context, taskType TaskType, factory TxnTaskFactory) (Task, error)
-	ScheduleMultiScopedTxnTask(ctx *Context, taskType TaskType, scopes []common.ID, factory TxnTaskFactory) (Task, error)
-	ScheduleMultiScopedTxnTaskWithObserver(ctx *Context, taskType TaskType, scopes []common.ID, factory TxnTaskFactory, observers ...iops.Observer) (Task, error)
-	ScheduleMultiScopedFn(ctx *Context, taskType TaskType, scopes []common.ID, fn FuncT) (Task, error)
+	ScheduleMultiScopedTxnTask(ctx *Context, taskType TaskType, scopes []model.ID, factory TxnTaskFactory) (Task, error)
+	ScheduleMultiScopedTxnTaskWithObserver(ctx *Context, taskType TaskType, scopes []model.ID, factory TxnTaskFactory, observers ...iops.Observer) (Task, error)
+	ScheduleMultiScopedFn(ctx *Context, taskType TaskType, scopes []model.ID, fn FuncT) (Task, error)
 	ScheduleFn(ctx *Context, taskType TaskType, fn func() error) (Task, error)
-	ScheduleScopedFn(ctx *Context, taskType TaskType, scope *common.ID, fn func() error) (Task, error)
+	ScheduleScopedFn(ctx *Context, taskType TaskType, scope *model.ID, fn func() error) (Task, error)
 
-	CheckAsyncScopes(scopes []common.ID) error
+	CheckAsyncScopes(scopes []model.ID) error
 
 	GetCheckpointedLSN() uint64
 	GetPenddingLSNCnt() uint64
