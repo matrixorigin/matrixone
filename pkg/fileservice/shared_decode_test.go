@@ -1604,7 +1604,10 @@ func TestS3FSSharedDecodeFallbackDoesNotRejoin(t *testing.T) {
 func selectedDecodeVector(selected int) IOVector {
 	v := IOVector{FilePath: "columns", Policy: SkipFullFilePreloads, Entries: make([]IOEntry, 3)}
 	for i := range v.Entries {
-		v.Entries[i] = IOEntry{Offset: int64(3 * i), Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData}
+		v.Entries[i] = IOEntry{
+			Offset: int64(3 * i), Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData,
+			CacheRepresentation: CanonicalCacheCodec,
+		}
 		if i == selected {
 			v.Entries[i].DecodeSharing = DecodeSharing{Codec: CanonicalCacheCodec}
 		}

@@ -27,8 +27,6 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-// The default representation is fixed by the file format. Callers that read
-// multiple representations of one physical extent must name each conversion.
 func (i *IOVector) cacheKey(path string, index int) (fscache.CacheKey, bool) {
 	entry := &i.Entries[index]
 	key := fscache.CacheKey{Path: path, Offset: entry.Offset, Sz: entry.Size}
@@ -38,6 +36,10 @@ func (i *IOVector) cacheKey(path string, index int) (fscache.CacheKey, bool) {
 		var ok bool
 		key.Representation, ok = entry.cacheRepresentation()
 		return key, ok
+	} else if entry.CacheRepresentation != "" {
+		key.Representation = entry.CacheRepresentation
+	} else {
+		key.Representation = codec
 	}
 	return key, true
 }

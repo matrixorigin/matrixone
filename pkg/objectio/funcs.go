@@ -51,9 +51,10 @@ func ReadExtent(
 	}
 
 	ioVec.Entries[0] = fileservice.IOEntry{
-		Offset:      int64(extent.Offset()),
-		Size:        int64(extent.Length()),
-		ToCacheData: factory(int64(extent.OriginSize()), extent.Alg()),
+		Offset:              int64(extent.Offset()),
+		Size:                int64(extent.Length()),
+		CacheRepresentation: fileservice.CanonicalCacheCodec,
+		ToCacheData:         factory(int64(extent.OriginSize()), extent.Alg()),
 	}
 	if err = fs.Read(ctx, ioVec); err != nil {
 		ioVec.ReleaseReadResultOnError()
@@ -395,10 +396,11 @@ func appendBlockColumnEntries(entries []fileservice.IOEntry, block BlockObject, 
 	for _, seqnum := range cols {
 		ext := block.ColumnMeta(seqnum).Location()
 		entries = append(entries, fileservice.IOEntry{
-			Offset:         int64(ext.Offset()),
-			Size:           int64(ext.Length()),
-			CachedDataSize: int64(ext.OriginSize()),
-			ToCacheData:    constructorFactory(int64(ext.OriginSize()), ext.Alg()),
+			Offset:              int64(ext.Offset()),
+			Size:                int64(ext.Length()),
+			CachedDataSize:      int64(ext.OriginSize()),
+			CacheRepresentation: fileservice.CanonicalCacheCodec,
+			ToCacheData:         constructorFactory(int64(ext.OriginSize()), ext.Alg()),
 		})
 	}
 	return entries

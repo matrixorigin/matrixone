@@ -1224,6 +1224,40 @@ func TestIsWholeObjectCachedOnlyCountsFullFiles(t *testing.T) {
 
 // The name begins with a digit so (size=1,path="23") and (size=12,path="3")
 // would denote the same file if the range and object had no boundary.
+func TestDiskCacheReclaimsEmptyRangeDirectories(t *testing.T) {
+	ctx := t.Context()
+	capacity := int64(1 << 20)
+	cache, err := NewDiskCache(ctx, t.TempDir(), func() int64 { return capacity }, nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(ctx)
+	for i := range 8 {
+		require.NoError(t, cache.Update(ctx, &IOVector{
+			FilePath: strconv.Itoa(i), Entries: []IOEntry{{Size: 1, Data: []byte("x")}},
+		}, false))
+	}
+
+	activeDir := cache.rangeDirectory("0")
+	sourceErr := errors.New("stop cache fill")
+	// The sibling fill already owns a temporary file when its reader opens.
+	// Evict the published ranges at that point, then fail the unindexed fill.
+	_, err = cache.writeFile(ctx, rangeFilePath(activeDir, IOEntry{Offset: 1, Size: 1}), func(context.Context) (io.ReadCloser, error) {
+		capacity = 0
+		cache.Evict(ctx, nil)
+		require.Zero(t, cache.cache.Used())
+		for i := 1; i < 8; i++ {
+			_, err := os.Stat(cache.rangeDirectory(strconv.Itoa(i)))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		files, err := os.ReadDir(activeDir)
+		require.NoError(t, err)
+		require.Len(t, files, 1, "the active fill's temp file must survive eviction")
+		return nil, sourceErr
+	})
+	require.ErrorIs(t, err, sourceErr)
+	_, err = os.Stat(activeDir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestDiskCacheDeleteRangesAfterReopen(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

@@ -43,11 +43,12 @@ type CacheConstructorFactory = func(size int64, algo uint8) CacheConstructor
 
 func newColumnIOEntry(ext Extent, factory CacheConstructorFactory) fileservice.IOEntry {
 	return fileservice.IOEntry{
-		Offset:            int64(ext.Offset()),
-		Size:              int64(ext.Length()),
-		CachedDataSize:    int64(ext.OriginSize()),
-		ToCacheData:       factory(int64(ext.OriginSize()), ext.Alg()),
-		ValidateCacheData: validateVectorCacheData,
+		Offset:              int64(ext.Offset()),
+		Size:                int64(ext.Length()),
+		CachedDataSize:      int64(ext.OriginSize()),
+		CacheRepresentation: fileservice.CanonicalCacheCodec,
+		ToCacheData:         factory(int64(ext.OriginSize()), ext.Alg()),
+		ValidateCacheData:   validateVectorCacheData,
 	}
 }
 

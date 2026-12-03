@@ -354,11 +354,11 @@ func (l *LocalFS) Write(ctx context.Context, vector IOVector) error {
 		return err
 	}
 
-	bytesWritten, err = l.write(ctx, vector)
+	bytesWritten, err = l.write(ctx, vector, false)
 	return err
 }
 
-func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int, err error) {
+func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (bytesWritten int, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -438,6 +438,12 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int,
 	// move
 	if err := os.Rename(f.Name(), nativePath); err != nil {
 		return 0, err
+	}
+	if replace && (l.diskCache != nil || l.memCache != nil) {
+		defer func() {
+			// The replacement is already visible even if syncing the directory fails.
+			err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
+		}()
 	}
 
 	if err := l.syncDir(parentDir); err != nil {
@@ -1259,13 +1265,20 @@ func (l *LocalFS) NewMutator(ctx context.Context, filePath string) (Mutator, err
 	if os.IsNotExist(err) {
 		return nil, moerr.NewFileNotFoundNoCtx(path.File)
 	}
+	if err != nil {
+		return nil, err
+	}
 	return &LocalFSMutator{
+		fs:               l,
+		filePath:         path.File,
 		osFile:           f,
 		fileWithChecksum: l.newChecksumFile(ctx, f),
 	}, nil
 }
 
 type LocalFSMutator struct {
+	fs               *LocalFS
+	filePath         string
 	osFile           *os.File
 	fileWithChecksum *FileWithChecksum[*os.File]
 }
@@ -1289,9 +1302,18 @@ func (l *LocalFSMutator) Append(ctx context.Context, entries ...IOEntry) error {
 	return l.mutate(ctx, offset, entries...)
 }
 
-func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries ...IOEntry) error {
+func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries ...IOEntry) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	var mayHaveWritten bool
+	if l.fs.diskCache != nil || l.fs.memCache != nil {
+		defer func() {
+			if mayHaveWritten {
+				// A failed write can have already changed the file.
+				err = invalidateFileCaches(ctx, []string{l.filePath}, l.fs.diskCache, l.fs.memCache, err)
+			}
+		}()
 	}
 
 	// write
@@ -1306,6 +1328,7 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 			var buf []byte
 			put := ioBufferPool.Get(&buf)
 			defer put.Put()
+			mayHaveWritten = true
 			n, err := io.CopyBuffer(l.fileWithChecksum, entry.ReaderForWrite, buf)
 			if err != nil {
 				return err
@@ -1316,6 +1339,7 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 
 		} else {
 			// WriteAt
+			mayHaveWritten = true
 			n, err := l.fileWithChecksum.WriteAt(entry.Data, int64(entry.Offset+baseOffset))
 			if err != nil {
 				return err
@@ -1349,11 +1373,8 @@ var _ ReplaceableFileService = new(LocalFS)
 func (l *LocalFS) Replace(ctx context.Context, vector IOVector) error {
 	ctx, span := trace.Start(ctx, "LocalFS.Replace")
 	defer span.End()
-	_, err := l.write(ctx, vector)
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := l.write(ctx, vector, true)
+	return err
 }
 
 var _ CachingFileService = new(LocalFS)

@@ -156,6 +156,9 @@ type IOEntry struct {
 	// Zero means Size. It may differ from Size when ToCacheData decompresses the
 	// storage extent before cache admission.
 	CachedDataSize int64
+	// CacheRepresentation identifies the converted bytes independently of
+	// whether concurrent decoding is shared. Raw reads leave it empty.
+	CacheRepresentation string
 	// DecodeSharing is opt-in for immutable conversion results whose lifetime
 	// is scoped to this complete IOVector, including its release ticket. Its zero
 	// value disables sharing; storing it inline avoids per-read metadata allocation.

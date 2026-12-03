@@ -1288,12 +1288,13 @@ func (d *DiskCache) removeEvictedFile(path string) error {
 		return nil
 	}
 	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil
+		if !os.IsNotExist(err) {
+			return err
 		}
-		return err
+	} else {
+		metric.FSDiskCacheEvictCounter.Add(1)
 	}
-	metric.FSDiskCacheEvictCounter.Add(1)
+	d.removeEmptyRangeDirectory(path)
 	return nil
 }
 
@@ -1304,6 +1305,7 @@ func (d *DiskCache) removeUnindexedFile(path string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	d.removeEmptyRangeDirectory(path)
 	return nil
 }
 

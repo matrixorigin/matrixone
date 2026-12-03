@@ -23,9 +23,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,6 +37,87 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLocalFSWritesRetireCachedReads(t *testing.T) {
+	for _, operation := range []string{"replace", "mutate", "partial-mutate"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			diskPath := t.TempDir()
+			fs, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{
+				MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+				DiskCapacity:   ptrTo[toml.ByteSize](1 << 20), DiskPath: &diskPath,
+				enableDiskCacheForLocalFS: true,
+			}, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			fs.SetAsyncUpdate(false)
+
+			path := "dir/object"
+			require.NoError(t, fs.Write(ctx, IOVector{
+				FilePath: path, Entries: []IOEntry{{Size: 3, Data: []byte("old")}},
+			}))
+			read := func(policy Policy) *IOVector {
+				t.Helper()
+				v := &IOVector{FilePath: path, Policy: policy | MemoryCacheNoEvict, Entries: []IOEntry{{
+					Size: 3, ToCacheData: CacheOriginalData,
+				}}}
+				t.Cleanup(v.ReleaseReadResultOnError)
+				return v
+			}
+			require.NoError(t, fs.Read(ctx, read(0)))
+			hit := read(0)
+			require.NoError(t, fs.ReadCache(ctx, hit))
+			require.NotNil(t, hit.Entries[0].CachedData)
+			require.Equal(t, "old", string(hit.Entries[0].CachedData.Bytes()))
+
+			// Pause the old storage read in its converter, after reading the old
+			// bytes and before publishing anything to either cache.
+			inFlight := read(SkipMemoryCacheReads | SkipDiskCacheReads)
+			inFlight.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+				old, err := CacheOriginalData(ctx, r, b, a)
+				if err != nil {
+					return nil, err
+				}
+				entry := IOEntry{Size: 3, Data: []byte("new")}
+				if operation == "replace" {
+					err = fs.Replace(ctx, IOVector{FilePath: "local:/dir/./object", Entries: []IOEntry{entry}})
+				} else {
+					var mutator Mutator
+					mutator, err = fs.NewMutator(ctx, "local:/dir/./object")
+					if err == nil {
+						if operation == "partial-mutate" {
+							writeErr := errors.New("reader stopped after writing")
+							entry.ReaderForWrite = io.MultiReader(strings.NewReader("new"), iotest.ErrReader(writeErr))
+							mutateErr := mutator.Mutate(ctx, entry)
+							if !errors.Is(mutateErr, writeErr) {
+								err = fmt.Errorf("partial write should return %v, got %v", writeErr, mutateErr)
+							}
+						} else {
+							err = mutator.Mutate(ctx, entry)
+						}
+						err = errors.Join(err, mutator.Close())
+					}
+				}
+				if err != nil {
+					old.Release()
+					return nil, err
+				}
+				return old, nil
+			}
+			require.NoError(t, fs.Read(ctx, inFlight))
+			require.Equal(t, "old", string(inFlight.Entries[0].CachedData.Bytes()))
+
+			direct := read(SkipAllCache)
+			require.NoError(t, fs.Read(ctx, direct))
+			require.Equal(t, "new", string(direct.Entries[0].CachedData.Bytes()))
+			for _, policy := range []Policy{0, SkipMemoryCache} {
+				current := read(policy)
+				require.NoError(t, fs.Read(ctx, current))
+				require.Equal(t, direct.Entries[0].CachedData.Bytes(), current.Entries[0].CachedData.Bytes())
+			}
+		})
+	}
+}
 
 func TestLocalFSPartialDeleteInvalidatesRemovedPrefix(t *testing.T) {
 	ctx := t.Context()
