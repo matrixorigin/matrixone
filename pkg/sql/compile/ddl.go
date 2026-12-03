@@ -2104,11 +2104,14 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 		}
 	}
 
-	if err = dbSource.Create(
-		context.WithValue(c.proc.Ctx,
-			defines.SqlKey{}, c.sql), tblName,
-		append(exeCols, exeDefs...),
-	); err != nil {
+	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
+	// Only the table being replaced inherits its identity. Its new partition
+	// and index tables are created independently below.
+	if id := c.replacementTable; id.LogicalID != 0 {
+		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
+		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
+	}
+	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
 			zap.String("databaseName", c.db),
 			zap.String("tableName", qry.GetTableDef().GetName()),
@@ -4291,14 +4294,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
-	oldLogicalId := tableDef.GetLogicalId()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
-	if oldLogicalId != 0 {
-		createOpts = createOpts.WithKeepLogicalId(oldLogicalId)
-	}
+	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	// Same reason as the ALTER ... COPY replica: the recreate goes through regenerated
 	// DDL, which cannot express relkind. It also keeps the table's CHECK constraint
 	// names, so skip the 3822 sibling scan for this internal recreate, and it
@@ -4517,6 +4516,11 @@ func (c *Compile) deleteRolePrivilegesForDroppedDatabase(accountID uint32, datab
 }
 
 func (c *Compile) deleteRolePrivilegesForDroppedRelation(objectID uint64) error {
+	// Partition redefinition drops the old physical table while its grants
+	// continue to name the same logical object.
+	if objectID != 0 && objectID == c.replacementTable.LogicalID {
+		return nil
+	}
 	ignoreForeignKey, _ := c.proc.Ctx.Value(defines.IgnoreForeignKey{}).(bool)
 	// Database recursion and ALTER/TRUNCATE replacement set this flag. The
 	// former is cleaned once by DropDatabase; the latter preserves logical ID.
