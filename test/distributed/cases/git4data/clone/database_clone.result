@@ -96,7 +96,8 @@ drop database db_alter_clone_copy;
 create database db_starlark_clone_src;
 create table db_starlark_clone_src.probe(id int primary key, v varchar(32), abc varchar(32));
 insert into db_starlark_clone_src.probe values (1, 'before-clone', 'long-bound');
-create procedure db_starlark_clone_src.p_sql() 'begin select v as answer from db_starlark_clone_src.probe where id = 1; end';
+create procedure db_starlark_clone_src.`select`() 'begin select v as answer from db_starlark_clone_src.probe where id = 1; end';
+create procedure db_starlark_clone_src.p_sql() 'begin use db_starlark_clone_src; call db_starlark_clone_src.`select`(); end';
 set sql_mode = 'PIPES_AS_CONCAT';
 create procedure db_starlark_clone_src.p_starlark(out answer varchar(128)) language 'starlark'
 $$

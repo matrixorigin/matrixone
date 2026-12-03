@@ -2028,3 +2028,16 @@ func TestCloneSQLTokenSpansRejectCaseFoldedDatabaseLookups(t *testing.T) {
 		require.ErrorContains(t, err, "database spelling is ambiguous")
 	}
 }
+
+func TestCloneSQLTokenSpansCaseOnlyTargetWithANSIQuotes(t *testing.T) {
+	const body = "LOCK TABLES \"src\".a READ, \"SRC\".b WRITE; LOCK TABLES \"SRC\".c READ, \"src\".d WRITE; SELECT * FROM \"src\" . t JOIN \"SRC\".t"
+	const want = "LOCK TABLES `SRC`.a READ, \"SRC\".b WRITE; LOCK TABLES \"SRC\".c READ, `SRC`.d WRITE; SELECT * FROM `SRC` . t JOIN \"SRC\".t"
+	got, err := rewriteCloneSQLRoutineBody(t.Context(), body, "ANSI_QUOTES", "src", "SRC", 2, cloneSQLProcedureBody)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	const guarded = "LOCK TABLES \"src\".a READ; LOCK TABLES /*!50000 \"src\" */.b WRITE"
+	got, err = rewriteCloneSQLRoutineBody(t.Context(), guarded, "ANSI_QUOTES", "src", "SRC", 2, cloneSQLProcedureBody)
+	require.ErrorContains(t, err, "no editable SQL token span")
+	require.Empty(t, got)
+}

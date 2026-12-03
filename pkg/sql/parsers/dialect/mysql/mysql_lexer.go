@@ -471,6 +471,9 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.parseFirst = false
 	l.stopLexing = false
 	l.statementEnd = 0
+	l.dbSources = nil
+	l.dbTokens = nil
+	l.tableLockSources = nil
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -886,6 +889,7 @@ func (l *Lexer) bindTableLockSources(locks []tree.TableLock) {
 	for i, src := range l.tableLockSources {
 		l.copyDBSource(&locks[i].Table, src)
 	}
+	clear(l.tableLockSources)
 	l.tableLockSources = l.tableLockSources[:0]
 }
 

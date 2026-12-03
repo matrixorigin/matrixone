@@ -628,3 +628,28 @@ func (e *nullCondResult) ColumnIsNull(context.Context, uint64, uint64) (bool, er
 func (e *nullCondResult) GetInt64(ctx context.Context, rindex, cindex uint64) (int64, error) {
 	return 0, moerr.NewInternalErrorf(ctx, "unsupported type %d ", interface{}(nil))
 }
+
+func TestStoredProcedureRendersExecutableDatabaseIdentifiers(t *testing.T) {
+	interpreter := &Interpreter{fmtctx: tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true), tree.WithQuoteIdentifier())}
+	for _, tc := range []struct{ input, want string }{
+		{"use `rev-dst`", "use `rev-dst`"},
+		{"use `a``b`", "use `a``b`"},
+		{"use", "use"},
+		{"use secondary role all", "use secondary role all"},
+		{"call `rev-dst`.`select`(1, 'hello')", "call `rev-dst`.`select`(1, \"hello\")"},
+		{"call `a``b`.`p``q`()", "call `a``b`.`p``q`()"},
+		{"call local_p()", "call local_p()"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.input, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			got := interpreter.GetStatementString(stmt)
+			require.Equal(t, tc.want, got)
+			reparsed, err := parsers.ParseOne(t.Context(), dialect.MYSQL, got, 1)
+			require.NoError(t, err)
+			defer reparsed.Free()
+			require.Equal(t, tc.want, interpreter.GetStatementString(reparsed))
+		})
+	}
+}
