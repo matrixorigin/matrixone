@@ -93,13 +93,14 @@ func TestReplayDataWriterToShortWriteAndCancel(t *testing.T) {
 	})
 }
 
-type replayPartialErrorWriter struct {
-	bytes.Buffer
-	err error
+type failingWriter struct {
+	received bytes.Buffer
+	limit    int
+	err      error
 }
 
-func (w *replayPartialErrorWriter) Write(p []byte) (int, error) {
-	n, _ := w.Buffer.Write(p[:min(len(p), 3)])
+func (w *failingWriter) Write(p []byte) (int, error) {
+	n, _ := w.received.Write(p[:min(len(p), w.limit)])
 	return n, w.err
 }
 
@@ -110,12 +111,12 @@ func TestReplayDataWriterToBufferedErrorAndLimit(t *testing.T) {
 	}
 	t.Run("partial error from buffered write", func(t *testing.T) {
 		sentinel := errors.New("write failed")
-		sink := &replayPartialErrorWriter{err: sentinel}
+		sink := &failingWriter{limit: 3, err: sentinel}
 		reader := &replayDataReader{ctx: context.Background(), entries: entries, remaining: 8}
 		n, err := io.Copy(sink, io.NopCloser(reader))
 		require.ErrorIs(t, err, sentinel)
 		require.EqualValues(t, 3, n)
-		require.Equal(t, "abc", sink.String())
+		require.Equal(t, "abc", sink.received.String())
 	})
 	t.Run("replay only consumed prefix", func(t *testing.T) {
 		sink := new(replayCountingWriter)

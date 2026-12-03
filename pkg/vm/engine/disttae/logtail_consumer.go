@@ -1512,6 +1512,8 @@ type subscribedTable struct {
 
 // subEntry holds subscription state with atomic timestamp for lock-free updates.
 type subEntry struct {
+	indexPrefixes *analyzedIndexPrefixes // protected by subscribedTable.rw
+
 	incarnation uint64
 	partition   *logtailreplay.Partition
 	dbID        uint64
