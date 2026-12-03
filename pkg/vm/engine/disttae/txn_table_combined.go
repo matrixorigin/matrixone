@@ -150,6 +150,7 @@ func (t *combinedTxnTable) BuildReaders(
 	filterHint engine.FilterHint,
 ) ([]engine.Reader, error) {
 	preparedHint, mainFilter, owned, err := prepareMembershipFilter(
+		ctx,
 		filterHint,
 		membershipFilterAdmissionForProcess(proc),
 	)

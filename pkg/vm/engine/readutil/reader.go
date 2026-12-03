@@ -604,6 +604,7 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	indexTop := &objectio.IndexReaderTopOp{
+		SkipNaN:      param.SkipNaN,
 		Typ:          types.T(orderFunc.Args[0].Typ.Id),
 		MetricType:   metricType,
 		ColPos:       col.ColPos,

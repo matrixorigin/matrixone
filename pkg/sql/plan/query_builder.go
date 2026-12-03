@@ -899,10 +899,13 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		tag := node.BindingTags[0]
 		newTableDef := CloneTableDefForPlan(node.TableDef, false)
+		// The IVF emitter and the distributed candidate merge use the first
+		// two physical slots for the primary key and the raw distance.
+		keepIvfInputs := isIvfSearchFunctionScan(node)
 
 		for i, col := range node.TableDef.Cols {
 			globalRef := [2]int32{tag, int32(i)}
-			if colRefCnt[globalRef] == 0 {
+			if colRefCnt[globalRef] == 0 && !(keepIvfInputs && i < 2) {
 				continue
 			}
 
