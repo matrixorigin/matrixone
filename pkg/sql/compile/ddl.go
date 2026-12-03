@@ -2591,9 +2591,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	qry := s.Plan.GetDdl().GetCreateIndex()
-	tempIndexNameMap := map[string]string{}
-	var tempTableSession process.Session
-
 	if qry.GetTableDef().GetIsTemporary() {
 		session := c.proc.GetSession()
 		if session == nil {
@@ -2603,6 +2600,8 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			qry.Table = realName
 			qry.TableDef.Name = realName
 		}
+		// The index definition records the physical child names. Keep these
+		// children owned by the table's DDL and out of the session alias map.
 		indexNameMap := make(map[string]string, len(qry.Index.IndexTables))
 		for _, def := range qry.Index.IndexTables {
 			orig := def.Name
@@ -2617,18 +2616,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			if renamed, ok := indexNameMap[idx.IndexTableName]; ok {
 				idx.IndexTableName = renamed
 			}
-		}
-		tempIndexNameMap = indexNameMap
-		tempTableSession = session
-	}
-	registerTempIndexAliases := func() {
-		if tempTableSession == nil {
-			return
-		}
-		for alias, realName := range tempIndexNameMap {
-			// Register temp index aliases after DDL succeeds, so failed
-			// CREATE INDEX does not leave stale session mappings.
-			tempTableSession.AddTempTable(qry.Database, alias, realName)
 		}
 	}
 	// Serialize the logical catalog owner first. A waiter may have planned
@@ -2675,11 +2662,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(r.GetExtraInfo().FeatureFlag) {
-		if err := s.doCreateIndex(c, qry, dbSource, r); err != nil {
-			return err
-		}
-		registerTempIndexAliases()
-		return nil
+		return s.doCreateIndex(c, qry, dbSource, r)
 	}
 
 	metadata, err := ps.GetPartitionMetadata(
@@ -2703,7 +2686,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			return err
 		}
 	}
-	registerTempIndexAliases()
 	return nil
 }
 

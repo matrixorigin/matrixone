@@ -890,9 +890,8 @@ func (ses *Session) ReserveConnAndClose() {
 	ses.Close()
 }
 
-// dropTemporaryTables runs catalog cleanup inside the current owner. A final
-// close supplies no request context and uses its bounded cleanup budget after
-// the connection has been canceled.
+// dropTemporaryTables drops the registered owner tables within the caller's
+// context and the session cleanup budget. Each owner DROP handles its indexes.
 func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 	ses.mu.Lock()
 	tables := make([]tempTableEntry, 0, len(ses.tempTables))
@@ -904,9 +903,6 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 		return nil
 	}
 
-	if ctx == nil {
-		ctx = context.WithoutCancel(ses.getCleanupContext())
-	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if cause := context.Cause(ctx); cause != nil {
@@ -962,7 +958,10 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 }
 
 func (ses *Session) Close() {
-	if err := ses.dropTemporaryTables(nil); err != nil {
+	// The connection is already being closed, but its catalog cleanup is
+	// still owned by the frontend and can use the remaining dependencies.
+	cleanupCtx := context.WithoutCancel(ses.getCleanupContext())
+	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
 		logutil.Error("temporary table cleanup failed", zap.Error(err))
 	}
 
