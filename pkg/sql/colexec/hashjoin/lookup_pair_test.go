@@ -38,9 +38,9 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 			inner := newTestCase(t, ts, cols, keys(0))
 			outer := newTestCaseWithMPool(t, inner.proc.Mp(), ts, cols, keys(1))
 			p := inner.proc
-			var in []*batch.Batch
+			in := make([]*batch.Batch, 4)
 			var want, got []int32
-			for n := range 4 {
+			for n := range in {
 				const rows = hashmap.UnitLimit*6 + 13
 				var a, b, id [rows]int32
 				var nulls []uint64
@@ -87,7 +87,7 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 				x.Vecs[1] = testutil.MakeInt32Vector(b[:], nil, p.Mp())
 				x.Vecs[2] = testutil.MakeInt32Vector(id[:], nil, p.Mp())
 				x.SetRowCount(rows)
-				in = append(in, x)
+				in[n] = x
 			}
 			child := colexec.NewMockOperator().WithBatchs(in)
 			inner.arg.AppendChild(child)

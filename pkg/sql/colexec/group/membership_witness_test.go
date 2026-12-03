@@ -34,11 +34,11 @@ func TestMembershipWitnessRawSpill(t *testing.T) {
 	for _, spill := range []int64{0, 512} {
 		t.Run(fmt.Sprint(spill), func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			var inputs []*batch.Batch
+			inputs := make([]*batch.Batch, 10)
 			exact := map[[3]int32]int64{}
-			for b := range 10 {
+			for b := range inputs {
 				in := batch.NewWithSize(2)
-				inputs = append(inputs, in)
+				inputs[b] = in
 				in.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
 				in.Vecs[1] = vector.NewVec(types.T_date.ToType(), proc.Mp())
 				for i := range 1024 {

@@ -21,7 +21,6 @@ import (
 	"os"
 	"slices"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -160,7 +159,7 @@ func (e *batchRankState) call(proc *process.Process, p *Partition) (result vm.Ca
 	b := r.Batch
 	n := b.RowCount()
 	k := p.Limit.GetLit().GetU64Val()
-	if k == 0 || uint64(n) <= k || n > min(colexec.DefaultBatchSize, (e.limit/4)/int(unsafe.Sizeof(int64(0)))) || !p.PreReduce || !p.WithTies || len(p.OrderBySpecs) != 2 || p.PartitionByCount != 1 ||
+	if k == 0 || uint64(n) <= k || n > min(colexec.DefaultBatchSize, (e.limit/4)/types.T_int64.TypeLen()) || !p.PreReduce || !p.WithTies || len(p.OrderBySpecs) != 2 || p.PartitionByCount != 1 ||
 		p.BatchRank.GroupCol < 0 || p.BatchRank.GroupCol >= len(b.Vecs) || p.BatchRank.OrderCol < 0 || p.BatchRank.OrderCol >= len(b.Vecs) ||
 		len(b.Vecs) > (e.limit/4)/batchRankColumnAllowance(n) || b.HasSelection() || b.Recursive != 0 || len(b.ExtraBuf()) > 0 {
 		return r, nil
