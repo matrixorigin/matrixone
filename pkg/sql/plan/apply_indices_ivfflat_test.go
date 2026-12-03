@@ -57,6 +57,14 @@ func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
 	}
 }
 
+func TestIvfNullableSourceDefaultAutoKeepsOriginalPlan(t *testing.T) {
+	const sql = "select id from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+	q := equiVectorPlanFixture(t, sql, false, true, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ.NotNullable = false
+	})
+	require.Empty(t, equiVectorSearchNodes(q))
+}
+
 func TestIvfNullableSourceCandidateAndScore(t *testing.T) {
 	for _, tc := range []struct {
 		name, projection            string

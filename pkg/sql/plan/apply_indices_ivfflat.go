@@ -1228,7 +1228,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	// Stored NULL vectors are not ANN candidates. Only relax the old
 	// restriction for a literal probe against the current source snapshot.
 	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
-	if nullableSource && (vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
+	if nullableSource && (isAutoMode || vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
