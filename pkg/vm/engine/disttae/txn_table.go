@@ -47,6 +47,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -1915,6 +1916,16 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			Createsql = tbl.createSql
 		}
 
+		physicalColumns := len(cols)
+		if hasRowId {
+			physicalColumns--
+		}
+		if extra := tbl.extraInfo; extra != nil &&
+			(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > uint32(physicalColumns)) {
+			properties = append(properties, &plan.Property{Key: catalog.PropSchemaExtra,
+				Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum}))})
+		}
+
 		if len(properties) > 0 {
 			defs = append(defs, &plan.TableDef_DefType{
 				Def: &plan.TableDef_DefType_Properties{
@@ -2049,19 +2060,41 @@ func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Rela
 func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	tbl.getTxn().beginCatalogMutation()
 	defer tbl.getTxn().endCatalogMutation()
-	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
 	}
 	var autoIncrResetCount uint64
+	var replaceDefReq *api.AlterTableReq
+	var add *api.AlterTableAddColumn
 	for _, req := range reqs {
-		if req.GetKind() == api.AlterKind_UpdateAutoIncrement {
+		switch req.GetKind() {
+		case api.AlterKind_UpdateAutoIncrement:
 			autoIncrResetCount++
-		}
-		if req.GetKind() == api.AlterKind_ReplaceDef {
+		case api.AlterKind_ReplaceDef:
+			replaceDefReq = req
 			if err := validateReplaceDefVersion(tbl.version, req.GetReplaceDef()); err != nil {
 				return err
 			}
+		case api.AlterKind_AddColumn:
+			if add != nil || req.GetAddColumn().GetColumn() == nil {
+				return moerr.NewInvalidInput(ctx, "invalid ADD COLUMN request")
+			}
+			add = req.GetAddColumn()
+		}
+	}
+	if add != nil {
+		replacement := replaceDefReq.GetReplaceDef()
+		cols := replacement.GetDef().GetCols()
+		pos := int(add.GetInsertPosition())
+		if !replacement.GetCheckVersion() || pos < 0 || pos >= len(cols) || !proto.Equal(add.Column, cols[pos]) {
+			return moerr.NewInvalidInput(ctx, "ADD COLUMN requires a matching guarded replacement definition")
+		}
+		seq := add.Column.Seqnum
+		if seq >= objectio.SEQNUM_UPPER {
+			return moerr.NewErrTooManyFields(ctx)
+		}
+		if seq == 0 || seq != tbl.extraInfo.NextColSeqnum {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
 	}
 	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrResetCount); err != nil {
@@ -2086,6 +2119,8 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldCreateSQL := tbl.createSql
 	olddefs := tbl.defs
 	oldVersion := tbl.version
+	oldSeqnums, oldTyps := tbl.seqnums, tbl.typs
+	oldFeatureFlag, oldNextSeq := tbl.extraInfo.FeatureFlag, tbl.extraInfo.NextColSeqnum
 	oldPart := tbl.partitioned
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
@@ -2126,6 +2161,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
 			}
 		}
+		tbl.createSql = oldCreateSQL
+		tbl.seqnums, tbl.typs = oldSeqnums, oldTyps
+		tbl.extraInfo.FeatureFlag, tbl.extraInfo.NextColSeqnum = oldFeatureFlag, oldNextSeq
 		tbl.source = oldSource
 		if oldSource.Valid() {
 			tbl.defs = nil
@@ -2146,7 +2184,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	// update tbl properties and reconstruct supplement TableDef
 	var hasReplaceDef bool
-	var replaceDefReq *api.AlterTableReq
 	renameColMap := make(map[string]string)
 	for _, req := range reqs {
 		switch req.GetKind() {
@@ -2189,9 +2226,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
+		case api.AlterKind_AddColumn:
+			tbl.extraInfo.FeatureFlag |= features.SchemaEvolved
+			tbl.extraInfo.NextColSeqnum = add.Column.Seqnum + 1
+			tbl.seqnums, tbl.typs = nil, nil
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
-			replaceDefReq = req
 			// ReplaceDef precedes composed rename actions. Publish its CHECKs
 			// here so later requests retain their final names and expressions.
 			tbl.extraInfo.Checks = api.CloneExtra(&api.SchemaExtra{Checks: req.GetReplaceDef().GetDef().GetChecks()}).Checks
@@ -2236,6 +2276,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// publishing the replacement again would discard composed renames.
 		tbl.extraInfo.DefaultCharset = replacementExtra.DefaultCharset
 		tbl.extraInfo.CollationVersion = replacementExtra.CollationVersion
+		if add != nil {
+			tbl.createSql = replaceDef.Def.Createsql
+		}
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
 		baseDefs = append([]engine.TableDef{}, tbl.defs...)
@@ -2359,17 +2402,18 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 		tbl.getTxn().hasS3Op.Store(true)
 		//bocks maybe come from different S3 object, here we just need to make sure fileName is not Nil.
 		fileName := objectio.DecodeBlockInfo(bat.Vecs[0].GetBytesAt(0)).MetaLocation().Name().String()
-		return tbl.getTxn().writeFileWithAutoIncrEpoch(
-			INSERT,
-			tbl.accountId,
-			tbl.db.databaseId,
-			tbl.tableId,
-			tbl.db.databaseName,
-			tbl.writeTableName(ctx),
-			fileName,
-			bat,
-			attrs,
-			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
+		txn := tbl.getTxn()
+		tableName := tbl.writeTableName(ctx)
+		txn.Lock()
+		defer txn.Unlock()
+		if err := txn.writeFileLockedWithAutoIncrEpochKnown(
+			INSERT, tbl.accountId, tbl.db.databaseId, tbl.tableId, tbl.db.databaseName,
+			tableName, fileName, bat, attrs, txn.tnStores[0], tbl.extraInfo.AutoIncrEpoch, true,
+		); err != nil {
+			return err
+		}
+		txn.writes[len(txn.writes)-1].cloneSource = api.GetCloneSource(ctx)
+		return nil
 	}
 	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
 	if err != nil {

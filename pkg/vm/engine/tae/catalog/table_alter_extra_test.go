@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -84,7 +85,10 @@ func TestSchemaColumnReadSpecCache(t *testing.T) {
 	require.NotSame(t, original, cloneSpec)
 	require.Same(t, cloneSpec, clone.ColumnReadSpec())
 
-	add := api.NewAddColumnReq(0, 0, "extra", types.T_bool.ToType().PlanType(), -1)
+	add := api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+		Name: "extra", Seqnum: clone.Extra.NextColSeqnum,
+		Typ: types.T_bool.ToType().PlanType(), Default: &plan.Default{NullAbility: true},
+	}, int32(len(clone.ColDefs)-1))
 	require.NoError(t, clone.ApplyAlterTable(add))
 	updated := clone.ColumnReadSpec()
 	require.NotSame(t, cloneSpec, updated)
@@ -93,4 +97,49 @@ func TestSchemaColumnReadSpecCache(t *testing.T) {
 	require.Equal(t, uint16(2), clone.MaxSeqnum())
 	require.Error(t, original.ValidateMissingColumn(2))
 	require.Same(t, original, schema.ColumnReadSpec())
+}
+
+func TestInstantAddCatalogAdmission(t *testing.T) {
+	typ := types.T_int32.ToType().PlanType()
+	for _, tc := range []struct {
+		name string
+		seq  uint32
+		pos  int32
+		def  *plan.Default
+		want uint16
+	}{
+		{name: "implicit NULL", seq: 2, pos: 2},
+		{name: "explicit NULL", seq: 2, pos: 2, def: &plan.Default{
+			NullAbility: true, Expr: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+		}},
+		{name: "wrong sequence", seq: 3, pos: 2, want: moerr.ErrTxnNeedRetryWithDefChanged},
+		{name: "non-tail position", seq: 2, pos: 1, want: moerr.ErrNotSupported},
+		{name: "not nullable", seq: 2, pos: 2, def: &plan.Default{}, want: moerr.ErrNotSupported},
+		{name: "non-NULL default", seq: 2, pos: 2, def: &plan.Default{
+			NullAbility: true, Expr: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{}}},
+		}, want: moerr.ErrNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := MockSchema(2, 0)
+			col := &plan.ColDef{Name: "tail", Seqnum: tc.seq, Typ: typ, Default: tc.def}
+			err := schema.ApplyAlterTable(api.NewAddColumnDefReq(0, 0, col, tc.pos))
+			if tc.want != 0 {
+				require.True(t, moerr.IsMoErrCode(err, tc.want), "%v", err)
+				require.Equal(t, -1, schema.GetColIdx("tail"))
+				require.Equal(t, uint32(2), schema.Extra.NextColSeqnum)
+				require.False(t, features.IsSchemaEvolved(schema.Extra.FeatureFlag))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, uint16(2), schema.GetSeqnum("tail"))
+			require.True(t, schema.ColDefs[2].NullAbility)
+			require.Equal(t, uint32(3), schema.Extra.NextColSeqnum)
+			require.True(t, features.IsSchemaEvolved(schema.Extra.FeatureFlag))
+			legacy := api.NewAddColumnReq(0, 0, "legacy", typ, -1)
+			require.True(t, moerr.IsMoErrCode(schema.ApplyAlterTable(legacy), moerr.ErrNotSupported))
+		})
+	}
+	legacy := MockSchema(2, 0)
+	require.NoError(t, legacy.ApplyAlterTable(api.NewAddColumnReq(0, 0, "legacy", typ, -1)))
+	require.False(t, features.IsSchemaEvolved(legacy.Extra.FeatureFlag))
 }

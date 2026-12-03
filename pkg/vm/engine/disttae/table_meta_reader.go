@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -86,6 +87,14 @@ type TableMetaReader struct {
 
 func (r *TableMetaReader) GetTableDef() *plan.TableDef {
 	return r.table.tableDef
+}
+
+func (r *TableMetaReader) CloneSource() *api.CloneSource {
+	return &api.CloneSource{
+		DatabaseID: r.table.db.databaseId,
+		TableID:    r.table.tableId,
+		Snapshot:   r.snapshot.ToTimestamp(),
+	}
 }
 
 func (r *TableMetaReader) GetTxnInfo() string {

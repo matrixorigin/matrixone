@@ -33,10 +33,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -269,6 +271,10 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		accountNamesStr string
 	)
 
+	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+		return err
+	}
+
 	accIdInfoMap, accNameInfoMap, err := getAccounts(ctx, bh, false)
 	if err != nil {
 		return
@@ -409,6 +415,10 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	if err = rejectEvolvedPublicationTables(ctx, bh, dbId, tablesStr); err != nil {
+		return err
+	}
+
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
@@ -477,6 +487,65 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	return
 }
 
+func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) error {
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	if err := lockViewMetadataLifecycle(ctx, bh); err != nil {
+		return err
+	}
+	if back, ok := bh.(*backExec); ok && back.backSes.upstream != nil {
+		return advanceFeatureLimitSnapshot(ctx, back.backSes.upstream, bh)
+	}
+	return nil
+}
+
+func rejectEvolvedPublicationTables(ctx context.Context, bh BackgroundExec, dbID uint64, tables string) error {
+	if tables == "" {
+		return nil
+	}
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	sql := fmt.Sprintf("select relname, extra_info from mo_catalog.mo_tables where account_id = %d", account)
+	if dbID != 0 {
+		sql += fmt.Sprintf(" and reldatabase_id = %d", dbID)
+	}
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	if err := bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	selected := strings.Split(tables, pubsub.Sep)
+	for _, result := range results {
+		for row := uint64(0); row < result.GetRowCount(); row++ {
+			name, err := result.GetString(ctx, row, 0)
+			if err != nil {
+				return err
+			}
+			if tables != pubsub.TableAll && !slices.Contains(selected, name) {
+				continue
+			}
+			raw, err := result.GetString(ctx, row, 1)
+			if err != nil {
+				return err
+			}
+			var extra api.SchemaExtra
+			if err := extra.Unmarshal([]byte(raw)); err != nil {
+				return err
+			}
+			if features.IsSchemaEvolved(extra.FeatureFlag) {
+				return moerr.NewNotSupportedf(ctx, "publication cannot include schema-evolved table %q", name)
+			}
+		}
+	}
+	return nil
+}
+
 func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublication) (err error) {
 	start := time.Now()
 	defer func() {
@@ -507,6 +576,12 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	defer func() {
 		err = finishTxn(ctx, bh, err)
 	}()
+
+	if ap.DbName != "" || len(ap.Table) > 0 || ap.AccountsSet != nil {
+		if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+			return err
+		}
+	}
 
 	accIdInfoMap, accNameInfoMap, err := getAccounts(ctx, bh, false)
 	if err != nil {
@@ -670,7 +745,12 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		targetAccountIDs = []uint32{publicationTargetAnyGeneralAccount}
 	}
 	tablesStr := pub.TablesStr
-	if len(ap.Table) > 0 {
+	if dbName == pubsub.TableAll {
+		if len(ap.Table) > 0 {
+			return moerr.NewInternalError(ctx, "account level publication (DATABASE *) cannot specify tables")
+		}
+		tablesStr = pubsub.TableAll
+	} else if len(ap.Table) > 0 {
 		if pubTablesAllSelected(ap.Table) {
 			tablesStr = pubsub.TableAll
 		} else {
@@ -683,8 +763,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 			}
 			tablesStr = strings.Join(tableNames, pubsub.Sep)
 		}
-	} else if (ap.DbName != "" || ap.AccountsSet != nil) &&
-		dbName != pubsub.TableAll && pub.TablesStr != pubsub.TableAll {
+	} else if (ap.DbName != "" || ap.AccountsSet != nil) && pub.TablesStr != pubsub.TableAll {
 		// The explicit table list is inherited while the source database or
 		// the account set changes; validate the final effective scope so an
 		// account-only ALTER cannot widen the publication to subscribers that
@@ -706,6 +785,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	if ap.DbName != "" || len(ap.Table) > 0 {
+		if err = rejectEvolvedPublicationTables(databaseCtx, bh, dbId, tablesStr); err != nil {
+			return err
+		}
+	}
 	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
 		return
 	}

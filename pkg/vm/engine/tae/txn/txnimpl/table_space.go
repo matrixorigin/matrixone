@@ -256,7 +256,7 @@ func (space *tableSpace) prepareApplyANode(ctx context.Context, node *anode, sta
 		if !appender.IsSameColumns(space.table.GetLocalSchema(space.isTombstone)) {
 			appender.Close()
 			tableData.UnlockAppend()
-			return moerr.NewInternalErrorNoCtx("schema changed, please rollback and retry")
+			return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
 		}
 
 		// Appendable carriers are independently committed. Publish only the

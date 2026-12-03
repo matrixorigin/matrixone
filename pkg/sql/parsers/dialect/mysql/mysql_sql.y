@@ -9761,6 +9761,10 @@ alter_publication_db_name_opt:
     {
 	    $$ = $2
     }
+    | DATABASE '*'
+    {
+	    $$ = "*"
+    }
 
 alter_publication_table_opt:
     {

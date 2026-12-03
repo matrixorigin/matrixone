@@ -3314,6 +3314,9 @@ func buildPlanForCompileRetry(
 	if planningContext == nil {
 		planningContext = ctx
 	}
+	if plan2.ForceCopyAddColumnRequested(ctx) {
+		planningContext = plan2.ForceCopyAddColumn(planningContext)
+	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
 	if ses != nil {

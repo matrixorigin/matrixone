@@ -31,6 +31,7 @@ import (
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
@@ -136,6 +137,10 @@ func (t *CDCDao) CreateTask(
 		ctx context.Context,
 		tx taskservice.SqlExecutor,
 	) (ret int, err error) {
+		if err = compile.RejectEvolvedCDCTables(ctx, tx, getPu(t.ses.GetService()).StorageEngine,
+			t.ses.GetService(), opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern); err != nil {
+			return 0, err
+		}
 		// The protocol version can advance before this catalog upgrade commits.
 		// Check the exact columns in the task-creation transaction.
 		columns, queryErr := tx.QueryContext(ctx,

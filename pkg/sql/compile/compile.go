@@ -571,6 +571,7 @@ func (c *Compile) clear() {
 	c.indexMaintenanceLiterals = nil
 	c.indexMaintenanceNodeID = 0
 	c.fill = nil
+	c.forceCopyAddColumn = false
 	c.buildPlanFunc = nil
 	c.buildFallbackPlanFunc = nil
 	c.preparedParamValues = nil

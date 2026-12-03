@@ -547,6 +547,25 @@ func (entry *TableEntry) sessionTemporarySchemaLocked(txn txnif.TxnReader, repla
 	return nil
 }
 
+// GetCommittedSchemaAt returns the committed definition at a historical
+// snapshot. A later drop or change does not alter this binding.
+func (entry *TableEntry) GetCommittedSchemaAt(snapshot types.TS) *Schema {
+	entry.RLock()
+	defer entry.RUnlock()
+	var schema *Schema
+	entry.LoopChainLocked(func(node *MVCCNode[*TableMVCCNode]) bool {
+		end := node.GetEnd()
+		if !node.IsCommitted() || node.IsAborted() || end.GT(&snapshot) {
+			return true
+		}
+		if !node.HasDropCommitted() {
+			schema = node.BaseNode.Schema
+		}
+		return false
+	})
+	return schema
+}
+
 func (entry *TableEntry) GetVersionSchema(ver uint32) *Schema {
 	entry.RLock()
 	defer entry.RUnlock()
@@ -969,27 +988,37 @@ func (entry *TableEntry) ApplyCommit(id string) (err error) {
 		db.Unlock()
 		return moerr.NewInternalErrorNoCtx("rename commit transaction mismatch")
 	}
-	err = entry.BaseEntryImpl.ApplyCommit(id)
+	entry.Lock()
+	node := entry.GetLatestNodeLocked()
+	err = node.ApplyCommit(id)
+	schema := node.BaseNode.Schema
+	dropped := node.HasDropCommitted()
 	if err == nil {
 		delete(db.renameUndo, entry.ID)
+		// Publish the new layout before closing carriers. A writer that
+		// selects a new carrier after sealing must bind to this layout.
+		entry.TableNode.schema.Store(schema)
 	}
+	entry.Unlock()
 	db.Unlock()
 	if err != nil {
-		return
+		return err
 	}
-	// It is not wanted that a block spans across different schemas
-	if entry.isColumnChangedInSchema() {
-		entry.FreezeAppend()
+
+	if schema.Version > 0 && schema.Extra.ColumnChanged {
+		tableData := entry.GetTableData()
+		if tableData != nil {
+			tableData.LockAppend()
+		}
+		entry.freezeAppend(true)
+		if tableData != nil {
+			tableData.ClearAppendable()
+			tableData.UnlockAppend()
+		}
 	}
-	entry.RLock()
-	lastestNode := entry.GetLatestNodeLocked()
-	schema := lastestNode.BaseNode.Schema
-	entry.RUnlock()
-	// update the shortcut to the lastest schema
-	entry.TableNode.schema.Store(schema)
 
 	// create table commit
-	if lastestNode.DeletedAt.IsEmpty() {
+	if !dropped {
 		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
 			notifier.OnCreateTableCommit(ToMergeTable(entry))
 		}
@@ -998,8 +1027,7 @@ func (entry *TableEntry) ApplyCommit(id string) (err error) {
 	return
 }
 
-// deprecated: handle column change in CN
-// hasColumnChangedSchema checks if add or drop columns on previous schema
+// isColumnChangedInSchemaLocked checks the latest catalog node for a layout change.
 func (entry *TableEntry) isColumnChangedInSchemaLocked() bool {
 	node := entry.GetLatestNodeLocked()
 	toCommitted := node.BaseNode.Schema
@@ -1017,14 +1045,29 @@ func (entry *TableEntry) isColumnChangedInSchema() bool {
 	return entry.isColumnChangedInSchemaLocked()
 }
 
+// FreezeAppend closes selection during replay, where WAL may still attach
+// historical AppendNodes to the frozen carriers.
 func (entry *TableEntry) FreezeAppend() {
-	// deprecated
-	obj := entry.TryFindLastAppendableObject(false)
-	if obj == nil {
-		// nothing to freeze
-		return
+	entry.freezeAppend(false)
+}
+
+func (entry *TableEntry) freezeAppend(seal bool) {
+	snapshot := entry.MakeDataObjectSnapshot()
+	freeze := func(obj *ObjectEntry) bool {
+		objectData := obj.GetObjectData()
+		if objectData == nil {
+			return true
+		}
+		if sealable, ok := objectData.(interface{ SealAppend() }); seal && ok {
+			sealable.SealAppend()
+		} else {
+			objectData.FreezeAppend()
+		}
+		return true
 	}
-	obj.GetObjectData().FreezeAppend()
+	snapshot.ScanGroup(ObjectListGroupAppendableCreate, freeze)
+	// A pending drop can roll back and expose its carrier again.
+	snapshot.ScanGroup(ObjectListGroupAppendableCreateWithDrop, freeze)
 }
 
 // IsActive is coarse API: no consistency check

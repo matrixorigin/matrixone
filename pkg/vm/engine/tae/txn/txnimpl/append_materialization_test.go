@@ -24,7 +24,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -33,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
@@ -535,4 +541,341 @@ func TestFreezeCancelledCreatorLeavesSharedCarrierUsable(t *testing.T) {
 		require.Equal(t, pk, value)
 	}
 	require.NoError(t, read.Commit(ctx))
+}
+
+func TestInstantAddSealsEveryOldCarrierBeforeAppendReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	writerSelected := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	var arm, parked atomic.Bool
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir(), func(f catalog.DataFactory) catalog.DataFactory {
+		return &materializationFactory{DataFactory: f, beforePrepare: func(_ data.ObjectAppender, tombstone bool) {
+			if !tombstone && arm.Load() && parked.CompareAndSwap(false, true) {
+				close(writerSelected)
+				select {
+				case <-releaseWriter:
+				case <-ctx.Done():
+				}
+			}
+		}}
+	})
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+	defer cancel()
+
+	schema := catalog.MockSchema(2, 0)
+	input := testutils.MockSchemaBatch(schema, 2)
+	defer input.Close()
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	rel, err := db.CreateRelation(schema)
+	require.NoError(t, err)
+	first := input.CloneWindow(0, 1, engine.DefaultAllocator)
+	err = rel.Append(ctx, first)
+	first.Close()
+	require.NoError(t, err)
+	table := rel.GetMeta().(*catalog.TableEntry)
+	require.NoError(t, setup.Commit(ctx))
+	id := objectio.NewObjectid()
+	old, err := table.CreateCommittedObject(types.BuildTS(0, 1),
+		&objectio.CreateObjOpt{Stats: objectio.NewObjectStatsWithObjectID(&id, true, false, false)},
+		c.DataFactory.MakeObjectFactory())
+	require.NoError(t, err)
+	require.True(t, old.GetObjectData().IsAppendable())
+
+	drop, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	dropRel := allocatorRelation(t, drop, schema)
+	require.NoError(t, dropRel.SoftDeleteObject(old.ID(), false))
+
+	writer, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	appendAllocatorRow(t, ctx, writer, schema, input, 1)
+	add, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	addRel := allocatorRelation(t, add, schema)
+	require.NoError(t, addRel.AlterTable(ctx, api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+		Name: "tail", Seqnum: 2, Typ: types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)))
+
+	addApplying, releaseAdd := make(chan struct{}), make(chan struct{})
+	base := add.GetBase().(*txnbase.Txn)
+	base.SetApplyCommitFn(func(_ txnif.AsyncTxn) error {
+		close(addApplying)
+		select {
+		case <-releaseAdd:
+		case <-ctx.Done():
+		}
+		base.SetApplyCommitFn(nil)
+		return base.ApplyCommit()
+	})
+	addDone := make(chan error, 1)
+	go func() { addDone <- add.Commit(ctx) }()
+	select {
+	case <-addApplying:
+	case <-ctx.Done():
+		t.Fatal("ADD did not reach apply")
+	}
+	arm.Store(true)
+	writerDone := make(chan error, 1)
+	go func() { writerDone <- writer.Commit(ctx) }()
+	select {
+	case <-writerSelected:
+	case <-ctx.Done():
+		t.Fatal("writer did not acquire an old appender")
+	}
+	close(releaseAdd)
+	select {
+	case err := <-addDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("ADD could not publish with an old appender pinned")
+	}
+	require.Equal(t, uint16(2), table.GetLastestSchema(false).GetSeqnum("tail"))
+	require.NoError(t, drop.Rollback(ctx))
+	require.False(t, old.GetObjectData().IsAppendable(), "old carrier stays sealed after its drop rolls back")
+	close(releaseWriter)
+	select {
+	case err := <-writerDone:
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	case <-ctx.Done():
+		t.Fatal("old writer did not terminate")
+	}
+	require.Equal(t, uint64(1), table.GetRows())
+}
+
+func TestInstantAddHistoricalObjectAdmission(t *testing.T) {
+	ctx := t.Context()
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	schema := catalog.MockSchema(3, 2)
+	require.NoError(t, schema.ApplyAlterTable(api.NewRemoveColumnReq(0, 0, 1, 1)))
+	require.Equal(t, 1, schema.GetSingleSortKeyIdx())
+	require.Equal(t, uint16(2), schema.GetSingleSortKey().SeqNum)
+	rel, err := db.CreateRelation(schema)
+	require.NoError(t, err)
+	sourceTable := rel.GetMeta().(*catalog.TableEntry)
+	fs := setup.GetStore().(*txnStore).rt.Fs
+	input := testutils.MockSchemaBatch(schema, 2)
+	defer input.Close()
+	writeFile := func(missingSecondBlockPK bool) objectio.ObjectStats {
+		t.Helper()
+		id := objectio.NewObjectid()
+		name := objectio.BuildObjectNameWithObjectID(&id)
+		w, err := ioutil.NewBlockWriterNew(fs, name, 0, []uint16{0, 2}, false)
+		require.NoError(t, err)
+		w.SetPrimaryKey(1)
+		for i := range 2 {
+			window := input.CloneWindow(i, 1, engine.DefaultAllocator)
+			block, err := w.WriteBatch(window.AsBatch())
+			window.Close()
+			require.NoError(t, err)
+			if i == 1 && missingSecondBlockPK {
+				// Mark the slot absent without changing file offsets.
+				block.ColumnMeta(2)[0] = 0
+			}
+		}
+		_, _, err = w.Sync(ctx)
+		require.NoError(t, err)
+		return w.GetObjectStats()
+	}
+	old := writeFile(false)
+	importFile := func(ctx context.Context, rel handle.Relation, stats objectio.ObjectStats) error {
+		v := vector.NewVec(types.T_varbinary.ToType(), engine.DefaultAllocator)
+		defer vector.ReleaseVector(v)
+		require.NoError(t, vector.AppendBytes(v, stats[:], false, v.MPool()))
+		return rel.AddDataFiles(ctx, v)
+	}
+	require.NoError(t, importFile(ctx, rel, old))
+	err = importFile(ctx, rel, writeFile(false))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry), err)
+	require.NoError(t, setup.Commit(ctx))
+
+	writer, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer writer.Rollback(ctx)
+	oldWriter := allocatorRelation(t, writer, schema)
+	add, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	rel = allocatorRelation(t, add, schema)
+	require.NoError(t, rel.AlterTable(ctx, api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+		Name: "tail", Seqnum: 3, Typ: types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)))
+	require.NoError(t, add.Commit(ctx))
+	err = importFile(ctx, oldWriter, old)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+
+	current := sourceTable.GetLastestSchema(false)
+	read, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer read.Rollback(ctx)
+	rel = allocatorRelation(t, read, current)
+	err = importFile(ctx, rel, old)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	err = importFile(ctx, rel, writeFile(true))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	require.ErrorContains(t, err, "invalid data object column sequence 2")
+	zeroBlocks := old
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(&zeroBlocks, 0))
+	err = importFile(ctx, rel, zeroBlocks)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	missing := old
+	missingID := objectio.NewObjectid()
+	require.NoError(t, objectio.SetObjectStatsObjectName(&missing, objectio.BuildObjectNameWithObjectID(&missingID)))
+	err = importFile(ctx, rel, missing)
+	require.Error(t, err)
+	require.False(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+	loc := objectio.BuildLocation(old.ObjectName(), old.Extent(), 0, 0)
+	meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+	require.NoError(t, err)
+	blocks, ok := meta.CheckedDataBlocks(2)
+	require.True(t, ok)
+	historical, err := checkDataObjectLayout(current, blocks, old.Rows())
+	require.NoError(t, err)
+	require.True(t, historical)
+	blocks[1] = append(objectio.BlockObject(nil), blocks[1]...)
+	blocks[1].BlockHeader().SetMaxSeqnum(1)
+	_, err = checkDataObjectLayout(current, blocks, old.Rows())
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+
+	clone, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer clone.Rollback(ctx)
+	cloneDB, err := clone.GetDatabase("db")
+	require.NoError(t, err)
+	target := current.Clone()
+	target.Name = "copy"
+	cloneRel, err := cloneDB.CreateRelation(target)
+	require.NoError(t, err)
+	err = importFile(ctx, cloneRel, old)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	src := api.CloneSource{
+		DatabaseID: sourceTable.GetDB().ID, TableID: sourceTable.ID, Snapshot: add.GetCommitTS().ToTimestamp(),
+	}
+	require.NoError(t, importFile(api.WithCloneSource(ctx, &src), cloneRel, old))
+	require.NoError(t, clone.Commit(ctx))
+}
+
+func TestInstantAddCommitOrders(t *testing.T) {
+	for _, name := range []string{"writer-first", "add-first", "add-rollback", "delete-after-add"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+			defer driver.Close()
+			defer c.Close()
+			defer mgr.Stop()
+			schema := catalog.MockSchema(2, 0)
+			input := testutils.MockSchemaBatch(schema, 2)
+			defer input.Close()
+			setup, err := mgr.StartTxn(nil)
+			require.NoError(t, err)
+			db, err := setup.CreateDatabase("db", "", "")
+			require.NoError(t, err)
+			rel, err := db.CreateRelation(schema)
+			require.NoError(t, err)
+			seed := input.CloneWindow(0, 1, engine.DefaultAllocator)
+			err = rel.Append(ctx, seed)
+			seed.Close()
+			require.NoError(t, err)
+			entry := rel.GetMeta().(*catalog.TableEntry)
+			require.NoError(t, setup.Commit(ctx))
+
+			writer, err := mgr.StartTxn(nil)
+			require.NoError(t, err)
+			if name == "delete-after-add" {
+				old := allocatorRelation(t, writer, schema)
+				id, off, err := old.GetByFilter(ctx, handle.NewEQFilter(input.Vecs[0].GetValue(0)))
+				require.NoError(t, err)
+				require.NoError(t, old.RangeDelete(id, off, off, handle.DT_Normal))
+			} else {
+				appendAllocatorRow(t, ctx, writer, schema, input, 1)
+			}
+			add, err := mgr.StartTxn(nil)
+			require.NoError(t, err)
+			rel = allocatorRelation(t, add, schema)
+			require.NoError(t, rel.AlterTable(ctx, api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+				Name: "tail", Seqnum: 2, Typ: types.T_int32.ToType().PlanType(),
+				Default: &plan.Default{NullAbility: true},
+			}, 2)))
+
+			switch name {
+			case "writer-first":
+				require.NoError(t, writer.Commit(ctx))
+				require.NoError(t, add.Commit(ctx))
+				writerTS, addTS := writer.GetPrepareTS(), add.GetPrepareTS()
+				require.True(t, writerTS.LT(&addTS))
+				require.Equal(t, uint64(2), entry.GetRows())
+			case "add-first":
+				require.NoError(t, add.Commit(ctx))
+				err := writer.Commit(ctx)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+				require.Equal(t, uint64(1), entry.GetRows())
+			case "add-rollback":
+				require.NoError(t, add.Rollback(ctx))
+				require.NoError(t, writer.Commit(ctx))
+				require.Equal(t, -1, entry.GetLastestSchema(false).GetColIdx("tail"))
+				require.Equal(t, uint64(2), entry.GetRows())
+			case "delete-after-add":
+				require.NoError(t, add.Commit(ctx))
+				require.NoError(t, writer.Commit(ctx))
+				require.Equal(t, uint64(0), entry.GetRows())
+			}
+		})
+	}
+}
+
+func TestInstantAddDistinguishesStaleAppendAndMalformedCurrentBatch(t *testing.T) {
+	ctx := t.Context()
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+	schema := catalog.MockSchema(2, 0)
+	bat := testutils.MockSchemaBatch(schema, 1)
+	defer bat.Close()
+
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	rel, err := db.CreateRelation(schema)
+	require.NoError(t, err)
+	table := rel.GetMeta().(*catalog.TableEntry)
+	require.NoError(t, setup.Commit(ctx))
+	old, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer old.Rollback(ctx)
+	oldRel := allocatorRelation(t, old, schema)
+
+	add, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	addRel := allocatorRelation(t, add, schema)
+	require.NoError(t, addRel.AlterTable(ctx, api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+		Name: "tail", Seqnum: 2, Typ: types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)))
+	require.NoError(t, add.Commit(ctx))
+
+	// Both writes carry the same vectors. Only the first transaction has an
+	// older schema binding that explains the missing column.
+	require.True(t, moerr.IsMoErrCode(oldRel.Append(ctx, bat), moerr.ErrTxnNeedRetryWithDefChanged))
+	current, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer current.Rollback(ctx)
+	currentRel := allocatorRelation(t, current, schema)
+	require.True(t, moerr.IsMoErrCode(currentRel.Append(ctx, bat), moerr.ErrInvalidInput))
+	require.Zero(t, table.GetRows())
+	require.Zero(t, table.ObjectCnt(false))
 }

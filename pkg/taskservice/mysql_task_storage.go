@@ -1872,7 +1872,8 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, c
 		return 0, nil
 	}
 
-	tx, err := m.db.BeginTx(ctx, nil)
+	// The CDC source-coverage guard reads committed catalog state after locking.
+	tx, err := m.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, err
 	}

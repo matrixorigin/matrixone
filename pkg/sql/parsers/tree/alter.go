@@ -1400,8 +1400,8 @@ func (node *AlterPublication) Format(ctx *FmtCtx) {
 		ctx.WriteString("if exists ")
 	}
 	node.Name.Format(ctx)
-	ctx.WriteString(" account ")
 	if node.AccountsSet != nil {
+		ctx.WriteString(" account ")
 		if node.AccountsSet.All {
 			ctx.WriteString("all")
 		} else {

@@ -41,6 +41,9 @@ func newTable(meta *catalog.TableEntry, rt *dbutils.Runtime) *dataTable {
 	}
 }
 
+// ClearAppendable invalidates the cached data carrier while appendMu is held.
+func (table *dataTable) ClearAppendable() { table.aObj.Store(nil) }
+
 func (table *dataTable) GetHandle(isTombstone bool) data.TableHandle {
 	if isTombstone {
 		return newHandle(table, table.aTombstone.Load(), true)

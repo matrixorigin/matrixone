@@ -7264,6 +7264,10 @@ func (s *Scope) CreateCDC(c *Compile) error {
 				}
 			}
 		}
+		if err = RejectEvolvedCDCTables(ctx, tx, c.e, c.proc.GetService(),
+			opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern); err != nil {
+			return 0, err
+		}
 		if err = validateCDCTargetIdentityCatalog(ctx, tx); err != nil {
 			return 0, err
 		}

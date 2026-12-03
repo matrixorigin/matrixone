@@ -67,7 +67,8 @@ func TestCreatePublicationFromRestoreInfoPropagatesError(t *testing.T) {
 			pub := &pubsub.PubInfo{PubName: "p", DbName: "db", TablesStr: pubsub.TableAll, SubAccountsStr: accounts}
 			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 			require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), failure)
-			require.Equal(t, []string{getAccountIdNamesSql}, bh.executedSQLs, "replay must abort before any catalog write")
+			require.Equal(t, []string{catalog.SnapshotLifecycleGateSQL, catalog.ViewMetadataLifecycleGateSQL, getAccountIdNamesSql},
+				bh.executedSQLs, "replay must abort before any catalog write")
 		})
 	}
 }

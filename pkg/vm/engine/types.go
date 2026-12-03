@@ -169,15 +169,21 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 	planDefs := tableDef.GetDefs()
 	var exeDefs []TableDef
 	var propDef *PropertiesDef
+	var nextColSeqnum uint32
 	for _, def := range planDefs {
 		switch defVal := def.GetDef().(type) {
 		case *plan.TableDef_DefType_Properties:
-			properties := make([]Property, len(defVal.Properties.GetProperties()))
-			for i, p := range defVal.Properties.GetProperties() {
-				properties[i] = Property{
-					Key:   p.GetKey(),
-					Value: p.GetValue(),
+			properties := make([]Property, 0, len(defVal.Properties.GetProperties()))
+			for _, p := range defVal.Properties.GetProperties() {
+				if p.GetKey() == "schema_extra" {
+					var carried api.SchemaExtra
+					if err := carried.Unmarshal([]byte(p.GetValue())); err != nil {
+						return nil, nil, err
+					}
+					nextColSeqnum = max(nextColSeqnum, carried.NextColSeqnum)
+					continue
 				}
+				properties = append(properties, Property{Key: p.GetKey(), Value: p.GetValue()})
 			}
 			propDef = &PropertiesDef{Properties: properties}
 			exeDefs = append(exeDefs, propDef)
@@ -190,6 +196,7 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 	}
 	extra := &api.SchemaExtra{
 		FeatureFlag:      tableDef.FeatureFlag,
+		NextColSeqnum:    nextColSeqnum,
 		AutoIncrOffset:   tableDef.AutoIncrOffset,
 		AutoIncrEpoch:    tableDef.AutoIncrEpoch,
 		AutoIdCache:      tableDef.AutoIdCache,

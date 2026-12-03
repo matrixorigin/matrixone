@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1252,6 +1253,15 @@ func (tbl *txnTable) dedup(ctx context.Context, pk *vector.Vector, isTombstone b
 }
 func (tbl *txnTable) Append(ctx context.Context, data *batch.BatchWithDeletes) (err error) {
 	schema := tbl.dataTable.schema
+	published := tbl.entry.GetLastestSchemaLocked(false)
+	if usesEvolvedLayout(schema, published) {
+		if err = validateAppendBatchSchema(schema, data); err != nil {
+			return err
+		}
+		if err = validateBoundWriteLayout(schema, published); err != nil {
+			return err
+		}
+	}
 	if schema.HasPK() && !schema.IsSecondaryIndexTable() {
 		err = tbl.dedup(ctx, data.Vecs[schema.GetSingleSortKeyIdx()], false)
 		if err != nil {
@@ -1264,8 +1274,61 @@ func (tbl *txnTable) Append(ctx context.Context, data *batch.BatchWithDeletes) (
 	_, err = tbl.dataTable.tableSpace.Append(data)
 	return
 }
+func usesEvolvedLayout(local, other *catalog.Schema) bool {
+	return features.IsSchemaEvolved(local.Extra.FeatureFlag) ||
+		(other != nil && features.IsSchemaEvolved(other.Extra.FeatureFlag))
+}
+
+// A complete batch bound to an older schema can only explain missing columns
+// when that schema is the retained prefix of an append-only change.
+func validateBoundWriteLayout(bound, published *catalog.Schema) error {
+	if published == nil || sameAppendColumnLayout(bound, published) {
+		return nil
+	}
+	oldCount, newCount := len(bound.ColDefs)-1, len(published.ColDefs)-1
+	if oldCount >= newCount || bound.Extra.NextColSeqnum >= published.Extra.NextColSeqnum {
+		return moerr.NewInvalidInputNoCtx("write layout conflicts with the published schema")
+	}
+	for i := range oldCount {
+		old, current := bound.ColDefs[i], published.ColDefs[i]
+		if old.SeqNum != current.SeqNum || !old.Type.Eq(current.Type) {
+			return moerr.NewInvalidInputNoCtx("write layout conflicts with the published schema")
+		}
+	}
+	return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
+}
+
+// Validate against the schema bound to this write, before dedup uses positional
+// vectors. RPC column names are already checked against this same binding.
+func validateAppendBatchSchema(schema *catalog.Schema, data *batch.BatchWithDeletes) error {
+	if data == nil || len(data.Vecs) == 0 || len(data.Vecs) > len(schema.ColDefs) || data.Vecs[0] == nil {
+		return moerr.NewInvalidInputNoCtx("invalid append batch columns")
+	}
+	rows := data.Length()
+	for i, vec := range data.Vecs {
+		col := schema.ColDefs[i]
+		if vec == nil || batch.IsPlaceholder(vec) || vec.Length() != rows || !col.Type.Eq(*vec.GetType()) {
+			return moerr.NewInvalidInputNoCtxf("invalid append batch column %q at position %d", col.Name, i)
+		}
+	}
+	for _, col := range schema.ColDefs[len(data.Vecs):] {
+		if !col.IsPhyAddr() && !col.FakePK {
+			return moerr.NewInvalidInputNoCtxf("append batch is missing column %q", col.Name)
+		}
+	}
+	return nil
+}
+
+func (tbl *txnTable) hasDataWrites() bool {
+	space := tbl.dataTable.tableSpace
+	return space != nil && (space.node != nil || len(space.stats) > 0)
+}
+
 func (tbl *txnTable) AddDataFiles(ctx context.Context, stats *vector.Vector) (err error) {
-	return vector.ForeachBytes(stats, nil, func(v []byte, _ bool, _ int) error {
+	return vector.ForeachBytes(stats, nil, func(v []byte, isNull bool, _ int) error {
+		if isNull || len(v) != objectio.ObjectStatsLen {
+			return moerr.NewInvalidInputNoCtx("invalid data object statistics")
+		}
 		return tbl.addObjsWithMetaLoc(ctx, objectio.ObjectStats(v), false)
 	})
 }
@@ -1421,6 +1484,9 @@ func (tbl *txnTable) UpdateObjectStats(
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, req *apipb.AlterTableReq) error {
+	if req.Kind == apipb.AlterKind_AddColumn && req.GetAddColumn().GetColumn().GetSeqnum() != 0 && tbl.hasDataWrites() {
+		return moerr.NewNotSupportedNoCtx("ADD COLUMN after uncommitted writes in the same transaction requires ALGORITHM=COPY")
+	}
 	switch req.Kind {
 	case apipb.AlterKind_UpdateConstraint,
 		apipb.AlterKind_UpdateComment,
@@ -1839,7 +1905,7 @@ func (tbl *txnTable) DoPrecommitDedupByNode(ctx context.Context, stats objectio.
 		var closeFunc func()
 		vectors, closeFunc, err = ioutil.LoadColumns2(
 			ctx,
-			[]uint16{uint16(schema.GetSingleSortKeyIdx())},
+			[]uint16{schema.GetSingleSortKey().SeqNum},
 			nil,
 			tbl.store.rt.Fs,
 			loc,
@@ -2010,8 +2076,15 @@ func (tbl *txnTable) PrepareCommit() (err error) {
 	if err = tbl.validateAutoIncrementDMLOrder(); err != nil {
 		return err
 	}
-	if space := tbl.dataTable.tableSpace; space != nil && space.node != nil && space.node.data != nil {
-		space.node.bindAppendSchema(tbl.entry.GetAppendSchemaAtPrepare(tbl.store.txn))
+	if tbl.hasDataWrites() {
+		schema := tbl.entry.GetAppendSchemaAtPrepare(tbl.store.txn)
+		if schema != nil && usesEvolvedLayout(tbl.dataTable.schema, schema) &&
+			!sameAppendColumnLayout(tbl.dataTable.schema, schema) {
+			return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
+		}
+		if node := tbl.dataTable.tableSpace.node; node != nil && node.data != nil {
+			node.bindAppendSchema(schema)
+		}
 	}
 	nodeCount := len(tbl.txnEntries.entries)
 	for idx, node := range tbl.txnEntries.entries {

@@ -166,7 +166,9 @@ func (h *txnRelation) BatchDedup(col *vector.Vector) error {
 }
 
 func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithDeletes) error {
-	if !h.table.GetLocalSchema(false).IsSameColumns(h.table.GetMeta().GetLastestSchemaLocked(false)) {
+	local := h.table.GetLocalSchema(false)
+	published := h.table.entry.GetLastestSchema(false)
+	if !usesEvolvedLayout(local, published) && !local.IsSameColumns(published) {
 		return moerr.NewInternalErrorNoCtx("schema changed, please rollback and retry")
 	}
 	return h.Txn.GetStore().Append(ctx, h.table.entry.GetDB().ID, h.table.entry.GetID(), data)

@@ -771,6 +771,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			err = abortSinkAttempt(err)
 			return nil, err
 		}
+		c.forceCopyAddColumn = c.forceCopyAddColumn || runC.forceCopyAddColumn
 		defChanged := moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)
 		c.onLoadUniqueIndexPromotionRetry(defChanged)
 
@@ -1080,6 +1081,9 @@ func measureRetryRemoteWait(total *time.Duration, wait func() error) (err error)
 // into the previous attempt's closing phase.
 func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffset *int) (*Compile, error) {
 	topContext := c.proc.GetTopContext()
+	if c.forceCopyAddColumn {
+		topContext = plan2.ForceCopyAddColumn(topContext)
+	}
 	if safeFallback {
 		rebuildPlan = true
 	}
@@ -1176,6 +1180,9 @@ func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffs
 		}
 		if e != nil {
 			return nil, e
+		}
+		if c.forceCopyAddColumn && planForRetry.GetDdl().GetAlterTable().GetAlgorithmType() != plan.AlterTable_COPY {
+			return nil, moerr.NewInternalError(topContext, "instant ADD COLUMN retry did not produce a COPY plan")
 		}
 		if safeFallback && plan2.HasCapturedExecutionAccess(planForRetry) {
 			e = moerr.NewInternalError(topContext, "unscoped retry retained captured execution")

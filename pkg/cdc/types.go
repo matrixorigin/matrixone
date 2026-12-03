@@ -1000,6 +1000,16 @@ func CDCSourceNameNeedsCatalogSuperset(name string, lowerCaseTableNames int64) b
 	return lowerCaseTableNames == 2 && !utf8.ValidString(name)
 }
 
+func (pts *PatternTuples) CoversSource(db, table string) bool {
+	for _, pt := range pts.Pts {
+		if pt != nil && CDCSourceNameMatches(db, pt.Source.Database, pts.SourceCaseMode) &&
+			CDCSourceNameMatches(table, pt.Source.Table, pts.SourceCaseMode) {
+			return true
+		}
+	}
+	return false
+}
+
 func (pts *PatternTuples) String() string {
 	if pts.Pts == nil {
 		return ""
