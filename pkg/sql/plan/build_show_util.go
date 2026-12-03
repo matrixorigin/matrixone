@@ -127,7 +127,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -136,8 +136,18 @@ func constructCreateTableSQL(
 // fingerprints. Its output is hash input, not replayable SQL. Ordinary SQL
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, false)
+}
+
+// ConstructCreateTableSQLForReleasedV1DumpHash renders the v4.2 physical
+// fingerprint. The caller proves the native layout or bytewise text payload.
+func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, true)
+}
+
+func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, false, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -147,7 +157,7 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
 	var replay string
 	_, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, false, false, true, "", &replay, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, false, false, true, false, "", &replay, nil, nil,
 	)
 	return replay, err
 }
@@ -163,6 +173,7 @@ func constructCreateTableSQLWithCommentFormat(
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
 	omitImplicitNullDefault bool,
+	releasedV1Fingerprint bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -272,6 +283,10 @@ func constructCreateTableSQLWithCommentFormat(
 		}
 
 		typeStr := formatColTypeForSQLMode(col.Typ, sqlMode)
+		if releasedV1Fingerprint && col.Typ.Id == int32(types.T_bool) {
+			// Released v1 writers hashed BOOL for the native boolean type.
+			typeStr = "BOOL"
+		}
 		if strings.HasPrefix(typeStr, "ENUM") || strings.HasPrefix(typeStr, "SET") {
 			prefix := strings.IndexByte(typeStr, '(')
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
@@ -279,7 +294,14 @@ func constructCreateTableSQLWithCommentFormat(
 			typeStr = strings.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
-		appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		// The released writer had no column clause for the proven v1
+		// bytewise VARCHAR. Its replay-safe collation is modern metadata.
+		releasedBytewisePayload := releasedV1Fingerprint && col.Typ.Id == int32(types.T_varchar) &&
+			col.Typ.Charset == uint32(types.CharsetUTF8MB4Bin) &&
+			columnTableCharset == uint32(types.CharsetUTF8MB4Bin)
+		if !releasedBytewisePayload {
+			appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
@@ -761,7 +783,7 @@ func constructCreateTableSQLWithCommentFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
-	if tableDef.TableType != catalog.SystemExternalRel {
+	if !releasedV1Fingerprint && tableDef.TableType != catalog.SystemExternalRel {
 		// Replayed definitions (LIKE, rebuilds and historical restore) must not
 		// inherit a different target database default. Ordinary SHOW can omit
 		// general_ci only when the current database would actually supply it.

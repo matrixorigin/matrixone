@@ -48,6 +48,7 @@ type TableChangeQuery struct {
 	DatabaseName string
 	Name         string
 	Version      uint32
+	Owner        *uint32 // Relation handles also depend on ownership when the schema version is unchanged.
 	TableId      uint64
 	Ts           timestamp.Timestamp
 }
@@ -141,6 +142,7 @@ type TableItem struct {
 	schema           *candidateSchema
 	replayClusterKey *readutil.ClusterKeyDescriptor
 	Version          uint32
+	Owner            uint32
 	DatabaseName     string
 
 	CPKey []byte
@@ -342,6 +344,7 @@ func copyTableItem(dst, src *TableItem) {
 	dst.ClusterByIdx = src.ClusterByIdx
 	dst.PrimarySeqnum = src.PrimarySeqnum
 	dst.Version = src.Version
+	dst.Owner = src.Owner
 	dst.ExtraInfo = api.CloneExtra(src.ExtraInfo)
 	dst.LogicalId = src.LogicalId
 }

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "native_doc_vec",
+  "create_sql": "CREATE TABLE native_doc_vec (id INT PRIMARY KEY, k INT, d DOUBLE, doc JSON, v4 VECF32(3), v8 VECF64(2),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, KEY by_k(k))",
+  "schema_hash": "99fa8de88231040773b88ff0252875d24f38b243cb352af7e06f9f64a8ef2a2b",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "native_doc_vec",
+      "schema_hash": "99fa8de88231040773b88ff0252875d24f38b243cb352af7e06f9f64a8ef2a2b",
+      "objects": [
+        {
+          "name": "01a237f4-4407-7b81-8ebb-e5d9c702afd5_00000",
+          "stats": "AaI39EQHe4GOu+XZxwKv1QAAMDFhMjM3ZjQtNDQwNy03YjgxLThlYmItZTVkOWM3MDJhZmQ1XzAwMDAwAf4DAAA9AgAADwoAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FnsGAABZEAAAAg==",
+          "tombstone": false,
+          "size": 1659,
+          "sha256": "ba686c7cf255d2e7b8c74d93906744aed14e4dfe9ef5c46c279b6a8376195666",
+          "fixture_path": "objects/01a237f4-4407-7b81-8ebb-e5d9c702afd5_00000"
+        }
+      ]
+    },
+    {
+      "role": "index",
+      "index_name": "by_k",
+      "source_table": "__mo_index_secondary_01a237f4-4202-73c1-8f5b-227edb923eac",
+      "schema_hash": "cc4b228fb63d97cae51f5628c4a3c08c6fe9c2a72ac24e710107597fc834208e",
+      "objects": [
+        {
+          "name": "01a237f4-4212-714d-a921-af22a3b502b4_00000",
+          "stats": "AaI39EIScU2pIa8io7UCtAAAMDFhMjM3ZjQtNDIxMi03MTRkLWE5MjEtYWYyMmEzYjUwMmI0XzAwMDAwAcMBAABVAQAANwUAAAMAAAABAAAAOhULOhUBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABjoVDToVAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaAPVgDAADRBwAAAg==",
+          "tombstone": false,
+          "size": 856,
+          "sha256": "4b381fd4fb6ca67994ea1617f9428cc13abe7eca38b48ebff604eddb51eda65c",
+          "fixture_path": "objects/01a237f4-4212-714d-a921-af22a3b502b4_00000"
+        }
+      ]
+    }
+  ]
+}

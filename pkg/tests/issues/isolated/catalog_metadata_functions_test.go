@@ -105,4 +105,68 @@ func TestCatalogMetadataFunctions(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	require.Equal(t, count, i)
+
+	// Regression for issue #33205 on the same fixture: mo_table_col_min/max
+	// must render DECIMAL extrema with the chosen column's declared scale. A
+	// separate database keeps the scenario isolated while this cluster, which
+	// TestCatalogMetadataFunctions already owns, is started once.
+	execSQLRequire(t, ctx, admin, "create database decimal_extrema")
+	const extent = "(a int, d64 decimal(10,3), b int, d128 decimal(19,4), c int, dzero decimal(6,0))"
+	execSQLRequire(t, ctx, db, "create table decimal_extrema.extrema "+extent)
+	execSQLRequire(t, ctx, db, "create table decimal_extrema.never_inserted "+extent)
+	// Two flushes leave two persisted objects so the metadata functions read
+	// persisted zonemap ranges instead of a single in-memory block.
+	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (1, -12.500, 10, -0.5000, 100, -5)")
+	execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
+	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (2, 7.250, 20, 7.2500, 200, 42)")
+	execSQLRequire(t, ctx, db, "insert into decimal_extrema.extrema values (3, 12345.678, 30, 99999999999999.9999, 300, 999999)")
+	execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','decimal_extrema.extrema')")
+	decimalExtrema := []struct {
+		column   string
+		min, max string
+	}{
+		{"d64", "-12.500", "12345.678"},            // Decimal64, negative min with trailing zeros
+		{"d128", "-0.5000", "99999999999999.9999"}, // Decimal128, scale 4 extrema on both sides
+		{"a", "1", "3"},                            // int anchors around decimal positions
+		{"b", "10", "30"},
+		{"c", "100", "300"},
+		{"dzero", "-5", "999999"}, // scale-zero DECIMAL control
+	}
+	for _, w := range decimalExtrema {
+		t.Run("decimal extrema "+w.column, func(t *testing.T) {
+			// "where a > 0" matches every row, so the ordinary aggregate oracle
+			// covers exactly the rows whose extrema must match the metadata.
+			var aggLo, aggHi sql.NullString
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select min("+w.column+"), max("+w.column+") from decimal_extrema.extrema where a > 0").Scan(&aggLo, &aggHi))
+			require.True(t, aggLo.Valid, "aggregate min for %s", w.column)
+			require.True(t, aggHi.Valid, "aggregate max for %s", w.column)
+			require.Equal(t, w.min, aggLo.String, "aggregate min for %s", w.column)
+			require.Equal(t, w.max, aggHi.String, "aggregate max for %s", w.column)
+
+			var lo, hi sql.NullString
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select mo_table_col_min('decimal_extrema','extrema','"+w.column+"'), "+
+					"mo_table_col_max('decimal_extrema','extrema','"+w.column+"')").
+				Scan(&lo, &hi))
+			require.True(t, lo.Valid, "mo_table_col_min for %s", w.column)
+			require.True(t, hi.Valid, "mo_table_col_max for %s", w.column)
+			require.Equal(t, w.min, lo.String, "mo_table_col_min for %s", w.column)
+			require.Equal(t, w.max, hi.String, "mo_table_col_max for %s", w.column)
+		})
+	}
+	t.Run("decimal extrema never_inserted is null", func(t *testing.T) {
+		var lo, hi sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select mo_table_col_min('decimal_extrema','never_inserted','d128'), "+
+				"mo_table_col_max('decimal_extrema','never_inserted','d128')").Scan(&lo, &hi))
+		require.False(t, lo.Valid)
+		require.False(t, hi.Valid)
+	})
+	t.Run("decimal extrema absent_column is null", func(t *testing.T) {
+		var missing sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select mo_table_col_max('decimal_extrema','extrema','absent')").Scan(&missing))
+		require.False(t, missing.Valid)
+	})
 }

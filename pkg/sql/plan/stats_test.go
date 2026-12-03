@@ -4376,18 +4376,6 @@ func TestStatsInfoCacheCompletion(t *testing.T) {
 	}
 }
 
-func TestEstimatedRowsInt64(t *testing.T) {
-	for _, tc := range []struct {
-		rows float64
-		want int64
-	}{
-		{0, 0}, {5.75, 5}, {-1, 0}, {math.NaN(), 0},
-		{float64(^uint64(0)), math.MaxInt64}, {math.Inf(1), math.MaxInt64},
-	} {
-		require.Equal(t, tc.want, EstimatedRowsInt64(tc.rows))
-	}
-}
-
 func TestCachedPlanStatsChanged(t *testing.T) {
 	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
 	scan := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN,
