@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
@@ -493,7 +494,7 @@ func (s *Scope) receiveMarkScanGuard(c *Compile, guard *markScanGuard) *plan.Exp
 		if msg.Card <= 0 || msg.Card > markGuardKeyLimit || len(msg.Data) > markGuardPayloadBytes {
 			return nil
 		}
-		in := plan2.MakeInExpr(c.proc.Ctx, plan2.DeepCopyExpr(guard.probe.Expr), msg.Card, msg.Data, false)
+		in := sqlutil.MakeInExpr(c.proc.Ctx, plan2.DeepCopyExpr(guard.probe.Expr), msg.Card, msg.Data, false)
 		expr, bindErr := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "or", []*plan.Expr{in, plan2.DeepCopyExpr(guard.alternative)})
 		if bindErr != nil {
 			return nil

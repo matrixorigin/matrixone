@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 // pointRuntimeFilterContext validates the live tree only if a rejected
@@ -115,7 +116,7 @@ func pointRuntimeFilterProbe(join, probe *plan.Node) *plan.Expr {
 	table := probe.TableDef
 	pos, ok := table.Name2ColIndex[table.Pkey.PkeyColName]
 	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil ||
-		table.Cols[pos].Name != table.Pkey.PkeyColName || GetSortOrder(table, pos) != 0 {
+		table.Cols[pos].Name != table.Pkey.PkeyColName || sqlutil.GetSortOrder(table, pos) != 0 {
 		return nil
 	}
 	for _, expr := range probe.ProjectList {
