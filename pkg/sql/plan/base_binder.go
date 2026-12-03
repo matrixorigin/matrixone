@@ -281,6 +281,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				// consumer, projected destination column, intervening function
 				// or DML write, sees the exact typed value.
 				digits := src.GetLit().GetSval()
+				// typeswitch:partial the radix-literal folding runs only through the measured DECIMAL64/128 parse-and-bind paths; DECIMAL256 keeps the general cast/assignment of the already-normalized source, skipping only the constant folding
 				switch types.T(typ.Id) {
 				case types.T_decimal64, types.T_decimal128:
 					// The magnitude is unsigned integer digits, so it fits the

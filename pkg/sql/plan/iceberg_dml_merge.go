@@ -727,6 +727,7 @@ func syncClauseAliasTypes(shape icebergMergeProjectionShape, projects []*planpb.
 			// pre-existing on the no-alias-sync baseline and is deliberately
 			// not touched here.
 			target := targetCols[colIdx].Typ
+			// typeswitch:partial the retyping contract is the proven same-identity stale-scale case, evidenced only for the DECIMAL64/128 write identities; any other aligned value keeps its own binding by design
 			if target.Id != int32(types.T_decimal64) && target.Id != int32(types.T_decimal128) {
 				continue
 			}

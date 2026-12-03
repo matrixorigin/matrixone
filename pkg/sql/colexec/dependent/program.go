@@ -567,6 +567,7 @@ func icebergMergeGuardedPayloadOccurrences(query *plan.Query) map[uint32]bool {
 // isStoredDecimalType reports the narrow proven value domain: the stored
 // DECIMAL64/DECIMAL128 representation this optimization was measured for.
 func isStoredDecimalType(id int32) bool {
+	// typeswitch:partial the Execution-scoped share audit was measured only for the DECIMAL64/128 stored representation; decimal256 keeps per-row semantics
 	return id == int32(types.T_decimal64) || id == int32(types.T_decimal128)
 }
 
