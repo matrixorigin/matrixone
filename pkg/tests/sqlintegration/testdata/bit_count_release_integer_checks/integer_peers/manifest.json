@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "integer_witness",
+  "source_table": "integer_peers",
+  "create_sql": "CREATE TABLE integer_peers (id INT PRIMARY KEY, s SMALLINT, u BIGINT UNSIGNED, d DOUBLE, b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, CHECK (((s IS NULL OR (-2 \u003c= s AND s \u003c 3 AND s \u003c\u003e 1 AND 3 \u003e s)) AND (u IS NULL OR (u \u003e= 0 AND (u = 0 OR u \u003c=\u003e 18446744073709551615)))) AND BIT_COUNT(CAST(d AS DOUBLE)) = 1))",
+  "schema_hash": "a1f46ad3027f6ffb632b4e9f59ea820a1017d45a4780840ae39ed672fceb617f",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "integer_peers",
+      "schema_hash": "a1f46ad3027f6ffb632b4e9f59ea820a1017d45a4780840ae39ed672fceb617f",
+      "objects": [
+        {
+          "name": "01a2399e-307a-7383-8c2c-6008f797282f_00000",
+          "stats": "AaI5njB6c4OMLGAI95coLwAAMDFhMjM5OWUtMzA3YS03MzgzLThjMmMtNjAwOGY3OTcyODJmXzAwMDAwAeQCAAD+AQAAHwgAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FiIFAABxDAAAAg==",
+          "tombstone": false,
+          "size": 1314,
+          "sha256": "e09c1bf0fc8756b882e1fa06c647b82b9e9936eae7cbd4bc0ec2c2461f495d49",
+          "fixture_path": "objects/01a2399e-307a-7383-8c2c-6008f797282f_00000"
+        }
+      ]
+    }
+  ]
+}
