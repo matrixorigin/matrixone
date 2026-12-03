@@ -727,7 +727,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		return nodeID, err
 	}
 	usePreFilter := ivfCtx.pushdownEnabled
-	if !asyncIndex && !usePreFilter {
+	if !asyncIndex {
 		var removedFilters []*plan.Expr
 		remainingFilters, removedFilters = splitVectorNotNull(
 			remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
