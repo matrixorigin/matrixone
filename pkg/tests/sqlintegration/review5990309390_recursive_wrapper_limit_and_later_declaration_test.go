@@ -726,15 +726,31 @@ func TestParenthesizedWithSourceConsumerScopeSQL(t *testing.T) {
 			require.Equal(t, []int{4, 5, 6}, got,
 				"the seed reads the visible oldest pending_x=4, never the still-pending 8 or 9")
 		})
-		t.Run("true_nonrecursive_self_reference_still_rejected", func(t *testing.T) {
+		t.Run("ordinary_cte_resolves_its_name_outside_its_definition", func(t *testing.T) {
+			const query = "WITH q AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM q) SELECT a FROM q ORDER BY a"
+			requireTableCount(t, "q", 0, "the ordinary CTE must have no physical fallback")
 			var probe int
-			aerr := conn.QueryRowContext(ctx,
-				"WITH q AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM q) SELECT a FROM q").Scan(&probe)
-			require.Error(t, aerr, "an unresolved genuine self-reference without RECURSIVE stays rejected")
+			aerr := conn.QueryRowContext(ctx, query).Scan(&probe)
 			var myErr *gomysql.MySQLError
-			require.True(t, errors.As(aerr, &myErr), "expected a typed mysql error, got: %v", aerr)
-			require.Equal(t, uint16(1064), myErr.Number, "the not-recursive declaration error keeps its typed parse-error code")
-			require.Contains(t, myErr.Message, "not declare RECURSIVE", "the observed diagnostic names the missing RECURSIVE declaration: %s", myErr.Message)
+			require.ErrorAs(t, aerr, &myErr)
+			require.Equal(t, uint16(1146), myErr.Number)
+			require.Equal(t, "42S02", string(myErr.SQLState[:]))
+			require.Contains(t, myErr.Message, "\"q\"")
+
+			_, err := conn.ExecContext(ctx, "CREATE TABLE q(a INT); INSERT INTO q VALUES (40)")
+			require.NoError(t, err)
+			defer cleanupSQLIntegration(t, cn, "DROP TABLE IF EXISTS "+testDB+".q")
+			rows, err := conn.QueryContext(ctx, query)
+			require.NoError(t, err, "an ordinary CTE body may read its physical namesake")
+			defer rows.Close()
+			var values []int
+			for rows.Next() {
+				var value int
+				require.NoError(t, rows.Scan(&value))
+				values = append(values, value)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []int{1, 41}, values)
 		})
 		t.Run("true_recursive_q_with_both_union_shapes_still_works", func(t *testing.T) {
 			for _, shape := range []string{
