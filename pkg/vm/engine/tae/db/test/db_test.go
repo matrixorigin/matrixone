@@ -5206,6 +5206,12 @@ func TestCollectChangesAfterFlush(t *testing.T) {
 	check("[0,p2]", types.TS{}, p2, 9)
 	check("(p1,p2]", p1.Next(), p2, 3)
 	check("(p1,p3]", p1.Next(), p3, 6)
+	alterTxn, altered := tae.GetRelation()
+	col := schema.ColDefs[0]
+	require.NoError(t, altered.AlterTable(ctx, api.NewRenameColumnReq(0, altered.ID(), col.Name, "renamed", uint32(col.SeqNum))))
+	require.NoError(t, alterTxn.Commit(ctx))
+	require.Greater(t, flushedEntry.GetTable().GetLastestSchema(false).Version, schema.Version)
+	check("same historical rows after ALTER", p1.Next(), p2, 3)
 }
 
 func TestAppendnode(t *testing.T) {
