@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -54,6 +55,7 @@ func (f *invalidSharingMembershipFilter) Share() docfilter.MembershipFilter {
 }
 
 type recordingFilterAdmission struct {
+	deny         bool
 	acquireCalls int
 	releaseCalls int
 	acquired     int64
@@ -63,7 +65,7 @@ type recordingFilterAdmission struct {
 func (a *recordingFilterAdmission) Acquire(bytes int64) (int64, bool) {
 	a.acquireCalls++
 	a.acquired += bytes
-	return bytes, true
+	return bytes, !a.deny
 }
 
 func (a *recordingFilterAdmission) Release(bytes int64) int64 {
@@ -76,7 +78,7 @@ func TestPrepareMembershipFilterOwnsOneAdmissionLease(t *testing.T) {
 	payload := append([]byte{docfilter.TagSorted64}, make([]byte, 8)...)
 	admission := new(recordingFilterAdmission)
 
-	hint, filter, owned, err := prepareMembershipFilter(
+	hint, filter, owned, err := prepareMembershipFilter(t.Context(),
 		engine.FilterHint{MembershipFilterBytes: payload},
 		admission,
 	)
@@ -96,6 +98,52 @@ func TestPrepareMembershipFilterOwnsOneAdmissionLease(t *testing.T) {
 	readerShare.Free()
 	require.Equal(t, 1, admission.releaseCalls)
 	require.Equal(t, int64(8), admission.released)
+}
+
+func TestPrepareMembershipFilterCandidateAdmission(t *testing.T) {
+	payload := append([]byte{docfilter.TagSorted64}, make([]byte, 8)...)
+	for _, tc := range []struct {
+		name      string
+		certified bool
+		must      bool
+		cancelled bool
+	}{
+		{name: "ordinary"},
+		{name: "required candidate", certified: true, must: true},
+		{name: "optional candidate", certified: true},
+		{name: "cancelled candidate", certified: true, cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			admission := &recordingFilterAdmission{deny: true}
+			hint, filter, owned, err := prepareMembershipFilter(ctx, engine.FilterHint{
+				MembershipFilterBytes: payload, CertifiedIVFCandidate: tc.certified, Must: tc.must,
+			}, admission)
+			switch {
+			case tc.cancelled:
+				require.ErrorIs(t, err, context.Canceled)
+			case !tc.certified || tc.must:
+				var denied *docfilter.MemoryAdmissionError
+				require.ErrorAs(t, err, &denied)
+			default:
+				require.NoError(t, err)
+				require.Nil(t, hint.BF)
+				require.Empty(t, hint.MembershipFilterBytes)
+			}
+			require.Nil(t, filter)
+			require.False(t, owned)
+			require.Equal(t, 1, admission.acquireCalls)
+			require.Zero(t, admission.releaseCalls)
+		})
+	}
+	_, _, _, err := prepareMembershipFilter(t.Context(), engine.FilterHint{
+		MembershipFilterBytes: []byte{0xff, 0}, CertifiedIVFCandidate: true,
+	}, &recordingFilterAdmission{deny: true})
+	require.ErrorContains(t, err, "unknown filter tag")
 }
 
 type trackingMembershipFilter struct {
@@ -197,7 +245,7 @@ func TestBuildReadersWithMembershipFilterClosesPartialConstruction(t *testing.T)
 }
 
 func TestPrepareMembershipFilterRejectsUnshareableFilter(t *testing.T) {
-	_, _, _, err := prepareMembershipFilter(
+	_, _, _, err := prepareMembershipFilter(t.Context(),
 		engine.FilterHint{BF: new(unshareableMembershipFilter)}, nil,
 	)
 	require.ErrorContains(t, err, "cannot be shared")
@@ -205,12 +253,12 @@ func TestPrepareMembershipFilterRejectsUnshareableFilter(t *testing.T) {
 
 func TestPrepareMembershipFilterRejectsTypedNilAndInvalidFilters(t *testing.T) {
 	var typedNil *nilSharingMembershipFilter
-	_, _, _, err := prepareMembershipFilter(engine.FilterHint{BF: typedNil}, nil)
+	_, _, _, err := prepareMembershipFilter(t.Context(), engine.FilterHint{BF: typedNil}, nil)
 	require.ErrorContains(t, err, "nil or invalid")
 
 	invalid := newTrackingMembershipFilter()
 	invalid.Free()
-	_, _, _, err = prepareMembershipFilter(engine.FilterHint{BF: invalid}, nil)
+	_, _, _, err = prepareMembershipFilter(t.Context(), engine.FilterHint{BF: invalid}, nil)
 	require.ErrorContains(t, err, "nil or invalid")
 }
 

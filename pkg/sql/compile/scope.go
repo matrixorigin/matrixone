@@ -1852,6 +1852,34 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 	return nil
 }
 
+// ivfEntriesHint is shared by local readers and remote serialization. A
+// certified candidate needs its optional hint only for native entries Top-K.
+// Other candidate plans rank a superset in SQL and undergo the same check.
+func (s *Source) ivfEntriesHint(proc *process.Process, table *plan.TableDef) engine.FilterHint {
+	if table.GetTableType() != catalog.SystemSI_IVFFLAT_TblType_Entries {
+		return engine.FilterHint{}
+	}
+	param := s.IndexReaderParam
+	if param == nil {
+		param = s.node.GetIndexReaderParam()
+	}
+	// Only the private covered-L2 planner path sets SkipNaN on entries Top-K.
+	native := param.GetSkipNaN()
+	data := s.MembershipFilterBytes
+	if proc != nil && proc.Ctx != nil {
+		if proc.Ctx.Value(defines.IvfCandidateSearch{}) != nil && !native {
+			return engine.FilterHint{}
+		}
+		if len(data) == 0 {
+			data, _ = proc.Ctx.Value(defines.IvfMembershipFilter{}).([]byte)
+		}
+	}
+	if len(data) == 0 {
+		return engine.FilterHint{}
+	}
+	return engine.FilterHint{MembershipFilterBytes: data, CertifiedIVFCandidate: native}
+}
+
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 	if s.DataSource != nil && s.DataSource.markGuard != nil {
 		// The scan template can survive a retry while workers reset separately.
@@ -1931,11 +1959,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		if tableDef := s.DataSource.TableDef; tableDef != nil {
 			switch {
 			case tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries:
-				hint.MembershipFilterBytes = s.DataSource.MembershipFilterBytes
-				if len(hint.MembershipFilterBytes) == 0 {
-					hint.MembershipFilterBytes, _ = c.proc.Ctx.Value(
-						defines.IvfMembershipFilter{}).([]byte)
-				}
+				hint = s.DataSource.ivfEntriesHint(c.proc, tableDef)
 			case catalog.IsFullTextIndexTableType(tableDef.TableType, tableDef.Name):
 				hint.MembershipFilterBytes = s.DataSource.MembershipFilterBytes
 				if len(hint.MembershipFilterBytes) == 0 {
@@ -1972,18 +1996,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
-		// Pass runtime membership filter bytes to reader via FilterHint (only for ivf entries table).
-		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
-			n.TableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
-			if len(s.DataSource.MembershipFilterBytes) > 0 {
-				hint.MembershipFilterBytes = s.DataSource.MembershipFilterBytes
-			} else if bfVal := c.proc.Ctx.Value(defines.IvfMembershipFilter{}); bfVal != nil {
-				if bf, ok := bfVal.([]byte); ok && len(bf) > 0 {
-					hint.MembershipFilterBytes = bf
-				}
-			}
-		}
+		hint := s.DataSource.ivfEntriesHint(c.proc, s.DataSource.node.GetTableDef())
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2058,17 +2071,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
-		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
-			n.TableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
-			if len(s.DataSource.MembershipFilterBytes) > 0 {
-				hint.MembershipFilterBytes = s.DataSource.MembershipFilterBytes
-			} else if bfVal := c.proc.Ctx.Value(defines.IvfMembershipFilter{}); bfVal != nil {
-				if bf, ok := bfVal.([]byte); ok && len(bf) > 0 {
-					hint.MembershipFilterBytes = bf
-				}
-			}
-		}
+		hint := s.DataSource.ivfEntriesHint(c.proc, s.DataSource.node.GetTableDef())
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {

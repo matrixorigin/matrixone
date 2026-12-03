@@ -251,3 +251,11 @@ func TestVectorQueryExecutionBoundary(t *testing.T) {
 	require.ErrorContains(t, s.holdAnyCannotRemoteOperator(), "coordinator")
 	require.Error(t, (&Scope{PreScopes: []*Scope{s}}).holdAnyCannotRemoteOperator())
 }
+
+func TestEntriesScansRemainEligibleForDistributedExecution(t *testing.T) {
+	entries := &plan.Query{Nodes: []*plan.Node{{NodeType: plan.Node_TABLE_SCAN}}}
+	for _, skipNaN := range []bool{false, true} {
+		entries.Nodes[0].IndexReaderParam = &plan.IndexReaderParam{SkipNaN: skipNaN}
+		require.Equal(t, plan2.ExecTypeAP_MULTICN, vectorQueryExecType(plan2.ExecTypeAP_MULTICN, entries))
+	}
+}

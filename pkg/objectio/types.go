@@ -228,6 +228,7 @@ type IndexReaderTopOp struct {
 	Limit        uint64
 	OrderedLimit bool
 	Desc         bool
+	SkipNaN      bool
 
 	LowerBoundType plan.BoundType
 	UpperBoundType plan.BoundType

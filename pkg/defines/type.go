@@ -306,6 +306,10 @@ type IvfReaderParam struct{}
 // predicate. The planner must keep Top-K above that predicate.
 type IvfExactSearch struct{}
 
+// IvfCandidateSearch marks a private entries Top-K whose candidates are
+// checked against their version, lists, exact key set and source L2 bound.
+type IvfCandidateSearch struct{}
+
 const IvfExactPkInName = "_ivf_exact_pk_in"
 
 // RemoteRunContext marks a pipeline executing through remote-run RPC.
