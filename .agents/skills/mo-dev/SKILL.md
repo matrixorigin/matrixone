@@ -66,7 +66,7 @@ Read a reference when its trigger applies:
 | Creating, holding, passing through, modifying, windowing, or freeing a `vector.Vector`; vector pools, read-only vectors; vector leaks or pool mismatches; any change to the `Vector` struct | [references/vector-memory.md](references/vector-memory.md) |
 | Planner/explain/rewrite correctness or a credible overfit in product behavior | [references/counterexample-testing.md](references/counterexample-testing.md) |
 | Vector/fulltext algorithm registry, build-tag registration, ISCP/CDC and index-plugin review | [references/index-plugin.md](references/index-plugin.md) |
-| Encoded ID allocations, changed persisted format or interpretation, upgrade/restore, or protocol and plan encoding | [references/upgrade-compatibility.md](references/upgrade-compatibility.md) |
+| Shared ID or overload allocation, catalog layout or migration, restore, wire framing, changed format or meaning of persisted or external data (including dependency changes), a released capability at risk, or release-line reconciliation | [references/upgrade-compatibility.md](references/upgrade-compatibility.md) |
 
 ## Enforcement gates
 

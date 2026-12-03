@@ -142,10 +142,9 @@ following areas that apply.
 
 ### Compatibility, delivery, and operations
 
-- Cover upgrade, migration, backup/restore, and restart where persisted state is
-  involved. Upgrade is shutdown-only: in-cluster mixed-version operation,
-  downgrade, and per-feature protocol gates are out of scope
-  ([upgrade-compatibility.md](upgrade-compatibility.md)).
+- Use the [upgrade contract](upgrade-compatibility.md) when the design changes
+  how a supported deployment uses, migrates or restores prior state. Exercise
+  only the affected paths. Services in one cluster upgrade together at shutdown.
 - Define the defaults and applicable rollout, diagnostics, failure containment,
   and recovery. Show what an operator observes on failure and after recovery,
   including bounds on repeated logs or retries where relevant.

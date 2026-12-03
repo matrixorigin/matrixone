@@ -6,71 +6,70 @@ CN/TN/LogService/proxy binaries serve one cluster at the same time, is not
 supported. Downgrade (starting an older binary on data written by a newer one)
 is not supported.
 
-Use this reference when a change can affect persisted state, upgrade/restore,
-or protocol and plan encoding. Classify the changed boundary once in the
-existing change map. A changed function, type, ID or default can alter what
-persisted bytes mean even when the format itself is unchanged. Trace a real
-writer and reader to distinguish durable state, an external contract and
-same-binary traffic. Only an affected release boundary needs release lookup
-and upgrade evidence. Docs, test-only or internal changes with no effect on
-that boundary proceed through the normal workflow.
+Follow the affected operation or writer/reader from the existing change map.
+A change in Go, a codec or a SQL helper can change what an old identifier or
+stored key means even when its bytes stay the same. Limit the review to the
+affected contract. Reuse valid author or CI evidence for the same source,
+target behavior and artifact. For a follow-up review, repeat only the checks
+whose inputs changed.
 
-## Resolve the source release only when needed
+## Choose the predecessor and check released capabilities
 
-- Use the applicable source release specified by the user or the project's
-  upgrade policy for the target release line. Otherwise, use the upstream
-  latest stable release as the default when it is a supported source for the
-  target. Resolve it at task time from the published releases and the supported
-  upgrade path. GitHub's `releases/latest` is a discovery aid because it can
-  point to a hotfix on another line. For a maintenance branch, use the latest
-  published supported predecessor on that line when needed.
-- Verify that the release is published and pin the tag and resolved commit
-  (or identify the official binary used) in the task evidence. A newer-dated
-  hotfix or prerelease does not automatically replace that baseline. If the
-  source cannot be verified, report the precise gap and continue the checks
-  that do not depend on it. Do not substitute a branch tip or a guessed tag.
-- Check distinct older supported sources only when their data or upgrade paths
-  exercise a different contract. Reuse valid author, CI or previous task
-  evidence for the same source and affected behavior.
+- For a supported upgrade, pin the official source artifact or published tag
+  and commit for the target's upgrade path. For a patch, use the latest
+  supported GA predecessor on its release line. For the next major, use the
+  latest GA of the supported predecessor line at release time. GitHub's
+  `releases/latest` can point to a hotfix on another line. Verify any
+  additional supported source only when it exercises a distinct contract.
+  Report any required release proof whose source cannot be verified.
+- At a **release cut**, compare from the predecessor toward the candidate.
+  Use the predecessor's public registrations and behavior tests, including
+  additions and fixes from maintenance release notes. Look for entries removed
+  on the target as well as features never ported. In a **single forward-port
+  or PR**, check just the affected capability. Coordinate pending features and
+  reserved IDs against the maintenance branch. Refresh the affected comparison
+  if another GA ships before the cut.
+- For an affected capability, exercise the old entry point with its released
+  inputs and expected results or errors. For SQL this requires a callable
+  overload, even if the numeric slot is reserved. For an intentional retirement,
+  verify the project's supported migration or replacement for existing users
+  and data.
 
 ## Check shared ID allocations and overloads
 
-- Compare the candidate with the supported release and the current branches
-  that share its allocation space. Pin the refs used for comparison. Look for
-  names assigned different IDs and IDs assigned different names. Account for
-  retired and reserved slots and distinguish them from an end-of-registry
-  sentinel. Keep pre-existing divergence visible when evaluating a candidate
-  allocation.
-- For released function calls that can be stored, verify each affected encoded
-  overload position and its argument and result types. Trace whether the
-  consumer dispatches by ID, resolves a saved name while retaining the
-  overload ordinal, or rebinds a SQL declaration. Use the repository's
-  registry checker where available and record the signatures it covers.
+- Compare affected allocations in both directions against the supported release
+  and pinned peer branches sharing the registry. Check for name moves, slot reuse,
+  removed or reserved slots and released overloads shadowed by a new binding.
+  Exclude the end sentinel. Keep existing divergence distinguishable from
+  conflicts introduced by the PR.
+- Check affected function names, encoded overload positions, argument and
+  result types, and the implementation selected by the consumer. It may
+  dispatch by ID, keep an ordinal while rebinding a name, or rebind SQL.
+  For a fresh allocation, a registry comparison and binding check suffice
+  when existing calls and artifacts retain their meaning. Use the repository
+  checker where available. Escalate to a release artifact when a released
+  binding or result can change.
 
 ## Catalog upgrades follow release boundaries
 
-The supported upgrade boundary is a **released deployment to the target
-release**, not one Git commit to the next. Product release numbers and internal
-catalog versions are separate identifiers; resolve the catalog identity from
-the actual supported source release.
-
-- Maintain one pending catalog target for the upcoming release. Before that
-  target is released, consolidate necessary migrations under its existing
-  owners. Do not create a new catalog version, intermediate route, compatibility
-  branch or compatibility test solely to upgrade from an earlier unreleased main commit.
-- Freeze the catalog version, offset, entry ordering and migration effects when
-  released. Do not let a published migration change indirectly through mutable
-  shared SQL definitions. Subsequent changes belong to the next release's
-  target; retain published steps needed by supported upgrade paths.
-- Unreleased main catalogs are not supported upgrade sources. Development
-  environments may need to be rebuilt when their catalog layout changes. Do
-  not infer a supported path merely because two commits have different offsets,
-  or assume identical version/offset markers identify identical unreleased
-  layouts.
-- For a new upgrade version or compatibility branch, name the supported released
-  source and the persisted input that requires it. Compatibility only with an
-  unpublished commit is not sufficient justification. Any exception requires an
-  explicit supported deployment and upgrade contract.
+- Resolve the catalog pair `(Version, VersionOffset)` from the supported
+  product release. Both lines share one published migration history. A patch
+  with unchanged catalog semantics may reuse its pair. Freeze shipped
+  entries, order and effects, including SQL pulled from shared definitions.
+  A new migration after publication needs a successor catalog version with
+  its own offset. Increasing only the offset of a shipped version cannot
+  distinguish per-tenant progress under that version.
+- Consolidate unpublished work under one pending target. If a maintenance
+  release ships that catalog version first, carry its published entries forward
+  and move the remaining unpublished migrations to the successor. Differences
+  between development snapshots alone do not establish a supported upgrade.
+- For release validation or a change requiring or altering a migration, stop
+  the official predecessor and start the candidate on the same data. Check
+  the source and final catalog pair, final readiness and the affected system
+  or existing tenant operation. At release, reopen the migrated data after
+  restart. Compare fresh bootstrap or new tenants when their initialization
+  changes. Exercise rollback, retry and completion without duplicate effects
+  when migration can be interrupted.
 
 ## Preserve or explicitly migrate released semantics
 
@@ -86,16 +85,14 @@ the actual supported source release.
   where affected. Exercise interruption and retry if the change can leave
   durable partial progress. Keep decoding a released ID consistently while
   any supported artifact can still carry it.
-- Choose the smallest test that distinguishes the two behaviors. For a
-  reachable change to released interpretation or migration, exercise a real
-  artifact from the verified release or reuse equivalent evidence. For catalog
-  upgrades, record the final catalog version, offset, and readiness, then
-  exercise the affected old definition. For a saved default, omit the column
-  on a new insert. For a generated expression or constraint, exercise a write
-  that must reevaluate it. Compare with a fresh target definition where
-  semantics differ. Include restart, interruption or fresh bootstrap where
-  those paths are affected. Use synthetic fixtures for decoder edge cases and
-  release artifacts for claims about what a release actually wrote.
+- For changed released behavior, capture the source result and exercise the
+  same operation on a release-produced artifact. Omit a saved default on
+  INSERT, resolve existing identifiers, or recompute a generated key and
+  check indexed lookup and duplicate rejection, according to the change.
+  Compare a fresh target definition when its semantics differ. A released
+  fixture can prove a decoder change without starting a cluster. Use a
+  stopped upgrade when the claim depends on startup or stored state being
+  reopened and used together.
 - For affected backup and restore paths, inspect the artifact's format and
   binding source. A SQL-only archive rebinds declarations while a bound
   payload can carry numeric identities. Exercise the applicable load or
@@ -108,10 +105,6 @@ the actual supported source release.
   changes that restore would lose. Keep forward-upgrade evidence separate
   from any downgrade experiment. Do not require a downgrade matrix for
   normal changes.
-
-For a changed migration, verify applicable transaction rollback, retry,
-committed partial progress, restart and completion without duplicate effects.
-Reuse the existing upgrade owners and recovery paths.
 
 ## In-cluster RPC: no mixed-version obligations
 
@@ -160,10 +153,10 @@ wrote. These remain hard compatibility contracts and valid review findings:
 - **Upgrade steps:** catalog/schema migrations run once at startup, are
   idempotent, and survive a crash part-way through followed by a restart.
 - **Backup/restore:** a backup taken by an older binary restores on a newer one.
-- **External boundaries:** the MySQL client protocol, and anything that crosses
-  a cluster boundary (cross-cluster publication/subscription, CDC sinks,
-  external tools) keep their own compatibility rules. Shutdown upgrade of one
-  cluster does not make the other side the same version.
+- **Released operations and external boundaries** include callable SQL and its
+  results or errors, the MySQL client protocol, cross-cluster publication and
+  subscription, CDC sinks and external tools. Each independently versioned
+  consumer keeps its compatibility contract.
 
 A valid compatibility finding names one of these surfaces and a concrete
 released or external input that the target misreads, rejects, loses or

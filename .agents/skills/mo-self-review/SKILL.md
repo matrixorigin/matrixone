@@ -34,11 +34,9 @@ name the added or duplicated responsibility, its concrete cost or failure mode,
 and the simpler viable ownership or mechanism. Preferences and micro-nits are
 non-blocking or omitted. Assign severity only after verification.
 
-MatrixOne upgrades by full-cluster shutdown only; old and new binaries never
-serve one cluster together. Apply the shared upgrade contract to affected
-boundaries, including changes in how unchanged persisted bytes are interpreted.
-For each finding, identify the supported source release or external contract,
-the reachable artifact/input, and the consequence or missing required proof.
+Use the existing change map to route upgrade work once. When the upgrade row
+below does not apply, skip the reference, release lookup and upgrade reporting.
+Same-binary RPC alone needs no mixed-version check under shutdown upgrade.
 
 ## Design quality and delivery scope
 
@@ -95,7 +93,7 @@ deep tracing, not awareness of in-scope changes that can interact with it.
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [references/executable-probes.md](references/executable-probes.md) |
 | Production behavior or changed/added/removed/merged/optimized UT/BVT | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
 | Planner/explain/rewrite correctness or a credible overfit in product behavior | [../mo-dev/references/counterexample-testing.md](../mo-dev/references/counterexample-testing.md) |
-| Encoded ID allocations, changed persisted format or interpretation, upgrade/restore, or protocol and plan encoding | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
+| Shared ID or overload allocation, catalog layout or migration, restore, wire framing, changed format or meaning of persisted or external data (including dependency changes), a released capability at risk, or release-line reconciliation | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
 | Index algorithm dispatch/plugin/registry/ISCP paths | [../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change](../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change) |
 
 ## Single-pass execution
@@ -145,7 +143,7 @@ exclusions that affect the verdict in the shared map.
 | Control/liveness | Can cancel/close/reject/timeout terminate independently of the work it controls? |
 | Resource lifecycle | Does each resource have one effective cleanup owner on success, partial failure, cancel, panic, reset, and reuse? |
 | Boundedness/scale | Are queues, retries, caches, retained state, logs/metrics, memory/disk/FDs, and work admission bounded? |
-| Compatibility/security | Does the target interpret released state consistently on reads and later writes, including any deliberate migration? Are restore, external contracts, and auth, tenant, and trust boundaries preserved where applicable? Route affected compatibility boundaries through the shared upgrade contract. |
+| Compatibility/security | Does the change preserve the affected upgrade or external contract and the applicable authorization, tenant and trust boundaries? |
 | Performance/operations | Did hot-path work, allocations, I/O, synchronization, startup, capacity, rollout, observability, or blast radius change materially? |
 | Platform/delivery | Are build tags, OS/arch, CGo/native loading, generated files, packaging, and final committed artifacts correct? |
 | Test architecture | Do tests prove distinct contracts with minimum deterministic data/setup, correct UT/BVT layer, isolation, cleanup, and real selection? |
@@ -170,7 +168,7 @@ Trace only applicable arcs, but trace them to terminal nodes:
 
 | Change | Minimum closure |
 |---|---|
-| persistence/format | create/write -> read -> backup/restore -> upgrade/restart |
+| persistence/format | follow the changed writer or reader to its consumer, including restore, upgrade or restart when the changed contract reaches it |
 | operator/pipeline | prepare -> call/send -> receive -> reset/cleanup -> error/cancel |
 | resource/state machine | create/admit -> transfer/transitions -> fail/retry -> close/reuse generation |
 | config/API/protocol | parse/default -> producer -> every consumer -> compatibility with persisted/external data (no in-cluster old-peer fallback) |
