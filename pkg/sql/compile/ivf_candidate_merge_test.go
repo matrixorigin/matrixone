@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -133,6 +134,55 @@ type ivfCandidateRow struct {
 	score   float64
 	payload string
 	isNull  bool
+}
+
+func TestIVFGlobalPageCursorOrdersAcrossRounds(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d_CN", workers), func(t *testing.T) {
+			c, node := ivfCandidateCompileFixture(t, workers, plan2.MakePlan2Uint64ConstExprWithType(3))
+			node.ExtraOptions = ivfflatplan.GlobalPageCursor
+			arg := plan2.MakePlan2Uint64ConstExprWithType(1)
+			node.TblFuncExprList = []*plan.Expr{arg, arg, arg, arg, arg}
+			scopes, err := c.compileIvfSearchParallel(node)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				for _, scope := range scopes {
+					scope.FreeOperator(c)
+				}
+				ReleaseScopes(scopes)
+				require.Zero(t, c.proc.Mp().CurrNB())
+			})
+			require.Len(t, scopes, 1)
+			ordered := scopes[0].RootOp.(*top.Top)
+			fn := ordered.GetChildren(0).(*table_function.TableFunction)
+			require.Equal(t, "l2_distance", fn.IndexReaderParam.GetOrigFuncName())
+			require.Zero(t, fn.IndexReaderParam.GetPartitionCnCnt(), "refill must see all partitions")
+			if workers == 1 {
+				require.Empty(t, scopes[0].PreScopes)
+				require.Zero(t, fn.NumChildren())
+			} else {
+				require.Equal(t, table_function.IVFPageRefill, fn.FuncName)
+				require.IsType(t, &mergetop.MergeTop{}, fn.GetChildren(0))
+				require.Len(t, scopes[0].PreScopes, workers)
+				for i, worker := range scopes[0].PreScopes {
+					ranked := worker.RootOp.GetOperatorBase().GetChildren(0).(*top.Top)
+					probe := ranked.GetChildren(0).(*table_function.TableFunction)
+					require.Equal(t, "ivf_search", probe.FuncName)
+					require.Len(t, probe.Args, 2, "partition-local searches must not expand independently")
+					require.Equal(t, int32(i), probe.IndexReaderParam.PartitionCnIdx)
+				}
+			}
+
+			// The first probe underfills. All three better candidates from the
+			// next probe must survive the cap, even for an ID-only projection.
+			first := []ivfCandidateRow{{id: 1, score: 8}}
+			next := []ivfCandidateRow{{id: 2, score: 3}, {id: 3, score: 3.1}, {id: 4, score: 3.2}}
+			got := ivfRunCandidateOperator(t, c.proc, ordered, []*batch.Batch{
+				ivfCandidateBatch(t, c.proc, first), ivfCandidateBatch(t, c.proc, next),
+			})
+			require.Equal(t, next, got)
+		})
+	}
 }
 
 func ivfCandidateBatch(t *testing.T, proc *process.Process, rows []ivfCandidateRow) *batch.Batch {

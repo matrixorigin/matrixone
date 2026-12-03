@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -42,6 +43,80 @@ import (
 type ivfSearchTestCase struct {
 	arg  *TableFunction
 	proc *process.Process
+}
+
+type firstIVFPageInput struct {
+	*colexec.MockOperator
+	result vm.CallResult
+	err    error
+	onCall func()
+	calls  int
+}
+
+func (in *firstIVFPageInput) Call(_ *process.Process) (vm.CallResult, error) {
+	in.calls++
+	if in.onCall != nil {
+		in.onCall()
+	}
+	return in.result, in.err
+}
+
+func TestIVFPageRefillFirstProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rows   int
+		status vm.ExecStatus
+	}{
+		{"full", 3, vm.ExecStop}, {"short", 1, vm.ExecStop}, {"empty", 0, vm.ExecStop},
+		{"zero-limit", 0, vm.ExecStop}, {"error", 0, vm.ExecStop},
+		{"canceled-at-eof", 0, vm.ExecStop}, {"nonterminal", 1, vm.ExecNext},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			input := &firstIVFPageInput{MockOperator: colexec.NewMockOperator(), result: vm.CallResult{Status: tc.status}}
+			input.OpAnalyzer = process.NewAnalyzer(0, true, false, "test-probe")
+			if tc.rows != 0 {
+				input.result.Batch = batch.NewWithSize(0)
+				input.result.Batch.SetRowCount(tc.rows)
+			}
+			if tc.name == "error" {
+				input.err = context.DeadlineExceeded
+			}
+			if tc.name == "canceled-at-eof" {
+				var cancel context.CancelFunc
+				proc.Ctx, cancel = context.WithCancel(proc.Ctx)
+				defer cancel()
+				input.onCall = cancel
+			}
+			tf := &TableFunction{}
+			tf.OpAnalyzer = process.NewAnalyzer(0, false, false, "test-refill")
+			tf.SetChildren([]vm.Operator{input})
+			st := &ivfSearchState{limit: 3}
+			if tc.name == "zero-limit" {
+				st.limit, st.emptyResult = 0, true
+			}
+			for generation := 1; generation <= 2; generation++ {
+				out, handled, err := st.checkFirstPage(tf, proc)
+				if tc.name == "error" || tc.name == "canceled-at-eof" || tc.name == "nonterminal" {
+					require.Error(t, err)
+					require.True(t, handled, "must not retry a failed first probe as a sparse page")
+					return
+				}
+				require.NoError(t, err)
+				full := tc.name == "full" || tc.name == "zero-limit"
+				require.Equal(t, full, handled)
+				if full {
+					require.Same(t, input.result.Batch, out.Batch)
+				}
+				out, handled, err = st.checkFirstPage(tf, proc)
+				require.NoError(t, err)
+				require.Equal(t, full, handled)
+				require.Nil(t, out.Batch)
+				require.Equal(t, generation, input.calls)
+				st.reset(tf, proc)
+			}
+		})
+	}
 }
 
 func TestWaitRuntimeFilterDataForTableFunctionRequiredMembership(t *testing.T) {

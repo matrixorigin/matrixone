@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -235,7 +236,11 @@ func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
 			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vecCtx, index, nil, nil)
 			require.NoError(t, err)
 			child := vecCtx.projNode.Children[0]
-			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, child) != nil)
+			tf := findIvfTableFunctionNode(builder, child)
+			require.Equal(t, tc.wantIVF, tf != nil)
+			if tf != nil {
+				require.Equal(t, tc.name == "nullable", tf.ExtraOptions == ivfflatplan.GlobalPageCursor)
+			}
 			if tc.name == "nullable" {
 				candidates := builder.qry.Nodes[builder.qry.Nodes[child].Children[0]]
 				require.Equal(t, plan.Node_UNION_ALL, candidates.NodeType)

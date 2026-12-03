@@ -33,6 +33,8 @@ import (
 const (
 	IVFFLATCreateFuncName = "ivf_create"
 	IVFFLATSearchFuncName = "ivf_search"
+	// GlobalPageCursor shares a single SQL page budget across entries partitions.
+	GlobalPageCursor = "ivfflat_global_page"
 )
 
 var (

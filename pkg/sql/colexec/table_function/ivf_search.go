@@ -40,7 +40,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// IVFPageRefill is a compiler-private table function; it is not a SQL entry point.
+const IVFPageRefill = "ivf_search_page_refill"
+
 type ivfSearchState struct {
+	checkedFirstPage bool
+	firstPageFull    bool
+
 	inited         bool
 	param          vectorindex.IvfParam
 	tblcfg         vectorindex.IndexTableConfig
@@ -104,6 +110,7 @@ func (u *ivfSearchState) end(tf *TableFunction, proc *process.Process) error {
 }
 
 func (u *ivfSearchState) reset(tf *TableFunction, proc *process.Process) {
+	u.checkedFirstPage, u.firstPageFull = false, false
 	if u.batch != nil {
 		u.batch.CleanOnlyData()
 	}
@@ -117,6 +124,32 @@ func (u *ivfSearchState) reset(tf *TableFunction, proc *process.Process) {
 	u.runtimeFilterData.Release()
 	u.runtimeFilterData = nil
 	u.inited = false
+}
+
+// The distributed first probe ends in MergeTop, which returns its entire
+// result in one terminal batch. Borrow a full page directly; if it is short,
+// discard it and run the existing global cursor in the same transaction.
+// Replacing (not appending to) the partial page avoids duplicate candidates.
+func (u *ivfSearchState) checkFirstPage(tf *TableFunction, proc *process.Process) (vm.CallResult, bool, error) {
+	if u.checkedFirstPage {
+		return vm.CallResult{Status: vm.ExecStop}, u.firstPageFull, nil
+	}
+	if tf.NumChildren() != 1 {
+		return vm.CancelResult, true, moerr.NewInternalError(proc.Ctx, "IVF page refill requires the merged first probe")
+	}
+	res, err := vm.ChildrenCall(tf.GetChildren(0), proc, tf.OpAnalyzer)
+	if err != nil {
+		return res, true, err
+	}
+	if err, canceled := vm.CancelCheck(proc); canceled {
+		return vm.CancelResult, true, err
+	}
+	if res.Status != vm.ExecStop {
+		return vm.CancelResult, true, moerr.NewInternalError(proc.Ctx, "IVF first probe did not produce a terminal page")
+	}
+	u.checkedFirstPage = true
+	u.firstPageFull = u.emptyResult || res.Batch != nil && uint64(res.Batch.RowCount()) >= u.limit
+	return res, u.firstPageFull, nil
 }
 
 func (u *ivfSearchState) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {

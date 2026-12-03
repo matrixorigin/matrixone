@@ -76,6 +76,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/updateunique"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
@@ -3854,12 +3855,21 @@ func partitionedIndexReaderParam(param *plan.IndexReaderParam, cncnt, cnidx int3
 }
 
 func (c *Compile) compileIvfSearchParallel(node *plan.Node) ([]*Scope, error) {
+	globalPage := node.ExtraOptions == ivfflatplan.GlobalPageCursor
+	if globalPage && (node.Limit == nil || len(node.TblFuncExprList) < 2) {
+		return nil, moerr.NewInternalError(c.proc.Ctx, "invalid IVF global page plan")
+	}
 	var workspace client.Workspace
 	if txnOp := c.proc.GetTxnOperator(); txnOp != nil {
 		workspace = txnOp.GetWorkspace()
 	}
 	if !shouldDispatchIvfSearchMultiCN(node, c.execType, c.cnList, workspace) {
-		return c.compileSingleTableFunction(node)
+		ss, err := c.compileSingleTableFunction(node)
+		if err == nil && globalPage {
+			// Each probe is sorted, but a later probe can contain better rows.
+			ss = c.compileIvfCandidateTop(node, ss)
+		}
+		return ss, err
 	}
 
 	currentFirstFlag := c.anal.isFirst
@@ -3879,12 +3889,30 @@ func (c *Compile) compileIvfSearchParallel(node *plan.Node) ([]*Scope, error) {
 		ds.IsTbFunc = true
 
 		op := constructTableFunction(node, c.pn.GetQuery())
+		if globalPage {
+			// The unfiltered ordinary query only needs (config, vector) for
+			// the native first probe. Do not expand lists on an empty worker.
+			op.Args = op.Args[:2]
+		}
 		op.IndexReaderParam = partitionedIndexReaderParam(node.IndexReaderParam, ds.NodeInfo.CNCNT, ds.NodeInfo.CNIDX)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ds.setRootOperator(op)
 		ss = append(ss, ds)
 	}
 	c.anal.isFirst = false
+	if globalPage {
+		ss = c.compileIvfCandidateTop(node, ss)
+		// The child MergeTop produces one terminal raw candidate page.
+		// Refill only when the *global* first probe was short.
+		refill := constructTableFunction(node, c.pn.GetQuery())
+		refill.FuncName = table_function.IVFPageRefill
+		refill.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		ss[0].setRootOperator(refill)
+	}
+	return c.compileIvfCandidateTop(node, ss), nil
+}
+
+func (c *Compile) compileIvfCandidateTop(node *plan.Node, ss []*Scope) []*Scope {
 	if node.Limit != nil {
 		// Select the global IVF candidates before FUNCTION_SCAN applies its
 		// projection and limit. An unordered limit would let the first CN fill
@@ -3902,7 +3930,7 @@ func (c *Compile) compileIvfSearchParallel(node *plan.Node) ([]*Scope, error) {
 		}}}
 		ss = c.compileTop(candidateOrder, node.Limit, ss)
 	}
-	return ss, nil
+	return ss
 }
 
 func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, error) {

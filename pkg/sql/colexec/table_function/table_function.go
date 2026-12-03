@@ -36,7 +36,7 @@ const (
 )
 
 func (tableFunction *TableFunction) isTbFuncSourceOp() bool {
-	return tableFunction.NumChildren() == 0
+	return tableFunction.NumChildren() == 0 || tableFunction.FuncName == IVFPageRefill
 }
 
 func (tableFunction *TableFunction) Call(proc *process.Process) (vm.CallResult, error) {
@@ -45,6 +45,11 @@ func (tableFunction *TableFunction) Call(proc *process.Process) (vm.CallResult, 
 	// we know this cannot be true but check anyway
 	if tableFunction.ctr.state == nil {
 		return vm.CancelResult, moerr.NewInternalErrorf(proc.Ctx, "table function %s state is nil", tableFunction.FuncName)
+	}
+	if tableFunction.FuncName == IVFPageRefill {
+		if res, handled, err := tableFunction.ctr.state.(*ivfSearchState).checkFirstPage(tableFunction, proc); handled {
+			return res, err
+		}
 	}
 
 	var err error
@@ -191,7 +196,7 @@ func (tableFunction *TableFunction) Prepare(proc *process.Process) error {
 		tblArg.ctr.state, err = hnswSearchPrepare(proc, tblArg)
 	case "ivf_create":
 		tblArg.ctr.state, err = ivfCreatePrepare(proc, tblArg)
-	case "ivf_search":
+	case "ivf_search", IVFPageRefill:
 		tblArg.ctr.state, err = ivfSearchPrepare(proc, tblArg)
 	case "fulltext2_search":
 		tblArg.ctr.state, err = fulltext2SearchPrepare(proc, tblArg)

@@ -1782,6 +1782,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	candidateID, candidateTag := tableFuncNodeID, tableFuncTag
 	if ivfCtx.addNullRows {
+		tableFuncNode.ExtraOptions = ivfflatplan.GlobalPageCursor
 		candidateID, candidateTag, err = builder.ivfCandidatesWithNulls(ctx, scanNode, tableFuncNode, ivfCtx, tableFuncIncludeColumns, outerResultNeedExpr)
 		if err != nil {
 			return nodeID, err
