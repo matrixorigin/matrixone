@@ -250,7 +250,9 @@ snapshots, `load_file` and datalinks, legacy column replay.
   before it reads anything. An entry with both a `WriterForRead` and a
   `ReadCloserForRead` holds one slot: the stream for its writer ends before the stream
   for its `ReadCloserForRead` opens and takes that slot. A slot no stream took is freed
-  when the read returns.
+  when the read returns. When several entries fail, the read returns the error of the
+  first it reads, so an entry that does not stream comes before a stream entry of a
+  lower offset; it reads nothing more after that error.
 - **A write that is a stream takes its slot first.** A write of the caller's reader to
   object storage without multipart upload takes its slot before it creates anything, such
   as its copy for the disk cache; while it waits, it holds nothing.

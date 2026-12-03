@@ -1012,8 +1012,8 @@ func clearStreams(vector *IOVector) {
 	}
 }
 
-// closeStreams closes the streams the read gave the entries of vector, clears them and
-// releases the entry buffers they read.
+// closeStreams closes the streams the read gave the entries of vector, clears them, and
+// releases the entry buffers they read or leaves them to the streams that hold them.
 func closeStreams(vector *IOVector) {
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
@@ -1026,8 +1026,8 @@ func closeStreams(vector *IOVector) {
 		if e.releaseData != nil {
 			e.releaseData()
 			e.releaseData = nil
-			e.Data = nil
 		}
+		e.Data = nil
 	}
 }
 

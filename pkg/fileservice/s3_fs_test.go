@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -7882,6 +7883,54 @@ func TestWaitingStreamWriteHoldsNoFile(t *testing.T) {
 			require.ErrorIs(t, writeErr, context.Canceled)
 			require.Empty(t, files, "a waiting write must not hold a temporary file")
 			require.Zero(t, openStreamsInUse())
+		})
+	}
+}
+
+// A read that fails after a stream took an entry's cached bytes leaves the entry without
+// them, so a retry allocates its own buffer.
+func TestRetryAfterAClosedCachedStreamAllocates(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{{name: "control"}, {name: "stream", stream: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, counting, data := newPrefetchRangeFS(t, 0, 64)
+			warm := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 8, Size: 16}}}
+			require.NoError(t, fs.Read(ctx, warm))
+			warm.Release()
+			fs.FlushCache(ctx)
+			before := counting.reads.Load()
+			allocator := &limitedReadAllocator{successes: 1}
+			readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
+			var stream io.ReadCloser
+			first := IOEntry{Offset: 8, Size: 4}
+			if tc.stream {
+				first.WriterForRead = io.Discard
+				first.ReadCloserForRead = &stream
+			}
+			v := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{first, {Offset: 12, Size: 4}}}
+			t.Cleanup(func() {
+				if stream != nil {
+					_ = stream.Close()
+				}
+				v.ReleaseReadResultOnError()
+			})
+			require.ErrorIs(t, fs.Read(readCtx, v), syscall.ENOMEM)
+			require.Equal(t, before, counting.reads.Load())
+			v.ReleaseReadResultOnError()
+			require.Equal(t, 1, allocator.releases)
+			allocator.successes = 4
+			require.NoError(t, fs.Read(readCtx, v))
+			require.Equal(t, 4, allocator.calls, "a later read must allocate a new buffer for each entry")
+			if tc.stream {
+				got, err := io.ReadAll(stream)
+				require.NoError(t, err)
+				require.Equal(t, data[8:12], got)
+			} else {
+				require.Equal(t, data[8:12], v.Entries[0].Data)
+			}
 		})
 	}
 }
