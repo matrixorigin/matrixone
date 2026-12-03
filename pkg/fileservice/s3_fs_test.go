@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2812,7 +2813,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 	data := make([]byte, 16<<20)
 	data[0], data[far] = 'a', 'b'
 	for _, backend := range []string{"minio", "aws", "cos", "oss"} {
-		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found"} {
+		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found", "at-most-cross", "at-most-eof", "at-most-not-found", "at-most-overflow"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				var mu sync.Mutex
 				var ranges []string
@@ -2830,9 +2831,9 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 							bodyBytes += out.n
 						}
 					}()
-					if mode != "sparse" {
+					if mode != "sparse" && mode != "at-most-cross" {
 						w.Header().Set("Content-Type", "application/xml")
-						if mode == "not-found" {
+						if mode == "not-found" || mode == "at-most-not-found" {
 							out.WriteHeader(http.StatusNotFound)
 							_, _ = io.WriteString(out, `<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>`)
 						} else {
@@ -2844,7 +2845,8 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 					http.ServeContent(out, r, "object", time.Unix(1, 0), bytes.NewReader(data))
 				}))
 				defer srv.Close()
-				ctx := t.Context()
+				var counter perfcounter.CounterSet
+				ctx := perfcounter.WithCounterSet(t.Context(), &counter)
 				fs, err := NewS3FS(ctx, ObjectStorageArguments{
 					Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", IsMinio: backend == "minio",
 					NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
@@ -2875,6 +2877,8 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				})
 				v := IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 1}, {Offset: far, Size: 1}}}
 				defer v.Release()
+				var atMost io.ReadCloser
+				var atMostData []byte
 				if mode == "at-eof" || mode == "not-found" {
 					v.Entries = []IOEntry{{Offset: int64(len(data)), Size: -1}}
 				} else if mode == "past-eof-fixed" || mode == "fixed-before-tail" {
@@ -2882,8 +2886,22 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 					if mode == "fixed-before-tail" {
 						v.Entries = append(v.Entries, IOEntry{Offset: int64(len(data)) + 2, Size: -1})
 					}
+				} else if strings.HasPrefix(mode, "at-most-") {
+					offset := int64(len(data))
+					if mode == "at-most-cross" {
+						offset -= 2
+					} else if mode == "at-most-overflow" {
+						offset = math.MaxInt64 - 1
+					}
+					v.Policy = SkipAllCache
+					v.Entries = []IOEntry{ReadAtMostEntry(offset, 8, &atMost)}
 				}
 				err = fs.Read(ctx, &v)
+				if atMost != nil {
+					var readErr error
+					atMostData, readErr = io.ReadAll(atMost)
+					err = errors.Join(err, readErr, atMost.Close())
+				}
 				srv.Close() // join handlers before inspecting byte counts
 				switch mode {
 				case "sparse":
@@ -2900,10 +2918,95 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
 				case "not-found":
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+				case "at-most-cross":
+					require.NoError(t, err)
+					require.Equal(t, []byte{0, 0}, atMostData)
+					require.Equal(t, []int{http.StatusPartialContent}, statuses)
+					require.Equal(t, []string{"bytes=16777214-16777221"}, ranges)
+					require.EqualValues(t, 2, counter.FileService.S3ReadSize.Load())
+				case "at-most-eof", "at-most-overflow":
+					require.NoError(t, err)
+					require.Empty(t, atMostData)
+					require.Zero(t, counter.FileService.S3ReadSize.Load())
+					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
+					if mode == "at-most-overflow" {
+						require.Equal(t, []string{"bytes=9223372036854775806-"}, ranges)
+					}
+				case "at-most-not-found":
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 				}
 			})
 		}
 	}
+}
+
+func TestS3FSReadAtMostFullFileCache(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+	}, CacheConfig{
+		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](32 << 20),
+		MemoryCapacity: ptrTo[toml.ByteSize](0),
+	}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	for _, path := range []string{"complete", "short-cache", "short-range"} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Policy: SkipAllCache,
+			Entries: []IOEntry{{Size: 4, Data: []byte("abcd")}}}))
+	}
+	for path, content := range map[string]string{"complete": "abcd", "short-cache": "a"} {
+		require.NoError(t, fs.diskCache.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(content)), nil
+		}))
+	}
+	shortRange := rangeFilePath(fs.diskCache.rangeDirectory("short-range"), IOEntry{Size: 1 << 40})
+	require.NoError(t, os.MkdirAll(path.Dir(shortRange), 0755))
+	require.NoError(t, os.WriteFile(shortRange, []byte("a"), 0600))
+	storage := &publicationReadStorage{ObjectStorage: fs.storage}
+	fs.storage = storage
+	for _, tc := range []struct {
+		path         string
+		offset, size int64
+		want         string
+		opens        int64
+	}{
+		{"complete", 1, 2, "bc", 0},
+		{"short-cache", 0, 1 << 40, "abcd", 1},
+		{"short-range", 0, 1 << 40, "abcd", 2},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var reader io.ReadCloser
+			v := &IOVector{FilePath: tc.path, Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{ReadAtMostEntry(tc.offset, tc.size, &reader)}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			got, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+			require.NoError(t, reader.Close())
+			require.Equal(t, tc.opens, storage.opens.Load())
+		})
+	}
+	t.Run("huge offset", func(t *testing.T) {
+		for _, atMost := range []bool{true, false} {
+			var reader io.ReadCloser
+			entry := IOEntry{Offset: math.MaxInt64 - 1, Size: 8, ReadCloserForRead: &reader}
+			if atMost {
+				entry = ReadAtMostEntry(entry.Offset, entry.Size, &reader)
+			}
+			v := &IOVector{FilePath: "complete", Policy: SkipAllCache, Entries: []IOEntry{entry}}
+			require.NoError(t, fs.Read(ctx, v))
+			got, err := io.ReadAll(reader)
+			if atMost {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+			require.Empty(t, got)
+			require.NoError(t, reader.Close())
+			v.Release()
+		}
+	})
 }
 
 func TestS3FSReadFullObjectToDiskCacheStreamingDoesNotWaitForAsyncFinalize(t *testing.T) {

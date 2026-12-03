@@ -233,9 +233,14 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 			continue
 		}
 
-		data, err := entry.sliceExtent(fsEntry.Data, 0, path.File)
-		if err != nil {
-			return err
+		var data []byte
+		if entry.Size < 0 && entry.Offset == int64(len(fsEntry.Data)) {
+			data = fsEntry.Data[len(fsEntry.Data):]
+		} else {
+			data, err = entry.sliceExtent(fsEntry.Data, 0, path.File)
+			if err != nil {
+				return err
+			}
 		}
 		if err := entry.readFromBytes(ctx, data, DefaultCacheDataAllocator()); err != nil {
 			return err

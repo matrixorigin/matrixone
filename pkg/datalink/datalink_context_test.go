@@ -17,6 +17,7 @@ package datalink
 import (
 	"archive/zip"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -45,6 +47,37 @@ type blockedReadService struct {
 type countedReadData struct {
 	fscache.Data
 	releases int
+}
+
+func TestDatalinkReadRangeAtEOF(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "input")
+	require.NoError(t, os.WriteFile(file, []byte("abcd"), 0600))
+	proc := readTestProcess(t.Context(), nil)
+	for _, tc := range []struct {
+		name         string
+		offset, size int64
+		want         string
+		emptyRange   bool
+	}{
+		{"within", 1, 2, "bc", false},
+		{"cross EOF", 1, 8, "bcd", false},
+		{"at EOF", 4, 8, "", false},
+		{"past EOF", 10, 8, "", false},
+		{"unbounded at EOF", 4, -1, "", false},
+		{"zero size", 0, 0, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dl, err := NewDatalink(fmt.Sprintf("file://%s?offset=%d&size=%d", file, tc.offset, tc.size), proc)
+			require.NoError(t, err)
+			got, err := dl.GetBytes(proc)
+			if tc.emptyRange {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrEmptyRange), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
 }
 
 func (c *countedReadData) Release() { c.releases++ }

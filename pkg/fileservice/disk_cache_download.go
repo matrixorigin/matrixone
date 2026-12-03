@@ -227,6 +227,13 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry
 	}
 	end := entry.Offset + entry.Size
 	written, wait := o.estimate(end)
+	if written < end && entry.readAtMost {
+		// A maximum is not evidence that the object has this many bytes.
+		// An independent range read can finish at EOF without waiting for a
+		// full-object download that may never reach the requested end.
+		metric.FSDiskCacheDownloadReadDeclinedCounter.Inc()
+		return true, false, nil, nil
+	}
 	if wait == 0 {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
@@ -239,7 +246,7 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry
 		if wait > budget {
 			// A range read fetches these bytes again; it pays only when they are a small
 			// part of what the download still writes before them.
-			if entry.Size*downloadDuplicateRatio <= end-written {
+			if entry.Size <= (end-written)/downloadDuplicateRatio {
 				metric.FSDiskCacheDownloadReadDeclinedCounter.Inc()
 				metric.FSDiskCacheDownloadDeclinedBytesCounter.Add(float64(entry.Size))
 				return true, false, nil, nil

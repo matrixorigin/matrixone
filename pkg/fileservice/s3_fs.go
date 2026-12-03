@@ -1006,7 +1006,7 @@ read_s3:
 	// Count bytes that will be read from S3 (entries that are not done yet)
 	var s3ReadBytes int64
 	for _, entry := range vector.Entries {
-		if !entry.done {
+		if !entry.done && !entry.readAtMost {
 			s3ReadBytes += entry.Size
 		}
 	}
@@ -1106,7 +1106,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 	}
 
 	// a function to get an io.ReadCloser
-	getReader := func(ctx context.Context, min *int64, max *int64) (io.ReadCloser, error) {
+	getReader := func(ctx context.Context, min *int64, max *int64, accountActual bool) (io.ReadCloser, error) {
 		LogEvent(ctx, str_get_reader_begin)
 		t0 := time.Now()
 		defer func() {
@@ -1131,14 +1131,23 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			},
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
-				metric.S3ReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
+				bytesRead := bytesCounter.Load()
+				metric.S3ReadIOBytesHistogram.Observe(float64(bytesRead))
+				if accountActual {
+					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+						counter.FileService.S3ReadSize.Add(bytesRead)
+					})
+				}
 				return r.Close()
 			},
 		}, nil
 	}
 
 	if allowFullFile && s.willCacheFullObject(vector) {
-		done, err := s.readFullObjectToDiskCacheStreaming(ctx, vector, path.File, getReader)
+		done, err := s.readFullObjectToDiskCacheStreaming(ctx, vector, path.File,
+			func(ctx context.Context, min, max *int64) (io.ReadCloser, error) {
+				return getReader(ctx, min, max, false)
+			})
 		if err != nil {
 			return err
 		}
@@ -1163,7 +1172,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 }
 
 func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
-	getReader func(context.Context, *int64, *int64) (io.ReadCloser, error), cachePrefix *cacheRead,
+	getReader func(context.Context, *int64, *int64, bool) (io.ReadCloser, error), cachePrefix *cacheRead,
 ) error {
 	entries, min, max := batch.entries, batch.start, batch.end
 	plan := batch.sparsePlan()
@@ -1184,7 +1193,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			// One lookahead byte distinguishes a complete small object from a prefix.
 			fetchEnd = ptrTo(*end + 1)
 		}
-		reader, err := getReader(ctx, start, fetchEnd)
+		reader, err := getReader(ctx, start, fetchEnd, false)
 		if err != nil {
 			if *start >= 0 && (fetchEnd == nil || *start < *fetchEnd) && isHTTPRangeNotSatisfiable(err) {
 				return nil // sliceExtent classifies EOF for each logical entry.
@@ -1261,13 +1270,20 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		span, window := plan.forEntry(entry)
 		if entry.streamsDirectly(len(entries)) && span == nil && (contentBytes == nil || !entry.within(*min, max)) {
 			var end *int64
-			if entry.Size > 0 {
+			if entry.Size > 0 && entry.Offset <= math.MaxInt64-entry.Size {
 				end = ptrTo(entry.Offset + entry.Size)
 			}
 			start := entry.Offset
-			reader, err := getReader(ctx, &start, end)
+			reader, err := getReader(ctx, &start, end, entry.readAtMost)
 			if err != nil {
 				if start >= 0 && (end == nil || start < *end) && isHTTPRangeNotSatisfiable(err) {
+					if entry.readAtMost {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						entry.setReadCloser(ctx, io.NopCloser(bytes.NewReader(nil)), s)
+						continue
+					}
 					_, err = entry.sliceExtent(nil, start, file)
 				}
 				return err

@@ -96,6 +96,36 @@ func TestDiskCacheReadWaitsForDownloadedBytes(t *testing.T) {
 	require.Nil(t, cache.download(cache.pathForFile("obj")), "a finished download is forgotten")
 }
 
+func TestDiskCacheReadAtMostUsesOnlyAvailableDownload(t *testing.T) {
+	cache, pw, filled := downloading(t, time.Hour)
+	_, err := pw.Write([]byte("hello"))
+	require.NoError(t, err)
+	download := cache.download(cache.pathForFile("obj"))
+	require.Eventually(t, func() bool { written, _ := download.estimate(5); return written == 5 },
+		diskCacheLifecycleTestTimeout, time.Millisecond)
+
+	var reader io.ReadCloser
+	v := &IOVector{FilePath: "obj", Entries: []IOEntry{ReadAtMostEntry(1, 3, &reader)}}
+	require.NoError(t, cache.Read(t.Context(), v))
+	require.True(t, v.Entries[0].done)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, "ell", string(got))
+	require.NoError(t, reader.Close())
+	v.Release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	v = &IOVector{FilePath: "obj", Entries: []IOEntry{ReadAtMostEntry(0, 1<<40, &reader)}}
+	defer v.Release()
+	require.NoError(t, cache.Read(ctx, v))
+	require.Nil(t, ctx.Err(), "must not wait for a maximum-sized range")
+	require.False(t, v.Entries[0].done)
+	require.True(t, v.downloadDeclined)
+	require.NoError(t, pw.Close())
+	require.NoError(t, <-filled)
+}
+
 // A read whose bytes the download never writes is not served from it.
 func TestDiskCacheReadFallsBackWhenDownloadFails(t *testing.T) {
 	cache, pw, filled := downloading(t, time.Hour)

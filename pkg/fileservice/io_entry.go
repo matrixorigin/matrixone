@@ -123,7 +123,7 @@ func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator Cach
 		return unwrapReadDestinationError(err)
 	}
 	if !i.hasStreamDestination() {
-		if cap(i.Data) >= len(data) {
+		if i.Data != nil && cap(i.Data) >= len(data) {
 			i.Data = append(i.Data[:0], data...)
 		} else {
 			i.Data = data[:len(data):len(data)]
@@ -142,6 +142,16 @@ func (i *IOEntry) sliceExtent(data []byte, fileOffset int64, file string) ([]byt
 	}
 	start := i.Offset - fileOffset
 	end := int64(len(data))
+	if i.readAtMost {
+		if start < 0 {
+			return nil, moerr.NewUnexpectedEOFNoCtx(file)
+		}
+		start = min(start, end)
+		if i.Size >= 0 && i.Size < end-start {
+			end = start + i.Size
+		}
+		return data[start:end:end], nil
+	}
 	if i.Size < 0 {
 		if start < 0 || start >= end {
 			return nil, moerr.NewEmptyRangeNoCtx(file)
@@ -268,9 +278,10 @@ func (r *capturedRead) Read(p []byte) (int, error) {
 // a short fixed extent as an error.
 type extentReadCloser struct {
 	io.ReadCloser
-	remaining int64
-	once      sync.Once
-	closeErr  error
+	remaining  int64
+	readAtMost bool
+	once       sync.Once
+	closeErr   error
 }
 
 func (r *extentReadCloser) Close() error {
@@ -290,14 +301,14 @@ func (r *extentReadCloser) Read(p []byte) (int, error) {
 	}
 	n, err := r.ReadCloser.Read(p)
 	r.remaining -= int64(n)
-	if err == io.EOF && r.remaining > 0 {
+	if err == io.EOF && r.remaining > 0 && !r.readAtMost {
 		err = io.ErrUnexpectedEOF
 	}
 	return n, err
 }
 
 func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, allocator CacheDataAllocator) *extentReadCloser {
-	raw := &extentReadCloser{ReadCloser: source, remaining: i.Size}
+	raw := &extentReadCloser{ReadCloser: source, remaining: i.Size, readAtMost: i.readAtMost}
 	if i.ToCacheData.Decode == nil || i.CachedData != nil {
 		*i.ReadCloserForRead = raw
 		return raw

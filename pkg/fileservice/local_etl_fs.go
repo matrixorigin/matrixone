@@ -217,7 +217,10 @@ func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry)
 	if size < 0 {
 		size = math.MaxInt64
 	}
-	r := io.NewSectionReader(f, max(e.Offset, 0), size)
+	var r io.Reader = io.LimitReader(f, size)
+	if e.Offset > 0 {
+		r = io.NewSectionReader(f, e.Offset, size)
+	}
 	a := DefaultCacheDataAllocator()
 	if e.WriterForRead != nil {
 		return e.readToWriter(ctx, r, a, path)

@@ -180,12 +180,23 @@ type IOEntry struct {
 	// until the complete IOVector is released.
 	ShareDecoded bool
 
+	// readAtMost allows a raw reader to end cleanly before Size at file EOF.
+	readAtMost bool
+
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache
 	done bool
 
 	// fromCache indicates which cache filled the entry
 	fromCache IOVectorCache
+}
+
+// ReadAtMostEntry returns a raw stream of at most size bytes beginning at
+// offset. A negative size reads to EOF; zero remains an invalid empty range.
+// Unlike an exact read, a short stream ending in EOF is not an error; errors
+// reported by the source are preserved.
+func ReadAtMostEntry(offset, size int64, out *io.ReadCloser) IOEntry {
+	return IOEntry{Offset: offset, Size: size, ReadCloserForRead: out, readAtMost: true}
 }
 
 // WasFromCache reports whether this entry was filled from a cache rather than

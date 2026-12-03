@@ -542,6 +542,21 @@ func (d *DiskCache) read(
 			return nil, nil
 		}
 		file := opened.file
+		if entry.readAtMost {
+			// A short cache file may be corrupt. Recheck the source instead of
+			// allocating the entire requested size based on untrusted metadata.
+			stat, err := file.Stat()
+			if err != nil {
+				return err, nil
+			}
+			offset := int64(0)
+			if diskPath == fullPath {
+				offset = entry.Offset
+			}
+			if offset < 0 || offset > stat.Size() || entry.Size > stat.Size()-offset {
+				return nil, nil
+			}
+		}
 
 		LogEvent(ctx, str_disk_cache_update_states_begin)
 		if _, ok := d.cache.Get(ctx, diskPath); !ok {

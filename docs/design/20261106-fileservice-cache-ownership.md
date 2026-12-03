@@ -181,8 +181,9 @@ choice of which table switches is unchanged.
 
 ## Compatibility, rollout and operations
 
-- No persisted format changes. The disk cache keeps its file layout; existing files are
-  indexed as least recently used on startup.
+- Full-object disk-cache files retain their layout and are indexed as least recently
+  used on startup. Range files use a new layout: old range-cache files are removed at
+  startup and the ranges are fetched again on demand.
 - New configuration: `disk-download-max-extra-wait` in `[fileservice.cache]`, default
   200 ms, the budget the previous fixed wait for a downloading object used. Larger
   values make fewer object-storage requests and slower reads; 0 the fastest reads.
