@@ -39,7 +39,7 @@ func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *pla
 	}
 	group := nodes[partition.Children[0]]
 	for _, n := range []*plan.Node{partition, node} {
-		if nodeHasUserLevelLockFunction(n) || nodeHasFoundRowsFunction(n) || c.needsCoordinatorIgnoreCheck(n) || c.needsCoordinatorConstantFilterDiagnostic(n) {
+		if c.requiresCoordinator(n) {
 			return nil
 		}
 	}

@@ -6158,11 +6158,15 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if (!nodeHasUserLevelLockFunction(node) && !nodeHasCoordinatorSessionFunction(node) &&
-		!c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
+	if !c.requiresCoordinator(node) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
+}
+
+func (c *Compile) requiresCoordinator(node *plan.Node) bool {
+	return nodeHasUserLevelLockFunction(node) || nodeHasCoordinatorSessionFunction(node) ||
+		c.needsCoordinatorConstantFilterDiagnostic(node)
 }
 
 func (c *Compile) needsCoordinatorConstantFilterDiagnostic(node *plan.Node) bool {
