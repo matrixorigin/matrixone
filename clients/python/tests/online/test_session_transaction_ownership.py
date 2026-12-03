@@ -99,23 +99,25 @@ def test_adopted_autocommit_engine_keeps_caller_session_semantics(table):
     assert "BEGIN" not in sent
 
 
-def test_explicit_set_autocommit_is_not_restored(table):
+@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1"])
+def test_explicit_set_autocommit_is_not_restored(table, statement):
     client, _ = table
     client.execute("SET autocommit = 0")
     assert str(client.execute("SELECT @@autocommit").fetchall()[0][0]) in ("0", "OFF", "off")
-    client.execute("SET autocommit = 1")
+    client.execute(statement)
     assert str(client.execute("SELECT @@autocommit").fetchall()[0][0]) in ("1", "ON", "on")
 
 
 @pytest.mark.asyncio
-async def test_async_explicit_set_autocommit_is_not_restored(table):
+@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1"])
+async def test_async_explicit_set_autocommit_is_not_restored(table, statement):
     _, database = table
     host, port, user, password = _params()
     client = AsyncClient(pool_size=1, max_overflow=0)
     await client.connect(host=host, port=port, user=user, password=password, database=database)
     try:
         await client.execute("SET autocommit = 0")
-        await client.execute("SET autocommit = 1")
+        await client.execute(statement)
         rows = (await client.execute("SELECT @@autocommit")).fetchall()
         assert str(rows[0][0]) in ("1", "ON", "on")
     finally:

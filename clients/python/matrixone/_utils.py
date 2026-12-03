@@ -1,6 +1,5 @@
 """Shared internal utilities for MatrixOne SDK modules."""
 
-import re
 from typing import Optional, Union, Type
 
 try:
@@ -146,18 +145,24 @@ _TRANSACTIONAL_DML_LEADERS = frozenset(
 )
 
 
+def _statement_text(sql):
+    if isinstance(sql, str):
+        return sql
+    from sqlalchemy.sql.ddl import DDL
+    from sqlalchemy.sql.elements import TextClause
+
+    if isinstance(sql, TextClause):
+        return sql.text
+    if isinstance(sql, DDL):
+        return sql.statement
+    return None
+
+
 def _leading_sql_words(sql, n: int = 1):
     """Return up to n leading keywords, or None if *sql* is not textual."""
-    if not isinstance(sql, str):
-        from sqlalchemy.sql.elements import TextClause
-        from sqlalchemy.sql.ddl import DDL
-
-        if isinstance(sql, TextClause):
-            sql = sql.text
-        elif isinstance(sql, DDL):
-            sql = sql.statement
-        else:
-            return None
+    sql = _statement_text(sql)
+    if sql is None:
+        return None
     if not sql:
         return []
     pos = 0
@@ -196,23 +201,28 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     return not is_transactional_dml(sql)
 
 
-_AUTOCOMMIT_SET = re.compile(
-    r"^\s*set\s+(?:(?:session|local)\s+|@@(?:session|local)\.|@@)?autocommit\s*(?:=|:=|\s)",
-    re.IGNORECASE,
-)
-
-
-def sets_session_autocommit(sql: Optional[str]) -> bool:
-    """True when the statement explicitly changes this session's autocommit.
-
-    Client.execute() temporarily enables autocommit for standalone statements
-    and restores the previous value afterwards; an explicit user change must
-    not be undone by that restoration.
-    """
-    if not isinstance(sql, str):
+def sets_session_autocommit(sql) -> bool:
+    """Recognize assignments to the checkout's own autocommit variable."""
+    sql = _statement_text(sql)
+    if not sql:
         return False
-    pos = _skip_space_and_comments(sql, 0)
-    return bool(_AUTOCOMMIT_SET.match(sql[pos:]))
+    leader, pos = _read_word(sql, _skip_space_and_comments(sql, 0))
+    if leader.lower() != 'set':
+        return False
+    pos = _skip_space_and_comments(sql, pos)
+    system_variable = sql.startswith('@@', pos)
+    if system_variable:
+        pos = _skip_space_and_comments(sql, pos + 2)
+    name, pos = _read_word(sql, pos)
+    pos = _skip_space_and_comments(sql, pos)
+    if name.lower() in ('local', 'session'):
+        if system_variable:
+            if not sql.startswith('.', pos):
+                return False
+            pos = _skip_space_and_comments(sql, pos + 1)
+        name, pos = _read_word(sql, pos)
+        pos = _skip_space_and_comments(sql, pos)
+    return name.lower() == 'autocommit' and sql.startswith(('=', ':='), pos)
 
 
 def discard_unrestored_connection(conn):
