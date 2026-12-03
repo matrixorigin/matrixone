@@ -1050,7 +1050,7 @@ func TestReserveConnAndClose(t *testing.T) {
 func TestSessionTempTableMap(t *testing.T) {
 	ses := &Session{
 		tempTables:    make(map[tempTableEntry]string),
-		tempTablesRev: make(map[string]tempTableEntry),
+		tempTablesRev: make(map[tempTableEntry]tempTableEntry),
 	}
 
 	assert.Equal(t, uint64(0), ses.GetTempTableVersion())
@@ -1061,7 +1061,7 @@ func TestSessionTempTableMap(t *testing.T) {
 	// mapping.
 	ses.AddTempTable("db1", "alias", "real2")
 	assert.Equal(t, uint64(2), ses.GetTempTableVersion())
-	ses.RemoveTempTableByRealName("real")
+	ses.RemoveTempTableByRealName("db1", "real")
 	assert.Equal(t, uint64(2), ses.GetTempTableVersion())
 
 	name, ok := ses.GetTempTable("db1", "alias")
@@ -1072,13 +1072,13 @@ func TestSessionTempTableMap(t *testing.T) {
 	ses.AddTempTable("db1", "alias", "real2")
 	assert.Equal(t, uint64(2), ses.GetTempTableVersion())
 
-	ses.RemoveTempTableByRealName("real2")
+	ses.RemoveTempTableByRealName("db1", "real2")
 	assert.Equal(t, uint64(3), ses.GetTempTableVersion())
 	_, ok = ses.GetTempTable("db1", "alias")
 	assert.False(t, ok)
 
 	// Removing an absent mapping does not change name resolution.
-	ses.RemoveTempTableByRealName("real2")
+	ses.RemoveTempTableByRealName("db1", "real2")
 	ses.RemoveTempTable("db1", "alias")
 	assert.Equal(t, uint64(3), ses.GetTempTableVersion())
 
@@ -1086,6 +1086,33 @@ func TestSessionTempTableMap(t *testing.T) {
 	assert.Equal(t, uint64(4), ses.GetTempTableVersion())
 	ses.RemoveTempTable("db1", "alias")
 	assert.Equal(t, uint64(5), ses.GetTempTableVersion())
+}
+
+func TestSessionTempTableMapQualifiedRealName(t *testing.T) {
+	ses := &Session{
+		tempTables:    make(map[tempTableEntry]string),
+		tempTablesRev: make(map[tempTableEntry]tempTableEntry),
+	}
+	name := defines.GenTempTableName(ses.uuid, "a_b", "c")
+	require.Equal(t, name, defines.GenTempTableName(ses.uuid, "a", "b_c"))
+	ses.AddTempTable("a_b", "c", name)
+	ses.AddTempTable("a", "b_c", name)
+
+	ses.RemoveTempTableByRealName("a_b", name)
+	_, ok := ses.GetTempTable("a_b", "c")
+	require.False(t, ok)
+	got, ok := ses.GetTempTable("a", "b_c")
+	require.True(t, ok)
+	require.Equal(t, name, got)
+
+	// Replacing or removing one mapping must retain the other's reverse key.
+	ses.AddTempTable("a_b", "c", name)
+	ses.AddTempTable("a_b", "c", "replacement")
+	ses.RemoveTempTable("a_b", "c")
+	ses.RemoveTempTableByRealName("a", name)
+	_, ok = ses.GetTempTable("a", "b_c")
+	require.False(t, ok)
+	require.Equal(t, uint64(7), ses.GetTempTableVersion())
 }
 
 func TestRemoveAllPrepareStmts(t *testing.T) {
@@ -1362,4 +1389,105 @@ func TestResetTempTableCleanupKeepsOldOwnerUntilSuccess(t *testing.T) {
 			require.Nil(t, ses.GetMemPool())
 		})
 	}
+}
+
+func TestResetTempTableCleanupCollidingNames(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reverse    bool
+		failSecond bool
+	}{
+		{name: "partial failure", failSecond: true},
+		{name: "partial failure reverse registration", reverse: true, failSecond: true},
+		{name: "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newTestSession(t, gomock.NewController(t))
+			name := defines.GenTempTableName(ses.uuid, "a_b", "c")
+			require.Equal(t, name, defines.GenTempTableName(ses.uuid, "a", "b_c"))
+			addA := func() { ses.AddTempTable("a_b", "c", name) }
+			addB := func() { ses.AddTempTable("a", "b_c", name) }
+			if tc.reverse {
+				addB()
+				addA()
+			} else {
+				addA()
+				addB()
+			}
+			ses.rm = &RoutineManager{sessionManager: queryservice.NewSessionManager()}
+			ses.rm.sessionManager.AddSession(ses)
+			protocol := ses.GetResponser().MysqlRrWr()
+			protocol.SetStr(DBNAME, "a_b")
+			routine := NewRoutine(t.Context(), protocol, &config.FrontendParameters{})
+			routine.setSession(ses)
+			ses.rt = routine
+			t.Cleanup(routine.cancelRoutineFunc)
+
+			dropA := "DROP TABLE IF EXISTS " + quoteIdentifierForSQL("a_b") + "." + quoteIdentifierForSQL(name)
+			dropB := "DROP TABLE IF EXISTS " + quoteIdentifierForSQL("a") + "." + quoteIdentifierForSQL(name)
+			failure := errors.New("injected drop failure")
+			failB := tc.failSecond
+			calls := make(map[string]int)
+			sqlExec := &tempTableSQLExecutor{exec: func(_ context.Context, sql string, _ executor.Options) (executor.Result, error) {
+				calls[sql]++
+				if sql == dropB && failB {
+					return executor.Result{}, failure
+				}
+				return executor.Result{}, nil
+			}}
+			installTempTableSQLExecutor(t, ses, sqlExec)
+			t.Cleanup(func() {
+				failB = false
+				if current := routine.getSession(); current != nil && current.GetMemPool() != nil {
+					current.ReserveConn()
+					current.Close()
+				}
+			})
+
+			err := routine.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
+			if tc.failSecond {
+				require.ErrorIs(t, err, failure)
+				require.Same(t, ses, routine.getSession())
+				require.Equal(t, "a_b", protocol.GetStr(DBNAME))
+				_, ok := ses.GetTempTable("a_b", "c")
+				require.False(t, ok)
+				got, ok := ses.GetTempTable("a", "b_c")
+				require.True(t, ok)
+				require.Equal(t, name, got)
+				require.Equal(t, uint64(3), ses.GetTempTableVersion())
+				failB = false
+				err = routine.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
+			}
+			require.NoError(t, err)
+			require.NotSame(t, ses, routine.getSession())
+			require.Equal(t, 1, calls[dropA])
+			wantB := 1
+			if tc.failSecond {
+				wantB = 2
+			}
+			require.Equal(t, wantB, calls[dropB], "old session close must not repeat a successful drop")
+			require.Len(t, calls, 2)
+		})
+	}
+}
+
+func TestTempTableCleanupPreservesReplacement(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	ses.AddTempTable("db", "alias", "original")
+	sqlExec := &tempTableSQLExecutor{exec: func(context.Context, string, executor.Options) (executor.Result, error) {
+		ses.AddTempTable("db", "alias", "replacement")
+		return executor.Result{}, nil
+	}}
+	installTempTableSQLExecutor(t, ses, sqlExec)
+	t.Cleanup(func() {
+		sqlExec.exec = func(context.Context, string, executor.Options) (executor.Result, error) {
+			return executor.Result{}, nil
+		}
+		ses.Close()
+	})
+	require.NoError(t, ses.dropTemporaryTables(t.Context()))
+	got, ok := ses.GetTempTable("db", "alias")
+	require.True(t, ok)
+	require.Equal(t, "replacement", got)
+	require.Equal(t, uint64(2), ses.GetTempTableVersion())
 }

@@ -33,7 +33,7 @@ func (s *testInternalExecutorSession) AddTempTable(dbName, alias, realName strin
 
 func (s *testInternalExecutorSession) RemoveTempTable(dbName, alias string) {}
 
-func (s *testInternalExecutorSession) RemoveTempTableByRealName(realName string) {}
+func (s *testInternalExecutorSession) RemoveTempTableByRealName(dbName, realName string) {}
 
 func (s *testInternalExecutorSession) GetSqlModeNoAutoValueOnZero() (bool, bool) {
 	return false, false

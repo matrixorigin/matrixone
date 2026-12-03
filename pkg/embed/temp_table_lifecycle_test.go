@@ -102,6 +102,53 @@ func TestIndexedTempTablesFollowSessionOwner(t *testing.T) {
 	createTables()
 	// The catalog contains both owner tables and both physical index tables.
 	waitForCatalogCount(4)
+
+	// The generated physical names collide across these databases. Dropping a
+	// physical owner must not unregister the other database's temporary table.
+	for _, statement := range []string{
+		"create database temp_collision_a_b",
+		"create database temp_collision_a",
+		"create table temp_collision_a.b_c (id int)",
+		"insert into temp_collision_a.b_c values (99)",
+		"create temporary table temp_collision_a_b.c (id int)",
+		"create temporary table temp_collision_a.b_c (id int)",
+		"insert into temp_collision_a.b_c values (22)",
+	} {
+		_, err := conn.ExecContext(ctx, statement)
+		require.NoError(t, err, "%s", statement)
+	}
+	var physicalName string
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		result, err := sqlExec.Exec(ctx,
+			"select relname from mo_catalog.mo_tables where reldatabase = 'temp_collision_a_b'", opts)
+		defer result.Close()
+		if !assert.NoError(check, err) {
+			return
+		}
+		result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+			if rows > 0 {
+				physicalName = cols[0].GetStringAt(0)
+			}
+			return false
+		})
+		assert.NotEmpty(check, physicalName)
+	}, 15*time.Second, 100*time.Millisecond)
+	_, err = conn.ExecContext(ctx, "drop table temp_collision_a_b.`"+physicalName+"`")
+	require.NoError(t, err)
+	var collisionValue int
+	require.NoError(t, conn.QueryRowContext(ctx, "select id from temp_collision_a.b_c").Scan(&collisionValue))
+	require.Equal(t, 22, collisionValue)
+	_, err = conn.ExecContext(ctx, "drop table temp_collision_a.b_c")
+	require.NoError(t, err)
+	require.NoError(t, conn.QueryRowContext(ctx, "select id from temp_collision_a.b_c").Scan(&collisionValue))
+	require.Equal(t, 99, collisionValue)
+	for _, statement := range []string{
+		"create temporary table temp_collision_a_b.c (id int)",
+		"create temporary table temp_collision_a.b_c (id int)",
+	} {
+		_, err := conn.ExecContext(ctx, statement)
+		require.NoError(t, err, "%s", statement)
+	}
 	queryClient, err := qclient.NewQueryClient(cn.ServiceID(), morpc.Config{})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, queryClient.Close()) })
@@ -122,6 +169,24 @@ func TestIndexedTempTablesFollowSessionOwner(t *testing.T) {
 	defer queryClient.Release(resp)
 	require.True(t, resp.GetResetSessionResponse().GetSuccess())
 	waitForCatalogCount(0)
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		result, err := sqlExec.Exec(ctx, "select count(1) from mo_catalog.mo_tables "+
+			"where reldatabase in ('temp_collision_a_b', 'temp_collision_a') and relname <> 'b_c'", opts)
+		defer result.Close()
+		if !assert.NoError(check, err) {
+			return
+		}
+		count := int64(-1)
+		result.ReadRows(func(_ int, cols []*vector.Vector) bool {
+			count = executor.GetFixedRows[int64](cols[0])[0]
+			return false
+		})
+		assert.Zero(check, count)
+	}, 15*time.Second, 100*time.Millisecond)
+	// The permanent table becomes visible again after reset removes both
+	// colliding temporary owners.
+	require.NoError(t, conn.QueryRowContext(ctx, "select id from temp_collision_a.b_c").Scan(&collisionValue))
+	require.Equal(t, 99, collisionValue)
 
 	var reusedConnID uint32
 	require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&reusedConnID))

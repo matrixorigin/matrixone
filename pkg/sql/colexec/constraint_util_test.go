@@ -35,9 +35,9 @@ func (s *tempSession) GetTempTable(dbName, alias string) (string, bool) {
 	return val, ok
 }
 
-func (s *tempSession) AddTempTable(string, string, string) {}
-func (s *tempSession) RemoveTempTable(string, string)      {}
-func (s *tempSession) RemoveTempTableByRealName(string)    {}
+func (s *tempSession) AddTempTable(string, string, string)      {}
+func (s *tempSession) RemoveTempTable(string, string)           {}
+func (s *tempSession) RemoveTempTableByRealName(string, string) {}
 func (s *tempSession) GetSqlModeNoAutoValueOnZero() (bool, bool) {
 	return false, false
 }

@@ -784,7 +784,10 @@ func (mo *MOServer) applyIdleTimeout(rs *Conn) {
 	if ses == nil {
 		return
 	}
+	// Reset can close the old session while the connection is between requests.
+	ses.mu.Lock()
 	val, err := ses.GetSessionSysVar("wait_timeout")
+	ses.mu.Unlock()
 	if err != nil {
 		return
 	}

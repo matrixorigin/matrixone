@@ -159,8 +159,8 @@ type Session struct {
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string
 	// tempTablesRev records the reverse relationship.
-	// Key: realName, Value: database and alias
-	tempTablesRev map[string]tempTableEntry
+	// Key: database and realName, Value: database and alias
+	tempTablesRev map[tempTableEntry]tempTableEntry
 	// tempTableVersion changes whenever the session's temporary-table name
 	// resolution changes. Prepared statements use it to invalidate plans that
 	// were built against an older temporary-table mapping.
@@ -436,10 +436,13 @@ func (ses *Session) AddTempTable(dbName, alias, realName string) {
 		if oldRealName == realName {
 			return
 		}
-		delete(ses.tempTablesRev, oldRealName)
+		reverseKey := tempTableEntry{db: dbName, name: oldRealName}
+		if ses.tempTablesRev[reverseKey] == key {
+			delete(ses.tempTablesRev, reverseKey)
+		}
 	}
 	ses.tempTables[key] = realName
-	ses.tempTablesRev[realName] = key
+	ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}] = key
 	ses.tempTableVersion++
 }
 
@@ -473,20 +476,29 @@ func (ses *Session) RemoveTempTable(dbName, alias string) {
 	defer ses.mu.Unlock()
 	key := tempTableEntry{db: dbName, name: alias}
 	if realName, ok := ses.tempTables[key]; ok {
-		delete(ses.tempTables, key)
-		delete(ses.tempTablesRev, realName)
-		ses.tempTableVersion++
+		ses.removeTempTableLocked(key, realName)
 	}
 }
 
-// RemoveTempTableByRealName removes the temporary table alias by its real name
-func (ses *Session) RemoveTempTableByRealName(realName string) {
+// removeTempTableLocked removes the mapping only if it still names the expected table.
+func (ses *Session) removeTempTableLocked(key tempTableEntry, realName string) {
+	if current, ok := ses.tempTables[key]; !ok || current != realName {
+		return
+	}
+	delete(ses.tempTables, key)
+	reverseKey := tempTableEntry{db: key.db, name: realName}
+	if ses.tempTablesRev[reverseKey] == key {
+		delete(ses.tempTablesRev, reverseKey)
+	}
+	ses.tempTableVersion++
+}
+
+// RemoveTempTableByRealName removes the temporary table alias by its qualified real name.
+func (ses *Session) RemoveTempTableByRealName(dbName, realName string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	if alias, ok := ses.tempTablesRev[realName]; ok {
-		delete(ses.tempTables, alias)
-		delete(ses.tempTablesRev, realName)
-		ses.tempTableVersion++
+	if alias, ok := ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}]; ok {
+		ses.removeTempTableLocked(alias, realName)
 	}
 }
 
@@ -828,7 +840,7 @@ func NewSession(
 
 	ses.userDefinedVars = make(map[string]*UserDefinedVar)
 	ses.tempTables = make(map[tempTableEntry]string)
-	ses.tempTablesRev = make(map[string]tempTableEntry)
+	ses.tempTablesRev = make(map[tempTableEntry]tempTableEntry)
 	ses.prepareStmts = make(map[string]*PrepareStmt)
 	// For seq init values.
 	ses.seqCurValues = make(map[uint64]string)
@@ -893,10 +905,14 @@ func (ses *Session) ReserveConnAndClose() {
 // dropTemporaryTables drops the registered owner tables within the caller's
 // context and the session cleanup budget. Each owner DROP handles its indexes.
 func (ses *Session) dropTemporaryTables(ctx context.Context) error {
+	type cleanupTable struct {
+		alias    tempTableEntry
+		realName string
+	}
 	ses.mu.Lock()
-	tables := make([]tempTableEntry, 0, len(ses.tempTables))
+	tables := make([]cleanupTable, 0, len(ses.tempTables))
 	for alias, realName := range ses.tempTables {
-		tables = append(tables, tempTableEntry{db: alias.db, name: realName})
+		tables = append(tables, cleanupTable{alias: alias, realName: realName})
 	}
 	ses.mu.Unlock()
 	if len(tables) == 0 {
@@ -938,9 +954,9 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		name := quoteIdentifierForSQL(table.name)
-		if table.db != "" {
-			name = quoteIdentifierForSQL(table.db) + "." + name
+		name := quoteIdentifierForSQL(table.realName)
+		if table.alias.db != "" {
+			name = quoteIdentifierForSQL(table.alias.db) + "." + name
 		}
 		err, _ := ExecuteFuncWithRecover(func() error {
 			result, err := sqlExecutor.Exec(ctx, "DROP TABLE IF EXISTS "+name, opts)
@@ -952,7 +968,9 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 				moerr.NewInternalErrorf(ctx, "drop temporary table %s", name), err))
 			continue
 		}
-		ses.RemoveTempTableByRealName(table.name)
+		ses.mu.Lock()
+		ses.removeTempTableLocked(table.alias, table.realName)
+		ses.mu.Unlock()
 	}
 	return errors.Join(append(dropErrors, context.Cause(ctx))...)
 }

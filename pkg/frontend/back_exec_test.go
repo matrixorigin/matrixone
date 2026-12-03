@@ -88,7 +88,7 @@ func TestBindBackExecSession(t *testing.T) {
 	clientSession := &Session{
 		feSessionImpl: feSessionImpl{uuid: clientSessionID},
 		tempTables:    make(map[tempTableEntry]string),
-		tempTablesRev: make(map[string]tempTableEntry),
+		tempTablesRev: make(map[tempTableEntry]tempTableEntry),
 	}
 	backSes := &backSession{
 		feSessionImpl: feSessionImpl{
