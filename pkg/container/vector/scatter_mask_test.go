@@ -53,13 +53,21 @@ func TestScatterByMaskInvertsUnionByMask(t *testing.T) {
 					require.NoError(t, compact.UnionByMask(src, mask, mp), name)
 
 					want := NewVec(typ, mp)
+					var zero []byte
+					if !typ.IsVarlen() {
+						zero = make([]byte, typ.TypeSize())
+					}
 					for r := 0; r < n; r++ {
+						var err error
 						if mask.Contains(uint64(r)) {
-							require.NoError(t, want.UnionOne(src, int64(r), mp))
+							err = want.UnionOne(src, int64(r), mp)
 						} else if typ.IsVarlen() {
-							require.NoError(t, AppendBytes(want, nil, true, mp))
+							err = AppendBytes(want, nil, true, mp)
 						} else {
-							require.NoError(t, appendRawFixed(want, make([]byte, typ.TypeSize()), true, mp))
+							err = appendRawFixed(want, zero, true, mp)
+						}
+						if err != nil {
+							t.Fatalf("%s: build expected row %d: %v", name, r, err)
 						}
 					}
 					got := NewVec(typ, mp)
