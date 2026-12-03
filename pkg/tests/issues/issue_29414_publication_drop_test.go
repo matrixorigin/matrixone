@@ -161,7 +161,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 						return true
 					default:
 					}
-					return issue29414HasDatabaseWaiter(cluster, dbName)
+					return catalogRowHasWaiter(cluster, catalog.MO_DATABASE_ID, dbName)
 				}, 20*time.Second, 10*time.Millisecond,
 					"publication did not wait on the physical source database")
 				require.True(t, pubPending, "publication must still be waiting")
@@ -220,7 +220,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 					// The lock service retires a canceled waiter when its holder
 					// releases. Check that it cannot affect subsequent operations.
 					require.Eventually(t, func() bool {
-						return !issue29414HasDatabaseWaiter(cluster, dbName)
+						return !catalogRowHasWaiter(cluster, catalog.MO_DATABASE_ID, dbName)
 					}, 20*time.Second, 10*time.Millisecond)
 					execSQLRequire(t, ctx, sys0,
 						"create publication "+pubName+" database `"+dbName+"` account `"+accountName+"`")
@@ -231,7 +231,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 	})
 }
 
-func issue29414HasDatabaseWaiter(cluster embed.Cluster, dbName string) bool {
+func catalogRowHasWaiter(cluster embed.Cluster, relID uint64, keyPart string) bool {
 	waiting := false
 	cluster.ForeachServices(func(svc embed.ServiceOperator) bool {
 		if svc.ServiceType() != metadata.ServiceType_CN {
@@ -239,12 +239,12 @@ func issue29414HasDatabaseWaiter(cluster embed.Cluster, dbName string) bool {
 		}
 		lockService := lockservice.GetLockServiceByServiceID(svc.ServiceID())
 		lockService.IterLocks(func(tableID uint64, keys [][]byte, lock lockservice.Lock) bool {
-			if tableID != catalog.MO_DATABASE_ID {
+			if tableID != relID {
 				return true
 			}
 			matched := false
 			for _, key := range keys {
-				if bytes.Contains(key, []byte(dbName)) {
+				if bytes.Contains(key, []byte(keyPart)) {
 					matched = true
 					break
 				}
