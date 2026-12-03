@@ -347,10 +347,11 @@ func (c *Compile) lockAlterCopySnapshots(accountID uint32) error {
 		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, sqlquote.EscapeString(account),
 	)
 	result, err := c.runSqlWithResult(query, int32(accountID))
-	defer result.Close()
 	if err != nil {
+		result.Close()
 		return err
 	}
+	defer result.Close()
 	ctx := defines.AttachAccountId(c.proc.Ctx, accountID)
 	db, err := c.e.Database(ctx, catalog.MO_CATALOG, c.proc.GetTxnOperator())
 	if err != nil {

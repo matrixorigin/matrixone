@@ -233,6 +233,32 @@ func TestIssue29208TenantSnapshotDuringCopy(t *testing.T) {
 	})
 }
 
+func TestIssue29208DropTenantWithLocalSnapshot(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		sys := openIssue29715DB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { sys.Close() })
+		const account = "issue29208_drop_tenant"
+		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account if exists "+account) })
+		tenant := issue29208OpenTenant(t, account, cn)
+		execSQLRequire(t, ctx, tenant, "create database migration")
+		execSQLRequire(t, ctx, tenant, "create table migration.outbox(id int primary key)")
+		execSQLRequire(t, ctx, tenant, "insert into migration.outbox values (7)")
+		execSQLRequire(t, ctx, tenant, "data branch create table migration.child from migration.outbox")
+		execSQLRequire(t, ctx, tenant, "create snapshot issue29208_drop_owner for account")
+		execSQLRequire(t, ctx, tenant, "alter table migration.child add column status int default 1, algorithm=copy")
+		var id int
+		require.NoError(t, tenant.QueryRowContext(ctx, "select id from migration.child {snapshot='issue29208_drop_owner'}").Scan(&id))
+		require.Equal(t, 7, id)
+		execSQLRequire(t, ctx, sys, "drop account "+account)
+		require.ErrorIs(t, sys.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name=?", account).Scan(&id), sql.ErrNoRows)
+	})
+}
+
 func issue29208Tenant(t *testing.T, ctx context.Context, sys *sql.DB, cluster embed.Cluster, to embed.ServiceOperator, name string) *sql.DB {
 	t.Helper()
 	execSQLRequire(t, ctx, sys, "create account "+name+" admin_name 'admin' identified by '111'")

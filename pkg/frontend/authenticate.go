@@ -1105,7 +1105,6 @@ var (
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
 		`drop table if exists mo_catalog.mo_role_rule;`,
 	}
 	dropIcebergSqls = []string{
@@ -4275,6 +4274,12 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			if rtnErr != nil {
 				return rtnErr
 			}
+		}
+
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, "drop table if exists mo_catalog.mo_snapshots;"); rtnErr != nil {
+			return rtnErr
 		}
 
 		for _, sql = range dropIcebergSqls {
