@@ -35,9 +35,6 @@ import (
 type LocalETLFS struct {
 	name     string
 	rootPath string
-
-	sync.RWMutex
-	dirFiles map[string]*os.File
 }
 
 var _ FileService = new(LocalETLFS)
@@ -82,7 +79,6 @@ func NewLocalETLFS(name string, rootPath string) (*LocalETLFS, error) {
 	return &LocalETLFS{
 		name:     name,
 		rootPath: rootPath,
-		dirFiles: make(map[string]*os.File),
 	}, nil
 }
 
@@ -106,22 +102,9 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return moerr.NewFileAlreadyExistsNoCtx(path.File)
-	}
-
-	return l.write(ctx, vector)
-}
-
-func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
-	path, err := ParsePathAtService(vector.FilePath, l.name)
-	if err != nil {
+	if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
 		return err
 	}
-	nativePath := l.toNativeFilePath(path.File)
 
 	// sort
 	slices.SortFunc(vector.Entries, func(a, b IOEntry) int {
@@ -145,12 +128,8 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	}()
+	defer os.Remove(f.Name())
+	defer f.Close()
 
 	var buf []byte
 	put := ioBufferPool.Get(&buf)
@@ -175,23 +154,8 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 		return err
 	}
 
-	// ensure parent dir
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.ensureDir(parentDir)
-	if err != nil {
-		return err
-	}
-
-	// move
-	if err := os.Rename(f.Name(), nativePath); err != nil {
-		return err
-	}
-
-	if err := l.syncDir(parentDir); err != nil {
-		return err
-	}
-
-	return nil
+	_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+	return err
 }
 
 func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
@@ -478,47 +442,18 @@ func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEnt
 }
 
 func (l *LocalETLFS) Delete(ctx context.Context, filePaths ...string) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
 	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
+		path, err := ParsePathAtService(filePath, l.name)
+		if err != nil {
+			return err
+		}
+		if err := removeLocalFile(l.toNativeFilePath(path.File)); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func (l *LocalETLFS) deleteSingle(ctx context.Context, filePath string) error {
-	path, err := ParsePathAtService(filePath, l.name)
-	if err != nil {
-		return err
-	}
-	nativePath := l.toNativeFilePath(path.File)
-
-	_, err = os.Stat(nativePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// ignore not found error
-			return nil
-		}
-		return err
-	}
-
-	err = os.Remove(nativePath)
-	if err != nil {
-		return err
-	}
-
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.syncDir(parentDir)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
@@ -571,11 +506,8 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return nil, err
 	}
 
 	f, err := os.CreateTemp(
@@ -585,84 +517,17 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	}()
-
 	return &writeCloser{
 		w: f,
-		closeFunc: func() error {
-			// close
+		closeFunc: sync.OnceValue(func() error {
+			defer os.Remove(f.Name())
 			if err := f.Close(); err != nil {
 				return err
 			}
-			// ensure parent dir
-			parentDir, _ := filepath.Split(nativePath)
-			if err := l.ensureDir(parentDir); err != nil {
-				return err
-			}
-			// move
-			if err := os.Rename(f.Name(), nativePath); err != nil {
-				return err
-			}
-			// sync parent dir
-			if err := l.syncDir(parentDir); err != nil {
-				return err
-			}
-			return nil
-		},
-	}, nil
-}
-
-func (l *LocalETLFS) ensureDir(nativePath string) error {
-	nativePath = filepath.Clean(nativePath)
-	if nativePath == "" {
-		return nil
-	}
-
-	// check existence by l.dirFiles
-	l.RLock()
-	_, ok := l.dirFiles[nativePath]
-	if ok {
-		// dir existed
-		l.RUnlock()
-		return nil
-	}
-	l.RUnlock()
-
-	// check existence by fstat
-	_, err := os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil
-	}
-
-	// ensure parent
-	parent, _ := filepath.Split(nativePath)
-	if parent != nativePath {
-		if err := l.ensureDir(parent); err != nil {
+			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
 			return err
-		}
-	}
-
-	// create
-	if err := os.Mkdir(nativePath, 0755); err != nil {
-		if os.IsExist(err) {
-			// existed
-			return nil
-		}
-		return err
-	}
-
-	// sync parent dir
-	if err := l.syncDir(parent); err != nil {
-		return err
-	}
-
-	return nil
+		}),
+	}, nil
 }
 
 func (l *LocalETLFS) toOSPath(filePath string) string {
@@ -670,25 +535,6 @@ func (l *LocalETLFS) toOSPath(filePath string) string {
 		return filePath
 	}
 	return strings.ReplaceAll(filePath, "/", osPathSeparatorStr)
-}
-
-func (l *LocalETLFS) syncDir(nativePath string) error {
-	l.Lock()
-	f, ok := l.dirFiles[nativePath]
-	if !ok {
-		var err error
-		f, err = os.Open(nativePath)
-		if err != nil {
-			l.Unlock()
-			return err
-		}
-		l.dirFiles[nativePath] = f
-	}
-	l.Unlock()
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (l *LocalETLFS) Cost() *CostAttr {
@@ -797,7 +643,7 @@ func (l *LocalETLFSMutator) Close() error {
 
 // open for read and write, raw os.File API.
 func (l *LocalETLFS) EnsureDir(ctx context.Context, filePath string) error {
-	return l.ensureDir(l.toNativeFilePath(filePath))
+	return ensureLocalDir(l.toNativeFilePath(filePath))
 }
 
 func (l *LocalETLFS) OpenFile(ctx context.Context, filePath string) (*os.File, error) {

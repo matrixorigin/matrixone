@@ -452,6 +452,7 @@ func TestRemoteCache(t *testing.T) {
 			if mask == 0x30 {
 				require.Nil(t, v.Entries[0].CachedData)
 			} else {
+				require.NotNil(t, v.Entries[0].CachedData)
 				require.Equal(t, []byte{1 ^ byte(mask), 2 ^ byte(mask)}, v.Entries[0].CachedData.Bytes())
 			}
 			v.Release()

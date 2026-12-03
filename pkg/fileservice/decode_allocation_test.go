@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -59,8 +60,8 @@ func TestIneligibleDecodeRetainsWarmMemoryEntry(t *testing.T) {
 		return v
 	}
 	read("warm", "expanded").ReleaseReadResultOnError()
-	for range 2 {
-		oneShot := read("transient", "")
+	for _, format := range []string{"", "", strings.Repeat("x", maxDecodeCodecBytes+1)} {
+		oneShot := read("transient", format)
 		require.False(t, oneShot.Entries[0].WasFromCache())
 		oneShot.ReleaseReadResultOnError()
 		require.True(t, read("warm", "expanded").Entries[0].WasFromCache())
@@ -264,6 +265,20 @@ func TestNoEvictExplicitSkipAndDestination(t *testing.T) {
 		}()
 		first.Flush(ctx)
 	}
+	t.Run("retry with writes enabled", func(t *testing.T) {
+		v := IOVector{FilePath: "retry", Policy: SkipMemoryCacheWrites, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+		defer v.Release()
+		require.NoError(t, second.Read(ctx, &v))
+		v.Policy = 0
+		require.NoError(t, second.Read(ctx, &v))
+		require.NoError(t, v.Entries[0].readFrom(ctx, strings.NewReader("abc"), second))
+		require.NoError(t, second.Update(ctx, &v, false))
+		hit := IOVector{FilePath: "retry", Entries: []IOEntry{{Size: 3}}}
+		defer hit.Release()
+		require.NoError(t, second.Read(ctx, &hit))
+		require.NotNil(t, hit.Entries[0].CachedData)
+		require.Equal(t, "abc", string(hit.Entries[0].CachedData.Bytes()))
+	})
 	closed := &IOVector{FilePath: "closed", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 		return nil, moerr.NewInternalErrorNoCtx("decode failure")
 	}}}}}

@@ -546,9 +546,6 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (
 		return nil, nil, false, nil
 	}
 	entry := &vector.Entries[index]
-	if entry.cacheAllocationMode == cacheAllocationTransient {
-		return nil, nil, false, nil
-	}
 	format := entry.ToCacheData.Format
 	if !cacheableFormat(format) || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||

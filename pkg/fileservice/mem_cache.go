@@ -498,23 +498,12 @@ func (m *MemCache) releaseReservedBytes(bytes int64) {
 }
 
 func (m *MemCache) Read(ctx context.Context, vector *IOVector) error {
+	vector.prepareDecodeAllocation(m)
 	return m.readValues(ctx, vector, true)
 }
 
 func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) error {
-	mode := memoryDecodeMode(vector.Policy)
 	if vector.Policy.Any(SkipMemoryCacheReads) {
-		for i := range vector.Entries {
-			entry := &vector.Entries[i]
-			if entry.done {
-				continue
-			}
-			if cacheableFormat(entry.ToCacheData.Format) {
-				m.setDecodeAllocation(entry, mode)
-			} else {
-				m.setDecodeAllocation(entry, cacheAllocationTransient)
-			}
-		}
 		return nil
 	}
 
@@ -542,7 +531,6 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		}
 		key, eligible := vector.cacheKey(path, i, cacheOnly)
 		if !eligible {
-			m.setDecodeAllocation(entry, cacheAllocationTransient)
 			continue
 		}
 		bs, ok := m.cache.Get(ctx, key)
@@ -553,11 +541,8 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 			}
 			entry.CachedData, entry.fromCache, entry.done = bs, m, true
 			numHit++
-		} else {
-			m.setDecodeAllocation(entry, mode)
 		}
 	}
-
 	return nil
 }
 

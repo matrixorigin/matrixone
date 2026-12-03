@@ -160,8 +160,7 @@ type IOEntry struct {
 	// ReadCache returns the value here on a hit.
 	CachedData fscache.Data
 	// Scoped to the current read and its destination cache.
-	cacheAdmissionOwner *MemCache
-	cacheAllocationMode cacheAllocationMode
+	decodeAllocator CacheDataAllocator
 	// CachedDataSize is the expected size of the final cache representation.
 	// Zero means Size. It may differ from Size when ToCacheData decompresses the
 	// storage extent before cache admission.

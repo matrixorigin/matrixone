@@ -741,7 +741,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(extraCaches) > 0 {
 		source = beginCacheRead(vector, s.memCache, s.diskCache)
 	}
-	vector.resetCacheAdmission()
+	vector.prepareDecodeAllocation(s.memCache)
 
 	for _, cache := range extraCaches {
 
@@ -1517,7 +1517,7 @@ func (s *S3FS) singleEntryRangeMergeKey(vector *IOVector) (IOMergeKey, bool) {
 		return IOMergeKey{}, false
 	}
 
-	canPublish := target.ToCacheData.Decode != nil && target.cacheAllocationMode != cacheAllocationTransient && s.memCache != nil &&
+	canPublish := target.ToCacheData.Decode != nil && cacheableFormat(target.ToCacheData.Format) && s.memCache != nil &&
 		!vector.Policy.Any(SkipMemoryCacheReads, SkipMemoryCacheWrites)
 	if canPublish && vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(target.CachedDataSize) {
 		canPublish = false

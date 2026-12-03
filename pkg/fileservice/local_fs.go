@@ -51,9 +51,6 @@ type LocalFS struct {
 	name     string
 	rootPath string
 
-	sync.RWMutex
-	dirFiles map[string]*os.File
-
 	memCache    *MemCache
 	diskCache   *DiskCache
 	remoteCache *RemoteCache
@@ -138,7 +135,6 @@ func newLocalFS(
 	fs := &LocalFS{
 		name:            name,
 		rootPath:        rootPath,
-		dirFiles:        make(map[string]*os.File),
 		asyncUpdate:     true,
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
@@ -357,9 +353,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	nativePath := l.toNativeFilePath(path.File)
 
 	if !replace {
-		if _, err := os.Stat(nativePath); err == nil {
-			return 0, moerr.NewFileAlreadyExistsNoCtx(path.File)
-		} else if !os.IsNotExist(err) {
+		if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
 			return 0, err
 		}
 	}
@@ -384,14 +378,8 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-		}
-		if !replace || err != nil {
-			_ = os.Remove(f.Name())
-		}
-	}()
+	defer os.Remove(f.Name())
+	defer f.Close()
 
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
 	defer put.Put()
@@ -425,32 +413,15 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
-	// ensure parent dir
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.ensureDir(parentDir)
-	if err != nil {
+	published, err := publishLocalFile(f.Name(), nativePath, path.File, replace)
+	if !published {
 		return 0, err
 	}
-
-	if replace {
-		if err := os.Rename(f.Name(), nativePath); err != nil {
-			return 0, err
-		}
-		if l.diskCache != nil || l.memCache != nil {
-			defer func() {
-				// The replacement is already visible even if syncing the directory fails.
-				err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
-			}()
-		}
-	} else if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
-		return 0, err
+	if replace && (l.diskCache != nil || l.memCache != nil) {
+		// The replacement is visible even when syncing the directory failed.
+		err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
 	}
-
-	if err := l.syncDir(parentDir); err != nil {
-		return 0, err
-	}
-
-	return
+	return bytesWritten, err
 }
 
 func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
@@ -489,7 +460,7 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Caches) > 0 {
 		source = beginCacheRead(vector, l.memCache, l.diskCache)
 	}
-	vector.resetCacheAdmission()
+	vector.prepareDecodeAllocation(l.memCache)
 
 	for _, cache := range vector.Caches {
 
@@ -1025,23 +996,11 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 		// Unlink may succeed before a directory sync fails.
 		attempted++
-		if err = l.deleteSingle(path.File); err != nil {
+		if err = removeLocalFile(l.toNativeFilePath(path.File)); err != nil {
 			break
 		}
 	}
 	return invalidateFileCaches(ctx, filePaths[:attempted], l.diskCache, l.memCache, err)
-}
-
-func (l *LocalFS) deleteSingle(filePath string) error {
-	nativePath := l.toNativeFilePath(filePath)
-	if err := os.Remove(nativePath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	dir, _ := filepath.Split(nativePath)
-	return l.syncDir(dir)
 }
 
 var _ ReaderWriterFileService = new(LocalFS)
@@ -1092,9 +1051,7 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	if _, err := os.Stat(nativePath); err == nil {
-		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
-	} else if !os.IsNotExist(err) {
+	if err := checkLocalFileAbsent(nativePath, path.File); err != nil {
 		return nil, err
 	}
 
@@ -1105,111 +1062,22 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	if err != nil {
 		return nil, err
 	}
-	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
-
 	return &writeCloser{
-		w: fileWithChecksum,
+		w: l.newChecksumFile(ctx, f),
 		closeFunc: sync.OnceValue(func() error {
-			defer put.Put()
 			defer os.Remove(f.Name())
-			// sync
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
 				return err
 			}
 			fadviseDontNeed(f, 0, 0)
-			// close
 			if err := f.Close(); err != nil {
 				return err
 			}
-			// ensure parent dir
-			parentDir, _ := filepath.Split(nativePath)
-			if err := l.ensureDir(parentDir); err != nil {
-				return err
-			}
-			if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
-				return err
-			}
-			return l.syncDir(parentDir)
+			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
+			return err
 		}),
 	}, nil
-}
-
-// linkLocalFile publishes a complete temporary file without replacing an
-// existing name, using the filesystem's own alias equivalence.
-func linkLocalFile(tempPath, nativePath, logicalPath string) error {
-	err := os.Link(tempPath, nativePath)
-	if os.IsExist(err) {
-		return moerr.NewFileAlreadyExistsNoCtx(logicalPath)
-	}
-	return err
-}
-
-func (l *LocalFS) ensureDir(nativePath string) error {
-	nativePath = filepath.Clean(nativePath)
-	if nativePath == "" {
-		return nil
-	}
-
-	// check existence by l.dirFiles
-	l.RLock()
-	_, ok := l.dirFiles[nativePath]
-	if ok {
-		// dir existed
-		l.RUnlock()
-		return nil
-	}
-	l.RUnlock()
-
-	// check existence by fstat
-	_, err := os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil
-	}
-
-	// ensure parent
-	parent, _ := filepath.Split(nativePath)
-	if parent != nativePath {
-		if err := l.ensureDir(parent); err != nil {
-			return err
-		}
-	}
-
-	// create
-	if err := os.Mkdir(nativePath, 0755); err != nil {
-		if os.IsExist(err) {
-			// existed
-			return nil
-		}
-		return err
-	}
-
-	// sync parent dir
-	if err := l.syncDir(parent); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (l *LocalFS) syncDir(nativePath string) error {
-	l.Lock()
-	f, ok := l.dirFiles[nativePath]
-	if !ok {
-		var err error
-		f, err = os.Open(nativePath)
-		if err != nil {
-			l.Unlock()
-			return err
-		}
-		l.dirFiles[nativePath] = f
-	}
-	l.Unlock()
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (l *LocalFS) toNativeFilePath(filePath string) string {
@@ -1393,7 +1261,7 @@ func entryIsDir(path string, name string, entry fs.FileInfo) (bool, error) {
 
 // open for read and write, raw os.File API.
 func (l *LocalFS) EnsureDir(ctx context.Context, filePath string) error {
-	return l.ensureDir(l.toNativeFilePath(filePath))
+	return ensureLocalDir(l.toNativeFilePath(filePath))
 }
 
 func (l *LocalFS) OpenFile(ctx context.Context, filePath string) (*os.File, error) {

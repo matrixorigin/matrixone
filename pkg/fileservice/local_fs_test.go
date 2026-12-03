@@ -39,63 +39,67 @@ import (
 )
 
 func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
-	for _, create := range []string{"Write", "NewWriter"} {
-		t.Run(create, func(t *testing.T) {
-			ctx := t.Context()
-			root := t.TempDir()
-			fs, err := NewLocalFS(ctx, "local", root, CacheConfig{
-				MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
-			}, nil)
-			require.NoError(t, err)
-			t.Cleanup(func() { fs.Close(context.Background()) })
-
-			read := func(policy Policy) *IOVector {
-				v := &IOVector{FilePath: "dir/object", Policy: policy, Entries: []IOEntry{{
-					Size: 3, ToCacheData: CacheOriginalData,
-				}}}
-				t.Cleanup(v.Release)
-				require.NoError(t, fs.Read(ctx, v))
-				return v
-			}
-			publishWinner := func() {
-				t.Helper()
-				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "dir/object", Entries: []IOEntry{{
-					Size: 3, Data: []byte("old"),
-				}}}))
-				require.Equal(t, "old", string(read(MemoryCacheNoEvict).Entries[0].CachedData.Bytes()))
-			}
-
-			if create == "Write" {
-				reader := strings.NewReader("new")
-				// The losing write has already passed its existence check when
-				// the first input read publishes the winner.
-				publish := sync.OnceFunc(publishWinner)
-				err = fs.Write(ctx, IOVector{FilePath: "local:/dir/./object", Entries: []IOEntry{{
-					Size: 3, ReaderForWrite: readerFunc(func(p []byte) (int, error) {
-						publish()
-						return reader.Read(p)
-					}),
-				}}})
+	for _, kind := range []string{"local", "etl"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			const path = "nested/file"
+			var fs FileService
+			var err error
+			if kind == "etl" {
+				fs, err = NewLocalETLFS("test", root)
 			} else {
-				writer, openErr := fs.NewWriter(ctx, "local:/dir/./object")
-				require.NoError(t, openErr)
-				closeWriter := sync.OnceValue(writer.Close)
-				t.Cleanup(func() { _ = closeWriter() })
-				n, writeErr := io.WriteString(writer, "new")
-				require.NoError(t, writeErr)
-				require.Equal(t, 3, n)
-				publishWinner()
-				err = closeWriter()
+				fs, err = NewLocalFS(ctx, "test", root, CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](4096)}, nil)
 			}
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
-			direct := read(SkipAllCache)
-			cached := read(MemoryCacheNoEvict)
-			require.Equal(t, "old", string(direct.Entries[0].CachedData.Bytes()))
-			require.True(t, cached.Entries[0].WasFromCache())
-			require.Equal(t, direct.Entries[0].CachedData.Bytes(), cached.Entries[0].CachedData.Bytes())
-			staging, err := filepath.Glob(filepath.Join(root, ".tmp.*"))
 			require.NoError(t, err)
-			require.Empty(t, staging)
+			defer fs.Close(ctx)
+			stream, err := fs.(ReaderWriterFileService).NewWriter(ctx, "test:/nested/./file")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = stream.Close() })
+			_, err = io.WriteString(stream, "bad")
+			require.NoError(t, err)
+			read := func(policy Policy) *IOVector {
+				t.Helper()
+				v := IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+				t.Cleanup(v.Release)
+				require.NoError(t, fs.Read(ctx, &v))
+				return &v
+			}
+			// Publish and read the winner after the outer Write checks the path
+			// but before it finishes staging. The stream is also still open.
+			winner := IOVector{FilePath: path, Entries: []IOEntry{{Size: 3, Data: []byte("win")}}}
+			publish := sync.OnceFunc(func() {
+				require.NoError(t, fs.Write(ctx, winner))
+				require.Equal(t, "win", string(read(MemoryCacheNoEvict).Entries[0].CachedData.Bytes()))
+			})
+			src := strings.NewReader("bad")
+			loser := readerFunc(func(p []byte) (int, error) {
+				publish()
+				return src.Read(p)
+			})
+			err = fs.Write(ctx, IOVector{FilePath: "test:/nested/./file", Entries: []IOEntry{{Size: 3, ReaderForWrite: loser}}})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			err = stream.Close()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			require.ErrorIs(t, stream.Close(), err)
+			_, err = io.WriteString(stream, "late")
+			require.Error(t, err)
+			direct, cached := read(SkipAllCache), read(MemoryCacheNoEvict)
+			require.Equal(t, "win", string(direct.Entries[0].CachedData.Bytes()))
+			require.Equal(t, direct.Entries[0].CachedData.Bytes(), cached.Entries[0].CachedData.Bytes())
+			if kind == "local" {
+				require.True(t, cached.Entries[0].WasFromCache())
+			}
+			staged, err := filepath.Glob(filepath.Join(root, ".tmp.*"))
+			require.NoError(t, err)
+			require.Empty(t, staged)
+
+			require.NoError(t, fs.Delete(ctx, path))
+			require.NoError(t, os.Symlink("missing", filepath.Join(root, path)))
+			err = fs.Write(ctx, winner)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			require.NoError(t, fs.Delete(ctx, path))
+			require.NoError(t, os.Remove(filepath.Join(root, "nested")))
+			require.NoError(t, fs.Write(ctx, winner), "recreate a removed parent directory")
 		})
 	}
 }

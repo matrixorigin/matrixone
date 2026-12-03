@@ -21,14 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
-type cacheAllocationMode uint8
-
-const (
-	cacheAllocationNormal cacheAllocationMode = iota
-	cacheAllocationNoEvict
-	cacheAllocationTransient
-)
-
 type transientDecodeAllocator struct{ cache *MemCache }
 
 func (a *transientDecodeAllocator) AllocateCacheData(ctx context.Context, size int) fscache.Data {
@@ -114,38 +106,24 @@ func (m *MemCache) nonEvictingPublicationAllowed() bool {
 }
 
 func (i *IOEntry) allocatorForDecode(fallback CacheDataAllocator) CacheDataAllocator {
-	if i.cacheAdmissionOwner != nil {
-		switch i.cacheAllocationMode {
-		case cacheAllocationNoEvict:
-			return &i.cacheAdmissionOwner.nonEvictingDecoder
-		case cacheAllocationTransient:
-			return &i.cacheAdmissionOwner.transientDecoder
-		}
+	if i.decodeAllocator != nil {
+		return i.decodeAllocator
 	}
 	return fallback
 }
 
-func (i *IOVector) resetCacheAdmission() {
-	for idx := range i.Entries {
-		entry := &i.Entries[idx]
-		entry.cacheAdmissionOwner = nil
-		entry.cacheAllocationMode = cacheAllocationNormal
-	}
-}
-
-func memoryDecodeMode(policy Policy) cacheAllocationMode {
-	if policy.Any(SkipMemoryCacheWrites) {
-		return cacheAllocationTransient
-	}
-	if policy.Any(MemoryCacheNoEvict) {
-		return cacheAllocationNoEvict
-	}
-	return cacheAllocationNormal
-}
-
-func (m *MemCache) setDecodeAllocation(entry *IOEntry, mode cacheAllocationMode) {
-	if entry.ToCacheData.Decode != nil && mode != cacheAllocationNormal {
-		entry.cacheAdmissionOwner = m
-		entry.cacheAllocationMode = mode
+func (v *IOVector) prepareDecodeAllocation(memory *MemCache) {
+	for idx := range v.Entries {
+		entry := &v.Entries[idx]
+		entry.decodeAllocator = nil
+		if memory == nil || entry.done || entry.ToCacheData.Decode == nil {
+			continue
+		}
+		switch {
+		case v.Policy.Any(SkipMemoryCacheWrites) || !cacheableFormat(entry.ToCacheData.Format):
+			entry.decodeAllocator = &memory.transientDecoder
+		case v.Policy.Any(MemoryCacheNoEvict):
+			entry.decodeAllocator = &memory.nonEvictingDecoder
+		}
 	}
 }
