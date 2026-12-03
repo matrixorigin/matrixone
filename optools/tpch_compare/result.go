@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,8 +32,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type Cell struct {

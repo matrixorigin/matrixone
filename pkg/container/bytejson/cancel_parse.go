@@ -18,8 +18,6 @@ import (
 	"context"
 	"strconv"
 	"strings"
-
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 const (
@@ -27,6 +25,9 @@ const (
 	// jsonParseChunk bytes or jsonParseItems tokens or values.
 	jsonParseChunk = 64 << 10
 	jsonParseItems = 256
+	// Inputs up to jsonParseFastLimit bytes take the ordinary parse, which
+	// cannot take long and reports a syntax error with the whole text.
+	jsonParseFastLimit = 1024
 )
 
 // ParseFromByteSliceWithCancellation parses a SQL expression's text document.
@@ -38,8 +39,12 @@ func ParseFromByteSliceWithCancellation(ctx context.Context, data []byte) (ByteJ
 	if err := ctx.Err(); err != nil {
 		return ByteJson{}, err
 	}
-	if len(data) == 0 {
-		return ByteJson{}, moerr.NewInvalidInput(parseErrorContext(ctx), "json text is empty")
+	if len(data) <= jsonParseFastLimit {
+		result, err := parseFromByteSliceWithContext(ctx, data)
+		if err == nil {
+			err = ctx.Err()
+		}
+		return result, err
 	}
 	p := parser{ctx: ctx, src: data, cancel: true}
 	n, err := p.do()

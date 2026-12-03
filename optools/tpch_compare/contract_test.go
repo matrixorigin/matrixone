@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -24,8 +25,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestQGenTranslation(t *testing.T) {
