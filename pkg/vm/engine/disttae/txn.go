@@ -5754,6 +5754,13 @@ func (txn *Transaction) ApproximateInMemInsertSize() uint64 {
 }
 
 func (txn *Transaction) CloneSnapshotWS() client.Workspace {
+	// Parallel clone workers can grow or release the parent's write quota.
+	// Copy that mutable threshold under its existing owner lock, without
+	// holding the lock while constructing the independent read workspace.
+	txn.Lock()
+	writeThreshold := txn.writeWorkspaceThreshold
+	txn.Unlock()
+
 	ws := &Transaction{
 		proc:     txn.proc,
 		engine:   txn.engine,
@@ -5771,7 +5778,7 @@ func (txn *Transaction) CloneSnapshotWS() client.Workspace {
 		batchSelectList: make(map[*batch.Batch][]int64),
 
 		commitWorkspaceThreshold: txn.commitWorkspaceThreshold,
-		writeWorkspaceThreshold:  txn.writeWorkspaceThreshold,
+		writeWorkspaceThreshold:  writeThreshold,
 	}
 
 	ws.readOnly.Store(true)

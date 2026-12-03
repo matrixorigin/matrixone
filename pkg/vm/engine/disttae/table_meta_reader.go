@@ -140,9 +140,11 @@ func (r *TableMetaReader) Close() error {
 	return nil
 }
 
-// ReadForClone keeps a small materialized tail within the sinker's default
-// staged-memory budget for each of the data and tombstone families.
-// The clone records object metadata before FlushCloneTail admits the row writes.
+// ReadForClone keeps staged data and tombstone tails within their sinker's
+// default memory budgets. With UseCloneRowWrites, data rows instead enter the
+// destination workspace during this read, before object metadata is registered.
+// FlushCloneTail delivers only staged tails; workspace ordering places imported
+// objects and deletes before new rows for commit.
 func (r *TableMetaReader) ReadForClone(ctx context.Context, mp *mpool.MPool, out *batch.Batch) (bool, error) {
 	if r.cloneTail.mp != nil && r.cloneTail.mp != mp {
 		return false, moerr.NewInternalErrorNoCtx("clone tail pool changed between reads")
