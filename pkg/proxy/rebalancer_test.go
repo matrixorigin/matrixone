@@ -654,6 +654,85 @@ func TestTransferRouteKeepsPreferredTier(t *testing.T) {
 	require.Equal(t, shared.uuid, cn.uuid, "shared may become the preferred tier")
 }
 
+func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	t.Cleanup(mc.Close)
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("bypass-to-select-source")
+	tenant := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
+	other := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t2"}}}
+	source := prepareCN("source", hc, hash, labels, tenant)
+	target := prepareCN("target", hc, hash, labels, other)
+	mc.ForceRefresh(true)
+	manager := newConnManager()
+	re := &rebalancer{mc: mc, connManager: manager}
+	base := newRouter(mc, re, manager, true)
+	recommendation := &pluginpb.Recommendation{Action: pluginpb.Bypass}
+	plugin := newPluginRouter("", base, &mockPlugin{mockRecommendCNFn: func(context.Context, clientInfo) (*pluginpb.Recommendation, error) {
+		return recommendation, nil
+	}})
+	client := clientInfo{labelInfo: labels, hash: hash}
+	chosen, err := plugin.Route(t.Context(), "", client, nil)
+	require.NoError(t, err)
+	require.Equal(t, source.uuid, chosen.uuid)
+	require.False(t, chosen.pluginSelected, "initial Bypass records built-in origin")
+	manager.connect(chosen, newTunnel(t.Context(), rt.Logger(), nil))
+
+	// Built-in routing now prefers B, but the plugin explicitly keeps the
+	// still-serving A. The collector may queue A; destination selection must
+	// reject that obsolete evacuation request.
+	hc.updateCN(source.uuid, source.addr, other)
+	hc.updateCN(target.uuid, target.addr, tenant)
+	mc.ForceRefresh(true)
+	require.Len(t, re.collectRebalanceRequests(t.Context(), hash, re.startRebalancePass()), 1)
+	move := transferSource{addr: chosen.addr, cn: chosen, typ: transferByEvacuation}
+	recommendation = &pluginpb.Recommendation{Action: pluginpb.Select, CN: &metadata.CNService{
+		ServiceID: source.uuid, SQLAddress: source.addr,
+	}}
+	fresh, err := plugin.Route(t.Context(), "", client, nil)
+	require.NoError(t, err)
+	require.Equal(t, source.uuid, fresh.uuid, "a new session still routes to the source")
+	require.True(t, fresh.pluginSelected)
+	filterSource := func(addr string) bool { return addr == source.addr }
+	_, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	byID := move
+	byID.addr = ""
+	_, err = plugin.RouteForTransfer(t.Context(), "", client, byID, filterSource)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	balanced := move
+	balanced.typ = transferByRebalance
+	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, balanced, filterSource)
+	require.NoError(t, err)
+	require.Equal(t, target.uuid, chosen.uuid, "the keep-source rule applies only to evacuation")
+
+	// Changing the recommendation to B, changing A's endpoint, or draining A
+	// still permits the move.
+	recommendation.CN = &metadata.CNService{ServiceID: target.uuid, SQLAddress: target.addr}
+	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
+	require.NoError(t, err)
+	require.Equal(t, target.uuid, chosen.uuid)
+	hc.updateCN(source.uuid, source.addr+"-replacement", other)
+	recommendation.CN = &metadata.CNService{ServiceID: source.uuid, SQLAddress: source.addr + "-replacement"}
+	mc.ForceRefresh(true)
+	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
+	require.NoError(t, err)
+	require.Equal(t, target.uuid, chosen.uuid, "a new endpoint does not preserve the old backend")
+	hc.updateCN(source.uuid, source.addr, other)
+	recommendation.CN = &metadata.CNService{ServiceID: source.uuid, SQLAddress: source.addr}
+	hc.Lock()
+	hc.value.CNStores[0].WorkState = metadata.WorkState_Draining
+	hc.Unlock()
+	mc.ForceRefresh(true)
+	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
+	require.NoError(t, err)
+	require.Equal(t, target.uuid, chosen.uuid)
+}
+
 func TestCollectTunnelsUsesSysSessionFallback(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)

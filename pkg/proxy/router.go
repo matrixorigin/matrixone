@@ -397,7 +397,12 @@ func (r *router) routeForTransfer(
 ) (*CNServer, error) {
 	var working []metadata.CNService
 	var pluginTarget *CNServer
+	var pluginKeepsSource bool
 	var sourcePresent, sourceServing, sourceDraining bool
+	sourceAddr := source.addr
+	if sourceAddr == "" && source.cn != nil {
+		sourceAddr = source.cn.addr
+	}
 	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, r.moCluster, clusterservice.NewSelector(),
 		func(cn metadata.CNService) bool {
 			serving := canRouteToCN(cn)
@@ -406,10 +411,18 @@ func (r *router) routeForTransfer(
 			}
 			if serving {
 				working = append(working, cn)
-				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress &&
-					!source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
-					pluginTarget = cnForClient(c, &cn)
-					pluginTarget.pluginSelected = true
+				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress {
+					if source.typ == transferByEvacuation && source.matches(cn.ServiceID, cn.SQLAddress) &&
+						(sourceAddr == "" || sourceAddr == cn.SQLAddress) &&
+						(source.cn == nil || source.cn.uuid == "" || source.cn.uuid == cn.ServiceID) {
+						// The plugin currently selects this serving backend. Excluding
+						// it as a transfer destination must not turn a valid source
+						// into an evacuation, even if it began with Bypass.
+						pluginKeepsSource = true
+					} else if !source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
+						pluginTarget = cnForClient(c, &cn)
+						pluginTarget.pluginSelected = true
+					}
 				}
 			}
 			return true
@@ -418,7 +431,8 @@ func (r *router) routeForTransfer(
 		return nil, err
 	}
 	if source.typ == transferByScaling && sourcePresent && !sourceDraining ||
-		source.typ == transferByEvacuation && source.cn != nil && source.cn.pluginSelected && sourceServing {
+		source.typ == transferByEvacuation && sourceServing &&
+			(source.cn != nil && source.cn.pluginSelected || pluginKeepsSource) {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 
