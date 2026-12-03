@@ -376,6 +376,7 @@ func DeepCopyIndexReaderParam(oldParam *plan.IndexReaderParam) *plan.IndexReader
 		OrigFuncName:   oldParam.OrigFuncName,
 		PartitionCnCnt: oldParam.PartitionCnCnt,
 		PartitionCnIdx: oldParam.PartitionCnIdx,
+		SkipNaN:        oldParam.SkipNaN,
 	}
 
 	if oldParam.DistRange != nil {

@@ -1553,6 +1553,9 @@ type MembershipFilter interface {
 }
 
 type FilterHint struct {
+	// CertifiedIVFCandidate identifies an IVF entries Top-K whose result the
+	// caller checks against its exact set before use.
+	CertifiedIVFCandidate bool
 	Must                  bool
 	MembershipFilterBytes []byte
 	BF                    MembershipFilter
