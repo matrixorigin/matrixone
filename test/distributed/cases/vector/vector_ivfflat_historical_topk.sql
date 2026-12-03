@@ -12,7 +12,17 @@ insert into docs values (1,7,'[3,0]'),(2,7,'[8,0]'),(3,8,'[2,0]'),(4,8,'[9,0]'),
 create index iv using ivfflat on docs(v) lists=1 op_type 'vector_l2_ops';
 create table allowed(k int primary key, g int);
 insert into allowed values (1,8);
+create table master_docs(id int primary key, label varchar(20), v vecf32(2) not null);
+insert into master_docs values (1,'match','[1,0]'),(2,'match','[2,0]'),(3,'other','[0,0]');
+create index iv_master_docs using ivfflat on master_docs(v) lists=1 op_type 'vector_l2_ops';
+create index labels using master on master_docs(label);
 create snapshot ivf_topk_before for database ivf_topk_history;
+drop index labels on master_docs;
+select id from master_docs {snapshot='ivf_topk_before'} where label='match' order by l2_distance(v,'[0,0]') limit 1;
+update master_docs set label='other' where id=1;
+create index labels using master on master_docs(label);
+select id from master_docs {snapshot='ivf_topk_before'} where label='match' order by l2_distance(v,'[0,0]') limit 1;
+select id from master_docs where label='match' order by l2_distance(v,'[0,0]') limit 1;
 update docs set v='[1,0]' where id=2;
 update allowed set g=7 where k=1;
 delete from docs where id=3;
