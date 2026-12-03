@@ -1723,5 +1723,5 @@ func (s *Service) newWALRecoveryClient(
 	}
 	connectCtx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
 	defer cancel()
-	return newClient(connectCtx, cfg.UUID, clientCfg)
+	return newClient(connectCtx, cfg.UUID, clientCfg, preserveLease)
 }

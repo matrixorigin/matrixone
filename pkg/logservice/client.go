@@ -55,7 +55,18 @@ var (
 	logServiceConnectFallbackDelay  = 300 * time.Millisecond
 )
 
-var connectToLogServiceAddressFn = connectToLogServiceAddress
+// A fresh writable client acquires the TN lease. Transport replacement must
+// only check shard availability: it must not reacquire a transferred lease.
+type connectLeaseMode uint8
+
+const (
+	acquireLease connectLeaseMode = iota
+	preserveLease
+)
+
+type logServiceConnectFn func(context.Context, string, string, ClientConfig, connectLeaseMode) (*client, error)
+
+var connectToLogServiceAddressFn logServiceConnectFn = connectToLogServiceAddress
 
 // IsTempError returns a boolean value indicating whether the specified error
 // is a temp error that worth to be retried, e.g. timeouts, temp network
@@ -157,7 +168,7 @@ func NewClient(
 	if err := cfg.ValidateClient(); err != nil {
 		return nil, err
 	}
-	client, err := newClient(ctx, sid, cfg)
+	client, err := newClient(ctx, sid, cfg, acquireLease)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +180,7 @@ func NewStandbyClient(ctx context.Context, sid string, cfg ClientConfig) (Standb
 	if err := cfg.ValidateStandbyClient(); err != nil {
 		return nil, err
 	}
-	client, err := newClient(ctx, sid, cfg)
+	client, err := newClient(ctx, sid, cfg, acquireLease)
 	if err != nil {
 		return nil, err
 	}
@@ -499,7 +510,7 @@ func (c *managedClient) readFromPeers(
 				}
 			}()
 			outcome := logReadAttempt{addr: addr, closed: closed}
-			outcome.client, outcome.err = connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, connect, connectTimeout)
+			outcome.client, outcome.err = connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, preserveLease, connect, connectTimeout)
 			if outcome.err == nil {
 				outcome.connected = true
 				attempt, stop := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
@@ -607,22 +618,28 @@ drain:
 		select {
 		case outcome := <-results:
 			active--
+			if parent.Err() != nil && round.winner.client == nil {
+				if outcome.client != nil {
+					unused = append(unused, outcome.client)
+				}
+				continue
+			}
 			consume(outcome)
 		default:
 			break drain
 		}
 	}
-	if active > 0 || len(unused) > 0 {
-		go func(remaining int, clients []*client) {
-			for _, unusedClient := range clients {
-				closeUnusedLogClient(unusedClient)
-			}
+	for _, unusedClient := range unused {
+		go closeUnusedLogClient(unusedClient)
+	}
+	if active > 0 {
+		go func(remaining int) {
 			for i := 0; i < remaining; i++ {
 				if outcome := <-results; outcome.client != nil {
-					closeUnusedLogClient(outcome.client)
+					go closeUnusedLogClient(outcome.client)
 				}
 			}
-		}(active, unused)
+		}(active)
 	}
 	if round.winner.client == nil && parent.Err() != nil {
 		round.err = parent.Err()
@@ -788,7 +805,7 @@ func (c *managedClient) prepareClient(ctx context.Context) error {
 	if c.client != nil {
 		return nil
 	}
-	cc, err := newClient(ctx, c.sid, c.cfg)
+	cc, err := newClient(ctx, c.sid, c.cfg, preserveLease)
 	if err != nil {
 		return err
 	}
@@ -808,12 +825,13 @@ func newClient(
 	ctx context.Context,
 	sid string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
 	addresses, err := logServiceAddresses(ctx, sid, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
+	return connectToLogServiceAddresses(ctx, sid, addresses, cfg, mode)
 }
 
 func logServiceAddresses(ctx context.Context, sid string, cfg ClientConfig) ([]string, error) {
@@ -856,6 +874,7 @@ func connectToLogServiceAddress(
 	sid string,
 	addr string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
 	pool := &sync.Pool{}
 	pool.New = func() interface{} {
@@ -885,24 +904,13 @@ func connectToLogServiceAddress(
 	}
 	c.addr = addr
 	c.client = cc
-	if cfg.ReadOnly {
-		if err := c.connectReadOnly(ctx); err != nil {
-			if closeErr := c.close(); closeErr != nil {
-				logutil.Error("failed to close the client", zap.Error(closeErr))
-			}
-			return nil, err
-		}
-		return c, nil
+	if cfg.ReadOnly || mode == preserveLease {
+		err = c.connectReadOnly(ctx)
+	} else {
+		err = c.connectReadWrite(ctx)
 	}
-	// TODO: add a test to check whether it works when there is no truncated
-	// LSN known to the logservice.
-	if err := c.connectReadWrite(ctx); err != nil {
-		if closeErr := c.close(); closeErr != nil {
-			logutil.Error("failed to close the client", zap.Error(closeErr))
-		}
-		return nil, err
-	}
-	return c, nil
+	// The caller owns the transport even when the handshake fails.
+	return c, err
 }
 
 type connectResult struct {
@@ -912,11 +920,11 @@ type connectResult struct {
 
 func connectToLogServiceAddressWithTimeout(
 	ctx context.Context, sid, addr string, cfg ClientConfig,
-	connect func(context.Context, string, string, ClientConfig) (*client, error), timeout time.Duration,
+	mode connectLeaseMode, connect logServiceConnectFn, timeout time.Duration,
 ) (*client, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return connect(ctx, sid, addr, cfg)
+	return connect(ctx, sid, addr, cfg, mode)
 }
 
 func connectToLogServiceAddresses(
@@ -924,6 +932,7 @@ func connectToLogServiceAddresses(
 	sid string,
 	addresses []string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
 	if len(addresses) == 0 {
 		return nil, moerr.NewLogServiceNotReady(ctx)
@@ -936,7 +945,7 @@ func connectToLogServiceAddresses(
 	connectTimeout := logServiceConnectAttemptTimeout
 	launch := func(addr string) {
 		go func() {
-			c, err := connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, connect, connectTimeout)
+			c, err := connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, mode, connect, connectTimeout)
 			results <- connectResult{client: c, err: err}
 		}()
 	}
@@ -948,7 +957,7 @@ func connectToLogServiceAddresses(
 		go func() {
 			for i := 0; i < remaining; i++ {
 				if result := <-results; result.client != nil {
-					closeUnusedLogClient(result.client)
+					go closeUnusedLogClient(result.client)
 				}
 			}
 		}()

@@ -95,6 +95,7 @@ func TestThreeVoterGetWALTruncateRetriesBlackholedPeer(t *testing.T) {
 	require.NoError(t, err)
 	const dsn = Lsn(42)
 	require.NoError(t, reader.TruncateWAL(ctx, psn, dsn))
+	require.NoError(t, reader.UpdateLeaseholderID(ctx, 922))
 	drop.Store(true)
 
 	readCtx, stop := context.WithTimeout(ctx, 2*defaultLogServiceReadAttemptTimeout+3*time.Second)
@@ -104,6 +105,9 @@ func TestThreeVoterGetWALTruncateRetriesBlackholedPeer(t *testing.T) {
 	require.Equal(t, psn, gotPSN)
 	require.Equal(t, dsn, gotDSN)
 	require.EqualValues(t, 1, dropped.Load(), "retry must reach a healthy voter")
+	holder, err := leader.store.read(ctx, cfg.LogShardID, leaseHolderIDQuery{})
+	require.NoError(t, err)
+	require.EqualValues(t, 922, holder, "read failover must not restore the old TN lease")
 	gotPSN, err = reader.GetTruncatedLsn(ctx)
 	require.NoError(t, err)
 	require.Equal(t, psn, gotPSN)

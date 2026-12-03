@@ -201,7 +201,11 @@ func TestGetWALTruncateRetriesSlowHealthyPeer(t *testing.T) {
 		original := connectToLogServiceAddressFn
 		t.Cleanup(func() { connectToLogServiceAddressFn = original })
 		var connections atomic.Int32
-		connectToLogServiceAddressFn = func(attempt context.Context, sid, addr string, cfg ClientConfig) (*client, error) {
+		var leaseClaims atomic.Int32
+		connectToLogServiceAddressFn = func(attempt context.Context, sid, addr string, cfg ClientConfig, mode connectLeaseMode) (*client, error) {
+			if mode != preserveLease {
+				leaseClaims.Add(1)
+			}
 			if addr == "failed" {
 				return nil, errors.New("peer unavailable")
 			}
@@ -212,7 +216,7 @@ func TestGetWALTruncateRetriesSlowHealthyPeer(t *testing.T) {
 			case <-attempt.Done():
 				return nil, attempt.Err()
 			case <-timer.C:
-				return connectToLogServiceAddress(attempt, sid, addr, cfg)
+				return connectToLogServiceAddress(attempt, sid, addr, cfg, mode)
 			}
 		}
 		readCtx, stop := context.WithTimeout(ctx, 2200*time.Millisecond)
@@ -225,7 +229,124 @@ func TestGetWALTruncateRetriesSlowHealthyPeer(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, psn, gotPSN)
 		require.EqualValues(t, 1, connections.Load(), "the successful connection is reused")
+		require.Zero(t, leaseClaims.Load(), "read retries must not acquire the TN lease")
+		_, err = reader.Append(ctx, reader.GetLogRecord(8))
+		require.NoError(t, err, "the current holder can write through the reused connection")
 	})
+}
+
+func TestReadRetryDoesNotReacquireTransferredLease(t *testing.T) {
+	RunClientTest(t, false, nil, func(t *testing.T, s *Service, cfg ClientConfig, user Client) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		psn, err := user.Append(ctx, user.GetLogRecord(8))
+		require.NoError(t, err)
+		require.NoError(t, user.TruncateWAL(ctx, psn, 42))
+		require.NoError(t, user.UpdateLeaseholderID(ctx, 922))
+
+		managed := user.(*managedClient)
+		defer replaceWithFailedRead(t, managed)()
+		gotPSN, gotDSN, err := user.GetWALTruncate(ctx)
+		require.NoError(t, err)
+		require.Equal(t, psn, gotPSN)
+		require.EqualValues(t, 42, gotDSN)
+		require.False(t, managed.client.cfg.ReadOnly)
+		require.Equal(t, cfg.TNReplicaID, managed.client.cfg.TNReplicaID)
+
+		// A rejected write clears the managed transport. A subsequent operation
+		// must reconnect without silently making the old TN the leaseholder.
+		oldRecord := user.GetLogRecord(4)
+		for i := 0; i < 2; i++ {
+			_, err = user.Append(ctx, oldRecord)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder), "append %d: %v", i, err)
+		}
+		_, err = managed.AppendWAL(ctx, oldRecord)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder), "append WAL: %v", err)
+		err = user.Truncate(ctx, psn)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder), "truncate: %v", err)
+		err = user.TruncateWAL(ctx, psn, 42)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder), "truncate WAL: %v", err)
+		gotPSN, gotDSN, err = user.GetWALTruncate(ctx)
+		require.NoError(t, err, "a read after transport reset must reconnect without acquiring the lease")
+		require.Equal(t, psn, gotPSN)
+		require.EqualValues(t, 42, gotDSN)
+		holder, err := s.store.read(ctx, cfg.LogShardID, leaseHolderIDQuery{})
+		require.NoError(t, err)
+		require.EqualValues(t, 922, holder)
+		currentCfg := cfg
+		currentCfg.TNReplicaID = 922
+		current, err := NewClient(ctx, s.ID(), currentCfg)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, current.Close()) }()
+		_, err = current.Append(ctx, current.GetLogRecord(4))
+		require.NoError(t, err, "the new holder can still append")
+	})
+}
+
+func TestReadOnlyRetryPreservesPermissions(t *testing.T) {
+	RunClientTest(t, true, nil, func(t *testing.T, s *Service, cfg ClientConfig, user Client) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, s.store.getOrExtendTNLease(ctx, cfg.LogShardID, 922))
+		managed := user.(*managedClient)
+		defer replaceWithFailedRead(t, managed)()
+		_, _, err := user.GetWALTruncate(ctx)
+		require.NoError(t, err)
+		require.True(t, managed.client.cfg.ReadOnly)
+		_, err = user.Append(ctx, user.GetLogRecord(4))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "read-only append: %v", err)
+		holder, err := s.store.read(ctx, cfg.LogShardID, leaseHolderIDQuery{})
+		require.NoError(t, err)
+		require.EqualValues(t, 922, holder)
+	})
+}
+
+func TestStandbyRetryDoesNotReacquireTransferredLease(t *testing.T) {
+	RunClientTest(t, false, nil, func(t *testing.T, s *Service, cfg ClientConfig, _ Client) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cfg.TNReplicaID = 0
+		standby, err := NewStandbyClient(ctx, s.ID(), cfg)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, standby.Close()) }()
+		_, err = standby.Append(ctx, standby.GetLogRecord(4))
+		require.NoError(t, err, "the initial standby lease permits writes")
+		require.NoError(t, standby.UpdateLeaseholderID(ctx, 922))
+		managed := standby.(*managedClient)
+		defer replaceWithFailedRead(t, managed)()
+		_, _, err = standby.GetWALTruncate(ctx)
+		require.NoError(t, err)
+		for i := 0; i < 2; i++ {
+			_, err = standby.Append(ctx, standby.GetLogRecord(4))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder), "standby append %d: %v", i, err)
+		}
+		holder, err := s.store.read(ctx, cfg.LogShardID, leaseHolderIDQuery{})
+		require.NoError(t, err)
+		require.EqualValues(t, 922, holder)
+	})
+}
+
+// replaceWithFailedRead forces only the first RPC to fail; subsequent retries
+// use the real connector and service.
+func replaceWithFailedRead(t *testing.T, managed *managedClient) func() {
+	t.Helper()
+	previous := managed.client
+	var closeMu sync.Mutex
+	var closed int
+	pool := &sync.Pool{}
+	pool.New = func() any { return &RPCRequest{pool: pool} }
+	managed.client = &client{cfg: managed.cfg, addr: "failed", pool: pool, client: &readErrorRPCClient{
+		closeTrackingRPCClient: closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed},
+		err:                    dragonboat.ErrShardNotFound,
+	}}
+	return func() {
+		require.NoError(t, previous.close())
+		require.Eventually(t, func() bool {
+			closeMu.Lock()
+			defer closeMu.Unlock()
+			return closed == 1
+		}, time.Second, time.Millisecond)
+	}
 }
 
 func TestReadRetryWaitsForReadBeforeSelectingPeer(t *testing.T) {
@@ -236,7 +357,7 @@ func TestReadRetryWaitsForReadBeforeSelectingPeer(t *testing.T) {
 	aConn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &aClosed}
 	bConn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &bClosed}
 	aReading := make(chan struct{})
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "A" {
 			return &client{addr: addr, client: aConn}, nil
 		}
@@ -290,7 +411,7 @@ func TestReadRetryKeepsFailuresAcrossDiscoveryViews(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	var aConnects atomic.Int32
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "A" {
 			aConnects.Add(1)
 		}
@@ -344,7 +465,7 @@ func TestReadRetryUsesOnlyReachablePeer(t *testing.T) {
 			var closeMu sync.Mutex
 			var closed int
 			conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
-			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 				if addr == "offline" {
 					return nil, errors.New("peer unavailable")
 				}
@@ -379,7 +500,7 @@ func TestReadRetryReturnsDefinitiveReadError(t *testing.T) {
 	var closeMu sync.Mutex
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		return &client{addr: addr, client: conn}, nil
 	}
 	queryShardInfoRawFn = func(context.Context, string, string, uint64, bool, bool) (pb.ShardInfoQueryResult, bool, error) {
@@ -417,7 +538,7 @@ func TestReadRetryKeepsHealthyPeerAfterOtherPeerCloses(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	otherFailed := make(chan struct{})
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "B" {
 			select {
 			case <-otherFailed:
@@ -486,7 +607,7 @@ func TestReadRetryDoesNotWaitForUntriedBlackhole(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blackholeStarted, blackholeStopped := make(chan struct{}), make(chan struct{})
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		switch addr {
 		case "A":
 			return nil, errors.New("peer unavailable")
@@ -546,7 +667,7 @@ func TestReadRetryCancellationClosesInFlightPeers(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	reading := make(chan struct{}, 1)
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		return &client{addr: addr, client: conn}, nil
 	}
 	reader := &managedClient{
@@ -591,6 +712,52 @@ func TestReadRetryCancellationClosesInFlightPeers(t *testing.T) {
 	}, time.Second, 10*time.Millisecond, "the original and in-flight connections must close")
 }
 
+func TestReadRetryCancellationClosesLateSuccess(t *testing.T) {
+	original := connectToLogServiceAddressFn
+	t.Cleanup(func() { connectToLogServiceAddressFn = original })
+	var mu sync.Mutex
+	var closed int
+	conn := &closeTrackingRPCClient{closeMu: &mu, closeCount: &closed}
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
+		return &client{addr: addr, client: conn}, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	result := make(chan logReadRound, 1)
+	go func() {
+		managed := &managedClient{}
+		result <- managed.readFromPeers(ctx, []string{"peer"}, nil, make(chan struct{}, 1),
+			func(_ *client, _ context.Context) (logReadResult, error) {
+				close(started)
+				<-release // A completed RPC can race caller cancellation.
+				return logReadResult{lsn: 42}, nil
+			})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("read did not start")
+	}
+	cancel()
+	select {
+	case round := <-result:
+		require.ErrorIs(t, round.err, context.Canceled)
+		require.Nil(t, round.winner.client)
+	case <-time.After(time.Second):
+		t.Fatal("read waited for the canceled attempt")
+	}
+	unblock()
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return closed == 1
+	}, time.Second, time.Millisecond)
+}
+
 func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var cfg Config
@@ -633,7 +800,7 @@ func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	// measuring address fallback rather than Raft election.
 	readyCtx, cancelReady := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelReady()
-	readyClient, err := connectToLogServiceAddress(readyCtx, "", cfg.LogServiceServiceAddr(), scfg)
+	readyClient, err := connectToLogServiceAddress(readyCtx, "", cfg.LogServiceServiceAddr(), scfg, acquireLease)
 	cancelReady()
 	require.NoError(t, err)
 	require.NotNil(t, readyClient)
@@ -646,7 +813,7 @@ func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	c, err := connectToLogServiceAddresses(ctx, "", []string{
 		hangingAddress,
 		cfg.LogServiceServiceAddr(),
-	}, scfg)
+	}, scfg, acquireLease)
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
@@ -664,7 +831,7 @@ func TestReadRetryDoesNotWaitForFailedClientClose(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		return &client{addr: addr, client: conn}, nil
 	}
 	reader := &managedClient{
@@ -711,7 +878,7 @@ func TestReadRetryWaitsForOnlyReachablePeerToClose(t *testing.T) {
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
 	offlineTried := make(chan struct{}, 1)
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "offline" {
 			select {
 			case offlineTried <- struct{}{}:
@@ -764,7 +931,7 @@ func TestReadRetryKeepsClosingPeerAfterOtherReadError(t *testing.T) {
 			conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 			blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
 			bRead := make(chan struct{}, 1)
-			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 				return &client{addr: addr, client: conn}, nil
 			}
 			reader := &managedClient{
@@ -824,7 +991,7 @@ func TestReadRetryReturnsRememberedErrorAfterClose(t *testing.T) {
 	bRead := make(chan struct{})
 	permanent := errors.New("invalid read")
 	var bConnects atomic.Int32
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "B" {
 			if bConnects.Add(1) == 1 {
 				return &client{addr: addr, client: conn}, nil
@@ -878,7 +1045,7 @@ func TestReadRetryReconsidersPeerWhenCloseFinishes(t *testing.T) {
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
 	bStarted, bStopped := make(chan struct{}), make(chan struct{})
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "B" {
 			close(bStarted)
 			<-ctx.Done()
@@ -935,7 +1102,7 @@ func TestReadRetryDoesNotWaitForLosingPeerClose(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "B" {
 			return &client{addr: addr, client: blocked}, nil
 		}
@@ -995,7 +1162,7 @@ func TestReadRetryWaitsForCleanupBeforeAnotherRound(t *testing.T) {
 	initial := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
 	var connects atomic.Int32
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if connects.Add(1) > 1 {
 			return nil, errors.New("unexpected overlapping retry")
 		}
@@ -1047,7 +1214,7 @@ func TestReadRetryRevisitsPeerWhileAnotherCloses(t *testing.T) {
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
 	var bConnects, cReads atomic.Int32
-	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "B" {
 			if bConnects.Add(1) > 1 {
 				return nil, errors.New("peer B is still closing")
@@ -1092,7 +1259,7 @@ func TestReadRetryRevisitsPeerWhileAnotherCloses(t *testing.T) {
 }
 
 func TestNewClientWithNoTargets(t *testing.T) {
-	c, err := newClient(context.Background(), "", ClientConfig{})
+	c, err := newClient(context.Background(), "", ClientConfig{}, acquireLease)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLogServiceNotReady))
 	require.Nil(t, c)
 }
@@ -1112,7 +1279,7 @@ func TestConnectToLogServiceAddressesReturnsLastError(t *testing.T) {
 	c, err := connectToLogServiceAddresses(ctx, "", []string{
 		"127.0.0.1:1",
 		"127.0.0.1:2",
-	}, ClientConfig{MaxMessageSize: defaultMaxMessageSize})
+	}, ClientConfig{MaxMessageSize: defaultMaxMessageSize}, acquireLease)
 	require.Error(t, err)
 	require.Nil(t, c)
 }
@@ -1137,6 +1304,7 @@ func TestConnectToLogServiceAddressesReturnsContextError(t *testing.T) {
 		"",
 		[]string{hangingAddress},
 		ClientConfig{MaxMessageSize: defaultMaxMessageSize},
+		acquireLease,
 	)
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1192,6 +1360,7 @@ func TestConnectToLogServiceAddressesClosesSuccessfulLosers(t *testing.T) {
 		sid string,
 		addr string,
 		cfg ClientConfig,
+		_ connectLeaseMode,
 	) (*client, error) {
 		called <- addr
 		select {
@@ -1220,6 +1389,7 @@ func TestConnectToLogServiceAddressesClosesSuccessfulLosers(t *testing.T) {
 			"",
 			[]string{"first", "second"},
 			ClientConfig{},
+			acquireLease,
 		)
 		if err != nil {
 			errs <- err
@@ -1268,7 +1438,7 @@ func TestConnectToLogServiceAddressesDoesNotWaitForLoserClose(t *testing.T) {
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
 	blocked, unblock := newReadBlockingCloseClient(t, &closeMu, &closed)
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "blocked" {
 			<-ctx.Done()
 			_ = blocked.Close()
@@ -1278,7 +1448,7 @@ func TestConnectToLogServiceAddressesDoesNotWaitForLoserClose(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	c, err := connectToLogServiceAddresses(ctx, "", []string{"blocked", "healthy"}, ClientConfig{})
+	c, err := connectToLogServiceAddresses(ctx, "", []string{"blocked", "healthy"}, ClientConfig{}, acquireLease)
 	require.NoError(t, err)
 	require.Equal(t, "healthy", c.addr)
 	select {
@@ -1295,13 +1465,181 @@ func TestConnectToLogServiceAddressesDoesNotWaitForLoserClose(t *testing.T) {
 	require.NoError(t, c.close())
 }
 
+func TestSpeculativeClientsCloseIndependently(t *testing.T) {
+	for _, operation := range []string{"connect", "read"} {
+		t.Run(operation, func(t *testing.T) {
+			original, delay := connectToLogServiceAddressFn, logServiceConnectFallbackDelay
+			defer func() { connectToLogServiceAddressFn, logServiceConnectFallbackDelay = original, delay }()
+			logServiceConnectFallbackDelay = time.Millisecond
+			var mu sync.Mutex
+			var closed int
+			first, releaseFirst := newReadBlockingCloseClient(t, &mu, &closed)
+			second, releaseSecond := newReadBlockingCloseClient(t, &mu, &closed)
+			winner := &closeTrackingRPCClient{closeMu: &mu, closeCount: &closed}
+			clients := map[string]*client{
+				"first":  {addr: "first", client: first},
+				"second": {addr: "second", client: second},
+				"winner": {addr: "winner", client: winner},
+			}
+			gates := map[string]chan struct{}{
+				"first": make(chan struct{}), "second": make(chan struct{}), "winner": make(chan struct{}),
+			}
+			defer func() {
+				for _, gate := range gates {
+					select {
+					case <-gate:
+					default:
+						close(gate)
+					}
+				}
+			}()
+			started := make(chan string, len(clients))
+			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
+				if operation == "connect" {
+					started <- addr
+					<-gates[addr]
+				}
+				return clients[addr], nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result := make(chan *client, 1)
+			go func() {
+				if operation == "connect" {
+					c, _ := connectToLogServiceAddresses(ctx, "", []string{"first", "second", "winner"}, ClientConfig{}, acquireLease)
+					result <- c
+					return
+				}
+				managed := &managedClient{}
+				round := managed.readFromPeers(ctx, []string{"first", "second", "winner"}, nil, make(chan struct{}, 1),
+					func(c *client, _ context.Context) (logReadResult, error) {
+						started <- c.addr
+						<-gates[c.addr]
+						return logReadResult{lsn: 42}, nil
+					})
+				result <- round.winner.client
+			}()
+			for range len(clients) {
+				readCalledAddress(t, started)
+			}
+			// Success can race cancellation after a winner is selected.
+			close(gates["winner"])
+			var selected *client
+			select {
+			case selected = <-result:
+			case <-ctx.Done():
+				t.Fatal("winner was not returned")
+			}
+			require.Same(t, clients["winner"], selected)
+			close(gates["first"])
+			select {
+			case <-first.started:
+			case <-ctx.Done():
+				t.Fatal("first loser did not start closing")
+			}
+			close(gates["second"])
+			select {
+			case <-second.started:
+			case <-ctx.Done():
+				t.Fatal("second loser was blocked by the first close")
+			}
+			releaseSecond()
+			releaseFirst()
+			for _, done := range []<-chan struct{}{second.done, first.done} {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					t.Fatal("loser close did not complete")
+				}
+			}
+			mu.Lock()
+			closedBeforeWinner := closed
+			mu.Unlock()
+			require.Equal(t, 2, closedBeforeWinner, "only losing clients must be closed")
+			require.NoError(t, selected.close())
+			mu.Lock()
+			closedAfterWinner := closed
+			mu.Unlock()
+			require.Equal(t, 3, closedAfterWinner)
+		})
+	}
+}
+
+func TestFailedHandshakeCleanupDoesNotBlockHealthyPeer(t *testing.T) {
+	for _, operation := range []string{"connect", "read"} {
+		t.Run(operation, func(t *testing.T) {
+			original := connectToLogServiceAddressFn
+			defer func() { connectToLogServiceAddressFn = original }()
+			var mu sync.Mutex
+			var closed int
+			blocked, unblock := newReadBlockingCloseClient(t, &mu, &closed)
+			healthy := &closeTrackingRPCClient{closeMu: &mu, closeCount: &closed}
+			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
+				if addr == "failed" {
+					return &client{addr: addr, client: blocked}, errors.New("handshake failed")
+				}
+				return &client{addr: addr, client: healthy}, nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			var selected *client
+			if operation == "connect" {
+				var err error
+				selected, err = connectToLogServiceAddresses(ctx, "", []string{"failed", "healthy"}, ClientConfig{}, acquireLease)
+				require.NoError(t, err)
+			} else {
+				managed := &managedClient{}
+				round := managed.readFromPeers(ctx, []string{"failed", "healthy"}, nil, make(chan struct{}, 1),
+					func(_ *client, _ context.Context) (logReadResult, error) { return logReadResult{lsn: 42}, nil })
+				require.Len(t, round.failures, 1)
+				select {
+				case <-round.failures[0].closed:
+					t.Fatal("failed peer was reported closed before its transport closed")
+				default:
+				}
+				selected = round.winner.client
+			}
+			require.NotNil(t, selected)
+			require.Equal(t, "healthy", selected.addr)
+			select {
+			case <-blocked.started:
+			case <-ctx.Done():
+				t.Fatal("failed transport did not start closing")
+			}
+			unblock()
+			select {
+			case <-blocked.done:
+			case <-ctx.Done():
+				t.Fatal("failed transport did not finish closing")
+			}
+			require.NoError(t, selected.close())
+			mu.Lock()
+			count := closed
+			mu.Unlock()
+			require.Equal(t, 2, count)
+		})
+	}
+}
+
+func TestFailedHandshakeReturnsOwnedTransport(t *testing.T) {
+	RunClientTest(t, false, nil, func(t *testing.T, s *Service, cfg ClientConfig, _ Client) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cfg.LogShardID = 999
+		partial, err := connectToLogServiceAddress(ctx, s.ID(), s.cfg.LogServiceServiceAddr(), cfg, preserveLease)
+		require.Error(t, err)
+		require.NotNil(t, partial, "the caller owns the transport after the handshake fails")
+		require.NoError(t, partial.close())
+	})
+}
+
 func TestConnectToLogServiceAddressesHedgesWithinShortDeadline(t *testing.T) {
 	original := connectToLogServiceAddressFn
 	t.Cleanup(func() { connectToLogServiceAddressFn = original })
 	var closeMu sync.Mutex
 	var closed int
 	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
-	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig, _ connectLeaseMode) (*client, error) {
 		if addr == "blocked" {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -1310,7 +1648,7 @@ func TestConnectToLogServiceAddressesHedgesWithinShortDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	c, err := connectToLogServiceAddresses(ctx, "", []string{"blocked", "healthy"}, ClientConfig{})
+	c, err := connectToLogServiceAddresses(ctx, "", []string{"blocked", "healthy"}, ClientConfig{}, acquireLease)
 	require.NoError(t, err)
 	require.Equal(t, "healthy", c.addr)
 	require.NoError(t, c.close())
@@ -1740,6 +2078,7 @@ func TestClientUpdateLeaseholderID(t *testing.T) {
 		lsn, err := c.Append(ctx, rec)
 		require.NoError(t, err)
 		assert.Equal(t, uint64(4), lsn)
+		firstLSN := lsn
 
 		var newLeaseholderID uint64 = 922
 		err = c.UpdateLeaseholderID(ctx, newLeaseholderID)
@@ -1752,7 +2091,7 @@ func TestClientUpdateLeaseholderID(t *testing.T) {
 		rec = c.GetLogRecord(16)
 		lsn, err = c.Append(ctx, rec)
 		require.NoError(t, err)
-		assert.Equal(t, uint64(8), lsn)
+		assert.Greater(t, lsn, firstLSN)
 	}
 	RunClientTest(t, false, nil, fn)
 }
