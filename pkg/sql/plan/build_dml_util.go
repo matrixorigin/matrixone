@@ -4562,16 +4562,27 @@ func reduceSinkSinkScanNodes(qry *Query) {
 		collectSinkAndSinkScanMeta(qry, sinks, i, nodeId, -1)
 	}
 
-	// merge one sink to one sinkScan
+	// Process producers before their consumers so a later sink reads the child
+	// already rewritten by an earlier merge.
 	pointToNodeMap := make(map[int32][]int32)
-	for sinkNodeId, meta := range sinks {
+	for _, sinkNodeId := range qry.Steps {
+		meta, ok := sinks[sinkNodeId]
+		if !ok {
+			continue
+		}
 		if len(meta.scans) == 1 && !meta.scans[0].preNodeIsUnion && !meta.scans[0].recursive &&
 			qry.Nodes[sinkNodeId].UpdateCountCtx == nil && len(qry.Nodes[meta.scans[0].preNodeId].Children) == 1 {
-			// one sink to one sinkScan
-			// Only replace a unary consumer's inputs; a join also owns a sibling input.
-			sinkNode := qry.Nodes[sinkNodeId]
-			sinkScanPreNode := qry.Nodes[meta.scans[0].preNodeId]
-			sinkScanPreNode.Children = sinkNode.Children
+			inputID := qry.Nodes[sinkNodeId].Children[0]
+			scan := qry.Nodes[meta.scans[0].nodeId]
+			// The SINK sends its child's batch. Its own ProjectList only describes
+			// the exchange; the SINK_SCAN applies the executable projection.
+			if scan.NodeType == plan.Node_SINK_SCAN && !isIdentitySinkScanProjection(scan.ProjectList, qry.Nodes[inputID].ProjectList) {
+				scan.NodeType = plan.Node_PROJECT
+				scan.Children = []int32{inputID}
+				scan.SourceStep = nil
+			} else {
+				qry.Nodes[meta.scans[0].preNodeId].Children[0] = inputID
+			}
 			delete(stepMaps, meta.step)
 		} else {
 			for _, scanMeta := range meta.scans {
@@ -4609,6 +4620,25 @@ func reduceSinkSinkScanNodes(qry *Query) {
 		}
 		qry.Steps = newSteps
 	}
+}
+
+func isIdentitySinkScanProjection(project, input []*Expr) bool {
+	if len(project) == 0 {
+		return true
+	}
+	if len(project) != len(input) {
+		return false
+	}
+	for i, expr := range project {
+		col := expr.GetCol()
+		if col == nil || col.RelPos != 0 || col.ColPos != int32(i) {
+			return false
+		}
+		if src := input[i].Typ; expr.Typ.Id != src.Id || expr.Typ.Width != src.Width || expr.Typ.Scale != src.Scale {
+			return false
+		}
+	}
+	return true
 }
 
 func collectSinkAndSinkScanMeta(
