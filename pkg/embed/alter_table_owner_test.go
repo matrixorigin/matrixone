@@ -182,3 +182,77 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 		checkGrant(next.logical, 0)
 	})
 }
+
+func TestAlterPreservesTableOwnerPrivileges(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		system := recoverySQLClient(t, cn)
+		defer system.Close()
+		exec := func(db *sql.DB, stmt string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		const account = "alter_owner_privileges"
+		exec(system, "create account "+account+" admin_name 'admin' identified by '111'")
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer stop()
+			_, err := system.ExecContext(cleanupCtx, "drop account "+account)
+			require.NoError(t, err)
+		}()
+
+		admin := recoverySQLClientWithUser(t, cn, account+"#admin")
+		defer admin.Close()
+		for _, stmt := range []string{
+			"create database owner_acl",
+			"create role table_owner, table_reader",
+			"grant connect on account * to table_owner, table_reader",
+			"grant create table on database owner_acl to table_owner",
+			"create user owner_user identified by '111' default role table_owner",
+			"create user reader_user identified by '111' default role table_reader",
+		} {
+			exec(admin, stmt)
+		}
+
+		owner := recoverySQLClientWithUser(t, cn, account+"#owner_user#table_owner")
+		defer owner.Close()
+		reader := recoverySQLClientWithUser(t, cn, account+"#reader_user#table_reader")
+		defer reader.Close()
+
+		exec(owner, "create table owner_acl.items (id int primary key, payload int)")
+		exec(admin, "insert into owner_acl.items values (7, 8)")
+		exec(admin, "grant select on table owner_acl.items to table_reader")
+
+		checkPrivileges := func(stage string) {
+			t.Helper()
+			// The owner has no explicit DROP privilege. Roll back the authorized
+			// DROP so the next ALTER sees the same table and grants.
+			tx, err := owner.BeginTx(ctx, nil)
+			require.NoError(t, err, stage)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, "drop table owner_acl.items")
+			require.NoError(t, err, stage)
+			require.NoError(t, tx.Rollback(), stage)
+
+			var id int
+			require.NoError(t, reader.QueryRowContext(ctx, "select id from owner_acl.items").Scan(&id), stage)
+			require.Equal(t, 7, id, stage)
+			_, err = reader.ExecContext(ctx, "drop table owner_acl.items")
+			require.ErrorContains(t, err, "do not have privilege", stage)
+		}
+		checkPrivileges("before ALTER")
+
+		for _, stmt := range []string{
+			"alter table owner_acl.items algorithm=inplace, add index idx_payload (payload)",
+			"alter table owner_acl.items algorithm=copy, add column extra int",
+		} {
+			exec(admin, stmt)
+			checkPrivileges(stmt)
+		}
+	})
+}

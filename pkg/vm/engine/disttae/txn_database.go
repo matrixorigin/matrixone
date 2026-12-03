@@ -413,7 +413,9 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	logicalId := tableId
 	replaceLogicalIdIndex := false
 	logicalIdFromCtx := ctx.Value(defines.LogicalIdKey{})
-	if logicalIdFromCtx != nil {
+	// Hidden indexes own independent logical IDs even if their CREATE
+	// context carries a logical ID from the base table.
+	if logicalIdFromCtx != nil && !strings.HasPrefix(name, catalog.IndexTableNamePrefix) {
 		logicalId = logicalIdFromCtx.(uint64)
 		replaceLogicalIdIndex = true
 	}
