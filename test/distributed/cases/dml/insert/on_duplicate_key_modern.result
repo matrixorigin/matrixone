@@ -166,6 +166,23 @@ select id from t_odku_ft2 where match(body) against('gamma') order by id;
 ➤ id[4,32,0]  𝄀
 3
 drop table if exists t_odku_ft2;
+drop table if exists t_odku_ft_async;
+create table t_odku_ft_async(
+id bigint primary key,
+body text,
+val bigint,
+fulltext ftidx(body) async
+);
+insert into t_odku_ft_async values (1, 'old first', 100), (2, 'old second', 200), (3, 'untouched', 300);
+insert into t_odku_ft_async values (2, 'new second', 22), (4, 'new fourth', 44), (1, 'new first', 11)
+on duplicate key update val = val + values(val);
+select id, body, val from t_odku_ft_async order by id;
+➤ id[-5,64,0]  ¦  body[12,0,0]  ¦  val[-5,64,0]  𝄀
+1  ¦  old first  ¦  111  𝄀
+2  ¦  old second  ¦  222  𝄀
+3  ¦  untouched  ¦  300  𝄀
+4  ¦  new fourth  ¦  44
+drop table if exists t_odku_ft_async;
 drop table if exists t_odku_vec;
 create table t_odku_vec(id int primary key, uk int unique, embedding vecf32(3), val int);
 insert into t_odku_vec values (1, 10, '[1,2,3]', 100), (2, 20, '[4,5,6]', 200);
