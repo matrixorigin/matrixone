@@ -252,7 +252,7 @@ func (s *lazyCatalogCNState) debugState(accountFilter *uint32) DebugLazyCatalogS
 			AccountID:         accountID,
 			State:             accountReadyStateString(entry.state),
 			PendingSeq:        s.pendingSeq[accountID],
-			DelayedApplyCount: len(s.accountDCA[accountID]),
+			DelayedApplyCount: s.accountDCA[accountID].count(),
 		}
 		if entry.state == accountReady && (entry.readyTS.PhysicalTime != 0 || entry.readyTS.LogicalTime != 0) {
 			ts := entry.readyTS
@@ -320,7 +320,7 @@ func (s *lazyCatalogCNState) debugAccountState(accountID uint32) DebugCatalogAcc
 	state.Present = true
 	state.State = accountReadyStateString(entry.state)
 	state.PendingSeq = s.pendingSeq[accountID]
-	state.DelayedApplyCount = len(s.accountDCA[accountID])
+	state.DelayedApplyCount = s.accountDCA[accountID].count()
 	if entry.state == accountReady && (entry.readyTS.PhysicalTime != 0 || entry.readyTS.LogicalTime != 0) {
 		ts := entry.readyTS
 		state.ReadyTS = &ts

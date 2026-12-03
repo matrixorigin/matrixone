@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -68,6 +69,20 @@ type activationResponseKey struct {
 	seq       uint64
 }
 
+type activationQueue struct {
+	apply  []func()
+	bytes  int
+	cancel context.CancelCauseFunc
+	full   bool
+}
+
+func (q *activationQueue) count() int {
+	if q == nil {
+		return 0
+	}
+	return len(q.apply)
+}
+
 // lazyCatalogCNState holds per-account catalog readiness state for a CN.
 // All fields are guarded by mu unless noted otherwise.
 type lazyCatalogCNState struct {
@@ -83,7 +98,8 @@ type lazyCatalogCNState struct {
 
 	// accountDCA holds delayed cache-apply closures for accounts in
 	// catching_up state. Flushed after full replay.
-	accountDCA map[uint32][]func()
+	accountDCA map[uint32]*activationQueue
+	dcaBytes   int
 
 	// wantedAccounts records which accounts were ready before a reconnect,
 	// so the reconnect subscribe can restore them in one batch.
@@ -116,11 +132,28 @@ type inflightActivation struct {
 	err  error
 }
 
+// Claim cold activation atomically with the idle policy's subscription owner.
+// A nil flight means the caller must join that policy instead.
+func (s *lazyCatalogCNState) joinColdActivation(id uint32) (*inflightActivation, bool) {
+	if p := s.idle; p != nil && p.evict {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if flight, ok := s.inflightActivations.Load(id); ok {
+			return flight.(*inflightActivation), true
+		}
+		if s.needsIdleRecoveryLocked(id) {
+			return nil, false
+		}
+	}
+	actual, loaded := s.inflightActivations.LoadOrStore(id, &inflightActivation{done: make(chan struct{})})
+	return actual.(*inflightActivation), loaded
+}
+
 func newLazyCatalogCNState() *lazyCatalogCNState {
 	return &lazyCatalogCNState{
 		accounts:                   make(map[uint32]*accountCatalogEntry),
 		pendingSeq:                 make(map[uint32]uint64),
-		accountDCA:                 make(map[uint32][]func()),
+		accountDCA:                 make(map[uint32]*activationQueue),
 		wantedAccounts:             make(map[uint32]struct{}),
 		pendingActivationResponses: make(map[activationResponseKey]chan *logtail.ActivateAccountForCatalogResponse),
 	}
@@ -159,7 +192,7 @@ func (s *lazyCatalogCNState) getAccountReadyTS(accountID uint32) (timestamp.Time
 
 // beginCatchingUp publishes the attempt and its reconnect waiter atomically.
 // The caller should only call this under singleflight protection.
-func (s *lazyCatalogCNState) beginCatchingUp(accountID uint32) (uint64, chan *logtail.ActivateAccountForCatalogResponse) {
+func (s *lazyCatalogCNState) beginCatchingUp(accountID uint32, cancel context.CancelCauseFunc) (uint64, chan *logtail.ActivateAccountForCatalogResponse) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -171,7 +204,8 @@ func (s *lazyCatalogCNState) beginCatchingUp(accountID uint32) (uint64, chan *lo
 	s.setStateLocked(entry, accountCatchingUp)
 	entry.readyTS = timestamp.Timestamp{}
 	s.pendingSeq[accountID] = seq
-	s.accountDCA[accountID] = nil
+	s.releaseAccountDCALocked(accountID)
+	s.accountDCA[accountID] = &activationQueue{cancel: cancel}
 	response := make(chan *logtail.ActivateAccountForCatalogResponse, 1)
 	s.pendingActivationResponses[activationResponseKey{accountID: accountID, seq: seq}] = response
 	return seq, response
@@ -206,17 +240,55 @@ func (s *lazyCatalogCNState) setAccountReady(accountID uint32, readyTS timestamp
 	s.idleReadyLocked(accountID)
 }
 
-// delayAccountCacheApply queues f for later flush if the account is currently
-// catching_up. Returns true if delayed, false if the caller should apply now.
-func (s *lazyCatalogCNState) delayAccountCacheApply(accountID uint32, f func()) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *lazyCatalogCNState) releaseAccountDCALocked(id uint32) {
+	if q := s.accountDCA[id]; q != nil {
+		s.dcaBytes -= q.bytes
+		delete(s.accountDCA, id)
+	}
+}
 
-	e, ok := s.accounts[accountID]
-	if !ok || e.state != accountCatchingUp {
+func (s *lazyCatalogCNState) remainingDCABytesLocked() int {
+	room := idleTotalBytes - s.dcaBytes
+	if s.idle != nil {
+		room -= s.idle.bytes
+	}
+	return room
+}
+
+// Reserve before detaching the wire payload; never copy it under the shared
+// state lock. Only the receiving goroutine appends deltas.
+func (s *lazyCatalogCNState) delayAccountCacheApply(accountID uint32, size int, detach func() func()) bool {
+	s.mu.Lock()
+	e, q := s.accounts[accountID], s.accountDCA[accountID]
+	if e == nil || e.state != accountCatchingUp || q == nil {
+		s.mu.Unlock()
 		return false
 	}
-	s.accountDCA[accountID] = append(s.accountDCA[accountID], f)
+	if q.full || size > min(idleAttemptBytes-q.bytes, s.remainingDCABytesLocked()) {
+		if !q.full {
+			q.full = true
+			s.dcaBytes -= q.bytes
+			q.apply, q.bytes = nil, 0
+			if q.cancel != nil {
+				q.cancel(errActivationDCAFull)
+			}
+		}
+		s.mu.Unlock()
+		return true
+	}
+	q.bytes += size
+	s.dcaBytes += size
+	s.mu.Unlock()
+	f := detach()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.state == accountReady || e.state == accountReadyDraining {
+		// The ordinary apply takes catalogCacheMu after the detached prefix.
+		return false
+	}
+	if s.accountDCA[accountID] == q && !q.full {
+		q.apply = append(q.apply, f)
+	}
 	return true
 }
 
@@ -229,14 +301,15 @@ func (s *lazyCatalogCNState) beginAccountReadyTransition(accountID uint32, seq u
 	defer s.mu.Unlock()
 
 	e := s.accounts[accountID]
-	if current, ok := s.pendingSeq[accountID]; !ok || current != seq || e == nil || e.state != accountCatchingUp {
+	q := s.accountDCA[accountID]
+	if current, ok := s.pendingSeq[accountID]; !ok || current != seq || e == nil || e.state != accountCatchingUp || q == nil || q.full {
 		return nil, false
 	}
 	s.catchingUpCount.Add(-1)
 	s.setStateLocked(e, accountReadyDraining)
 
-	fns := s.accountDCA[accountID]
-	delete(s.accountDCA, accountID)
+	fns := q.apply
+	q.apply = nil
 	return fns, true
 }
 
@@ -250,15 +323,20 @@ func (s *lazyCatalogCNState) finishAccountReady(accountID uint32, seq uint64, re
 	}
 	s.setStateLocked(e, accountReady)
 	e.readyTS = readyTS
+	s.releaseAccountDCALocked(accountID)
 	delete(s.pendingSeq, accountID)
 	s.wantedAccounts[accountID] = struct{}{}
 	s.idleReadyLocked(accountID)
 	return true
 }
 
-// cleanupFailedActivation reverts a catching_up account to inactive if the seq
-// still matches. Returns true if cleanup was performed.
+// Delayed writes have been purged. Change their routing between complete
+// frames, so no delta can miss both the cold DCA and the idle write fence.
 func (s *lazyCatalogCNState) cleanupFailedActivation(accountID uint32, seq uint64) bool {
+	if p := s.idle; p != nil && p.evict {
+		p.frame.Lock()
+		defer p.frame.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -269,14 +347,21 @@ func (s *lazyCatalogCNState) cleanupFailedActivation(accountID uint32, seq uint6
 
 	delete(s.pendingSeq, accountID)
 	delete(s.pendingActivationResponses, activationResponseKey{accountID: accountID, seq: seq})
-	s.accountDCA[accountID] = nil
+	s.releaseAccountDCALocked(accountID)
 
 	e := s.accounts[accountID]
-	if e != nil && e.state == accountCatchingUp {
-		s.setStateLocked(e, accountInactive)
-		s.catchingUpCount.Add(-1)
-	} else if e != nil && e.state == accountReadyDraining {
-		s.setStateLocked(e, accountInactive)
+	if e != nil && (e.state == accountCatchingUp || e.state == accountReadyDraining) {
+		if e.state == accountCatchingUp {
+			s.catchingUpCount.Add(-1)
+		}
+		state := accountInactive
+		if p := s.idle; p != nil && p.evict {
+			state = accountResubscribing // Unconfirmed: suppress pushes, retry cold.
+			if !e.readyTS.IsEmpty() {
+				state = accountEvicted // This stream's PartitionState already has the history.
+			}
+		}
+		s.setStateLocked(e, state)
 	}
 	return true
 }
@@ -310,7 +395,13 @@ func (s *lazyCatalogCNState) resetAllStates() {
 
 	s.accounts = make(map[uint32]*accountCatalogEntry)
 	s.pendingSeq = make(map[uint32]uint64)
-	s.accountDCA = make(map[uint32][]func())
+	for _, q := range s.accountDCA {
+		if q.cancel != nil {
+			q.cancel(errActivationInterruptedByReconnect)
+		}
+	}
+	s.accountDCA = make(map[uint32]*activationQueue)
+	s.dcaBytes = 0
 	s.pendingActivationResponses = make(map[activationResponseKey]chan *logtail.ActivateAccountForCatalogResponse)
 	s.catchingUpCount.Store(0)
 	// Do NOT reassign inflightActivations here. sync.Map must not be
@@ -348,7 +439,9 @@ func (s *lazyCatalogCNState) deliverActivationResponse(resp *logtail.ActivateAcc
 			// The receive loop has applied TN history only to PartitionState.
 			// Subsequent deltas stay cache-silent until a complete local cut.
 			r.subSeq, r.minCut = 0, *resp.TargetTs
-			s.setStateLocked(s.getOrCreateEntry(key.accountID), accountEvicted)
+			entry := s.getOrCreateEntry(key.accountID)
+			s.setStateLocked(entry, accountEvicted)
+			entry.readyTS = r.minCut // A later live intent must not rebuild before this subscription cut.
 			s.idle.notifyLocked()
 			s.mu.Unlock()
 			return true
@@ -357,6 +450,11 @@ func (s *lazyCatalogCNState) deliverActivationResponse(resp *logtail.ActivateAcc
 	ch, ok := s.pendingActivationResponses[key]
 	if ok {
 		delete(s.pendingActivationResponses, key)
+		// Record the cut at delivery, even if cancellation wins the caller's
+		// select. All three tails have been applied before the ACK comes here.
+		if p := s.idle; p != nil && p.evict && s.pendingSeq[key.accountID] == key.seq && resp.TargetTs != nil {
+			s.accounts[key.accountID].readyTS = *resp.TargetTs
+		}
 	}
 	s.mu.Unlock()
 	if !ok {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package issues
+package isolated
 
 import (
 	"context"
@@ -26,13 +26,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/stretchr/testify/require"
 )
 
 func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), withLazyCatalog(true))
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithPreStart(func(op embed.ServiceOperator) {
+		if op.ServiceType() == metadata.ServiceType_CN {
+			op.Adjust(func(c *embed.ServiceConfig) {
+				c.CN.Engine.CatalogSubscriptionMode = "lazy"
+				c.CN.Frontend.SkipCheckUser = false
+			})
+		}
+	}))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
@@ -66,6 +74,8 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 	}
 	defer func() {
 		for _, q := range []string{
+			"drop pitr if exists lazy_account_pitr",
+			"drop account if exists lazy_pitr_owner",
 			"drop account if exists lazy_catalog_reader_owner",
 			"drop account if exists lazy_counts_owner",
 			"drop account if exists lazy_remote_owner",
@@ -249,5 +259,26 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		require.Zero(t, count)
 		require.NoError(t, sys0.QueryRowContext(ctx, "select count(*) from lazy_quota_source.base").Scan(&count))
 		require.Equal(t, 1, count)
+	})
+	t.Run("sys restores a cold account from PITR", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		execSQLRequire(t, ctx, sys0, "create account lazy_pitr_owner admin_name 'admin' identified by '111'")
+		tenant := open(t, 0, "lazy_pitr_owner#admin#accountadmin")
+		execSQLRequire(t, ctx, tenant, "create database src")
+		execSQLRequire(t, ctx, tenant, "create table src.t(id int primary key)")
+		execSQLRequire(t, ctx, tenant, "insert into src.t values(1)")
+		execSQLRequire(t, ctx, sys0, "create pitr lazy_account_pitr for account lazy_pitr_owner range 1 'h'")
+		at := time.Now().Format("2006-01-02 15:04:05.000000000")
+		execSQLRequire(t, ctx, tenant, "insert into src.t values(2)")
+		require.NoError(t, tenant.Close())
+		var id uint32
+		require.NoError(t, sys0.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='lazy_pitr_owner'").Scan(&id))
+		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
+		execSQLRequire(t, ctx, sys1, fmt.Sprintf("restore account lazy_pitr_owner from pitr lazy_account_pitr '%s'", at))
+		restored := open(t, 0, "lazy_pitr_owner#admin#accountadmin")
+		var value int
+		require.NoError(t, restored.QueryRowContext(ctx, "select sum(id) from src.t").Scan(&value))
+		require.Equal(t, 1, value)
 	})
 }

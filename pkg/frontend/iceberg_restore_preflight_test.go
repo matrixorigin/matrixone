@@ -20,8 +20,18 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
+
+type restorePreflightCatalogEngine struct {
+	featureLimitCatalogEngine
+	history func(uint32, timestamp.Timestamp) error
+}
+
+func (e *restorePreflightCatalogEngine) EnsureTenantCatalogHistory(_ context.Context, id uint32, at timestamp.Timestamp) error {
+	return e.history(id, at)
+}
 
 func TestRestoreCatalogActivationBeforePreflight(t *testing.T) {
 	ses := &Session{feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}}}
@@ -29,14 +39,19 @@ func TestRestoreCatalogActivationBeforePreflight(t *testing.T) {
 	bh.init()
 	var accounts []uint32
 	stop := moerr.NewInternalErrorNoCtx("target activation failed")
-	ses.txnHandler.storage = &featureLimitCatalogEngine{activate: func(_ context.Context, account uint32) error {
-		require.Empty(t, bh.executedSQLs)
+	e := &restorePreflightCatalogEngine{}
+	ses.txnHandler.storage = e
+	e.history = func(account uint32, at timestamp.Timestamp) error {
+		require.Equal(t, uint32(42), account)
+		require.Equal(t, timestamp.Timestamp{PhysicalTime: 123}, at)
 		accounts = append(accounts, account)
-		if account == 43 {
-			return stop
-		}
 		return nil
-	}}
+	}
+	e.activate = func(_ context.Context, account uint32) error {
+		require.Equal(t, uint32(43), account)
+		accounts = append(accounts, account)
+		return stop
+	}
 	err := preflightRestoreAccountMetadata(t.Context(), ses, bh, 123, 42, 43, true)
 	require.ErrorIs(t, err, stop)
 	require.Equal(t, []uint32{42, 43}, accounts)
