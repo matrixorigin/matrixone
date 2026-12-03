@@ -282,12 +282,15 @@ func (ctx *FmtCtx) PrintExpr(currentExpr Expr, expr Expr, left bool) {
 }
 
 func formatSQLTextLiteral(ctx *FmtCtx, value string) {
-	// Some grammar positions require text literals, not expressions. In particular,
-	// mode-independent NumVal formatting may emit CAST, which is not legal in
-	// this grammar. Always quote these literals and honor the reparse SQL mode.
 	literalCtx := *ctx
 	literalCtx.quoteString = false
 	literalCtx.singleQuoteString = true
+	if ctx.viewDefinition {
+		// View exports may be replayed in another SQL mode. The view literal
+		// formatter uses a hex text token, which is legal where CAST is not.
+		NewNumVal(value, value, false, P_char).Format(&literalCtx)
+		return
+	}
 	if !ctx.NoBackslashEscape() {
 		value = strings.ReplaceAll(value, "\\", "\\\\")
 	}

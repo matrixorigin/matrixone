@@ -235,10 +235,12 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(def), &view))
 				require.NotNil(t, view.SQLMode)
 				require.Equal(t, tc.mode, *view.SQLMode)
-				exported, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, view.Definition, 1, tc.mode)
-				require.NoError(t, err)
-				defer exported.Free()
-				checkLiterals(exported.(*tree.Select))
+				for _, mode := range []string{tc.mode, tc.replaySessionMode} {
+					exported, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, view.Definition, 1, mode)
+					require.NoError(t, err)
+					defer exported.Free()
+					checkLiterals(exported.(*tree.Select))
+				}
 			}
 		})
 	}

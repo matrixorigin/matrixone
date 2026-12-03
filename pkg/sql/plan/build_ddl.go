@@ -571,8 +571,8 @@ func formatStableViewSQL(stmt *tree.CreateView, parserSQLMode string) string {
 }
 
 func formatViewSQL(stmt tree.NodeFormatter, parserSQLMode string, opts ...tree.FmtCtxOption) string {
-	// JSON_TABLE paths and defaults take string tokens. Match the view's
-	// creation mode in both stored SQL and the exported SELECT definition.
+	// Stored SQL is parsed in the view's creation mode. The exported SELECT
+	// can additionally use mode-independent spelling for text literals.
 	if mysql.HasSQLMode(parserSQLMode, "NO_BACKSLASH_ESCAPES") {
 		opts = append(opts, tree.WithNoBackslashEscape())
 	}

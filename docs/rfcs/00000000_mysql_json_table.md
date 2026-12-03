@@ -342,8 +342,9 @@ MatrixOne upgrades require a coordinated shutdown. JSON_TABLE views use
 the existing view catalog format. CREATE and ALTER preserve the parser SQL mode
 with the stored statement, including when the planner expands a projection
 star. Reads, definition regeneration and snapshot restore reparse the statement
-in that mode. JSON_TABLE path and default clauses require string tokens, so the
-formatter must escape them for the stored mode.
+in that mode. Exported view definitions use hexadecimal text tokens for
+JSON_TABLE paths and defaults containing backslashes, preserving their bytes
+when replayed under either backslash mode.
 
 For rollback to a release that predates JSON_TABLE, take a backup before the
 upgrade and restore it with the previous release. Views created with the new
