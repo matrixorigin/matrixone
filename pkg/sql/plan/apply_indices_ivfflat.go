@@ -1293,7 +1293,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 
-	return &ivfIndexContext{
+	ivf := &ivfIndexContext{
 		vecCtx:          vecCtx,
 		metaDef:         metaDef,
 		idxDef:          idxDef,
@@ -1313,7 +1313,22 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		// Auto mode fields.
 		isAutoMode:      isAutoMode,
 		initialStrategy: mode,
-	}, nil
+	}
+	if nullableSource {
+		// Fetching an IVF candidate by SQL equality cannot distinguish signed zeros.
+		if types.T(pkType.Id).IsFloat() {
+			return nil, nil
+		}
+		// A lossy index score is a ranking key, not the SQL distance on the
+		// business row. Only expose a score we can convert to the source value.
+		if projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) {
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourceF32L2(ivf, async) {
+				return nil, err
+			}
+		}
+	}
+	return ivf, nil
 }
 
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
