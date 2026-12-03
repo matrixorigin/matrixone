@@ -59,6 +59,105 @@ any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
 
+## Floating-point `BIT_COUNT` after upgrade
+
+Existing generated columns keep their v4.2.8 `BIT_COUNT` bindings on later
+reads and writes. New expressions use the conversion of their operand: a
+FLOAT or DOUBLE field and a real literal round to even, while an explicit
+floating cast truncates. Other floating arithmetic uses signed integer
+conversion and reports an out-of-range error. Floating casts retain the
+existing MatrixOne saturation behavior outside their integer range; MySQL can
+report an error for those values. A direct `IF` or `CASE` uses the selected
+arm's conversion.
+When a grouped selector cannot be safely replayed, such as a volatile or
+warning-producing condition, `BIT_COUNT` instead uses the grouped value's
+conversion. The same applies in `ONLY_FULL_GROUP_BY` when the selector's
+source columns are not group-determined.
+
+New generated columns may persist floating `BIT_COUNT` overloads that v4.2.8
+cannot execute. Returning to v4.2.8 requires restoring the complete pre-upgrade
+backup; restoring it discards all changes made after that backup.
+
+A floating `IF` or `CASE` exposed as a derived-table column is read as a
+field, even if the optimizer removes that projection. For example, with two
+rows `(id, d) = (1, 3.9), (2, 3.9)`, the direct expression
+`BIT_COUNT(IF(id=1,d,CAST(d AS DOUBLE)))` returns `1, 2`; selecting the same
+`IF` as `x` in a derived table and evaluating `BIT_COUNT(x)` returns `1, 1`.
+MySQL can use different conversion semantics when it implicitly merges or
+materializes a derived table. Explicit materialization boundaries such as
+`LIMIT` also expose a field. The no-op `OFFSET 0` is normalized away and does
+not create a materialization boundary.
+
+## Restore a verified v4.2 physical table dump
+
+A physical v1 table dump records schema and object checksums. It omits the
+source build and executable expression bindings. Use your source records to
+establish that the archive and affected expressions were authored by a GA
+release from `v4.2.0` through `v4.2.9` or by one of the verified hotfixes
+listed below. Obtain the SHA-256 of the original `manifest.json` from your
+verified backup records. The checksum identifies the archived bytes. The
+source records establish their provenance.
+
+| GA family | Verified exact hotfix labels |
+| --- | --- |
+| `v4.2.1` | `v4.2.1-hotfix-20260902`, `v4.2.1-hotfix-20260909`, `v4.2.1-hotfix-20260916`, `v4.2.1-hotfix-20261025`, `v4.2.1-hotfix-20261026`, `v4.2.1-hotfix-20261029`, `v4.2.1-hotfix-20261030`, `v4.2.1-hotfix-20261103`, `v4.2.1-hotfix-20261115`, `v4.2.1-hotfix-20261117` |
+| `v4.2.6` | `v4.2.6-hotfix-20261021`, `v4.2.6-hotfix-20261025` |
+| `v4.2.8` | `v4.2.8-hotfix-20261114`, `v4.2.8-hotfix-20261119`, `v4.2.8-hotfix-20261124` |
+
+Use the recorded hotfix label for these archives. The source-only
+`v4.2.1-hotfix-20261104` tag lacks a verified release artifact. The
+`v4.2.8-hotfix-20261126` and `v4.2.8-hotfix-20261127` releases added an explicit
+column charset marker to their v1 fingerprints. For archives outside the
+verified families, recover the original source and re-export a bound dump.
+
+Run as a restore administrator with the exact source release label. The
+target must be empty if it exists. With a verified manifest, LOAD can also
+recreate the target from the source definition.
+
+```sql
+LOAD TABLE restored FROM '/archive/table'
+  WITH RELEASE 'v4.2.8' CHECKSUM '<manifest-sha256>';
+```
+
+This option verifies the released schema fingerprint and each object
+checksum. It can recover `BIT_COUNT` on a FLOAT or DOUBLE column, including
+unary plus and minus on floating operands, or on explicit FLOAT and DOUBLE
+casts of supported numeric operands. In generated columns and CHECK
+comparison operands, addition, subtraction and multiplication of verified
+counts and nonnegative integer literals are supported when every intermediate
+result is nonnegative and exactly representable in DOUBLE. CHECK predicates
+can combine verified comparisons, BETWEEN predicates and boolean constants
+using AND, OR, XOR and NOT. An anonymous CHECK uses its released name only
+for matching the archive fingerprint. A supported folded numeric DEFAULT
+retains the value produced by the released binding.
+
+A matching target can contain numeric columns and supported native types,
+including BOOLEAN, DATE, TIME, DATETIME, TIMESTAMP, YEAR, UUID, BINARY,
+VARBINARY, JSON, VECF32 and VECF64. Schemas with these additional native
+types must be collation-independent. JSON and vector columns can carry data
+and have a NULL default. Persisted expressions that depend on their
+conversion or comparison are outside the verified scope. A verified v1
+archive can also contain a legacy bytewise VARCHAR payload. Create a matching
+empty target with `COLLATE=utf8mb4_bin`, or use a bytewise database default
+when LOAD creates the table. The text columns must retain the revision-zero
+bytewise comparison, including distinctions for trailing spaces. The
+verified text scope covers payload columns with an implicit or direct NULL
+default and independently encoded keys. A CHECK may test a bytewise VARCHAR
+column with `IS NULL` or `IS NOT NULL` and their `IS UNKNOWN` equivalents.
+It may also compare that column to an ordinary string literal using `=`
+or `<>`. Both the original SQL and the bound expression must prove the
+predicate reads the column directly. Boolean combinations can include
+these and other independently verified predicates. Composite primary
+keys must reproduce the released key order and schema fingerprint.
+Secondary indexes also require matching relation fingerprints and object
+checksums. Differences in historical schema rendering can prevent a match,
+for example when a MEDIUMINT column rendered as INT in the release hash.
+Ambiguous expression bindings or column scope cause the restore to fail.
+
+For an archive with uncertain provenance, recover an authoritative source
+copy. Upgrade that copy to a version that writes bound dumps, then export a
+new archive.
+
 ## Ambiguous snapshot ownership
 
 Some old system table snapshots can have names also used by branch protection.
