@@ -14,9 +14,22 @@
 
 package plan
 
+import "math"
+
 const (
 	SystemExternalRel = "e"
 )
+
+// EstimatedRowsInt64 bounds execution hints before converting a float estimate.
+func EstimatedRowsInt64(rows float64) int64 {
+	if math.IsNaN(rows) || rows <= 0 {
+		return 0
+	}
+	if rows >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(rows)
+}
 
 // when autocommit is set to false, and no active txn is started
 // an implicit txn need to be started for statements , like insert/delete/update

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "mixed",
+  "create_sql": "CREATE TABLE mixed (id INT PRIMARY KEY, d DOUBLE, payload VARCHAR(24),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED)",
+  "schema_hash": "14764ee0c107e3b3c382bdd8668ef06c2888e9530265b4219090a8bb09814a82",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "mixed",
+      "schema_hash": "14764ee0c107e3b3c382bdd8668ef06c2888e9530265b4219090a8bb09814a82",
+      "objects": [
+        {
+          "name": "01a2384b-6007-7bbd-9b6a-d10ce7dc6d19_00000",
+          "stats": "AaI4S2AHe72batEM59xtGQAAMDFhMjM4NGItNjAwNy03YmJkLTliNmEtZDEwY2U3ZGM2ZDE5XzAwMDAwAcICAADJAQAAJwcAAAYAAAABAAAAAQAAAAAAAAAVAAAAAAAAAAAAAAAAAAAAAAAAAAAABAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FssEAADFCwAAAg==",
+          "tombstone": false,
+          "size": 1227,
+          "sha256": "d02ff864201ad6ae125045ba87e78197511263c0767ae5b09bf5b6b5e8b2b1b8",
+          "fixture_path": "objects/01a2384b-6007-7bbd-9b6a-d10ce7dc6d19_00000"
+        }
+      ]
+    }
+  ]
+}

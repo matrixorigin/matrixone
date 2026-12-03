@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1306,7 +1307,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			//if need to shuffle objects
-			if plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			objRelData.AppendObj(&obj.ObjectStats)
@@ -1369,8 +1370,8 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 			logutil.Info(
 				"txn.table.ranges.log",
 				zap.String("name", tbl.tableDef.Name),
-				zap.String("exprs", plan2.FormatExprs(
-					rangesParam.BlockFilters, plan2.FormatOption{
+				zap.String("exprs", util.FormatExprs(
+					rangesParam.BlockFilters, util.FormatOption{
 						ExpandVec: false,
 						MaxDepth:  5,
 					},
@@ -1482,9 +1483,9 @@ func (tbl *txnTable) rangesOnePart(
 		logutil.Info(
 			"SLOW-RANGES:",
 			zap.String("table", tbl.tableDef.Name),
-			zap.String("exprs", plan2.FormatExprs(
+			zap.String("exprs", util.FormatExprs(
 				rangesParam.BlockFilters,
-				plan2.FormatOption{
+				util.FormatOption{
 					ExpandVec:       true,
 					ExpandVecMaxLen: 2,
 					MaxDepth:        5,
@@ -1560,7 +1561,7 @@ func (tbl *txnTable) rangesOnePart(
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-			if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			var meta objectio.ObjectDataMeta
@@ -3636,7 +3637,7 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	bytes, _ := keys.MarshalBinary()
 	colExpr := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), tbl.tableDef.Pkey.PkeyColName)
-	inExpr := plan2.MakeInExpr(
+	inExpr := util.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(keys.Length()),

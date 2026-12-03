@@ -166,6 +166,7 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 			if err != nil {
 				return err
 			}
+			txn.takeWorkspaceCopy(transferred.bat)
 			if len(renameColMap) > 0 {
 				transferred.attrs = slices.Clone(cur.attrs)
 				for i, attr := range transferred.attrs {
@@ -175,10 +176,48 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 				}
 			}
 			txn.appendWorkspaceEntryLocked(transferred)
+			txn.transferWorkspaceObjectSummariesLocked(cur, transferred)
 			txn.selectAllBatchRowsLocked(cur.bat)
 		}
 	}
 	return nil
+}
+
+// Compaction uses the summary both to open the table and to find the metadata
+// batch to rewrite. Both references must follow a file-backed write through ALTER.
+func (txn *Transaction) transferWorkspaceObjectSummariesLocked(from, to Entry) {
+	if from.typ != INSERT || from.fileName == "" || len(from.attrs) == 0 || from.attrs[0] != catalog.BlockMeta_BlockInfo {
+		return
+	}
+	objects := txn.cnObjsSummary[from.tableId]
+	if len(objects) == 0 {
+		return
+	}
+	type previousSummary struct {
+		id      types.Objectid
+		summary Summary
+	}
+	col, area := vector.MustVarlenaRawData(from.bat.Vecs[1])
+	previous := make([]previousSummary, 0, len(col))
+	for i := range col {
+		stats := objectio.ObjectStats(col[i].GetByteSlice(area))
+		id := *stats.ObjectName().ObjectId()
+		summary, ok := objects[id]
+		if !ok || summary.objBat != from.bat {
+			continue
+		}
+		previous = append(previous, previousSummary{id: id, summary: summary})
+		summary.tbName = to.tableName
+		summary.objBat = to.bat
+		objects[id] = summary
+	}
+	if len(previous) != 0 {
+		txn.restoreTxnTableFunc = append(txn.restoreTxnTableFunc, func() {
+			for _, obj := range previous {
+				objects[obj.id] = obj.summary
+			}
+		})
+	}
 }
 
 // computeInsertKeyRangeLocked encodes the entry's primary-key column once and
@@ -4035,6 +4074,7 @@ func (txn *Transaction) batchAllocNewRowIds(count int) (ret *vector.Vector, err 
 }
 
 func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
+	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
 
 	// Apply pending delete selections; fully-superseded entries are
@@ -5658,6 +5698,7 @@ func (txn *Transaction) delTransaction() {
 	colexec.MustGetServer(txn.engine.service).
 		RetireTxnWorkspaceSegments(&txn.workspaceSegments)
 	txn.cnObjsSummary = nil
+	txn.restoreTxnTableFunc = nil
 	txn.loadFiles = nil
 	txn.hasS3Op.Store(false)
 	txn.removed = true

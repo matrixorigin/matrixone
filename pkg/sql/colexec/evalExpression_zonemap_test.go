@@ -29,6 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -75,7 +77,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 
 	t.Run("ordinary named-zone range prunes", func(t *testing.T) {
@@ -91,7 +93,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 
 	t.Run("DST fold is conservative", func(t *testing.T) {
@@ -143,7 +145,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 
 	t.Run("between preserves common value scale", func(t *testing.T) {
@@ -168,7 +170,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		selected := colexec.EvaluateFilterByZoneMap(
 			proc.Ctx, proc, expr, makeDatetimeBlockMeta(value), map[int]int{0: 0}, zms, vecs,
 		)
-		require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 }
 
@@ -193,7 +195,7 @@ func TestNullableMembershipPruningAndResidual(t *testing.T) {
 			zms, vecs := makeZoneMapEvalScratch(expr)
 			baseline := proc.Mp().CurrNB()
 			selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, makeVarcharBlockMeta("key", "keep"), map[int]int{0: 0}, zms, vecs)
-			require.Equal(t, tc.selected, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+			require.Equal(t, tc.selected, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 			require.Equal(t, baseline, proc.Mp().CurrNB(), "pruning must release its temporary vectors")
 			folded, err := plan2.ConstantFold(batch.EmptyForConstFoldBatch, plan2.DeepCopyExpr(expr), proc, true, true)
 			require.NoError(t, err)
@@ -274,7 +276,7 @@ func TestEvaluateFilterByZoneMapStillPrunesFalseEquality(t *testing.T) {
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapAndKeepsKnownFalsePruning(t *testing.T) {
@@ -302,7 +304,7 @@ func TestEvaluateFilterByZoneMapAndKeepsKnownFalsePruning(t *testing.T) {
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapAndKeepsPossibleTrueBoolRange(t *testing.T) {
@@ -321,7 +323,7 @@ func TestEvaluateFilterByZoneMapAndKeepsPossibleTrueBoolRange(t *testing.T) {
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0, 1: 1}, zms, vecs)
-	require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapNotInExpandedWithBareNullPrunes(t *testing.T) {
@@ -345,7 +347,7 @@ func TestEvaluateFilterByZoneMapNotInExpandedWithBareNullPrunes(t *testing.T) {
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapUnknownResultIsConservative(t *testing.T) {
@@ -357,7 +359,7 @@ func TestEvaluateFilterByZoneMapUnknownResultIsConservative(t *testing.T) {
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapNullComparisonsPrune(t *testing.T) {
@@ -376,7 +378,7 @@ func TestEvaluateFilterByZoneMapNullComparisonsPrune(t *testing.T) {
 			zms, vecs := makeZoneMapEvalScratch(expr)
 
 			selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-			require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+			require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 		})
 	}
 
@@ -392,7 +394,7 @@ func TestEvaluateFilterByZoneMapNullComparisonsPrune(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 }
 
@@ -419,7 +421,7 @@ func TestEvaluateFilterByZoneMapInListWithUnknownMemberIsConservative(t *testing
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func TestEvaluateFilterByZoneMapInListWithUninitializedLHSIsConservative(t *testing.T) {
@@ -432,7 +434,7 @@ func TestEvaluateFilterByZoneMapInListWithUninitializedLHSIsConservative(t *test
 	zms, vecs := makeZoneMapEvalScratch(expr)
 
 	selected := colexec.EvaluateFilterByZoneMap(ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-	require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+	require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 }
 
 func makeVarcharMembershipExpr(t *testing.T, ctx context.Context, op, value string, withNull bool) *plan.Expr {
