@@ -15,10 +15,10 @@
 package plan
 
 import (
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // FirstRoundLimitExpr names the IndexSearchScan algorithm expression holding
@@ -41,7 +41,7 @@ type ScanOptions struct {
 
 // EncodeScanOptions returns the algo_options bytes of opts.
 func EncodeScanOptions(opts ScanOptions) ([]byte, error) {
-	return sonic.Marshal(opts)
+	return json.Marshal(opts)
 }
 
 // DecodeScanOptions returns the ScanOptions of algo_options bytes; empty bytes
@@ -51,7 +51,7 @@ func DecodeScanOptions(data []byte) (ScanOptions, error) {
 	if len(data) == 0 {
 		return opts, nil
 	}
-	if err := sonic.Unmarshal(data, &opts); err != nil {
+	if err := json.Unmarshal(data, &opts); err != nil {
 		return opts, moerr.NewInvalidInputNoCtxf("invalid ivfflat scan options: %v", err)
 	}
 	return opts, nil

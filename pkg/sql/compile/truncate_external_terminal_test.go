@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -29,6 +28,7 @@ import (
 	sqlkafka "github.com/matrixorigin/matrixone/pkg/sql/kafka"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // Every fixture here is json.Marshal of the tree.ExternParam the create path

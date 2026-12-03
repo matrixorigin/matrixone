@@ -6,11 +6,12 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestConnectClientOffsets(t *testing.T) {

@@ -12,6 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package json is the only package in MatrixOne that parses or writes JSON
+// text; every other package goes through it.
+//
+// The parser is a backend chosen at build time:
+//
+//	(default)       encoding/json, which the jsonv2 experiment (on by default
+//	                from Go 1.27) builds on encoding/json/v2, with a jsontext
+//	                Tokenizer
+//	json_std        encoding/json with a Tokenizer on Decoder.Token
+//	json_segmentio  github.com/segmentio/encoding/json
+//
+// A backend defines Backend, Marshal, MarshalIndent, Unmarshal,
+// unmarshalStrict, Valid, Compact, Indent, the Decoder, Encoder and
+// Tokenizer types with the methods documented on them, and their
+// constructors. To try another parser, add a backend under its own build tag
+// and run the package's tests, which check the contract every backend must
+// keep, and its benchmarks with that tag. Nothing outside this package
+// changes.
+//
+// This file holds the parts that do not depend on the backend. It must not
+// import other MatrixOne packages: everything, including moerr, depends on
+// this package.
 package json
 
 import (
@@ -19,13 +41,66 @@ import (
 	"strconv"
 
 	"github.com/itchyny/gojq"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/tidwall/pretty"
 )
 
+// These types are shared by every Go JSON library, so they are the vocabulary
+// of the API whatever the backend.
+type (
+	RawMessage            = json.RawMessage
+	Number                = json.Number
+	Delim                 = json.Delim
+	Token                 = json.Token
+	Marshaler             = json.Marshaler
+	Unmarshaler           = json.Unmarshaler
+	SyntaxError           = json.SyntaxError
+	UnmarshalTypeError    = json.UnmarshalTypeError
+	InvalidUnmarshalError = json.InvalidUnmarshalError
+)
+
+// jsonError is the package's error type: this package cannot use moerr,
+// which depends on it, and its errors are constants that errors.Is matches.
+type jsonError string
+
+func (e jsonError) Error() string { return string(e) }
+
+// MaxDepth is the deepest nesting of arrays and objects a JSON text may have,
+// as in encoding/json. Valid, Unmarshal, UnmarshalStrict and Decoder reject
+// deeper text without recursing into it, so hostile input cannot exhaust the
+// stack.
+const MaxDepth = 10000
+
+// ErrTokenSequence is the Tokenizer's error for a token after the top-level
+// value; the json_segmentio Tokenizer also returns it for other tokens out of
+// order (a missing comma or colon, a mismatched bracket), where the others
+// return their parser's syntax error. Truncated text is io.ErrUnexpectedEOF.
+const ErrTokenSequence = jsonError("json: invalid token sequence")
+
+// Kind is the kind of a Tokenizer's current token.
+type Kind uint8
+
+const (
+	KindInvalid Kind = iota
+	KindNull
+	KindBool
+	KindNum
+	KindString
+	// KindArray and KindObject are the kinds of '[' and '{'; ']' and '}' are
+	// KindInvalid with Delim set.
+	KindArray
+	KindObject
+)
+
+// UnmarshalStrict is Unmarshal that rejects object keys v has no field for.
+func UnmarshalStrict(data []byte, v any) error {
+	return unmarshalStrict(data, v)
+}
+
+const errTrailingText = jsonError("json: invalid text after top-level value")
+
 // MustMarshal must marshal json
-func MustMarshal(v interface{}) []byte {
-	d, err := json.Marshal(v)
+func MustMarshal(v any) []byte {
+	d, err := Marshal(v)
 	if err != nil {
 		panic(err)
 	}
@@ -33,15 +108,136 @@ func MustMarshal(v interface{}) []byte {
 }
 
 // MustUnmarshal must unmarshal json
-func MustUnmarshal(data []byte, v interface{}) {
-	if err := json.Unmarshal(data, v); err != nil {
+func MustUnmarshal(data []byte, v any) {
+	if err := Unmarshal(data, v); err != nil {
 		panic(err)
 	}
 }
 
 // Pretty pretty json
-func Pretty(v interface{}) []byte {
+func Pretty(v any) []byte {
 	return pretty.Pretty(MustMarshal(v))
+}
+
+// ErrNotExist is returned by Get for a key the object does not have.
+const ErrNotExist = jsonError("json: key does not exist")
+
+// Value is one JSON value in its text form.
+type Value struct {
+	raw RawMessage
+}
+
+// Get returns the value of key in the JSON object data. The error is
+// ErrNotExist when data is an object without key, or null, and a parse error
+// when data is not an object.
+func Get(data []byte, key string) (Value, error) {
+	var m map[string]RawMessage
+	if err := Unmarshal(data, &m); err != nil {
+		return Value{}, err
+	}
+	raw, ok := m[key]
+	if !ok {
+		return Value{}, ErrNotExist
+	}
+	return Value{raw: raw}, nil
+}
+
+// Raw returns the value's JSON text.
+func (v Value) Raw() string {
+	return string(v.raw)
+}
+
+func (v Value) isString() bool {
+	return len(v.raw) > 0 && v.raw[0] == '"'
+}
+
+// StrictString returns a string value; any other value is an error.
+func (v Value) StrictString() (string, error) {
+	if !v.isString() {
+		return "", jsonError("json: value is not a string")
+	}
+	var s string
+	err := Unmarshal(v.raw, &s)
+	return s, err
+}
+
+// String returns a string value, or the JSON text of a number, boolean or
+// null. An object or array is an error.
+func (v Value) String() (string, error) {
+	if v.isString() {
+		return v.StrictString()
+	}
+	if len(v.raw) == 0 || v.raw[0] == '{' || v.raw[0] == '[' {
+		return "", jsonError("json: value is not a scalar")
+	}
+	return string(v.raw), nil
+}
+
+// Int64 returns an integer value, or a string value holding an integer.
+func (v Value) Int64() (int64, error) {
+	s, err := v.String()
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
+
+// Visitor receives the values of a JSON text in document order from Walk.
+// An error returned by a method stops the walk and is returned by Walk.
+type Visitor interface {
+	OnNull() error
+	OnBool(b bool) error
+	OnString(s string) error
+	// OnNumber receives the number's text, so no precision is lost.
+	OnNumber(n Number) error
+	OnObjectBegin() error
+	OnObjectKey(key string) error
+	OnObjectEnd() error
+	OnArrayBegin() error
+	OnArrayEnd() error
+}
+
+const errInvalidText = jsonError("json: invalid JSON text")
+
+// Walk passes the values of the JSON text data to v without building them.
+// Invalid text is an error, and v sees nothing of it.
+func Walk(data []byte, v Visitor) error {
+	if !Valid(data) {
+		return errInvalidText
+	}
+	t := NewTokenizer(data)
+	for t.Next() {
+		var err error
+		switch t.Delim() {
+		case '{':
+			err = v.OnObjectBegin()
+		case '}':
+			err = v.OnObjectEnd()
+		case '[':
+			err = v.OnArrayBegin()
+		case ']':
+			err = v.OnArrayEnd()
+		default:
+			switch t.Kind() {
+			case KindString:
+				if t.IsKey() {
+					err = v.OnObjectKey(string(t.String()))
+				} else {
+					err = v.OnString(string(t.String()))
+				}
+			case KindNum:
+				err = v.OnNumber(Number(t.Raw()))
+			case KindBool:
+				err = v.OnBool(t.Bool())
+			case KindNull:
+				err = v.OnNull()
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return t.Err()
 }
 
 // RunJQOnString run jq on data.  If the result is a single value, return the value.
@@ -49,7 +245,7 @@ func Pretty(v interface{}) []byte {
 func RunJQOnString(jq string, data string) (any, error) {
 	var v any
 	if data != "" {
-		err := json.Unmarshal([]byte(data), &v)
+		err := Unmarshal([]byte(data), &v)
 		if err != nil {
 			return nil, err
 		}
@@ -97,43 +293,5 @@ func RunJQ(jq *gojq.Query, data any) (any, error) {
 		return res[0], nil
 	} else {
 		return res, nil
-	}
-}
-
-// RunJQInt run jq on data and return the int value.
-func RunJQInt(jq string, data string) (int, error) {
-	res, err := RunJQOnString(jq, data)
-	if err != nil {
-		return 0, err
-	}
-
-	switch v := res.(type) {
-	case int:
-		return v, nil
-	case float64:
-		return int(v), nil
-	case string:
-		return strconv.Atoi(v)
-	default:
-		return 0, moerr.NewInvalidInputf(moerr.Context(), "invalid jq result: %v", res)
-	}
-}
-
-// RunJQInt run jq on data and return the float64 value.
-func RunJQFloat(jq string, data string) (float64, error) {
-	res, err := RunJQOnString(jq, data)
-	if err != nil {
-		return 0, err
-	}
-
-	switch v := res.(type) {
-	case int:
-		return float64(v), nil
-	case float64:
-		return v, nil
-	case string:
-		return strconv.ParseFloat(v, 64)
-	default:
-		return 0, moerr.NewInvalidInputf(moerr.Context(), "invalid jq result: %v", res)
 	}
 }

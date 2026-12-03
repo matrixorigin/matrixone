@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,7 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	json2 "github.com/segmentio/encoding/json"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (bj ByteJson) String() string {
@@ -1842,176 +1841,88 @@ type parser struct {
 	ctx      context.Context
 	src      []byte
 	stack    []*Group
-	tz       *json2.Tokenizer
-	state    func(*parser) int
+	tz       *json.Tokenizer
 	top      Node
+	done     bool // the top-level value is complete
 	maxDepth int
 	depthErr error
 }
 
 func (p *parser) do() (Node, error) {
 	p.stack = make([]*Group, 0, 2)
-	p.tz = json2.NewTokenizer(p.src)
-	p.state = (*parser).stateBeginValue
+	p.tz = json.NewTokenizer(p.src)
+	for p.tz.Next() && p.token() {
+	}
+	err := p.tz.Err()
+	if err == nil && p.depthErr == nil {
+		return p.top, nil
+	}
+	for _, g := range p.stack {
+		g.free()
+	}
 	var z Node
-	for {
-		if !p.tz.Next() {
-			for _, g := range p.stack {
-				g.free()
-			}
-			return z, io.ErrUnexpectedEOF
+	if p.depthErr != nil {
+		return z, p.depthErr
+	}
+	sequence := errors.Is(err, json.ErrTokenSequence)
+	if p.done {
+		p.top.Free()
+		p.top = Node{}
+		if sequence {
+			return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
 		}
-		switch p.state(p) {
-		case scanError:
-			for _, g := range p.stack {
-				g.free()
-			}
-			if p.depthErr != nil {
-				return z, p.depthErr
-			}
-			if errors.Is(p.tz.Err, io.EOF) {
-				return z, io.ErrUnexpectedEOF
-			}
-			var se *json.SyntaxError
-			if p.tz.Remaining() == 0 && errors.As(p.tz.Err, &se) {
-				return z, io.ErrUnexpectedEOF
-			}
-			return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-		case scanEnd:
-			if p.tz.Next() {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
-			}
-			if p.tz.Err != nil {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-			}
-			return p.top, nil
-		}
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
 	}
+	if sequence {
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
+	}
+	// Truncated text, and a malformed token, are an unexpected EOF: callers
+	// such as the JSONLINE reader tell the two apart by the text.
+	return z, io.ErrUnexpectedEOF
 }
 
-const (
-	scanContinue = iota
-	scanEnd      // top-level value ended *before* this byte; known to be first "stop" result
-	scanError    // hit an error, scanner.err.
-)
-
-func (p *parser) stateBeginValue() int {
-	k := p.tz.Kind()
-
-	switch k.Class() {
-	case json2.Array:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateBeginValueOrEmpty
-		return scanContinue
-	case json2.Object:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateObjectKeyOrEmpty
-		return scanContinue
-	}
-
-	var n Node
-	switch k.Class() {
-	case json2.String:
-		n = Node{string(p.tz.String())}
-	case json2.Num:
-		n = Node{json.Number(p.tz.Value)}
-	case json2.Bool:
-		n = Node{p.tz.Bool()}
-	case json2.Null:
-		n = Node{nil}
-	default:
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: looking for beginning of value")
-		return scanError
-	}
-	if p.tz.Depth != 0 {
-		p.appendToLastGroup(n)
-		p.state = (*parser).stateEndValue
-		return scanContinue
-	}
-
-	p.top = n
-	p.state = nil
-	return scanEnd
-}
-
-func (p *parser) stateBeginValueOrEmpty() int {
-	if p.tz.Delim == ']' {
-		return p.stateEndValue()
-	}
-
-	return p.stateBeginValue()
-}
-
-func (p *parser) stateObjectKey() int {
-	if p.tz.Kind().Class() != json2.String || !p.tz.IsKey {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: object key")
-		return scanError
-	}
-
-	g := p.stack[len(p.stack)-1]
-	g.Keys = append(g.Keys, string(p.tz.String()))
-	p.state = (*parser).stateColon
-	return scanContinue
-}
-
-func (p *parser) stateObjectKeyOrEmpty() int {
-	if p.tz.Delim == '}' {
-		return p.stateEndValue()
-	}
-
-	return p.stateObjectKey()
-}
-
-func (p *parser) stateColon() int {
-	if p.tz.Delim != ':' {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: after object key")
-		return scanError
-	}
-	p.state = (*parser).stateBeginValue
-	return scanContinue
-}
-
-func (p *parser) stateEndValue() int {
-	if p.tz.Delim == ']' || p.tz.Delim == '}' {
+// token adds the tokenizer's current token to the document. It returns false
+// when the document is too deep.
+func (p *parser) token() bool {
+	tz := p.tz
+	switch tz.Delim() {
+	case '{', '[':
+		return p.openGroup(tz.Delim() == '{')
+	case '}', ']':
 		p.closeGroup()
-		if p.tz.Depth == 0 {
-			p.state = nil
-			return scanEnd
-		}
-		p.state = (*parser).stateEndValue
-		return scanContinue
+		return true
 	}
-
-	if p.tz.Delim == ',' {
+	if tz.IsKey() {
 		g := p.stack[len(p.stack)-1]
-		if g.Obj {
-			p.state = (*parser).stateObjectKey
-		} else {
-			p.state = (*parser).stateBeginValue
-		}
-		return scanContinue
+		g.Keys = append(g.Keys, string(tz.String()))
+		return true
 	}
-
-	p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: end value")
-	return scanError
+	var n Node
+	switch tz.Kind() {
+	case json.KindString:
+		n = Node{string(tz.String())}
+	case json.KindNum:
+		n = Node{json.Number(tz.Raw())}
+	case json.KindBool:
+		n = Node{tz.Bool()}
+	case json.KindNull:
+		n = Node{nil}
+	}
+	if len(p.stack) != 0 {
+		p.appendToLastGroup(n)
+	} else {
+		p.top, p.done = n, true
+	}
+	return true
 }
 
-func (p *parser) openGroup(k json2.Kind) bool {
+func (p *parser) openGroup(obj bool) bool {
 	if p.maxDepth > 0 && len(p.stack) >= p.maxDepth {
 		p.depthErr = newJSONDocumentDepthError(p.maxDepth)
-		p.tz.Err = p.depthErr
 		return false
 	}
 	g := reuse.Alloc[Group](nil)
-	g.Obj = k == json2.Object
+	g.Obj = obj
 	p.stack = append(p.stack, g)
 	return true
 }
@@ -2026,7 +1937,7 @@ func (p *parser) closeGroup() {
 	}
 
 	if len(p.stack) == 0 {
-		p.top = Node{g}
+		p.top, p.done = Node{g}, true
 		return
 	}
 	p.appendToLastGroup(Node{g})

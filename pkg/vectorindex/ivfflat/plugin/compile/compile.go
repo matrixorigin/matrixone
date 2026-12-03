@@ -27,13 +27,11 @@
 package compile
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -44,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfflatruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/runtime"
@@ -389,7 +388,7 @@ func ivfIndexCentroidsTable(
 		CountFromBuildTxn: forceSync,
 	}
 
-	listsval, err := sonic.Get([]byte(indexDef.IndexAlgoParams), catalog.IndexAlgoParamLists)
+	listsval, err := json.Get([]byte(indexDef.IndexAlgoParams), catalog.IndexAlgoParamLists)
 	if err != nil {
 		return err
 	}
@@ -526,7 +525,7 @@ func ivfIndexEntriesTable(
 	centroidsAlias := "centroids_cur"
 	indexColName := indexDef.Parts[0]
 	entrySelectExpr := sqlquote.Ident(indexColName)
-	if qv, qerr := sonic.Get([]byte(indexDef.IndexAlgoParams), catalog.Quantization); qerr == nil {
+	if qv, qerr := json.Get([]byte(indexDef.IndexAlgoParams), catalog.Quantization); qerr == nil {
 		if qstr, serr := qv.String(); serr == nil && qstr != "" {
 			if qt, ok := quantizer.ToVectorType(qstr); ok {
 				var dim int32

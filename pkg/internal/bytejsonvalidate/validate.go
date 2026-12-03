@@ -17,8 +17,9 @@ package bytejsonvalidate
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"unicode/utf8"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
