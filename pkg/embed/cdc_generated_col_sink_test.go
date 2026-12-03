@@ -1336,69 +1336,120 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 			t.Logf("checkpoint bound: task=%s phase=%s write_commit=%s checkpoint=%q",
 				task, phase, commitTS.ToString(), watermarkFor(task))
 		}
-		// ---------- (1) generated TIMESTAMP instant under an explicit isolated non-UTC default ------
-		// THE EXPLICIT ISOLATED NON-UTC SINK DEFAULT: the server's global
-		// time zone is pinned to +05:00 - independent of the host's ambient
-		// zone - and the pin is PROVED from a brand-new physical session (a
-		// fresh handle whose first connection is created after the SET
-		// GLOBAL; a pooled logical connection can predate the pin and keep
-		// its own session state). The original global value is retained and
-		// restored, with a verified read-back, in this closure's guaranteed
-		// cleanup, which runs BEFORE the harness tears the cluster down.
-		// The VERIFIER session is pinned to UTC explicitly, so every
-		// observed display and the epoch comparison below are deterministic;
-		// any drift FAILS the fixture - nothing here retries to mask it.
-		var originalGlobalTZ string
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.time_zone").Scan(&originalGlobalTZ))
-		require.NoError(t, execSQL(ctx, db, "SET GLOBAL time_zone = '+05:00'"))
-		defer func() {
-			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer restoreCancel()
-			if _, err := db.ExecContext(restoreCtx, "SET GLOBAL time_zone = '"+originalGlobalTZ+"'"); err != nil {
-				t.Errorf("restore global time_zone failed: %v", err)
-			}
-			var restored string
-			if err := db.QueryRowContext(restoreCtx, "SELECT @@GLOBAL.time_zone").Scan(&restored); err != nil {
-				t.Errorf("read back restored global time_zone failed: %v", err)
-			} else if restored != originalGlobalTZ {
-				t.Errorf("global time_zone was not restored: original=%q restored=%q", originalGlobalTZ, restored)
-			}
-		}()
-		{
-			probeDB, probeErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, probeErr)
-			defer func() { _ = probeDB.Close() }()
-			var probedDefault string
-			require.NoError(t, probeDB.QueryRowContext(ctx, "SELECT @@session.time_zone").Scan(&probedDefault))
-			require.Equal(t, "+05:00", probedDefault,
-				"a brand-new physical session must observe the pinned +05:00 default")
+		// Capture the task identity while its catalog row still exists. A
+		// watermark row proves an initial pipeline effect, while the copied
+		// rows and commit-bound checkpoint prove actual stream execution.
+		resolveTaskID := func(task string) string {
+			t.Helper()
+			var id string
+			require.Eventuallyf(t, func() bool {
+				return db.QueryRowContext(ctx,
+					"SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name = ?", task).Scan(&id) == nil
+			}, 10*time.Second, 200*time.Millisecond,
+				"the %s task row must exist to bind its real identity", task)
+			require.NotEmpty(t, id)
+			return id
 		}
-		vconn, vconnErr := db.Conn(ctx)
-		require.NoError(t, vconnErr)
-		defer func() { _ = vconn.Close() }()
-		_, vconnSetErr := vconn.ExecContext(ctx, "SET time_zone = '+00:00'")
-		require.NoError(t, vconnSetErr)
-		var verifierTZ string
-		require.NoError(t, vconn.QueryRowContext(ctx, "SELECT @@session.time_zone").Scan(&verifierTZ))
-		require.Equal(t, "+00:00", verifierTZ)
+		awaitTaskReady := func(task string) string {
+			t.Helper()
+			id := resolveTaskID(task)
+			require.Eventuallyf(t, func() bool {
+				var n int
+				return db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?", id).Scan(&n) == nil && n >= 1
+			}, 45*time.Second, 300*time.Millisecond,
+				"the %s task (id %s) must register its pipeline effect (its watermark row) before this scenario writes; that row predates completed admission, so this is only a precondition - real attachment stays proven by the row-copy and the checkpoint bound below", task, id)
+			return id
+		}
+		awaitTaskGone := func(task, id string) {
+			t.Helper()
+			require.Eventuallyf(t, func() bool {
+				var wm, taskRows int
+				if err := db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id = ?", id).Scan(&wm); err != nil {
+					return false
+				}
+				if err := db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM mo_catalog.mo_cdc_task WHERE task_id = ?", id).Scan(&taskRows); err != nil {
+					return false
+				}
+				return wm == 0 && taskRows == 0
+			}, 45*time.Second, 300*time.Millisecond,
+				"the %s task (id %s) must be FULLY torn down: its watermark row removed AND its task row gone, checked independently (no name JOIN, which can hide leftover rows and live work)", task, id)
+		}
+		// bestEffortDrop is the failed-path safety net: unlike cleanupExec it
+		// never fails the test, so each scenario's explicit hard drop at its
+		// successful end can be harmlessly re-attempted at teardown, while a
+		// scenario that fails before its explicit drop still gets its task
+		// dropped during unwind.
+		bestEffortDrop := func(step, query string) func() {
+			return func() {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cleanupCancel()
+				if _, err := db.ExecContext(cleanupCtx, query); err != nil {
+					t.Logf("best-effort cleanup %s ignored: %v", step, err)
+				}
+			}
+		}
+
+		// Keep the non-UTC default on the receiving account. Changing the
+		// source account's global time zone would mix time zones in the task
+		// service pool and invalidate its timestamp-based ownership comparison.
+		var sourceDefaultTZ string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.time_zone").Scan(&sourceDefaultTZ))
+		require.NoError(t, execSQL(ctx, db, "CREATE ACCOUNT cdc_rp_tz_sink ADMIN_NAME 'admin' IDENTIFIED BY '111'"))
+		defer cleanupExec("drop timestamp sink account", "DROP ACCOUNT IF EXISTS cdc_rp_tz_sink")()
+		sinkDSN := fmt.Sprintf("cdc_rp_tz_sink#admin:111@tcp(127.0.0.1:%d)/", port)
+		sinkURI := fmt.Sprintf("mysql://cdc_rp_tz_sink#admin:111@127.0.0.1:%d", port)
+		sinkDB, sinkErr := sql.Open("mysql", sinkDSN)
+		require.NoError(t, sinkErr)
+		defer sinkDB.Close()
+		require.NoError(t, execSQL(ctx, sinkDB, "SET GLOBAL time_zone = '+05:00'"))
+		require.NoError(t, execSQL(ctx, sinkDB, "CREATE DATABASE cdc_rp_sink"))
+		probeSinkDefault := func() {
+			probe, probeErr := sql.Open("mysql", sinkDSN)
+			require.NoError(t, probeErr)
+			defer probe.Close()
+			var sessionTZ string
+			require.NoError(t, probe.QueryRowContext(ctx, "SELECT @@SESSION.time_zone").Scan(&sessionTZ))
+			require.Equal(t, "+05:00", sessionTZ, "the sink default must reach a fresh physical connection")
+		}
+		probeSinkDefault()
+		var sourceDefaultAfter string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.time_zone").Scan(&sourceDefaultAfter))
+		require.Equal(t, sourceDefaultTZ, sourceDefaultAfter, "the sink default must not alter daemon ownership sessions")
+		sourceConn, sourceConnErr := db.Conn(ctx)
+		require.NoError(t, sourceConnErr)
+		defer sourceConn.Close()
+		sinkConn, sinkConnErr := sinkDB.Conn(ctx)
+		require.NoError(t, sinkConnErr)
+		defer sinkConn.Close()
+		for _, conn := range []*sql.Conn{sourceConn, sinkConn} {
+			_, setErr := conn.ExecContext(ctx, "SET SESSION time_zone = '+00:00'")
+			require.NoError(t, setErr)
+			var verifierTZ string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@SESSION.time_zone").Scan(&verifierTZ))
+			require.Equal(t, "+00:00", verifierTZ)
+		}
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_src.tzts (id INT PRIMARY KEY, a INT, g TIMESTAMP GENERATED ALWAYS AS (FROM_UNIXTIME(a)) STORED, gfr TIMESTAMP(6) GENERATED ALWAYS AS (DATE_ADD(FROM_UNIXTIME(a), INTERVAL 123456 MICROSECOND)) STORED)"))
-		require.NoError(t, execSQL(ctx, db,
+		require.NoError(t, execSQL(ctx, sinkDB,
 			"CREATE TABLE cdc_rp_sink.tzts (id INT PRIMARY KEY, a INT, g TIMESTAMP, gfr TIMESTAMP(6))"))
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_tz '%s' 'matrixone' '%s' 'cdc_rp_src.tzts:cdc_rp_sink.tzts' {'Level'='table', 'NoFull'='true'}",
-			uri, uri)))
-		defer cleanupExec("drop tzts cdc task", "DROP CDC TASK cdc_rp_task_tz")()
+			uri, sinkURI)))
+		defer bestEffortDrop("drop tzts cdc task", "DROP CDC TASK cdc_rp_task_tz")()
+		tzTaskID := awaitTaskReady("cdc_rp_task_tz")
 		tzCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.tzts (id, a) VALUES (1, 1709236800)")
 		var srcG, expectedG, dstG string
 		var srcGfr, dstGfr string
-		require.NoError(t, vconn.QueryRowContext(ctx,
+		require.NoError(t, sourceConn.QueryRowContext(ctx,
 			"SELECT g, gfr FROM cdc_rp_src.tzts WHERE id = 1").Scan(&srcG, &srcGfr))
 		require.Eventually(t, func() bool {
-			vqErr := vconn.QueryRowContext(ctx, "SELECT g, gfr FROM cdc_rp_sink.tzts WHERE id = 1").Scan(&dstG, &dstGfr)
+			vqErr := sinkConn.QueryRowContext(ctx, "SELECT g, gfr FROM cdc_rp_sink.tzts WHERE id = 1").Scan(&dstG, &dstGfr)
 			return vqErr == nil
 		}, 60*time.Second, 300*time.Millisecond, "the timestamp witness row must reach the sink")
-		require.NoError(t, vconn.QueryRowContext(ctx,
+		require.NoError(t, sourceConn.QueryRowContext(ctx,
 			"SELECT FROM_UNIXTIME(a) FROM cdc_rp_src.tzts WHERE id = 1").Scan(&expectedG))
 		require.Equalf(t, srcG, expectedG, "the source materialized instant must be the from_unixtime instant")
 		require.Equalf(t, srcG, dstG,
@@ -1408,13 +1459,15 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.Truef(t, strings.Contains(dstGfr, ".123456"),
 			"the witnessed fraction must be the nonzero supported fraction: %q", dstGfr)
 		var epoch string
-		require.NoError(t, vconn.QueryRowContext(ctx,
+		require.NoError(t, sinkConn.QueryRowContext(ctx,
 			"SELECT UNIX_TIMESTAMP(gfr) FROM cdc_rp_sink.tzts WHERE id = 1").Scan(&epoch))
 		require.Equalf(t, "1709236800.123456", epoch,
 			"the copied instant must carry the exact UTC epoch including the nonzero fraction: got=%q", epoch)
-		t.Logf("timezone witness: global_before=%q default_probe=+05:00 verifier=%q instant=%q fractional=%q epoch=%q",
-			originalGlobalTZ, verifierTZ, dstG, dstGfr, epoch)
+		t.Logf("timezone witness: source_global=%q default_probe=+05:00 verifiers=UTC instant=%q fractional=%q epoch=%q",
+			sourceDefaultTZ, dstG, dstGfr, epoch)
 		checkpointAtLeast("cdc_rp_task_tz", "tz-copy", tzCommit)
+		cleanupExec("drop tzts cdc task", "DROP CDC TASK cdc_rp_task_tz")()
+		awaitTaskGone("cdc_rp_task_tz", tzTaskID)
 
 		// ---------- (2) generated VARBINARY byte-exact copy, nontrivial hex plus NULL ------
 		require.NoError(t, execSQL(ctx, db,
@@ -1424,7 +1477,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_vb '%s' 'matrixone' '%s' 'cdc_rp_src.vb:cdc_rp_sink.vb' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
-		defer cleanupExec("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
+		defer bestEffortDrop("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
+		vbTaskID := awaitTaskReady("cdc_rp_task_vb")
 		vbCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.vb (id, ip) VALUES (1, '1.2.3.4'), (2, NULL)")
 		var srcHex, dstHex sql.NullString
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_src.vb WHERE id = 1").Scan(&srcHex))
@@ -1439,6 +1493,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.False(t, dstHex2.Valid, "the NULL payload must replicate as NULL")
 		t.Logf("varbinary witness: hex=%q null=nil", dstHex.String)
 		checkpointAtLeast("cdc_rp_task_vb", "vb-copy", vbCommit)
+		cleanupExec("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
+		awaitTaskGone("cdc_rp_task_vb", vbTaskID)
 
 		// ---------- (3a) a COPIED generated key keeps the ordinary ODKU semantics ------
 		require.NoError(t, execSQL(ctx, db,
@@ -1448,7 +1504,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_pkw '%s' 'matrixone' '%s' 'cdc_rp_src.pkw:cdc_rp_sink.pkw' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
-		defer cleanupExec("drop pkw cdc task", "DROP CDC TASK cdc_rp_task_pkw")()
+		defer bestEffortDrop("drop pkw cdc task", "DROP CDC TASK cdc_rp_task_pkw")()
+		pkwTaskID := awaitTaskReady("cdc_rp_task_pkw")
 		pkwCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkw (a) VALUES (1)")
 		var wA, wG int
 		require.Eventually(t, func() bool {
@@ -1458,6 +1515,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.Equalf(t, 1, wA, "the copied key target row content arrives")
 		require.Equalf(t, 2, wG, "the copied key target must receive the COPIED materialized key value")
 		checkpointAtLeast("cdc_rp_task_pkw", "pkw-copy", pkwCommit)
+		cleanupExec("drop pkw cdc task", "DROP CDC TASK cdc_rp_task_pkw")()
+		awaitTaskGone("cdc_rp_task_pkw", pkwTaskID)
 
 		// ---------- (3b) the matching generated target with a FULL task: initial snapshot, then key-changing update and delete ------
 		require.NoError(t, execSQL(ctx, db,
@@ -1470,7 +1529,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_pkg '%s' 'matrixone' '%s' 'cdc_rp_src.pkg:cdc_rp_sink.pkg' {'Level'='table'}",
 			uri, uri)))
-		defer cleanupExec("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
+		defer bestEffortDrop("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
+		pkgTaskID := awaitTaskReady("cdc_rp_task_pkg")
 		var sA, sG int
 		require.Eventually(t, func() bool {
 			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkg").Scan(&sA, &sG)
@@ -1497,6 +1557,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 			return rows == 0
 		}, 60*time.Second, 300*time.Millisecond, "the delete must remove the row through the actual sink")
 		checkpointAtLeast("cdc_rp_task_pkg", "pkg-delete", pkgDel)
+		cleanupExec("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
+		awaitTaskGone("cdc_rp_task_pkg", pkgTaskID)
 		// Only a SUCCESSFUL zero query counts: re-check the exact row state
 		// after the commit-bound acknowledgement, with the read error
 		// checked instead of discarded.
@@ -1524,7 +1586,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_pkd '%s' 'matrixone' '%s' 'cdc_rp_src.pkd:cdc_rp_sink.pkd' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
-		defer cleanupExec("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
+		defer bestEffortDrop("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
+		pkdTaskID := awaitTaskReady("cdc_rp_task_pkd")
 		var seededA, seededV, seededG int
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT a, v, g FROM cdc_rp_sink.pkd").Scan(&seededA, &seededV, &seededG))
 		require.Equal(t, 1, seededA, "the observed intermediate seed row (first application): physical key")
@@ -1541,6 +1604,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		}, 60*time.Second, 300*time.Millisecond,
 			"the duplicate generated-key INSERT must actually APPLY through the real sink: exactly one row carrying the new payload")
 		checkpointAtLeast("cdc_rp_task_pkd", "pkd-duplicate", pkdCommit)
+		cleanupExec("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
+		awaitTaskGone("cdc_rp_task_pkd", pkdTaskID)
 		// Post-ack exactness: after the commit-bound acknowledgement the
 		// single physical row must hold the distinguished duplicate payload,
 		// with no stale seed row and no unobserved substitution.
@@ -1564,7 +1629,8 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_fr '%s' 'matrixone' '%s' 'cdc_rp_src.fr:cdc_rp_sink.fr' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
-		defer cleanupExec("drop fr cdc task", "DROP CDC TASK cdc_rp_task_fr")()
+		defer bestEffortDrop("drop fr cdc task", "DROP CDC TASK cdc_rp_task_fr")()
+		frTaskID := awaitTaskReady("cdc_rp_task_fr")
 		frCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.fr (id, a) VALUES (1, 10)")
 		var frG, frA int
 		require.Eventually(t, func() bool {
@@ -1576,5 +1642,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.Equalf(t, 11, frG, "the target recomputes the forward-referenced generated expression")
 		t.Logf("forward-reference witness: g=%d", frG)
 		checkpointAtLeast("cdc_rp_task_fr", "fr-copy", frCommit)
+		cleanupExec("drop fr cdc task", "DROP CDC TASK cdc_rp_task_fr")()
+		awaitTaskGone("cdc_rp_task_fr", frTaskID)
 	})
 }
