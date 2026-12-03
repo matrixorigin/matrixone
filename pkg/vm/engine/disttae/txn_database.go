@@ -306,12 +306,30 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic(fmt.Sprintf("delete table %v-%v failed %v, %v", rel.GetTableID(ctx), rel.GetTableName(), len(rowids), len(colPKs)))
 	}
 
+	var logicalIndexRowID types.Rowid
 	{ // 2. delete the row from mo_tables
 
 		bat, err := catalog.GenDropTableTuple(rowid, accountId, id, db.databaseId,
 			name, db.databaseName, txn.proc.Mp(), packer)
 		if err != nil {
 			return nil, err
+		}
+		if !forAlter && toDelTbl.logicalId != 0 {
+			// Prove ownership before staging any catalog deletes. A historical
+			// mapping can have the same logical ID but name another table.
+			count, indexRowID, matches, err := db.readLogicalIdIndexEntry(
+				ctx, db.op.SnapshotTS(), toDelTbl.logicalId, bat.Vecs[1].GetBytesAt(0))
+			if err != nil {
+				bat.Clean(txn.proc.Mp())
+				return nil, err
+			}
+			if count > 1 || (count == 1 && indexRowID == (types.Rowid{})) {
+				bat.Clean(txn.proc.Mp())
+				return nil, moerr.NewInternalErrorf(ctx, "invalid logical ID index mapping for logical ID %d", toDelTbl.logicalId)
+			}
+			if matches {
+				logicalIndexRowID = indexRowID
+			}
 		}
 		if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID); bat.RowCount() > 0 {
 			// the deleted table is not created by this txn
@@ -360,8 +378,8 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 
 	{ // 4. sync logical_id index table after mo_columns delete (only for non-alter operations)
 		// This must be after mo_columns to maintain entry ordering for TN's ParseEntryList
-		if !forAlter {
-			if err := db.syncLogicalIdIndexDelete(ctx, toDelTbl.logicalId); err != nil {
+		if logicalIndexRowID != (types.Rowid{}) {
+			if err := db.deleteLogicalIdIndexEntry(logicalIndexRowID, toDelTbl.logicalId); err != nil {
 				return nil, err
 			}
 		}
@@ -799,8 +817,10 @@ func CanRewriteQueryPublicationSourceIndex(database engine.Database, logicalID u
 	return ok && logicalID != 0
 }
 
-// QueryPublicationSourceFence checks whether the logical-ID index row exists.
-// Registration rewrites it or backfills the key for older source metadata,
+// QueryPublicationSourceFence checks whether the logical-ID index has one valid
+// row owned by this source. A DDL probe falls back to the publisher guard if
+// the row is missing, ambiguous, or owned by another source.
+// Registration rewrites a matching row or backfills the key for older source metadata,
 // so replacement DDL conflicts with its write without modifying schema.
 // The caller supplies the relation and holds its snapshot fixed during the check.
 func QueryPublicationSourceFence(ctx context.Context, database engine.Database, table string, logicalID uint64, write bool) (bool, error) {
@@ -813,31 +833,6 @@ func QueryPublicationSourceFence(ctx context.Context, database engine.Database, 
 		return false, err
 	}
 	snapshot := db.op.SnapshotTS()
-	sql := fmt.Sprintf("select %s, %s from %s.%s where %s = %d",
-		catalog.Row_ID, catalog.IndexTablePrimaryColName, catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
-		catalog.IndexTableIndexColName, logicalID)
-	result, err := execReadSql(defines.AttachAccountId(ctx, catalog.System_Account), db.op, sql, true)
-	if err != nil {
-		return false, err
-	}
-	defer result.Close()
-	if !db.op.SnapshotTS().Equal(snapshot) {
-		return false, moerr.NewTxnNeedRetry(ctx)
-	}
-	var rowID types.Rowid
-	var primaryKey []byte
-	count := 0
-	result.ReadRows(func(n int, cols []*vector.Vector) bool {
-		count += n
-		if count > 1 {
-			return false
-		}
-		if n == 1 && !cols[0].IsNull(0) && !cols[1].IsNull(0) {
-			rowID = vector.GetFixedAtNoTypeCheck[types.Rowid](cols[0], 0)
-			primaryKey = cols[1].GetBytesAt(0)
-		}
-		return true
-	})
 	var packer *types.Packer
 	put := db.getEng().packerPool.Get(&packer)
 	defer put.Put()
@@ -845,13 +840,18 @@ func QueryPublicationSourceFence(ctx context.Context, database engine.Database, 
 	packer.EncodeUint32(account)
 	packer.EncodeStringType([]byte(db.databaseName))
 	packer.EncodeStringType([]byte(table))
-	if count != 0 && (count != 1 || !bytes.Equal(primaryKey, packer.Bytes())) {
+	count, rowID, matches, err := db.readLogicalIdIndexEntry(ctx, snapshot, logicalID, packer.Bytes())
+	if err != nil {
+		return false, err
+	}
+	hasFence := count == 1 && rowID != (types.Rowid{}) && matches
+	if !write {
+		return hasFence, nil
+	}
+	if count != 0 && !hasFence {
 		return false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	if !write {
-		return count == 1, nil
-	}
-	if count == 1 {
+	if hasFence {
 		if err := db.deleteLogicalIdIndexEntry(rowID, logicalID); err != nil {
 			return false, err
 		}
@@ -864,6 +864,39 @@ func QueryPublicationSourceFence(ctx context.Context, database engine.Database, 
 	txn.queryPublicationSnapshot = snapshot
 	txn.Unlock()
 	return true, nil
+}
+
+func (db *txnDatabase) readLogicalIdIndexEntry(
+	ctx context.Context, snapshot timestamp.Timestamp, logicalID uint64, primaryKey []byte,
+) (count int, rowID types.Rowid, matches bool, err error) {
+	// A point lookup can stop after its first match. An inclusive single-key
+	// range still prunes unrelated blocks and allows detection of duplicates.
+	sql := fmt.Sprintf("select %s, %s from %s.%s where %s between %d and %d limit 2",
+		catalog.Row_ID, catalog.IndexTablePrimaryColName, catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+		catalog.IndexTableIndexColName, logicalID, logicalID)
+	result, err := execReadSql(defines.AttachAccountId(ctx, catalog.System_Account), db.op, sql, true)
+	if err != nil {
+		return 0, types.Rowid{}, false, err
+	}
+	defer result.Close()
+	if !db.op.SnapshotTS().Equal(snapshot) {
+		return 0, types.Rowid{}, false, moerr.NewTxnNeedRetry(ctx)
+	}
+	result.ReadRows(func(n int, cols []*vector.Vector) bool {
+		count += n
+		if count > 1 {
+			return false
+		}
+		if n == 1 && !cols[0].IsNull(0) && !cols[1].IsNull(0) {
+			key := cols[1].GetBytesAt(0)
+			if len(key) != 0 {
+				rowID = vector.GetFixedAtNoTypeCheck[types.Rowid](cols[0], 0)
+				matches = bytes.Equal(key, primaryKey)
+			}
+		}
+		return true
+	})
+	return count, rowID, matches, nil
 }
 
 type queryPublicationPublisherWrite struct {

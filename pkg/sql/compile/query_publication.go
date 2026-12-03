@@ -126,8 +126,7 @@ func queryPublicationUsesSourceFence(meta txn.TxnMeta) bool {
 }
 
 // Direct DROP uses its source-key delete even when RC moves the snapshot.
-// If DROP sees no index row, use the publisher barrier to prevent registration
-// from backfilling a key that DROP has no tombstone for.
+// Use the publisher barrier when the index has no usable row for the source.
 func (c *Compile) lockMissingQueryPublicationSourceIndex(database, name string, def *plan.TableDef) error {
 	if !queryPublicationDependencySource(database, name, def) {
 		return nil
