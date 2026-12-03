@@ -72,6 +72,11 @@ select id from docs where category = 1 order by cosine_distance(v,'[1,1]') limit
 select id from docs where category = 1 order by l2_distance(w,'[0,0]') limit 3;
 select id from docs where category = 1 order by l2_distance(v,'[0,0]');
 
+-- A window function in the select list sees only the rows the ranked query returns.
+select id, row_number() over (order by id) as rn from docs where category = 1 order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+select id, row_number() over (order by id) as rn from docs where category = 1 and w is not null order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+select id from docs where category = 1 order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+
 set session experimental_ivf_index = @saved_ivf;
 set session enable_vector_prefilter_by_default = @saved_pre;
 set session enable_vector_auto_mode_by_default = @saved_auto;

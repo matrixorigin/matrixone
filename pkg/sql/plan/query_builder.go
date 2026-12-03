@@ -6926,7 +6926,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
-		if len(ctx.windows) == 0 && len(ctx.times) == 0 {
+		if len(ctx.times) == 0 {
 			var notNull []*plan.Expr
 			if notNull, err = builder.vectorNotNullFilters(ctx, boundOrderBys, astRankOption != nil,
 				astLimit != nil && astLimit.Count != nil); err != nil {

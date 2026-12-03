@@ -191,6 +191,18 @@ select id from docs where category = 1 order by l2_distance(v,'[0,0]');
 2  𝄀
 1  𝄀
 3
+select id, row_number() over (order by id) as rn from docs where category = 1 order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  rn[-5,64,0]  𝄀
+1  ¦  1  𝄀
+3  ¦  2
+select id, row_number() over (order by id) as rn from docs where category = 1 and w is not null order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  rn[-5,64,0]  𝄀
+1  ¦  1  𝄀
+3  ¦  2
+select id from docs where category = 1 order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1  𝄀
+3
 set session experimental_ivf_index = @saved_ivf;
 set session enable_vector_prefilter_by_default = @saved_pre;
 set session enable_vector_auto_mode_by_default = @saved_auto;

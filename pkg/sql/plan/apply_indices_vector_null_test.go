@@ -241,6 +241,7 @@ func TestRankedVectorQueryShapesRejectNullVectors(t *testing.T) {
 		{"argument alias", `select id, w as q from vnull order by l2_distance(q,'[0,0]') limit 2 by rank with option 'mode=force'`, "w"},
 		{"duplicate alias", `select id as d, l2_distance(w,'[0,0]') as d from vnull order by d limit 2 by rank with option 'mode=force'`, "w"},
 		{"group key", `select w, count(*) from vnull group by w order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force'`, "w"},
+		{"window projection", `select id, row_number() over (order by id) as rn from vnull order by l2_distance(w,'[0,0]') limit 1 by rank with option 'mode=force'`, "w"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := nullVectorPlan(t, tc.sql)
@@ -253,6 +254,7 @@ func TestUnrankedIndexedShapesRejectNullVectors(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{"secondary key", `select id from vnull order by l2_distance(v,'[0,0]'), id limit 2`},
 		{"join", `select a.id from vnull a join vnull b on a.id = b.id order by l2_distance(a.v,'[0,0]') limit 2`},
+		{"window projection", `select id, row_number() over (order by id) as rn from vnull order by l2_distance(v,'[0,0]') limit 2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := nullVectorPlan(t, tc.sql)
@@ -276,4 +278,9 @@ func TestHasNonDistFnFilterChecksScanTag(t *testing.T) {
 	}
 	require.False(t, hasNonDistFnFilter([]*plan.Expr{notNull(7)}, 7, 1, "l2_distance", nil))
 	require.True(t, hasNonDistFnFilter([]*plan.Expr{notNull(8)}, 7, 1, "l2_distance", nil))
+}
+
+func TestRankedWindowArgumentKeepsNullVectors(t *testing.T) {
+	query := nullVectorPlan(t, `select id from vnull order by l2_distance(first_value(w) over (order by id),'[0,0]') limit 1 by rank with option 'mode=force'`)
+	requireNoScanRejects(t, notNullColumns(query, query.Steps[0]), "w")
 }

@@ -55,7 +55,7 @@ func (builder *QueryBuilder) vectorNotNullFilters(ctx *BindContext, orderBys []*
 		}
 		col := arg.GetCol()
 		if col == nil || col.RelPos == ctx.projectTag || col.RelPos == ctx.groupTag || col.RelPos == ctx.aggregateTag ||
-			!types.T(arg.Typ.Id).IsArrayRelate() {
+			col.RelPos == ctx.windowTag || !types.T(arg.Typ.Id).IsArrayRelate() {
 			continue
 		}
 		if seen[[2]int32{col.RelPos, col.ColPos}] {
