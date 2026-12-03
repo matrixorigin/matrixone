@@ -6814,9 +6814,15 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 		}
 
+		boundSelectClause := selectClause
+		if where := rankedVectorNotNullWhere(selectClause, astOrderBy, astRankOption); where != selectClause.Where {
+			rankedClause := *selectClause
+			rankedClause.Where = where
+			boundSelectClause = &rankedClause
+		}
 		if nodeID, selectList, lockNode, notCacheable, boundTimeWindowGroupBy, havingBinder, boundHavingList, err = builder.bindSelectClause(
 			ctx,
-			selectClause,
+			boundSelectClause,
 			astOrderBy,
 			astLimit,
 			astTimeWindow,

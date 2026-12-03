@@ -54,7 +54,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	// Any scan filter prunes candidates after the search, so execution
 	// over-fetches the candidate budget from k (#26869).
-	hasScanFilters := len(scanNode.FilterList) > 0
+	hasScanFilters := hasFilterBesidesNotNull(scanNode, s.partPos)
 
 	// Filters that reference only INCLUDE columns or the primary key are
 	// serialized to JSON and applied by the search on the device; the rest
@@ -101,7 +101,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	// mode=iterative widens the search only when the search evaluates every filter,
 	// itself or through membership: a residual filter drops rows the search cannot count.
-	iterative := vectorRankMode(vecCtx) == "iterative" && (len(scanNode.FilterList) == 0 || usePreFilter)
+	iterative := vectorRankMode(vecCtx) == "iterative" && (!hasFilterBesidesNotNull(scanNode, s.partPos) || usePreFilter)
 	algoOptions, err := s.algoOptions(predsJSON, iterative)
 	if err != nil {
 		return 0, err
@@ -219,7 +219,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			searchNode.RuntimeFilterProbeList = nil
 			searchNode.Stats.ForceOneCN = false
 			searchNode.IndexSearchScan.PostFilterOverFetch = hasScanFilters
-			if iterative && len(scanNode.FilterList) > 0 {
+			if iterative && hasFilterBesidesNotNull(scanNode, s.partPos) {
 				if searchNode.IndexSearchScan.AlgoOptions, err = s.algoOptions(predsJSON, false); err != nil {
 					return 0, err
 				}

@@ -1399,6 +1399,11 @@ func isDistFnRangeFilter(filter *plan.Expr, partPos int32, origFuncName string, 
 // hasNonDistFnFilter reports whether filters has a filter isDistFnRangeFilter rejects.
 func hasNonDistFnFilter(filters []*plan.Expr, partPos int32, origFuncName string, vecLitArg *plan.Expr) bool {
 	for _, filter := range filters {
+		if fn := filter.GetF(); fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
+			(fn.Func.ObjName == "isnotnull" || fn.Func.ObjName == "is_not_null") &&
+			fn.Args[0].GetCol() != nil && fn.Args[0].GetCol().ColPos == partPos {
+			continue
+		}
 		if !isDistFnRangeFilter(filter, partPos, origFuncName, vecLitArg) {
 			return true
 		}
