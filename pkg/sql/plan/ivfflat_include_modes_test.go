@@ -312,9 +312,22 @@ func TestIvfNullableRowsStayOutsideNarrowingAndInsidePagination(t *testing.T) {
 			require.Equal(t, uint64(5), right.Limit.GetLit().GetU64Val())
 			require.Nil(t, right.Offset)
 			ReCalcNodeStats(right.NodeId, builder, false, true, true)
-			require.True(t, right.GetStats().GetForceOneCN())
 			require.Len(t, right.BlockFilterList, 1)
 			require.Equal(t, root.BindingTags[0], sort.OrderBy[0].Expr.GetCol().RelPos)
+
+			// Check before the optional join-locality pass: ordinary scans may
+			// have their flags reset there, hiding an accidental query-wide pin.
+			// Use explicit estimates, not GetExecType's missing-stats fallback.
+			for _, node := range builder.qry.Nodes {
+				if node.Stats == nil {
+					node.Stats = DefaultMinimalStats()
+				}
+			}
+			sort.Stats.BlockNum = int32(BlockThresholdForOneCN) + 1
+			sort.Stats.Cost = float64(costThresholdForOneCN) + 1
+			require.Equal(t, ExecTypeAP_MULTICN, GetExecType(builder.qry, false, false))
+			require.Equal(t, ExecTypeAP_ONECN, GetExecType(builder.qry, true, false),
+				"transaction-local DDL still prevents distributed execution")
 		})
 	}
 }

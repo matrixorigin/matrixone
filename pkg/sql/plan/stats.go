@@ -1366,11 +1366,6 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				}
 			}
 		}
-		// In a rolling upgrade older readers can mistake absent vector-column
-		// metadata for zero NULLs. Evaluate this branch on the planning CN.
-		if node.ExtraOptions == ivfNullRowsScan && node.Stats != nil {
-			node.Stats.ForceOneCN = true
-		}
 
 	case plan.Node_FILTER:
 		node.Stats.Cost = childStats.Cost
