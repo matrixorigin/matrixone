@@ -7395,45 +7395,28 @@ func (s *Scope) CreateCDC(c *Compile) error {
 		return moerr.NewInternalErrorf(ctx, "taskService is nil")
 	}
 
-	// 4. Create a task job function
-	createTaskJob := func(
-		ctx context.Context,
-		tx taskservice.SqlExecutor,
-	) (ret int, err error) {
-		// Ensure ParameterUnit is available in ctx for helpers using config.GetParameterUnit(ctx)
+	_, err = taskService.AddCDCTask(ctx, opts.BuildTaskMetadata(), details, func(ctx context.Context, tx executor.TxnExecutor) (int, error) {
 		if ctx.Value(config.ParameterUnitKey) == nil {
 			if v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables("parameter-unit"); ok {
-				if pu, ok2 := v.(*config.ParameterUnit); ok2 && pu != nil {
+				if pu, ok := v.(*config.ParameterUnit); ok && pu != nil {
 					ctx = context.WithValue(ctx, config.ParameterUnitKey, pu)
 				}
 			}
 		}
-		if err = validateCDCTargetIdentityCatalog(ctx, tx); err != nil {
+		if err := cdc.ValidateTaskCreationCatalog(ctx, tx); err != nil {
 			return 0, err
 		}
-
-		var (
-			insertSql    string
-			rowsAffected int64
-		)
-
-		// Generate SQL for inserting tasks
-		if insertSql, err = opts.ToInsertTaskSQL(ctx, tx); err != nil {
+		insert, err := opts.ToInsertTaskSQL(ctx, tx)
+		if err != nil {
 			return 0, err
 		}
-
-		// Execute SQL and obtain the number of affected rows
-		if rowsAffected, err = ExecuteAndGetRowsAffected(ctx, tx, insertSql); err != nil {
+		result, err := tx.Exec(insert, executor.StatementOption{})
+		if err != nil {
 			return 0, err
 		}
-
-		return int(rowsAffected), nil
-	}
-
-	// 5. Add CDC task
-	_, err = taskService.AddCDCTask(
-		ctx, opts.BuildTaskMetadata(), details, createTaskJob,
-	)
+		defer result.Close()
+		return int(result.AffectedRows), nil
+	})
 
 	return err
 }
@@ -7667,64 +7650,15 @@ func (opts *CDCCreateTaskOptions) BuildTaskDetails() (details *task.Details, err
 		opts.UserInfo.UserName, opts.TaskName, opts.TaskId), nil
 }
 
-var initAesKeyBySqlExecutor = func(
-	ctx context.Context,
-	executor taskservice.SqlExecutor,
-	accountId uint32,
-) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
-
-	var (
-		encryptedKey string
-		cnt          int64
-	)
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
-
-	if cnt, err = ForeachQueriedRow(
-		ctx,
-		executor,
-		querySql,
-		func(ctx context.Context, rows *sql.Rows) (bool, error) {
-			if cnt > 0 {
-				return false, nil
-			}
-			if err2 := rows.Scan(&encryptedKey); err2 != nil {
-				return false, err2
-			}
-			cnt++
-			return true, nil
-		},
-	); err != nil {
-		return
-	} else if cnt == 0 {
-		return moerr.NewInternalError(ctx, "no data key")
-	}
-
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
-		ctx,
-		encryptedKey,
-		[]byte(config.GetParameterUnit(ctx).SV.KeyEncryptionKey),
-	)
-	return
-}
-
-var ForeachQueriedRow = taskservice.ForeachQueriedRow
-
 func (opts *CDCCreateTaskOptions) ToInsertTaskSQL(
 	ctx context.Context,
-	tx taskservice.SqlExecutor,
+	tx executor.TxnExecutor,
 ) (sql string, err error) {
 	var encodedSinkPwd string
 	if !opts.UseConsole {
-		if err = initAesKeyBySqlExecutor(
-			ctx, tx, catalog.System_Account,
-		); err != nil {
-			return
-		}
-		if encodedSinkPwd, err = opts.SinkUriInfo.GetEncodedPassword(); err != nil {
-			return
+		encodedSinkPwd, err = cdc.EncodeTaskPassword(ctx, tx, opts.SinkUriInfo.Password, config.GetParameterUnit(ctx).SV.KeyEncryptionKey)
+		if err != nil {
+			return "", err
 		}
 	}
 
@@ -8023,23 +7957,6 @@ func compileProtocolVersion(c *Compile) int64 {
 		}
 	}
 	return defines.MORPCVersion4
-}
-
-func validateCDCTargetIdentityCatalog(ctx context.Context, tx taskservice.SqlExecutor) error {
-	rows, err := tx.QueryContext(ctx,
-		"SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")
-	if err != nil {
-		return moerr.NewNotSupportedf(ctx,
-			"CDC target identity catalog columns are not available: %v", err)
-	}
-	defer rows.Close()
-	if rows.Next() {
-		return moerr.NewInternalError(ctx, "CDC target identity catalog probe unexpectedly returned a row")
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	return nil
 }
 
 func validateStableInitialSnapshotCompileProtocol(

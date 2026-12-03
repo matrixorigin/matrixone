@@ -98,45 +98,32 @@ func setCDCOptionTestExecutor(t *testing.T, service string, exec *recordingInter
 }
 
 func TestValidateCDCTargetIdentityCatalog(t *testing.T) {
-	const query = "SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0"
 	for _, tc := range []struct {
 		name      string
-		setup     func(sqlmock.Sqlmock)
+		rows      int
+		queryErr  error
 		wantError string
 	}{
-		{
-			name: "supported catalog",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
-			},
-		},
-		{
-			name: "missing columns",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnError(fmt.Errorf("unknown column"))
-			},
-			wantError: "target identity catalog columns are not available",
-		},
-		{
-			name: "unexpected row",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}).AddRow(uint64(1), "id"))
-			},
-			wantError: "probe unexpectedly returned a row",
-		},
+		{name: "supported catalog"},
+		{name: "missing columns", queryErr: fmt.Errorf("unknown column"), wantError: "target identity catalog columns are not available"},
+		{name: "unexpected row", rows: 1, wantError: "probe unexpectedly returned a row"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-			require.NoError(t, err)
-			defer db.Close()
-			tc.setup(mock)
-			err = validateCDCTargetIdentityCatalog(context.Background(), db)
+			tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				require.Equal(t, "SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0", sql)
+				if tc.queryErr != nil {
+					return executor.Result{}, tc.queryErr
+				}
+				result := executor.NewMemResult(nil, mpool.MustNewZero())
+				result.NewBatchWithRowCount(tc.rows)
+				return result.GetResult(), nil
+			}, nil)
+			err := cdc.ValidateTaskCreationCatalog(context.Background(), tx)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantError)
 			}
-			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }

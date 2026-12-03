@@ -821,12 +821,12 @@ type TaskService interface {
 	// GetStorage returns the task storage
 	GetStorage() TaskStorage
 
-	// AddCDCTask Update cdc task in one transaction
+	// AddCDCTask registers CDC coverage and its daemon task in one transaction.
 	AddCDCTask(
 		context.Context,
 		task.TaskMetadata,
 		*task.Details,
-		func(context.Context, SqlExecutor) (int, error),
+		CDCTaskWriter,
 	) (int, error)
 
 	// UpdateCDCTask Update cdc task in one transaction
@@ -924,7 +924,7 @@ type TaskStorage interface {
 	// captured effect-eligible status without mutating its heartbeat.
 	ValidateDaemonTask(ctx context.Context, task task.DaemonTask) (bool, error)
 	// AddCDCTask insert cdcTask and daemonTask
-	AddCDCTask(context.Context, task.DaemonTask, func(context.Context, SqlExecutor) (int, error)) (int, error)
+	AddCDCTask(context.Context, task.DaemonTask, CDCTaskWriter) (int, error)
 	// UpdateCDCTask Update cdc task in one transaction
 	UpdateCDCTask(
 		context.Context,

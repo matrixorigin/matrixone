@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"database/sql"
 	"regexp"
 	"time"
 
@@ -24,10 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
-	"go.uber.org/zap"
 )
 
 const (
@@ -448,55 +445,6 @@ var CDCCheckPitrGranularity = func(
 var (
 	getGlobalPuWrapper = getPu
 )
-
-var initAesKeyBySqlExecutor = func(
-	ctx context.Context,
-	executor taskservice.SqlExecutor,
-	accountId uint32,
-	service string,
-) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
-
-	var (
-		encryptedKey string
-		cnt          int64
-	)
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
-
-	if cnt, err = ForeachQueriedRow(
-		ctx,
-		executor,
-		querySql,
-		func(ctx context.Context, rows *sql.Rows) (bool, error) {
-			if cnt > 0 {
-				return false, nil
-			}
-			if err2 := rows.Scan(&encryptedKey); err2 != nil {
-				return false, err2
-			}
-			cnt++
-			return true, nil
-		},
-	); err != nil {
-		return
-	} else if cnt == 0 {
-		return moerr.NewInternalError(ctx, "no data key")
-	}
-
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
-		ctx,
-		encryptedKey,
-		[]byte(getGlobalPuWrapper(service).SV.KeyEncryptionKey),
-	)
-	logutil.Debug(
-		"cdc.frontend.util.decrypt_key",
-		zap.String("encrypted-key", encryptedKey),
-		zap.Error(err),
-	)
-	return
-}
 
 func CDCStrToTime(tsStr string, tz *time.Location) (time.Time, error) {
 	return cdc.CDCStrToTime(tsStr, tz)

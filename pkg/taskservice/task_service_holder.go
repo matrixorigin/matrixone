@@ -60,7 +60,7 @@ func NewTaskServiceHolder(
 	rt runtime.Runtime,
 	addressFactory func(context.Context, bool) (string, error)) TaskServiceHolder {
 	return NewTaskServiceHolderWithTaskStorageFactorySelector(rt, addressFactory, func(username, password, database string) TaskStorageFactory {
-		return newMySQLBasedTaskStorageFactory(username, password, database)
+		return newMySQLBasedTaskStorageFactory(rt, username, password, database)
 	})
 }
 
@@ -747,7 +747,7 @@ func (s *refreshableTaskStorage) ValidateDaemonTask(
 	return valid, err
 }
 
-func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, error) {
+func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback CDCTaskWriter) (int, error) {
 	v, lastAddress, err := s.AddCdcTaskSub(ctx, dt, callback)
 	if err != nil {
 		s.maybeRefresh(lastAddress)
@@ -755,7 +755,7 @@ func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonT
 	return v, err
 }
 
-func (s *refreshableTaskStorage) AddCdcTaskSub(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, string, error) {
+func (s *refreshableTaskStorage) AddCdcTaskSub(ctx context.Context, dt task.DaemonTask, callback CDCTaskWriter) (int, string, error) {
 	var v int
 	var err error
 	s.mu.RLock()
@@ -897,12 +897,14 @@ func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress string
 }
 
 type mysqlBasedStorageFactory struct {
+	rt          runtime.Runtime
 	dsnTemplate string
 }
 
 // newMySQLBasedTaskStorageFactory creates a mysql based task storage factory using the special username, password and database
-func newMySQLBasedTaskStorageFactory(username, password, database string) TaskStorageFactory {
+func newMySQLBasedTaskStorageFactory(rt runtime.Runtime, username, password, database string) TaskStorageFactory {
 	return &mysqlBasedStorageFactory{
+		rt: rt,
 		dsnTemplate: fmt.Sprintf("%s:%s@tcp(%s)/%s?readTimeout=15s&writeTimeout=15s&timeout=15s&parseTime=true&loc=Local",
 			username,
 			password,
@@ -911,7 +913,7 @@ func newMySQLBasedTaskStorageFactory(username, password, database string) TaskSt
 }
 
 func (f *mysqlBasedStorageFactory) Create(address string) (TaskStorage, error) {
-	return newMysqlTaskStorage(fmt.Sprintf(f.dsnTemplate, address))
+	return newMysqlTaskStorage(f.rt, fmt.Sprintf(f.dsnTemplate, address))
 }
 
 type fixedTaskStorageFactory struct {

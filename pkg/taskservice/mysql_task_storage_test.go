@@ -31,8 +31,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"go.uber.org/zap"
 )
 
 func TestRequestDaemonTaskStatusSQL(t *testing.T) {
@@ -513,10 +519,7 @@ func TestSQLTaskRunInSqlMock(t *testing.T) {
 func newMockStorage(t *testing.T) (*mysqlTaskStorage, sqlmock.Sqlmock) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)
-	return &mysqlTaskStorage{
-		db:             db,
-		cdcAdmissionDB: db,
-	}, mock
+	return &mysqlTaskStorage{db: db}, mock
 }
 
 func newCdcInfo(t *testing.T) task.DaemonTask {
@@ -591,35 +594,13 @@ func newInsertDaemonTaskExpect(t *testing.T, mock sqlmock.Sqlmock) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 }
 
-func expectCDCSchemaEvolutionLock(mock sqlmock.Sqlmock) *sqlmock.ExpectedQuery {
-	return mock.ExpectQuery(catalog.SchemaEvolutionAdmissionSQL + " for share")
-}
-
-func expectCDCSchemaEvolutionGrant(mock sqlmock.Sqlmock) {
-	expectCDCSchemaEvolutionLock(mock).
-		WillReturnRows(sqlmock.NewRows([]string{"rel_id"}).AddRow(1)).RowsWillBeClosed()
-}
-
-func TestAddCdcTask(t *testing.T) {
+func TestUpdateCdcTask(t *testing.T) {
 	storage, mock := newMockStorage(t)
 
 	dt := newCdcInfo(t)
 
-	mock.ExpectBegin()
-	expectCDCSchemaEvolutionGrant(mock)
-	newInsertDaemonTaskExpect(t, mock)
-
-	callback := func(context.Context, SqlExecutor) (int, error) {
-		return 1, nil
-	}
-	mock.ExpectCommit()
-	affected, err := storage.AddCDCTask(
-		context.Background(),
-		dt,
-		callback,
-	)
-	assert.NoError(t, err)
-	assert.Greater(t, affected, 0)
+	var affected int
+	var err error
 
 	mock.ExpectBegin()
 
@@ -861,10 +842,10 @@ func TestDaemonTaskInSqlMock(t *testing.T) {
 }
 
 func TestNewMysqlTaskStorage(t *testing.T) {
-	invalid, err := newMysqlTaskStorage("root@tcp(localhost)/mo_task?parseTime=invalid")
+	invalid, err := newMysqlTaskStorage(nil, "root@tcp(localhost)/mo_task?parseTime=invalid")
 	require.Error(t, err)
 	require.Nil(t, invalid)
-	store, err := newMysqlTaskStorage("root:111@tcp(127.0.0.1:3306)/mo_task")
+	store, err := newMysqlTaskStorage(nil, "root:111@tcp(127.0.0.1:3306)/mo_task")
 	require.NoError(t, err)
 	require.NotNil(t, store)
 	require.NoError(t, store.Close())
@@ -2034,126 +2015,117 @@ func TestValidateDaemonTaskIsReadOnlyAndExact(t *testing.T) {
 	})
 }
 
-func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
+type cdcRegistrationTestExecutor struct {
+	executor.SQLExecutor
+	execTxn func(context.Context, func(executor.TxnExecutor) error, executor.Options) error
+}
+
+func (e cdcRegistrationTestExecutor) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+	return e.execTxn(ctx, fn, opts)
+}
+
+func cdcRegistrationRuntime(exec executor.SQLExecutor) runtime.Runtime {
+	rt := runtime.NewRuntime(metadata.ServiceType_CN, "cdc-registration-test", zap.NewNop())
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, exec)
+	return rt
+}
+
+func cdcAdmissionLockResult() executor.Result {
+	result := executor.NewMemResult(nil, mpool.MustNewZero())
+	result.NewBatchWithRowCount(1)
+	return result.GetResult()
+}
+
+func TestAddCDCTaskTransaction(t *testing.T) {
 	ctx := context.Background()
-	d := newCdcInfo(t)
-
-	t.Run("disabled", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		DebugCtlTaskFramework(true)
-		n, err := storage.AddCDCTask(ctx, d, nil)
-		DebugCtlTaskFramework(false)
-		require.NoError(t, err)
-		require.Equal(t, 0, n)
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-	})
-
-	t.Run("begin tx error", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin().WillReturnError(errors.New("begin failed"))
-		_, err := storage.AddCDCTask(ctx, d, nil)
-		require.Error(t, err)
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-	})
-
-	queryErr := errors.New("admission query failed")
-	rowErr := errors.New("admission row read failed")
+	dt := newCdcInfo(t)
+	const writeCoverage = "write coverage"
+	failure := errors.New("injected failure")
 	for _, tc := range []struct {
-		name string
-		rows *sqlmock.Rows
-		err  error
+		name          string
+		expectedCalls int
+		wantErr       string
 	}{
-		{name: "admission query error", err: queryErr},
-		{name: "admission row read error", rows: sqlmock.NewRows([]string{"rel_id"}).AddRow(1).RowError(0, rowErr), err: rowErr},
-		{name: "missing admission row", rows: sqlmock.NewRows([]string{"rel_id"})},
+		{name: "success", expectedCalls: 3},
+		{name: "lock query error", expectedCalls: 1, wantErr: "injected failure"},
+		{name: "missing admission row", expectedCalls: 1, wantErr: "schema evolution admission row is missing"},
+		{name: "coverage error", expectedCalls: 2, wantErr: "injected failure"},
+		{name: "daemon insert error", expectedCalls: 3, wantErr: "injected failure"},
+		{name: "rows affected mismatch", expectedCalls: 3, wantErr: "add cdc task status failed"},
+		{name: "commit error", expectedCalls: 3, wantErr: "injected failure"},
+		{name: "callback panic", expectedCalls: 1, wantErr: "callback panic"},
 	} {
-		t.Run(tc.name+" rolls back before callback", func(t *testing.T) {
-			storage, mock := newMockStorage(t)
-			mock.ExpectBegin()
-			query := expectCDCSchemaEvolutionLock(mock)
-			if tc.rows == nil {
-				query.WillReturnError(tc.err)
-			} else {
-				query.WillReturnRows(tc.rows).RowsWillBeClosed()
-			}
-			mock.ExpectRollback()
-			n, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-				t.Error("called task writer before acquiring the admission lock")
-				return 1, nil
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				calls++
+				switch calls {
+				case 1:
+					require.Equal(t, catalog.SchemaEvolutionAdmissionSQL+" for share", sql)
+					switch tc.name {
+					case "lock query error":
+						return executor.Result{}, failure
+					case "missing admission row":
+						return executor.Result{}, nil
+					}
+					return cdcAdmissionLockResult(), nil
+				case 2:
+					require.Equal(t, writeCoverage, sql)
+					if tc.name == "coverage error" {
+						return executor.Result{}, failure
+					}
+					return executor.Result{AffectedRows: 1}, nil
+				case 3:
+					require.True(t, strings.HasPrefix(sql, insertDaemonTask))
+					if tc.name == "daemon insert error" {
+						return executor.Result{}, failure
+					}
+					if tc.name == "rows affected mismatch" {
+						return executor.Result{}, nil
+					}
+					return executor.Result{AffectedRows: 1}, nil
+				default:
+					t.Fatal("unexpected SQL in task registration")
+					return executor.Result{}, nil
+				}
+			}, nil)
+			storage := &mysqlTaskStorage{rt: cdcRegistrationRuntime(cdcRegistrationTestExecutor{
+				execTxn: func(_ context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+					require.True(t, opts.HasAccountID())
+					require.Equal(t, uint32(catalog.System_Account), opts.AccountID())
+					require.Equal(t, catalog.MOTaskDB, opts.Database())
+					require.True(t, opts.HasTxnMode())
+					require.Equal(t, txn.TxnMode_Pessimistic, opts.TxnMode())
+					require.True(t, opts.HasTxnIsolation())
+					require.Equal(t, txn.TxnIsolation_RC, opts.TxnIsolation())
+					if err := fn(tx); err != nil {
+						return err
+					}
+					if tc.name == "commit error" {
+						return failure
+					}
+					return nil
+				},
+			})}
+			n, err := storage.AddCDCTask(ctx, dt, func(_ context.Context, writer executor.TxnExecutor) (int, error) {
+				require.Same(t, tx, writer)
+				if tc.name == "callback panic" {
+					panic("callback panic")
+				}
+				result, err := writer.Exec(writeCoverage, executor.StatementOption{})
+				defer result.Close()
+				return int(result.AffectedRows), err
 			})
-			require.Zero(t, n)
-			if tc.err != nil {
-				require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.expectedCalls, calls)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Zero(t, n)
 			} else {
-				require.ErrorContains(t, err, "schema evolution admission row is missing")
+				require.NoError(t, err)
+				require.Equal(t, 1, n)
 			}
-			mock.ExpectClose()
-			require.NoError(t, storage.Close())
-			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
-
-	t.Run("callback rollback join error", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin()
-		expectCDCSchemaEvolutionGrant(mock)
-		mock.ExpectRollback().WillReturnError(errors.New("rollback failed"))
-		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-			return 0, errors.New("callback failed")
-		})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "callback failed")
-		require.Contains(t, err.Error(), "rollback failed")
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-	})
-
-	t.Run("rows affected mismatch", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin()
-		expectCDCSchemaEvolutionGrant(mock)
-		newInsertDaemonTaskExpect(t, mock)
-		mock.ExpectRollback()
-		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-			return 2, nil
-		})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "add cdc task status failed")
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-	})
-
-	t.Run("commit error", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin()
-		expectCDCSchemaEvolutionGrant(mock)
-		newInsertDaemonTaskExpect(t, mock)
-		mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
-		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-			return 1, nil
-		})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "commit failed")
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-	})
-	t.Run("callback panic rolls back", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin()
-		expectCDCSchemaEvolutionGrant(mock)
-		mock.ExpectRollback()
-		require.PanicsWithValue(t, "callback panic", func() {
-			_, _ = storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-				panic("callback panic")
-			})
-		})
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-
 }
 
 func TestUpdateCDCTaskBranchesInSqlMock(t *testing.T) {
