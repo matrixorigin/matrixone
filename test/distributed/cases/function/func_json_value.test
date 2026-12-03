@@ -143,6 +143,16 @@ select json_value('"2024-01-02"', '$' returning date default '2024-01-02 12:34:5
 select json_value('"2024-01-02"', '$' returning date default '2024-01-02 12:34:56' on error);
 select json_value(null, '$[' returning time(6) null on error);
 select json_value(null, '$[') as legacy_null;
+-- Legacy overloads short-circuit NULL inputs before parsing and honor row selection.
+select json_value(cast(null as json), '$[') as json_null, json_value('invalid document', null) as path_null;
+drop table if exists json_value_legacy_nulls;
+create table json_value_legacy_nulls (id int primary key, j json, txt varchar(32), p varchar(16));
+insert into json_value_legacy_nulls values (1, null, null, '$['), (2, null, null, '$['), (3, '{"a":1}', 'invalid document', null), (4, '{}', '{}', '$.a'), (5, '{"a":5}', '{"a":5}', '$.a'), (6, '{}', 'invalid document', '$[');
+select id, json_value(j, p) as jv, json_value(txt, p) as tv from json_value_legacy_nulls where id between 1 and 2 order by id;
+select id, json_value(j, p) as jv, json_value(txt, p) as tv from json_value_legacy_nulls where id < 6 order by id;
+select id from json_value_legacy_nulls where id < 6 and json_value(j, p) is null order by id;
+select json_value(j, p null on error) as jv from json_value_legacy_nulls where id = 1;
+drop table json_value_legacy_nulls;
 create table json_value_temporal (id int primary key, doc json, text_doc varchar(100), t time(6) generated always as (json_value(doc, '$.t' returning time(6) default '01:02:03' on error)) stored, key t_idx(t));
 insert into json_value_temporal(id, doc, text_doc) values (1, '{"t":"2024-01-02 12:34:56"}', '{"t":"2024-01-02 12:34:56"}'), (2, '{"t":"12:34:56"}', '{"t":"12:34:56"}');
 select id, t, json_value(text_doc, '$.t' returning time(6) default '01:02:03' on error) as text_t from json_value_temporal order by id;

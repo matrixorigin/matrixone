@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -712,4 +714,41 @@ func TestGenViewTableDefPreservesJSONValueReturnType(t *testing.T) {
 	rebound, err := BuildPlan(ctx, reparsed, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, tableDef.Cols[0].Typ, rebound.GetDdl().GetCreateView().GetTableDef().Cols[0].Typ)
+}
+
+func TestTableDumpLegacyJSONValueFoldedDefault(t *testing.T) {
+	compiler := floatCatalogCompiler(t)
+	proc := compiler.GetProcess()
+	creation := function.WithLegacyFloatStringFormatting(
+		context.WithValue(compiler.GetContext(), historicalFloatDefaultFoldingKey{}, true))
+	compiler.SetContext(creation)
+	proc.Ctx = creation
+	stmt, err := parsers.ParseOne(creation, dialect.MYSQL,
+		`create table t(d varchar(64) default (json_value('1e20', '$')))`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	source := built.GetDdl().GetCreateTable().GetTableDef()
+	stored := source.Cols[0].Default.Expr
+	require.NotNil(t, stored.GetLit())
+	require.Equal(t, "100000000000000000000", stored.GetLit().GetSval())
+
+	// Released nullability inference marked this folded constant NOT NULL.
+	// Rebinding must match its bytes even when the current function is nullable.
+	stored.Typ.NotNullable = true
+	reading := context.Background()
+	compiler.SetContext(reading)
+	proc.Ctx = reading
+	before := proto.Clone(source)
+	_, err = AnalyzeTableDumpBindings(compiler, source, nil)
+	require.NoError(t, err)
+	_, err = AnalyzeTableDumpBindings(compiler, source, source)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(before, source))
+
+	tampered := proto.Clone(source).(*plan.TableDef)
+	tampered.Cols[0].Default.Expr.GetLit().Value = &plan.Literal_Sval{Sval: "forged"}
+	_, err = AnalyzeTableDumpBindings(compiler, source, tampered)
+	require.ErrorContains(t, err, "cannot verify bound default expression")
 }

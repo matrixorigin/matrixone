@@ -2093,9 +2093,9 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `json_value`
 	{
 		functionId: JSON_VALUE,
-		// JSON_VALUE handles NULL documents, response policies and conversion
-		// failures itself. It therefore must not use the generic STRICT
-		// short-circuit path.
+		// The class is shared by all overloads. Overloads 0 and 1 return
+		// NULL for either NULL input. Overload 2 validates a non-NULL path
+		// before returning NULL for a NULL document. Each kernel handles NULLs.
 		class:   plan.Function_NONE,
 		layout:  STANDARD_FUNCTION,
 		checkFn: jsonValueCheckFn,

@@ -1407,11 +1407,6 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				return changed && sameTableDumpBoundExpression(want, normalized), nil
 			}
 			eras := append([]tableDumpBindingMode(nil), modes...)
-			if visit.hasLegacyJSONValue {
-				for _, era := range eras {
-					modes = append(modes, era|tableDumpBindingLegacyFloatFormatting)
-				}
-			}
 			if hasLegacyFloatStringCast(want) {
 				for _, era := range eras {
 					modes = append(modes, era|tableDumpBindingLegacyFloat)
