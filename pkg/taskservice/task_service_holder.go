@@ -131,12 +131,13 @@ func (h *taskServiceHolder) Get() (TaskService, bool) {
 }
 
 type refreshableTaskStorage struct {
-	rt             runtime.Runtime
-	refreshC       chan string
-	stopper        *stopper.Stopper
-	addressFactory func(context.Context, bool) (string, error)
-	storeFactory   TaskStorageFactory
-	mu             struct {
+	rt               runtime.Runtime
+	refreshC         chan string
+	stopper          *stopper.Stopper
+	addressFactory   func(context.Context, bool) (string, error)
+	storeFactory     TaskStorageFactory
+	cdcRegistrations sync.WaitGroup
+	mu               struct {
 		sync.RWMutex
 		closed      bool
 		lastAddress string
@@ -178,6 +179,7 @@ func (s *refreshableTaskStorage) Close() error {
 		err = s.mu.store.Close()
 	}
 	s.mu.Unlock()
+	s.cdcRegistrations.Wait()
 	s.stopper.Stop()
 	close(s.refreshC)
 	return err
@@ -748,25 +750,35 @@ func (s *refreshableTaskStorage) ValidateDaemonTask(
 }
 
 func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback CDCTaskWriter) (int, error) {
-	v, lastAddress, err := s.AddCdcTaskSub(ctx, dt, callback)
+	s.mu.RLock()
+	if s.mu.closed {
+		s.mu.RUnlock()
+		return 0, ErrNotReady
+	}
+	store := s.mu.store
+	if mysql, ok := store.(*mysqlTaskStorage); ok {
+		// Registration uses the CN's executor, whose lifetime is independent of
+		// the refreshable SQL pool. Drain accepted calls on Close without holding
+		// up refresh, queries, or heartbeats while a registration waits for a lock.
+		s.cdcRegistrations.Add(1)
+		s.mu.RUnlock()
+		defer s.cdcRegistrations.Done()
+		return mysql.AddCDCTask(ctx, dt, callback)
+	}
+
+	var v int
+	var err error
+	lastAddress := s.mu.lastAddress
+	if store == nil {
+		err = ErrNotReady
+	} else if err = store.PingContext(ctx); err == nil {
+		v, err = store.AddCDCTask(ctx, dt, callback)
+	}
+	s.mu.RUnlock()
 	if err != nil {
 		s.maybeRefresh(lastAddress)
 	}
 	return v, err
-}
-
-func (s *refreshableTaskStorage) AddCdcTaskSub(ctx context.Context, dt task.DaemonTask, callback CDCTaskWriter) (int, string, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddCDCTask(ctx, dt, callback)
-	}
-	return v, lastAddress, err
 }
 
 func (s *refreshableTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, error) {

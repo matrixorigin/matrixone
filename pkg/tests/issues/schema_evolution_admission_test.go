@@ -17,16 +17,19 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -140,44 +143,54 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 		return
 	}
 
+	holdAdmission := func(t *testing.T) func() {
+		t.Helper()
+		release := make(chan struct{})
+		lockCtx, stopLock := context.WithCancel(ctx)
+		locked := make(chan struct{})
+		holderDone := make(chan struct{})
+		var holderErr error
+		go func() {
+			defer close(holderDone)
+			holderErr = service.GetSQLExecutor().ExecTxn(lockCtx, func(tx executor.TxnExecutor) error {
+				result, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for update", executor.StatementOption{})
+				if err != nil {
+					return err
+				}
+				defer result.Close()
+				close(locked)
+				select {
+				case <-release:
+					return nil
+				case <-lockCtx.Done():
+					return lockCtx.Err()
+				}
+			}, executor.Options{}.WithAccountID(catalog.System_Account).
+				WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+		}()
+		t.Cleanup(func() {
+			stopLock()
+			<-holderDone
+		})
+		select {
+		case <-locked:
+		case <-holderDone:
+			t.Fatalf("exclusive admission transaction ended before acquiring the lock: %v", holderErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return func() {
+			close(release)
+			<-holderDone
+			require.NoError(t, holderErr)
+		}
+	}
+
 	for i, endpoint := range []struct{ name, suffix string }{
 		{"frontend", ""}, {"engine", " internal"},
 	} {
 		t.Run(endpoint.name, func(t *testing.T) {
-			release := make(chan struct{})
-			lockCtx, stopLock := context.WithCancel(ctx)
-			locked := make(chan struct{})
-			holderDone := make(chan struct{})
-			var holderErr error
-			go func() {
-				defer close(holderDone)
-				holderErr = service.GetSQLExecutor().ExecTxn(lockCtx, func(tx executor.TxnExecutor) error {
-					result, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for update", executor.StatementOption{})
-					if err != nil {
-						return err
-					}
-					defer result.Close()
-					close(locked)
-					select {
-					case <-release:
-						return nil
-					case <-lockCtx.Done():
-						return lockCtx.Err()
-					}
-				}, executor.Options{}.WithAccountID(catalog.System_Account).
-					WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
-			}()
-			defer func() {
-				stopLock()
-				<-holderDone
-			}()
-			select {
-			case <-locked:
-			case <-holderDone:
-				t.Fatalf("exclusive admission transaction ended before acquiring the lock: %v", holderErr)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
+			release := holdAdmission(t)
 
 			taskName := "cdc_admission_" + endpoint.name
 			statement := fmt.Sprintf("create cdc %s '%s' 'matrixone' '%s' 'cdc_admission_src:cdc_admission_dst' {'Level'='database'}%s", taskName, uri, uri, endpoint.suffix)
@@ -206,9 +219,7 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 			covered, registered := readTasks(t)
 			require.Equal(t, i, covered)
 			require.Equal(t, i, registered)
-			close(release)
-			<-holderDone
-			require.NoError(t, holderErr)
+			release()
 			require.NoError(t, <-createDone)
 
 			var matches int
@@ -221,6 +232,107 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 			require.Equal(t, i+1, registered)
 		})
 	}
+
+	t.Run("contended registration does not stall task storage", func(t *testing.T) {
+		ts, ok := service.GetTaskService()
+		require.True(t, ok)
+		execSQLRequire(t, ctx, db, "create table cdc_admission_src.wait_marker (id int primary key)")
+		const heartbeatID = "admission-heartbeat"
+		_, err := ts.GetStorage().AddDaemonTask(ctx, task.DaemonTask{
+			Metadata: task.TaskMetadata{ID: heartbeatID, Executor: task.TaskCode_TestOnly},
+			TaskType: task.TaskType_CreateCdc, TaskStatus: task.TaskStatus_Paused,
+			Details: &task.Details{Account: "sys", Details: &task.Details_CreateCdc{
+				CreateCdc: &task.CreateCdcDetails{TaskId: heartbeatID, TaskName: heartbeatID},
+			}},
+			CreateAt: time.Now(), UpdateAt: time.Now(),
+		})
+		require.NoError(t, err)
+		execSQLRequire(t, ctx, db, "update mo_task.sys_daemon_task set task_runner = 'admission-test', last_run = '2026-01-01 00:00:00' where task_metadata_id = 'admission-heartbeat'")
+		heartbeatCond := taskservice.WithTaskMetadataId(taskservice.EQ, heartbeatID)
+
+		register := func(ctx context.Context, name string, marker int) error {
+			_, err := ts.AddCDCTask(ctx, task.TaskMetadata{ID: name},
+				&task.Details{Account: "sys", Details: &task.Details_CreateCdc{
+					CreateCdc: &task.CreateCdcDetails{TaskId: name, TaskName: name},
+				}},
+				func(_ context.Context, tx executor.TxnExecutor) (int, error) {
+					res, err := tx.Exec(fmt.Sprintf("insert into cdc_admission_src.wait_marker values (%d)", marker), executor.StatementOption{})
+					if err != nil {
+						return 0, err
+					}
+					defer res.Close()
+					return int(res.AffectedRows), nil
+				})
+			return err
+		}
+
+		release := holdAdmission(t)
+		const firstTask, secondTask = "admission-timeout", "admission-canceled"
+		firstCtx, stopFirst := context.WithCancel(ctx)
+		defer stopFirst()
+		first := make(chan error, 1)
+		go func() { first <- register(firstCtx, firstTask, 1) }()
+		require.Eventually(t, func() bool {
+			return catalogRowWaiterCount(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS) == 1
+		}, 4*time.Second, 10*time.Millisecond)
+
+		secondCtx, stopSecond := context.WithCancel(ctx)
+		defer stopSecond()
+		second := make(chan error, 1)
+		go func() { second <- register(secondCtx, secondTask, 2) }()
+		require.Eventually(t, func() bool {
+			return catalogRowWaiterCount(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS) == 2
+		}, 4*time.Second, 10*time.Millisecond)
+
+		stopSecond()
+		probeCtx, stopProbe := context.WithTimeout(ctx, 4*time.Second)
+		defer stopProbe()
+		select {
+		case err := <-second:
+			require.Error(t, err)
+		case <-probeCtx.Done():
+			t.Fatal("canceled registration remained blocked behind the other registration")
+		}
+
+		// Check the stored heartbeat while the first registration still waits.
+		tasks, err := ts.QueryDaemonTask(probeCtx, heartbeatCond)
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.True(t, tasks[0].LastHeartbeat.IsZero())
+		require.NoError(t, ts.HeartbeatDaemonTask(probeCtx, tasks[0]))
+		tasks, err = ts.QueryDaemonTask(probeCtx, heartbeatCond)
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.False(t, tasks[0].LastHeartbeat.IsZero())
+		require.Equal(t, 1, catalogRowWaiterCount(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS))
+
+		select {
+		case err := <-first:
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout) || moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) ||
+				errors.Is(err, context.DeadlineExceeded), "unexpected timeout error: %v", err)
+		case <-time.After(18 * time.Second):
+			t.Fatal("registration exceeded its own deadline")
+		}
+		require.Zero(t, catalogRowWaiterCount(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS))
+
+		var markers, registered int
+		readRows := func() {
+			t.Helper()
+			require.NoError(t, db.QueryRowContext(ctx, "select "+
+				"(select count(*) from cdc_admission_src.wait_marker), "+
+				"(select count(*) from mo_task.sys_daemon_task where task_metadata_id in (?, ?))",
+				firstTask, secondTask).Scan(&markers, &registered))
+		}
+		readRows()
+		require.Zero(t, markers)
+		require.Zero(t, registered)
+		release()
+		require.NoError(t, register(ctx, firstTask, 1))
+		readRows()
+		require.Equal(t, 1, markers)
+		require.Equal(t, 1, registered)
+	})
 
 	t.Run("rollback after daemon write", func(t *testing.T) {
 		taskService, ok := service.GetTaskService()
