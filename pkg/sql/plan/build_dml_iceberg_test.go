@@ -664,17 +664,39 @@ func TestIcebergMergeRadixCastWritePolicy(t *testing.T) {
 					e.Typ.Scale == 2 &&
 					lit.GetDecimal64Val().GetA() == int64(409600)
 			}
+			// The row-select rework guards each action payload as
+			// if(winner = k, chain, NULL), so the folded literal sits inside
+			// the guard's argument tree. Walk every expression tree to expose
+			// the actual winning writer edge while still failing when the
+			// cast's folded value is missing entirely.
+			var findFolded func(e *Expr) *Expr
+			findFolded = func(e *Expr) *Expr {
+				if e == nil {
+					return nil
+				}
+				if isFoldedInRange(e) {
+					return e
+				}
+				if f := e.GetF(); f != nil {
+					for _, arg := range f.Args {
+						if got := findFolded(arg); got != nil {
+							return got
+						}
+					}
+				}
+				return nil
+			}
 		outerFold:
 			for _, node := range query.GetNodes() {
 				for _, expr := range node.GetProjectList() {
-					if isFoldedInRange(expr) {
-						found = expr
+					if got := findFolded(expr); got != nil {
+						found = got
 						break outerFold
 					}
 				}
 				for _, expr := range node.GetFilterList() {
-					if isFoldedInRange(expr) {
-						found = expr
+					if got := findFolded(expr); got != nil {
+						found = got
 						break outerFold
 					}
 				}
@@ -922,12 +944,55 @@ func TestIcebergMergeMatchedUpdateAndNotMatchedInsertBuildsDMLWriteIntent(t *tes
 	}
 	preProject := icebergDMLSinkChildProject(t, query, project)
 	metadataStart := len(project.GetProjectList()) - 3
-	preMetadataStart := len(preProject.GetProjectList()) - 2
+	// The winner rework forwards the selected clause ordinal as ONE trailing
+	// pre-project slot, so the data-file/row-ordinal metadata keep their
+	// positions immediately below that tail.
+	winnerPos := len(preProject.GetProjectList()) - 1
+	preMetadataStart := len(preProject.GetProjectList()) - 3
 	if got := colRefPositions(project.GetProjectList()[metadataStart]); len(got) != 1 || got[0] != int32(preMetadataStart) {
 		t.Fatalf("MERGE data-file metadata should reference pre-project tail column %d, got %v", preMetadataStart, got)
 	}
 	if got := colRefPositions(project.GetProjectList()[metadataStart+1]); len(got) != 1 || got[0] != int32(preMetadataStart+1) {
 		t.Fatalf("MERGE row-ordinal metadata should reference pre-project tail column %d, got %v", preMetadataStart+1, got)
+	}
+	// Discriminator: the pre-project's real tail must carry the winner's
+	// EXACT identity, not merely be some int64 column reference. The
+	// winner step is the pre-project input producer's single-child
+	// PROJECT: it passes the join row through positionally (every such
+	// slot is a plain column reference) and appends the computed
+	// clause-arbitration ordinal as its ONE trailing output; the guarded
+	// producer forwards that appended ordinal as its own single trailing
+	// output; and the pre-project tail must read that producer slot
+	// positionally. A row-ordinal or any other int64 column breaks one
+	// link of this chain, and slid metadata breaks the file/ordinal
+	// reference checks above, so a dropped or misaligned winner
+	// forwarding slot cannot pass here.
+	if len(preProject.GetChildren()) != 1 {
+		t.Fatalf("MERGE pre-project must read one input producer, got %+v", preProject.GetChildren())
+	}
+	producer := query.Nodes[preProject.GetChildren()[0]]
+	if len(producer.GetChildren()) != 1 || len(producer.GetProjectList()) == 0 {
+		t.Fatalf("MERGE producer must read one winner step, got children %+v project width %d", producer.GetChildren(), len(producer.GetProjectList()))
+	}
+	winnerStep := query.Nodes[producer.GetChildren()[0]]
+	if len(winnerStep.GetProjectList()) == 0 {
+		t.Fatalf("MERGE winner step must publish the clause ordinal, got empty project list")
+	}
+	winnerStepOrdinalPos := int32(len(winnerStep.GetProjectList()) - 1)
+	winnerOrdinal := winnerStep.GetProjectList()[winnerStepOrdinalPos]
+	if f := winnerOrdinal.GetF(); f == nil || winnerOrdinal.Typ.Id != int32(types.T_int64) {
+		t.Fatalf("MERGE winner step tail column %d must compute the int64 clause ordinal, got %+v", winnerStepOrdinalPos, winnerOrdinal)
+	}
+	producerOrdinalPos := int32(len(producer.GetProjectList()) - 1)
+	producerOrdinal := producer.GetProjectList()[producerOrdinalPos]
+	if col := producerOrdinal.GetCol(); col == nil || producerOrdinal.Typ.Id != int32(types.T_int64) ||
+		col.GetRelPos() != 0 || col.GetColPos() != winnerStepOrdinalPos {
+		t.Fatalf("MERGE producer tail column %d must forward the winner step ordinal at column %d, got %+v", producerOrdinalPos, winnerStepOrdinalPos, producerOrdinal)
+	}
+	winnerSlot := preProject.GetProjectList()[winnerPos]
+	if col := winnerSlot.GetCol(); col == nil || winnerSlot.Typ.Id != int32(types.T_int64) ||
+		col.GetRelPos() != 0 || col.GetColPos() != producerOrdinalPos {
+		t.Fatalf("MERGE pre-project tail column %d must forward the producer's appended winner-ordinal output at column %d, got %+v", winnerPos, producerOrdinalPos, winnerSlot)
 	}
 }
 

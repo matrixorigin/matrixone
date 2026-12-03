@@ -1,5 +1,19 @@
 //go:build matrixone_test
 
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // Review #6031303617, glm91 (root's GLM90 finding 1): the focused
 // plan-owned stamp unit with NON-vacuous cells. The positive proves the one
 // guarded-payload occurrence on the REAL finalized MERGE Query with its

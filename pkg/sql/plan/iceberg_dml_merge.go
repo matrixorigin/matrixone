@@ -137,6 +137,15 @@ func buildIcebergMergePlan(stmt *tree.Merge, ctx CompilerContext, isPrepareStmt 
 	if err := rewriteIcebergMergeProjection(ctx, query, clauses, mergeShape, dmlTableDef); err != nil {
 		return nil, err
 	}
+	// The winner rework above deep-copies dependent-bearing WHEN/payload
+	// expressions into appended producer/winner nodes, and those copies keep
+	// the source node's stage identity. Re-anchor every dependent's
+	// occurrence/stage uniformly across the finalized graph so each carried
+	// call is owned by its actual node before the plan is published; the
+	// validation of forged or cross-node stage links stays intact.
+	if err := builder.assignCorrelationStages(); err != nil {
+		return nil, err
+	}
 	query.StmtType = planpb.Query_MERGE
 	return &Plan{Plan: &planpb.Plan_Query{Query: query}}, nil
 }

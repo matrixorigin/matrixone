@@ -1,5 +1,19 @@
 //go:build matrixone_test
 
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 // Review #6031303617, glm91 (root's GLM90 finding 3): the reservation-
 // ownership unit on the REAL typed tuple. The reducer is genuinely FED one
 // row and Finished; the invocation's result IS the exact reducer tuple the
@@ -17,6 +31,7 @@ package dependent
 import (
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -216,4 +231,61 @@ func TestShareScalarResultFinalizeWithCauseReleasesMemoOnce(t *testing.T) {
 		"the second finalize releases NOTHING more: the full captured ledger - Used, ReleaseCount and every counter - is identical before and after")
 	require.Equal(t, after.ID, final.ID, "the generation identity is stable across the finalize")
 	require.Empty(t, e.scalarShares, "the memo stays released")
+}
+
+// The stamped wire contract at its focused message owner: DependentExpr's
+// guarded-merge stamp (field 8, default-off) is the plan-owned membership
+// marker the runtime reads after plan wire transit, so it must round-trip
+// the pinned gogo Marshal/Unmarshal inside the real dependent oneof without
+// losing itself or its neighbors. The whole-merge query-level roundtrip
+// lives in the compile membership unit; this is the smallest message-level
+// pin, including the default-off control an older plan keys on.
+func TestGuardedMergePayloadStampSurvivesWireRoundTrip(t *testing.T) {
+	stamped := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_decimal64), NotNullable: true},
+		Expr: &plan.Expr_Dependent{Dependent: &plan.DependentExpr{
+			ProgramId:           2,
+			OccurrenceId:        5,
+			StageId:             3,
+			Reducer:             plan.SubqueryRef_SCALAR,
+			GuardedMergePayload: true,
+		}},
+	}
+	wire, err := proto.Marshal(stamped)
+	require.NoError(t, err, "the stamped dependent oneof must marshal")
+	var back plan.Expr
+	require.NoError(t, proto.Unmarshal(wire, &back), "the stamped dependent oneof must unmarshal")
+	stampedBack := back.GetDependent()
+	require.NotNil(t, stampedBack, "the dependent oneof branch survives the wire roundtrip")
+	require.True(t, stampedBack.GetGuardedMergePayload(),
+		"DependentExpr field 8 keeps the guarded-merge stamp true through the wire roundtrip")
+	require.Equal(t, uint32(2), stampedBack.GetProgramId(), "the program neighbor survives")
+	require.Equal(t, uint32(5), stampedBack.GetOccurrenceId(), "the occurrence neighbor survives")
+	require.Equal(t, uint32(3), stampedBack.GetStageId(), "the stage neighbor survives")
+	require.Equal(t, plan.SubqueryRef_SCALAR, stampedBack.GetReducer(), "the reducer neighbor survives")
+	require.Equal(t, int32(types.T_decimal64), back.Typ.Id, "the enclosing expression's own type id survives")
+	require.True(t, back.Typ.NotNullable, "the enclosing expression's nullability survives")
+	require.Nil(t, back.GetF(), "the roundtrip invents no unrelated oneof branch")
+
+	unstamped := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		Expr: &plan.Expr_Dependent{Dependent: &plan.DependentExpr{
+			ProgramId:    3,
+			OccurrenceId: 9,
+			StageId:      4,
+			Reducer:      plan.SubqueryRef_SCALAR,
+		}},
+	}
+	controlWire, err := proto.Marshal(unstamped)
+	require.NoError(t, err, "the default-off control must marshal")
+	var controlBack plan.Expr
+	require.NoError(t, proto.Unmarshal(controlWire, &controlBack))
+	control := controlBack.GetDependent()
+	require.NotNil(t, control, "the default-off control keeps its dependent oneof branch")
+	require.False(t, control.GetGuardedMergePayload(),
+		"the default-off control stays false through the wire roundtrip")
+	require.Equal(t, uint32(3), control.GetProgramId(), "the control's program neighbor survives")
+	require.Equal(t, uint32(9), control.GetOccurrenceId(), "the control's occurrence neighbor survives")
+	require.Equal(t, uint32(4), control.GetStageId(), "the control's stage neighbor survives")
+	require.Equal(t, plan.SubqueryRef_SCALAR, control.GetReducer(), "the control's reducer neighbor survives")
 }
