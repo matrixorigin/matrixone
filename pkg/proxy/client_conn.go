@@ -102,12 +102,11 @@ type ClientConn interface {
 	// be sent to client because we are transferring CN server connection,
 	// and it is not the first time to build connection and login has been
 	// finished already.
-	// prevAddr is empty if it is the first time to build connection with
-	// a cn server; otherwise, it is the address of the previous cn node
-	// when it is transferring connection and the handshake phase is ignored.
+	// source is zero at first login. During migration it identifies the
+	// previous backend and the reason for leaving it.
 	// ctx bounds the complete connection phase: transient-memory admission,
 	// routing, dial, backend authentication, and migration replay.
-	BuildConnWithServer(ctx context.Context, prevAddr string) (ServerConn, error)
+	BuildConnWithServer(ctx context.Context, source transferSource) (ServerConn, error)
 	// HandleEvent handles event that comes from tunnel data flow.
 	HandleEvent(ctx context.Context, e IEvent, resp chan<- []byte) error
 	// KillCurrentBackendConn kills the backend connection that is currently
@@ -482,7 +481,8 @@ func (c *clientConn) SendErrToClient(err error) {
 }
 
 // BuildConnWithServer implements the ClientConn interface.
-func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (ServerConn, error) {
+func (c *clientConn) BuildConnWithServer(ctx context.Context, source transferSource) (ServerConn, error) {
+	prevAddr := source.addr
 	if ctx == nil {
 		ctx = c.ctx
 		if ctx == nil {
@@ -542,8 +542,11 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (
 		}
 	}()
 	// Step 3, proxy connects to a CN server to build connection.
-	conn, err := c.connectToBackendContext(ctx, prevAddr)
+	conn, err := c.connectToBackendContext(ctx, source)
 	if err != nil {
+		if isTransferRefusal(err) {
+			return nil, err
+		}
 		if isProxyAdmissionError(err) || operationContextCause(ctx) != nil {
 			c.log.Debug("backend connection phase ended", zap.Error(err))
 		} else {
@@ -973,17 +976,11 @@ func (c *clientConn) connectWithHandshakePack(
 	return connect(c.handshakePack)
 }
 
-// connectToBackend connects to the real CN server using the client lifecycle
-// context. Tests and legacy internal callers retain the old helper, while
-// BuildConnWithServer passes its narrower handshake/transfer context below.
-func (c *clientConn) connectToBackend(prevAdd string) (ServerConn, error) {
-	return c.connectToBackendContext(c.ctx, prevAdd)
-}
-
 func (c *clientConn) connectToBackendContext(
 	ctx context.Context,
-	prevAdd string,
+	source transferSource,
 ) (ServerConn, error) {
+	prevAdd := source.addr
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1153,11 +1150,14 @@ skipConnCache:
 		if prevAdd == "" {
 			cn, err = c.router.Route(ctx, c.sid, c.clientInfo, filterFn)
 		} else if tr, ok := c.router.(transferRouter); ok {
-			cn, err = tr.RouteForTransfer(ctx, c.sid, c.clientInfo, filterFn)
+			cn, err = tr.RouteForTransfer(ctx, c.sid, c.clientInfo, source, filterFn)
 		} else {
 			cn, err = c.router.Route(ctx, c.sid, c.clientInfo, filterFn)
 		}
 		if err != nil {
+			if isTransferRefusal(err) {
+				return nil, err
+			}
 			v2.ProxyConnectRouteFailCounter.Inc()
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause

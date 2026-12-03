@@ -91,11 +91,13 @@ func withCacheReuseBarrier() tunnelOption {
 	}
 }
 
-type transferType int
+type transferType uint8
 
 const (
-	transferByRebalance transferType = 0
-	transferByScaling   transferType = 1
+	noTransferIntent transferType = iota
+	transferByRebalance
+	transferByEvacuation
+	transferByScaling
 )
 
 // tunnel is used to forward client message to CN server.
@@ -131,19 +133,15 @@ type tunnel struct {
 	rebalancePolicy RebalancePolicy
 	// connCacheEnabled indicates if the connection cache is enabled.
 	connCacheEnabled bool
-	// transferType is the type for transferring: rebalancing and scaling.
-	transferType transferType
 	// realConn indicates the connection in the tunnel is a real network
 	// connection but not a net.Pipe. It is used for testing. If it does NOt
 	// run in testing, the Close() method does not to be called, as it is
 	// closed in goetty module.
 	realConn bool
 
-	// transferIntent indicates that this tunnel was tried to transfer to
-	// other servers, but not safe to. Set it to true to do the transfer
-	// more proactive.
-	// It only works if RebalancePolicy is "active".
-	transferIntent atomic.Bool
+	// transferIntent is the reason to retry at the next safe response
+	// boundary. Passive rebalance only schedules deferred drains.
+	transferIntent atomic.Uint32
 	// expectedCacheQuit indicates this tunnel already intercepted a client QUIT
 	// for connection caching, so the follow-up client EOF should not tear down
 	// the backend session that is being cached.
@@ -1115,49 +1113,58 @@ func (t *tunnel) admitTransferWithGate(sync bool, prearmed *pipe) (*pipe, bool) 
 	return csp, true
 }
 
-func (t *tunnel) setTransferIntent(i bool) {
-	t.setTransferIntentForType(i, t.getTransferType())
+func (t *tunnel) hasTransferIntent() bool {
+	return t.transferIntent.Load() != uint32(noTransferIntent)
 }
 
-func (t *tunnel) setTransferIntentForType(i bool, typ transferType) {
-	if i &&
-		t.rebalancePolicy == RebalancePolicyPassive &&
-		typ == transferByRebalance {
+// setTransferIntent is called with t.mu held.
+func (t *tunnel) setTransferIntent(typ transferType) {
+	if typ != noTransferIntent && (t.mu.closed || t.ctx != nil && t.ctx.Err() != nil ||
+		t.rebalancePolicy == RebalancePolicyPassive && typ != transferByScaling) {
 		return
 	}
-	if t.transferIntent.Swap(i) == i {
+	pending := typ != noTransferIntent
+	if hadIntent := t.transferIntent.Swap(uint32(typ)) != uint32(noTransferIntent); hadIntent == pending {
 		return
 	}
-	t.logger.Info("set tunnel transfer intent", zap.Bool("value", i))
-	if i {
+	t.logger.Info("set tunnel transfer intent", zap.Bool("value", pending))
+	if pending {
 		v2.ProxyConnectionsTransferIntentGauge.Inc()
 	} else {
 		v2.ProxyConnectionsTransferIntentGauge.Dec()
 	}
 }
 
-func (t *tunnel) tryStartTransferAttempt() bool {
+func (t *tunnel) claimTransferIntent() transferType {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.mu.inTransfer {
-		return false
+	typ := transferType(t.transferIntent.Load())
+	if typ == noTransferIntent || t.mu.closed || t.mu.inTransfer {
+		return noTransferIntent
 	}
 	t.mu.inTransfer = true
-	return true
+	return typ
 }
 
-// finishTransferAttempt clears the queue latch for attempts that exit before pipes are paused.
-func (t *tunnel) finishTransferAttempt() {
+// finishTransferAttempt releases a reservation before pipes are paused.
+// A drain takes precedence over an attempted rebalance.
+func (t *tunnel) finishTransferAttempt(retry transferType) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if retry > transferType(t.transferIntent.Load()) {
+		t.setTransferIntent(retry)
+	}
 	t.mu.inTransfer = false
 }
 
+func isTransferRefusal(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer)
+}
+
 func (t *tunnel) finishTransfer(start time.Time) {
-	t.setTransferIntent(false)
-	t.setTransferType(transferByRebalance)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.setTransferIntent(noTransferIntent)
 	t.mu.inTransfer = false
 	resume := func(p *pipe) {
 		p.mu.Lock()
@@ -1177,10 +1184,9 @@ func (t *tunnel) finishTransfer(start time.Time) {
 	v2.ProxyTransferDurationHistogram.Observe(time.Since(start).Seconds())
 }
 
-func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
-	newSC, newConn, err := t.getNewServerConn(ctx)
+func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool, typ transferType) error {
+	newSC, newConn, err := t.getNewServerConn(ctx, typ)
 	if err != nil {
-		t.logger.Error("failed to get a new connection", zap.Error(err))
 		return err
 	}
 	if err := t.replaceServerConn(newConn, newSC, sync); err != nil {
@@ -1193,11 +1199,11 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 }
 
 // transfer transfers the serverConn of tunnel to a new one.
-func (t *tunnel) transfer(ctx context.Context) error {
+func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
 	t.mu.Lock()
 	if t.mu.closed {
 		t.mu.Unlock()
-		t.finishTransferAttempt()
+		t.finishTransferAttempt(noTransferIntent)
 		return errPipeClosed
 	}
 	t.workers.Add(1)
@@ -1208,9 +1214,7 @@ func (t *tunnel) transfer(ctx context.Context) error {
 	// Must check if it is safe to start the transfer.
 	if _, ok := t.admitTransfer(false); !ok {
 		t.logger.Info("cannot start transfer safely")
-		typ := t.getTransferType()
-		t.finishTransferAttempt()
-		t.setTransferIntentForType(true, typ)
+		t.finishTransferAttempt(typ)
 		t.counterSet.connMigrationCannotStart.Add(1)
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
@@ -1234,16 +1238,16 @@ func (t *tunnel) transfer(ctx context.Context) error {
 		v2.ProxyTransferFailCounter.Inc()
 		return moerr.AttachCause(ctx, err)
 	}
-	if err := t.doReplaceConnection(ctx, false); err != nil {
+	replaceErr := t.doReplaceConnection(ctx, false, typ)
+	if replaceErr != nil && !isTransferRefusal(replaceErr) {
 		v2.ProxyTransferFailCounter.Inc()
-		err = moerr.AttachCause(ctx, err)
-		t.logger.Error("failed to replace connection", zap.Error(err))
+		t.logger.Error("failed to replace connection", zap.Error(moerr.AttachCause(ctx, replaceErr)))
 	}
 	// Restart pipes even if the error happened in last step.
 	if err := t.kickoff(); err != nil {
 		t.logger.Error("failed to kickoff tunnel", zap.Error(err))
 		_ = t.Close()
-	} else {
+	} else if replaceErr == nil {
 		v2.ProxyTransferSuccessCounter.Inc()
 	}
 	return nil
@@ -1257,22 +1261,22 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 	if gate != nil {
 		defer gate.finishSyncTransfer()
 	}
-	if ok := t.tryStartTransferAttempt(); !ok {
-		t.logger.Info("tunnel is already in transfer, skip sync transfer")
+	typ := t.claimTransferIntent()
+	if typ == noTransferIntent {
 		return nil
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, moerr.CauseTransferSync)
 	defer cancel()
 	if gate != nil {
 		if err := gate.waitClientMessageClaim(ctx); err != nil {
-			t.finishTransferAttempt()
+			t.finishTransferAttempt(noTransferIntent)
 			return moerr.AttachCause(ctx, err)
 		}
 	}
 	// Must check if it is safe to start the transfer.
 	csp, ok := t.admitTransferWithGate(true, gate)
 	if !ok {
-		t.finishTransferAttempt()
+		t.finishTransferAttempt(noTransferIntent)
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	if gate == nil {
@@ -1281,7 +1285,10 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 	start := time.Now()
 	defer t.finishTransfer(start)
 	t.logger.Info("transfer begin")
-	if err := t.doReplaceConnection(ctx, true); err != nil {
+	if err := t.doReplaceConnection(ctx, true, typ); err != nil {
+		if isTransferRefusal(err) {
+			return nil
+		}
 		v2.ProxyTransferFailCounter.Inc()
 		return moerr.AttachCause(ctx, err)
 	}
@@ -1291,18 +1298,18 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 
 // getNewServerConn selects a new CN server and connects to it then
 // returns the new connection.
-func (t *tunnel) getNewServerConn(ctx context.Context) (ServerConn, *MySQLConn, error) {
+func (t *tunnel) getNewServerConn(ctx context.Context, typ transferType) (ServerConn, *MySQLConn, error) {
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
-	prevAddr := t.mu.serverConn.RemoteAddr().String()
-	t.logger.Info("build connection with new server", zap.String("prev addr", prevAddr))
-	newConn, err := t.cc.BuildConnWithServer(ctx, prevAddr)
+	source := transferSource{addr: t.mu.serverConn.RemoteAddr().String(), typ: typ}
+	// The transfer reservation keeps this backend stable through selection.
+	if t.mu.sc != nil {
+		source.cn = t.mu.sc.GetCNServer()
+	}
+	t.logger.Info("build connection with new server", zap.String("prev addr", source.addr))
+	newConn, err := t.cc.BuildConnWithServer(ctx, source)
 	if err != nil {
-		t.logger.Error("failed to build connection with new server",
-			zap.String("prev addr", prevAddr),
-			zap.Error(err),
-		)
 		return nil, nil, err
 	}
 	return newConn, newMySQLConn(
@@ -1316,14 +1323,6 @@ func (t *tunnel) getNewServerConn(ctx context.Context) (ServerConn, *MySQLConn, 
 	), nil
 }
 
-func (t *tunnel) getTransferType() transferType {
-	return t.transferType
-}
-
-func (t *tunnel) setTransferType(typ transferType) {
-	t.transferType = typ
-}
-
 // Close closes the tunnel.
 func (t *tunnel) Close() error {
 	t.closeOnce.Do(func() {
@@ -1331,6 +1330,7 @@ func (t *tunnel) Close() error {
 		// cancellation can race a replacement into publishing new state.
 		t.mu.Lock()
 		t.mu.closed = true
+		t.setTransferIntent(noTransferIntent)
 		cc, sc := t.mu.clientConn, t.mu.serverConn
 		serverC := t.mu.sc
 		t.mu.Unlock()
@@ -1570,7 +1570,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (
 				}
 			}
 			p.tun.trackServerResponse(tempBuf)
-			if !p.mu.inTxn && p.tun.transferIntent.Load() && !rotated {
+			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated {
 				armSyncTransfer = true
 			}
 			if len(tempBuf) > 3 {

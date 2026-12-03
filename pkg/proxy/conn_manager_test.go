@@ -47,6 +47,47 @@ func TestTunnelSet(t *testing.T) {
 	require.False(t, ts.exists(tu))
 }
 
+func TestConnManagerRouteOriginFollowsBackendRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		oldPlugin bool
+		newPlugin bool
+	}{
+		{"plugin to builtin", true, false},
+		{"builtin to plugin", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newConnManager()
+			hash := LabelHash("route-origin")
+			oldCN := &CNServer{uuid: "old", hash: hash, pluginSelected: tc.oldPlugin}
+			newCN := &CNServer{uuid: "new", hash: hash, pluginSelected: tc.newPlugin}
+			original := &tunnel{}
+			manager.connect(oldCN, original)
+			manager.connect(newCN, original)
+			oldOrigin := routeOriginForCN(oldCN)
+			newOrigin := routeOriginForCN(newCN)
+			registration := manager.conns[hash].cnTunnels["old"][original]
+			require.Equal(t, oldOrigin, registration.origin)
+			require.Equal(t, newOrigin, manager.conns[hash].cnTunnels["new"][original].origin)
+
+			// A failed candidate removes only its own registration.
+			manager.disconnect(newCN, original)
+			require.Equal(t, registration, manager.conns[hash].cnTunnels["old"][original])
+			_, present := manager.conns[hash].cnTunnels["new"][original]
+			require.False(t, present)
+
+			// Rebinding the surviving backend keeps its original route origin.
+			next := &tunnel{}
+			manager.rebind(oldCN, original, next)
+			_, present = manager.conns[hash].cnTunnels["old"][original]
+			require.False(t, present)
+			rebound := manager.conns[hash].cnTunnels["old"][next]
+			require.Equal(t, oldOrigin, rebound.origin)
+			require.Greater(t, rebound.sequence, registration.sequence)
+		})
+	}
+}
+
 func TestCNTunnels(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
