@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -111,6 +112,11 @@ func TopNVector(
 			return nil, nil, err
 		}
 
+		// A NaN cannot satisfy a finite L2 upper bound and must not
+		// displace a qualifying finite score from the candidate heap.
+		if orderByLimit.SkipNaN && math.IsNaN(dist64) {
+			continue
+		}
 		if orderByLimit.LowerBoundType == plan.BoundType_INCLUSIVE {
 			if dist64 < orderByLimit.LowerBound {
 				continue

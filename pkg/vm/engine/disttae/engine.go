@@ -1183,6 +1183,7 @@ func (e *Engine) BuildBlockReaders(
 	}
 
 	hint, mainFilter, owned, err := prepareMembershipFilter(
+		ctx,
 		hint,
 		docfilter.AdmissionForService(e.service),
 	)

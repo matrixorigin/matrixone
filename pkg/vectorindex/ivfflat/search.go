@@ -584,6 +584,9 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		}
 		return []any{}, nil, nil
 	}
+	if rt.CoveredL2Table != nil {
+		return idx.searchCoveredL2(sqlproc, idxcfg, *rt.CoveredL2Table, query, rt, required)
+	}
 	if keyPayload.Rows() > 0 && (keyPayload.Rows() <= keycodec.SmallMembershipKeyRows ||
 		(required && !docfilter.SupportsBitset(keyPayload.Type()))) {
 		return idx.searchExact(sqlproc, idxcfg, tblcfg, query, rt, includeCols, exactResultLimit(sqlproc, limit))

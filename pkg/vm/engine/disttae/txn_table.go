@@ -2584,6 +2584,7 @@ func (tbl *txnTable) BuildReaders(
 	shards := relData.Split(newNum)
 
 	preparedHint, mainFilter, owned, err := prepareMembershipFilter(
+		ctx,
 		filterHint,
 		docfilter.AdmissionForService(proc.GetService()),
 	)
