@@ -56,23 +56,8 @@ import (
 
 const dataBranchMetadataIDBatchSize = 512
 
-func isDataBranchUserVisibleColumn(col *plan.ColDef) bool {
-	if col == nil {
-		return false
-	}
-	if col.Hidden {
-		return false
-	}
-	switch col.Name {
-	case catalog.Row_ID, catalog.FakePrimaryKeyColName, catalog.CPrimaryKeyColName:
-		return false
-	default:
-		return true
-	}
-}
-
 func isDataBranchWritableColumn(col *plan.ColDef) bool {
-	return isDataBranchUserVisibleColumn(col) && col.GeneratedCol == nil
+	return catalog.IsUserVisibleColumn(col) && col.GeneratedCol == nil
 }
 
 func dataBranchGeneratedColumnsEqual(left, right *plan.GeneratedCol) bool {
@@ -136,7 +121,7 @@ func dataBranchGeneratedExprColumn(tblDef *plan.TableDef, pos int32) *plan.ColDe
 	// definitions may prefix rowid or contain other internal hidden columns.
 	var generatedExprPos int32
 	for _, col := range tblDef.Cols {
-		if !isDataBranchUserVisibleColumn(col) {
+		if !catalog.IsUserVisibleColumn(col) {
 			continue
 		}
 		if generatedExprPos == pos {
@@ -217,7 +202,7 @@ func dataBranchFakePKColIdxes(tblDef *plan.TableDef) []int {
 		if col.Name == catalog.Row_ID {
 			continue
 		}
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			idxes = append(idxes, dataIdx)
 		}
 		dataIdx++
@@ -1252,7 +1237,7 @@ func getTableStuff(
 		tblStuff.def.colNames = append(tblStuff.def.colNames, col.Name)
 		tblStuff.def.colTypes = append(tblStuff.def.colTypes, t)
 
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			tblStuff.def.visibleIdxes = append(tblStuff.def.visibleIdxes, len(tblStuff.def.colNames)-1)
 		}
 		if isDataBranchWritableColumn(col) {
@@ -1320,7 +1305,7 @@ func reconcileDataBranchEndpointSchema(
 	tarDef := tables.tarRel.GetTableDef(ctx)
 	baseDef := tables.baseRel.GetTableDef(ctx)
 	resolveBaseColumn := dataBranchEndpointColumnResolver(func(tarCol *plan.ColDef) *plan.ColDef {
-		return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+		return catalog.FindLineageColumnByName(baseDef, tarCol)
 	})
 
 	if tables.tarRel.GetTableID(ctx) == tables.baseRel.GetTableID(ctx) {
@@ -1370,8 +1355,8 @@ func reconcileDataBranchEndpointSchema(
 			if baseCol := endpointColumns[sqlcompat.ToLower(tarCol.Name)]; baseCol != nil {
 				return baseCol
 			}
-			if !isDataBranchUserVisibleColumn(tarCol) {
-				return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+			if !catalog.IsUserVisibleColumn(tarCol) {
+				return catalog.FindLineageColumnByName(baseDef, tarCol)
 			}
 			return nil
 		}
@@ -1614,7 +1599,7 @@ func checkDataBranchPrimaryKeyCompatibilityWithResolver(
 	compatible := tarKind == baseKind && len(tarNames) == len(baseNames)
 	if compatible && tarKind != fakeKind {
 		for i := range tarNames {
-			tarCol := dataBranchColumnDefByName(tarDef, tarNames[i])
+			tarCol := catalog.FindColumnByName(tarDef, tarNames[i])
 			if tarCol == nil {
 				compatible = false
 				break
@@ -1650,7 +1635,7 @@ func checkSchemaCompatibility(tarDef, baseDef *plan.TableDef) (commonIdxes, comm
 	return checkSchemaCompatibilityWithResolver(
 		tarDef, baseDef,
 		func(tarCol *plan.ColDef) *plan.ColDef {
-			return dataBranchColumnDefByLogicalName(baseDef, tarCol)
+			return catalog.FindLineageColumnByName(baseDef, tarCol)
 		},
 	)
 }
@@ -1671,7 +1656,7 @@ func checkSchemaCompatibilityWithResolver(
 			continue
 		}
 		name := sqlcompat.ToLower(col.Name)
-		if isDataBranchUserVisibleColumn(col) {
+		if catalog.IsUserVisibleColumn(col) {
 			baseVisibleColMap[name] = col
 		}
 	}
@@ -1718,7 +1703,7 @@ func checkSchemaCompatibilityWithResolver(
 				commonIdxes = append(commonIdxes, dataIdx)
 				commonColNameSet[name] = true
 				commonColNameSet[sqlcompat.ToLower(baseCol.Name)] = true
-				if isDataBranchUserVisibleColumn(tarCol) {
+				if catalog.IsUserVisibleColumn(tarCol) {
 					commonVisibleIdxes = append(commonVisibleIdxes, dataIdx)
 				}
 				delete(baseVisibleColMap, sqlcompat.ToLower(baseCol.Name))
@@ -1730,7 +1715,7 @@ func checkSchemaCompatibilityWithResolver(
 				return
 			}
 		} else {
-			if isDataBranchUserVisibleColumn(tarCol) {
+			if catalog.IsUserVisibleColumn(tarCol) {
 				tarOnlyIdxes = append(tarOnlyIdxes, dataIdx)
 			}
 		}
@@ -2318,24 +2303,24 @@ func dataBranchColumnReachesLCA(
 	}
 	current := endpointCol
 	for i := len(pathDefs) - 2; i >= 0; i-- {
-		previous := dataBranchColumnDefByName(pathDefs[i], current.Name)
+		previous := catalog.FindColumnByName(pathDefs[i], current.Name)
 		if previous == nil && !lineageOnly[i+1] {
 			// An in-place rename on an ordinary clone edge can keep OriginName,
 			// which links the descendant name back to its ancestor column.
-			previous = dataBranchColumnDefByLogicalName(pathDefs[i], current)
+			previous = catalog.FindLineageColumnByName(pathDefs[i], current)
 		}
 		if previous == nil {
 			// COPY ALTER may not retain OriginName, but a pure rename preserves
 			// the stable physical identity for the whole visible schema. COPY
 			// ALTER coordinates are table-local, so a partial identity match is
 			// not sufficient: ADD/reorder can reuse another column's old pair.
-			previous = dataBranchColumnDefByRenameIdentity(
+			previous = catalog.FindRenamedLineageColumn(
 				pathDefs[i], pathDefs[i+1], current,
 			)
 		}
 		if previous == nil {
 			for j := i - 1; j >= 0; j-- {
-				if dataBranchColumnDefByLogicalName(pathDefs[j], endpointCol) != nil {
+				if catalog.FindLineageColumnByName(pathDefs[j], endpointCol) != nil {
 					return false, nil, true
 				}
 			}
@@ -2346,62 +2331,16 @@ func dataBranchColumnReachesLCA(
 	return true, current, false
 }
 
-func dataBranchColumnDefByRenameIdentity(
-	previousDef *plan.TableDef,
-	currentDef *plan.TableDef,
-	currentCol *plan.ColDef,
-) *plan.ColDef {
-	previousCol := dataBranchColumnDefByIdentity(previousDef, currentCol)
-	if previousCol == nil || sqlcompat.EqualFold(previousCol.Name, currentCol.Name) ||
-		dataBranchColumnDefByName(currentDef, previousCol.Name) != nil {
-		return nil
-	}
-
-	previousVisible := 0
-	currentVisible := 0
-	matchedPrevious := make(map[*plan.ColDef]struct{})
-	for _, col := range previousDef.Cols {
-		if isDataBranchUserVisibleColumn(col) {
-			previousVisible++
-		}
-	}
-	for _, col := range currentDef.Cols {
-		if !isDataBranchUserVisibleColumn(col) {
-			continue
-		}
-		currentVisible++
-		matched := dataBranchColumnDefByIdentity(previousDef, col)
-		if matched == nil || !isDataBranchUserVisibleColumn(matched) {
-			return nil
-		}
-		if _, duplicate := matchedPrevious[matched]; duplicate {
-			return nil
-		}
-		matchedPrevious[matched] = struct{}{}
-		if sameName := dataBranchColumnDefByName(previousDef, col.Name); sameName != nil {
-			if sameName != matched {
-				return nil
-			}
-		} else if dataBranchColumnDefByName(currentDef, matched.Name) != nil {
-			return nil
-		}
-	}
-	if previousVisible != currentVisible {
-		return nil
-	}
-	return previousCol
-}
-
 func dataBranchLCASchemaContainsColumn(lcaDef *plan.TableDef, col *plan.ColDef) bool {
 	if lcaDef == nil || col == nil {
 		return false
 	}
-	if dataBranchColumnDefByName(lcaDef, col.Name) != nil {
+	if catalog.FindColumnByName(lcaDef, col.Name) != nil {
 		return true
 	}
 	originName := col.GetOriginCaseName()
 	return !sqlcompat.EqualFold(originName, col.Name) &&
-		dataBranchColumnDefByName(lcaDef, originName) != nil
+		catalog.FindColumnByName(lcaDef, originName) != nil
 }
 
 func validateDataBranchColumnLineage(
@@ -2429,20 +2368,20 @@ func dataBranchLineageEndpointColumns(
 	baseEndpoint := baseDefs[len(baseDefs)-1]
 	endpointColumns := make(map[string]*plan.ColDef, len(tarEndpoint.Cols))
 	for _, tarCol := range tarEndpoint.Cols {
-		if !isDataBranchUserVisibleColumn(tarCol) {
+		if !catalog.IsUserVisibleColumn(tarCol) {
 			continue
 		}
 		tarReachesLCA, tarLCACol, tarRedefined := dataBranchColumnReachesLCA(
 			tarDefs, tarLineageOnly, tarCol,
 		)
-		baseCol := dataBranchColumnDefByLogicalName(baseEndpoint, tarCol)
+		baseCol := catalog.FindLineageColumnByName(baseEndpoint, tarCol)
 		if baseCol == nil && tarReachesLCA && !tarRedefined {
 			// A rename without OriginName can only be proved by both endpoint
 			// columns reaching the same logical LCA column. Endpoint-local
 			// ColId/Seqnum values alone are insufficient because sibling ALTERs
 			// and hidden columns can independently reuse them.
 			for _, candidate := range baseEndpoint.Cols {
-				if !isDataBranchUserVisibleColumn(candidate) {
+				if !catalog.IsUserVisibleColumn(candidate) {
 					continue
 				}
 				candidateReachesLCA, candidateLCACol, candidateRedefined :=
@@ -2460,7 +2399,7 @@ func dataBranchLineageEndpointColumns(
 				baseCol = candidate
 			}
 		}
-		if baseCol == nil || !isDataBranchUserVisibleColumn(baseCol) {
+		if baseCol == nil || !catalog.IsUserVisibleColumn(baseCol) {
 			continue
 		}
 		baseReachesLCA, baseLCACol, baseRedefined := dataBranchColumnReachesLCA(

@@ -37,6 +37,7 @@ func TestVisibleStateStoreSpillsAndDrainsHighCardinality(t *testing.T) {
 		binary.LittleEndian.PutUint64(value, uint64(i+100))
 		entries[i] = engine.VisibleStateEntry{Key: key, Value: value}
 	}
+	entries[0].Key = []byte{}
 	require.NoError(t, store.PutBatch(entries))
 	require.Equal(t, int64(count), store.Len())
 
@@ -46,16 +47,23 @@ func TestVisibleStateStoreSpillsAndDrainsHighCardinality(t *testing.T) {
 	require.Equal(t, uint64(223), binary.LittleEndian.Uint64(value))
 
 	drained := 0
+	drainedEmptyKey := false
 	for store.Len() > 0 {
 		n, err := store.Drain(137, func(key, value []byte) error {
-			require.Len(t, key, 8)
-			require.Len(t, value, 48)
+			if len(key) == 0 {
+				require.Equal(t, entries[0].Value, value)
+				drainedEmptyKey = true
+			} else {
+				require.Len(t, key, 8)
+				require.Len(t, value, 48)
+			}
 			drained++
 			return nil
 		})
 		require.NoError(t, err)
 		require.Positive(t, n)
 	}
+	require.True(t, drainedEmptyKey)
 	require.Equal(t, count-1, drained)
 	require.NoError(t, store.Close())
 	require.Zero(t, limitedAllocatorUsed(allocator))
@@ -91,14 +99,18 @@ func TestVisibleStateStoreBoundaryErrors(t *testing.T) {
 	require.False(t, ok)
 	require.Nil(t, value)
 
-	err = store.PutBatch([]engine.VisibleStateEntry{{Value: []byte("value")}})
-	require.ErrorContains(t, err, "non-empty key")
-
-	require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{{
-		Key: []byte("key"), Value: []byte("value"),
-	}}))
+	require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{
+		{Key: []byte{}, Value: []byte("empty-key row")},
+		{Key: []byte{0}, Value: []byte("zero-byte key row")},
+	}))
+	value, ok, err = store.Pop([]byte{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte("empty-key row"), value)
 	callbackErr := moerr.NewInternalErrorNoCtx("drain callback failed")
-	drained, err := store.Drain(1, func(_, _ []byte) error {
+	drained, err := store.Drain(1, func(key, value []byte) error {
+		require.Equal(t, []byte{0}, key)
+		require.Equal(t, []byte("zero-byte key row"), value)
 		return callbackErr
 	})
 	require.Zero(t, drained)

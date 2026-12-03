@@ -326,13 +326,11 @@ func (h *VisibleStateChangesHandle) initSchema(beforeDef, afterDef *plan2.TableD
 	if afterDef == nil || afterDef.Pkey == nil {
 		return moerr.NewInternalErrorNoCtx("visible-state end snapshot has no primary key definition")
 	}
-	afterBySeqnum := make(map[uint32]int, len(afterDef.Cols))
 	for _, col := range afterDef.Cols {
 		colType := plan2.ExprType2Type(&col.Typ)
 		idx := len(h.afterScan.attrs)
 		h.afterScan.attrs = append(h.afterScan.attrs, col.Name)
 		h.afterScan.types = append(h.afterScan.types, colType)
-		afterBySeqnum[col.Seqnum] = idx
 		if colType.Oid == types.T_Rowid {
 			h.afterScan.rowIDIdx = idx
 			h.rowIDType = colType
@@ -359,33 +357,51 @@ func (h *VisibleStateChangesHandle) initSchema(beforeDef, afterDef *plan2.TableD
 	if beforeDef.Pkey == nil {
 		return moerr.NewInternalErrorNoCtx("visible-state start snapshot has no primary key definition")
 	}
-	beforePKSeqnum := uint32(0)
-	afterPKSeqnum := afterDef.Cols[h.afterScan.pkIdx].Seqnum
-	for _, col := range beforeDef.Cols {
+	beforeBySeqnum := make(map[uint32]int, len(beforeDef.Cols))
+	beforeByColumn := make(map[*plan2.ColDef]int, len(beforeDef.Cols))
+	for idx, col := range beforeDef.Cols {
 		colType := plan2.ExprType2Type(&col.Typ)
-		idx := len(h.beforeScan.attrs)
 		h.beforeScan.attrs = append(h.beforeScan.attrs, col.Name)
 		h.beforeScan.types = append(h.beforeScan.types, colType)
+		beforeBySeqnum[col.Seqnum] = idx
+		beforeByColumn[col] = idx
 		if colType.Oid == types.T_Rowid {
 			h.beforeScan.rowIDIdx = idx
-			continue
-		}
-		if col.Name == beforeDef.Pkey.PkeyColName {
+		} else if col.Name == beforeDef.Pkey.PkeyColName {
 			h.beforeScan.pkIdx = idx
-			beforePKSeqnum = col.Seqnum
 		}
-		afterIdx, ok := afterBySeqnum[col.Seqnum]
-		if !ok || h.afterScan.types[afterIdx].Oid == types.T_Rowid || h.afterScan.types[afterIdx] != colType {
-			continue
-		}
-		h.beforeScan.compareIdxes = append(h.beforeScan.compareIdxes, idx)
-		h.afterScan.compareIdxes = append(h.afterScan.compareIdxes, afterIdx)
 	}
 	if h.beforeScan.pkIdx < 0 {
 		return moerr.NewInternalErrorNoCtx("primary key column not found in start snapshot")
 	}
-	if beforePKSeqnum != afterPKSeqnum || h.beforeScan.types[h.beforeScan.pkIdx] != h.pkType {
-		return moerr.NewInternalErrorNoCtx("primary key lineage changed across visible-state snapshots")
+
+	sameGeneration := beforeDef.TblId == afterDef.TblId
+	matchedBefore := make(map[int]struct{}, len(beforeDef.Cols))
+	for _, afterIdx := range h.dataScanIdxes {
+		col := afterDef.Cols[afterIdx]
+		beforeIdx, found := beforeBySeqnum[col.Seqnum]
+		if !sameGeneration {
+			// COPY assigns new coordinates. Resolve logical columns first and
+			// accept a rename identity only if the whole schema supports it.
+			previous := catalog.FindLineageColumnByName(beforeDef, col)
+			if previous == nil {
+				previous = catalog.FindRenamedLineageColumn(beforeDef, afterDef, col)
+			}
+			beforeIdx, found = beforeByColumn[previous]
+		}
+		comparable := found && h.beforeScan.types[beforeIdx] == h.afterScan.types[afterIdx]
+		if afterIdx == h.afterScan.pkIdx && (!comparable || beforeIdx != h.beforeScan.pkIdx) {
+			return moerr.NewInternalErrorNoCtx("primary key lineage changed across visible-state snapshots")
+		}
+		if !comparable {
+			continue
+		}
+		if _, duplicate := matchedBefore[beforeIdx]; duplicate {
+			return moerr.NewInternalErrorNoCtxf("ambiguous visible-state column lineage for %s", col.Name)
+		}
+		matchedBefore[beforeIdx] = struct{}{}
+		h.beforeScan.compareIdxes = append(h.beforeScan.compareIdxes, beforeIdx)
+		h.afterScan.compareIdxes = append(h.afterScan.compareIdxes, afterIdx)
 	}
 	if h.retainRowID && h.beforeScan.rowIDIdx < 0 {
 		return moerr.NewInternalErrorNoCtx("rowid column not found in start snapshot")

@@ -43,6 +43,15 @@ func NewVisibleStateStore(allocator malloc.Allocator) (engine.VisibleStateStore,
 	return &branchHashmapVisibleStateStore{hashmap: store.(*branchHashmap)}, nil
 }
 
+// Empty encoded keys are valid and the hash backend requires at least one
+// byte. Reserve zero as an escape for empty keys and for keys starting at zero.
+func visibleStateStorageKey(key []byte) []byte {
+	if len(key) == 0 || key[0] == 0 {
+		return append([]byte{0}, key...)
+	}
+	return key
+}
+
 func (s *branchHashmapVisibleStateStore) PutBatch(entries []engine.VisibleStateEntry) error {
 	if len(entries) == 0 {
 		return nil
@@ -52,10 +61,7 @@ func (s *branchHashmapVisibleStateStore) PutBatch(entries []engine.VisibleStateE
 	}
 	prepared := make([]preparedEntry, len(entries))
 	for i := range entries {
-		if len(entries[i].Key) == 0 {
-			return moerr.NewInternalErrorNoCtx("visible-state store requires a non-empty key")
-		}
-		prepared[i] = preparedEntry{key: entries[i].Key, value: entries[i].Value}
+		prepared[i] = preparedEntry{key: visibleStateStorageKey(entries[i].Key), value: entries[i].Value}
 	}
 	return s.hashmap.flushPreparedEntries(
 		make([][]int, s.hashmap.shardCount),
@@ -67,7 +73,7 @@ func (s *branchHashmapVisibleStateStore) Pop(key []byte) ([]byte, bool, error) {
 	if s == nil || s.hashmap == nil {
 		return nil, false, moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
-	result, err := s.hashmap.PopByEncodedKey(key, true)
+	result, err := s.hashmap.PopByEncodedKey(visibleStateStorageKey(key), true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -115,6 +121,9 @@ func (s *branchHashmapVisibleStateStore) Drain(
 					"visible-state store found %d rows while draining one primary key",
 					len(result.Rows),
 				)
+			}
+			if keyCopy[0] == 0 {
+				keyCopy = keyCopy[1:]
 			}
 			if callErr := fn(keyCopy, result.Rows[0]); callErr != nil {
 				return callErr

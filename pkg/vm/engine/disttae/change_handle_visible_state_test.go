@@ -518,10 +518,14 @@ func TestVisibleStateChangesHandleProjectsHistoricalSchema(t *testing.T) {
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 
 	beforeDef := makeVisibleStateTableDef(true, true)
+	beforeDef.TblId = 29
 	afterDef := makeVisibleStateTableDef(true, true)
-	afterDef.Cols = append(afterDef.Cols[:2], append([]*pbplan.ColDef{{
-		Name: "branch_only", Typ: pbplan.Type{Id: int32(types.T_int32)}, Seqnum: 2,
-	}}, afterDef.Cols[2:]...)...)
+	afterDef.TblId = 30
+	afterDef.Cols[1].Seqnum = 1
+	afterDef.Cols[2].Seqnum = 2
+	afterDef.Cols = append(afterDef.Cols[:1], append([]*pbplan.ColDef{{
+		Name: "branch_only", Typ: pbplan.Type{Id: int32(types.T_int32)}, Seqnum: 0,
+	}}, afterDef.Cols[1:]...)...)
 
 	h := &VisibleStateChangesHandle{
 		end: types.BuildTS(70, 0), coarseMaxRow: 16, mp: mp,
@@ -530,15 +534,14 @@ func TestVisibleStateChangesHandleProjectsHistoricalSchema(t *testing.T) {
 		beforeRows: newTestVisibleStateStore(),
 	}
 	require.NoError(t, h.initSchema(beforeDef, afterDef))
-	require.Equal(t, []string{catalog.Row_ID, "id", "v"}, h.beforeScan.attrs)
-	require.Equal(t, []int{1, 2}, h.beforeScan.compareIdxes)
-	require.Equal(t, []int{1, 3}, h.afterScan.compareIdxes)
 
 	before := makeVisibleStateBatch(t, mp,
 		[]types.Rowid{types.BuildTestRowid(1, 1), types.BuildTestRowid(1, 2)},
-		[][2]int32{{1, 10}, {2, 20}},
+		[][2]int32{{1, 7}, {2, 7}},
 	)
-	after := makeSchemaEvolutionBatch(t, mp, [][3]int32{{1, 7, 10}, {2, 7, 21}})
+	after := makeSchemaEvolutionBatch(t, mp, [][3]int32{{1, 7, 7}, {2, 7, 9}})
+	after.Attrs[1], after.Attrs[2] = after.Attrs[2], after.Attrs[1]
+	after.Vecs[1], after.Vecs[2] = after.Vecs[2], after.Vecs[1]
 	t.Cleanup(func() {
 		before.Clean(mp)
 		after.Clean(mp)
@@ -549,10 +552,12 @@ func TestVisibleStateChangesHandleProjectsHistoricalSchema(t *testing.T) {
 
 	data, tombstone, _, err := h.Next(context.Background(), mp)
 	require.NoError(t, err)
-	require.Equal(t, []string{"id", "branch_only", "v", objectio.DefaultCommitTS_Attr}, data.Attrs)
-	require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[0]))
-	require.Equal(t, []int32{7}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
-	require.Equal(t, []int32{21}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[2]))
+	require.NotNil(t, data)
+	require.NotNil(t, tombstone)
+	require.Equal(t, []string{"branch_only", "id", "v", objectio.DefaultCommitTS_Attr}, data.Attrs)
+	require.Equal(t, []int32{7}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[0]))
+	require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
+	require.Equal(t, []int32{9}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[2]))
 	require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[0]))
 	data.Clean(mp)
 	tombstone.Clean(mp)

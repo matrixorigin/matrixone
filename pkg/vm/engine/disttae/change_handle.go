@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -81,14 +82,6 @@ func (tbl *txnTable) CollectChanges(
 	)
 }
 
-type queuedChangeBatch struct {
-	data          *batch.Batch
-	tombstone     *batch.Batch
-	hint          engine.ChangesHandle_Hint
-	mp            *mpool.MPool
-	reservedBytes int64
-}
-
 type PartitionChangesHandle struct {
 	currentChangeHandle engine.ChangesHandle
 	currentPSFrom       types.TS
@@ -108,7 +101,7 @@ type PartitionChangesHandle struct {
 	outputMP           *mpool.MPool
 	fs                 fileservice.FileService
 
-	bufferedBatches     []queuedChangeBatch
+	stagedRange         *changeRangeBuffer
 	currentRangeDrained bool
 	visibleResources    engine.VisibleStateRecoveryResources
 	visibleStartRel     engine.Relation
@@ -203,7 +196,8 @@ func collectChangesSchema(tableDef *plan2.TableDef) (*engine.CollectChangesSchem
 	return schema, nil
 }
 
-func (h *PartitionChangesHandle) withChangeSchema(ctx context.Context) context.Context {
+func (h *PartitionChangesHandle) withChangeReaderContext(ctx context.Context) context.Context {
+	ctx = engine.WithSnapshotReadPolicy(ctx, h.snapshotReadPolicy)
 	return engine.WithCollectChangesSchema(ctx, h.changeSchema)
 }
 
@@ -255,21 +249,24 @@ func (h *PartitionChangesHandle) nextReplay(ctx context.Context, mp *mpool.MPool
 }
 
 // nextWithSnapshotRecovery drains one logical sub-range at a time. The whole
-// sub-range is buffered before anything is returned so that a late
+// sub-range is staged before anything is returned so that a late
 // FileNotFound can discard partial output and rebuild the same range via
 // SnapshotStateRange without exposing inconsistent batches.
 func (h *PartitionChangesHandle) nextWithSnapshotRecovery(ctx context.Context, mp *mpool.MPool) (data, tombstone *batch.Batch, hint engine.ChangesHandle_Hint, err error) {
 	hint = engine.ChangesHandle_Tail_done
 	for {
-		if len(h.bufferedBatches) > 0 {
-			next := h.bufferedBatches[0]
-			h.bufferedBatches[0] = queuedChangeBatch{}
-			h.bufferedBatches = h.bufferedBatches[1:]
-			if len(h.bufferedBatches) == 0 {
-				h.bufferedBatches = nil
+		if h.stagedRange != nil {
+			if err = ctx.Err(); err != nil {
+				return nil, nil, hint, err
 			}
-			h.releaseBufferedReservation(next.reservedBytes)
-			return next.data, next.tombstone, next.hint, nil
+			if h.stagedRange.hasNext() {
+				return h.stagedRange.next(mp)
+			}
+			err = h.stagedRange.close(mp)
+			h.stagedRange = nil
+			if err != nil {
+				return nil, nil, hint, err
+			}
 		}
 		if h.currentRangeDrained {
 			var end bool
@@ -288,9 +285,9 @@ func (h *PartitionChangesHandle) nextWithSnapshotRecovery(ctx context.Context, m
 	}
 }
 
-// bufferCurrentRange eagerly consumes the current sub-range into memory so
-// that a mid-iteration object loss or non-evaluable compacted object can
-// discard partial output and rebuild the same range without mixing semantics.
+// bufferCurrentRange stages one range until it can be published atomically.
+// Memory pressure spills the stage. A replay failure discards the whole stage
+// before switching to a boundary snapshot.
 func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpool.MPool) (err error) {
 	if h.currentChangeHandle == nil {
 		return moerr.NewInternalErrorNoCtx("partition changes handle is not initialized")
@@ -300,26 +297,20 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 			"visible-state snapshot recovery requires bounded resources",
 		)
 	}
-	var queued []queuedChangeBatch
+	staged := &changeRangeBuffer{resources: h.visibleResources}
+	defer func() {
+		if err != nil {
+			if closeErr := staged.close(mp); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
 	snapshotStateRangeTried := false
 	visibleStateTried := false
-	cleanQueued := func() {
-		for i := range queued {
-			allocator := queued[i].mp
-			if allocator == nil {
-				allocator = mp
-			}
-			if queued[i].data != nil {
-				queued[i].data.Clean(allocator)
-			}
-			if queued[i].tombstone != nil {
-				queued[i].tombstone.Clean(allocator)
-			}
-			h.releaseBufferedReservation(queued[i].reservedBytes)
-		}
-		queued = nil
-	}
 	for {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		data, tombstone, hint, nextErr := h.currentChangeHandle.Next(ctx, mp)
 		if nextErr != nil {
 			// A ChangesHandle may return ownership of partially produced batches
@@ -336,7 +327,9 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 				// Drop buffered output for the whole range, then rebuild from the
 				// end-snapshot state or, when row timestamps are unavailable, the
 				// exact boundary snapshots.
-				cleanQueued()
+				if err = staged.close(mp); err != nil {
+					return err
+				}
 				if !snapshotStateRangeTried {
 					snapshotStateRangeTried = true
 					swapErr := h.swapCurrentHandleToSnapshotStateRange(ctx)
@@ -369,51 +362,19 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 				}
 				return nextErr
 			}
-			cleanQueued()
 			return nextErr
 		}
 		if data == nil && tombstone == nil {
-			h.bufferedBatches = append(h.bufferedBatches, queued...)
+			if err = staged.finish(); err != nil {
+				return err
+			}
+			h.stagedRange = staged
 			h.currentRangeDrained = true
 			return nil
 		}
-		reservedBytes := bufferedChangeBatchBytes(data, tombstone)
-		if err = h.visibleResources.ReserveBuffer(reservedBytes); err != nil {
-			if data != nil {
-				data.Clean(mp)
-			}
-			if tombstone != nil {
-				tombstone.Clean(mp)
-			}
-			cleanQueued()
+		if err = staged.add(queuedChangeBatch{data: data, tombstone: tombstone, hint: hint, mp: mp}); err != nil {
 			return err
 		}
-		queued = append(queued, queuedChangeBatch{
-			data:          data,
-			tombstone:     tombstone,
-			hint:          hint,
-			mp:            mp,
-			reservedBytes: reservedBytes,
-		})
-	}
-}
-
-const bufferedChangeBatchOverhead = int64(256)
-
-func bufferedChangeBatchBytes(data, tombstone *batch.Batch) int64 {
-	bytes := bufferedChangeBatchOverhead
-	if data != nil {
-		bytes += int64(data.Size())
-	}
-	if tombstone != nil {
-		bytes += int64(tombstone.Size())
-	}
-	return bytes
-}
-
-func (h *PartitionChangesHandle) releaseBufferedReservation(bytes int64) {
-	if bytes > 0 && h.visibleResources != nil {
-		h.visibleResources.ReleaseBuffer(bytes)
 	}
 }
 
@@ -478,7 +439,7 @@ func (h *PartitionChangesHandle) loadCheckpointEntries(
 }
 
 func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end bool, err error) {
-	ctx = h.withChangeSchema(ctx)
+	ctx = h.withChangeReaderContext(ctx)
 	if h.currentPSTo.EQ(&h.toTs) {
 		return true, nil
 	}
@@ -677,7 +638,7 @@ func initializeVisibleStateRange(
 }
 
 func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx context.Context) (err error) {
-	ctx = h.withChangeSchema(ctx)
+	ctx = h.withChangeReaderContext(ctx)
 	if h.snapshotReadPolicy != engine.SnapshotReadPolicyVisibleState {
 		return nil
 	}
@@ -761,21 +722,16 @@ func (h *PartitionChangesHandle) Close() error {
 	if h == nil {
 		return nil
 	}
-	for i := range h.bufferedBatches {
-		allocator := h.bufferedBatches[i].mp
-		if allocator == nil {
-			allocator = h.mp
-		}
-		if h.bufferedBatches[i].data != nil {
-			h.bufferedBatches[i].data.Clean(allocator)
-		}
-		if h.bufferedBatches[i].tombstone != nil {
-			h.bufferedBatches[i].tombstone.Clean(allocator)
-		}
-		h.releaseBufferedReservation(h.bufferedBatches[i].reservedBytes)
+	var err error
+	if h.stagedRange != nil {
+		err = h.stagedRange.close(h.mp)
+		h.stagedRange = nil
 	}
-	h.bufferedBatches = nil
-	return h.closeCurrentChangeHandle()
+	closeErr := h.closeCurrentChangeHandle()
+	if err == nil {
+		return closeErr
+	}
+	return errors.Join(err, closeErr)
 }
 
 func (h *PartitionChangesHandle) closeCurrentChangeHandle() (err error) {

@@ -54,15 +54,15 @@ func TestPartitionChangesHandleClose_CleansBufferedBatches(t *testing.T) {
 		mp:                  mp,
 		visibleResources:    resources,
 		currentChangeHandle: stub,
-		bufferedBatches: []queuedChangeBatch{{
+		stagedRange: &changeRangeBuffer{resources: resources, queued: []queuedChangeBatch{{
 			data: data, tombstone: tombstone, reservedBytes: 123,
-		}},
+		}}},
 	}
 
 	require.NoError(t, handle.Close())
 	require.True(t, stub.closed)
 	require.Nil(t, handle.currentChangeHandle)
-	require.Nil(t, handle.bufferedBatches)
+	require.Nil(t, handle.stagedRange)
 	require.Zero(t, resources.reserved)
 }
 
@@ -81,9 +81,9 @@ func TestPartitionChangesHandleNextWithSnapshotRecovery_UsesBufferedBatch(t *tes
 	handle := &PartitionChangesHandle{
 		snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
 		visibleResources:   resources,
-		bufferedBatches: []queuedChangeBatch{{
+		stagedRange: &changeRangeBuffer{resources: resources, queued: []queuedChangeBatch{{
 			data: data, hint: engine.ChangesHandle_Snapshot, reservedBytes: 77,
-		}},
+		}}},
 	}
 
 	gotData, gotTombstone, hint, err := handle.Next(context.Background(), mp)
@@ -91,31 +91,60 @@ func TestPartitionChangesHandleNextWithSnapshotRecovery_UsesBufferedBatch(t *tes
 	require.Same(t, data, gotData)
 	require.Nil(t, gotTombstone)
 	require.Equal(t, engine.ChangesHandle_Snapshot, hint)
-	require.Empty(t, handle.bufferedBatches)
+	require.False(t, handle.stagedRange.hasNext())
 	require.Zero(t, resources.reserved)
 }
 
-func TestPartitionChangesHandleBufferCurrentRangeCapacity(t *testing.T) {
+func TestPartitionChangesHandleSpillsReplayRangeAtCapacity(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	baseline := mp.CurrNB()
 
-	first := makeBufferedTestBatch(t, mp, 7)
-	second := makeBufferedTestBatch(t, mp, 8)
+	input := []queuedChangeBatch{
+		{data: makeBufferedTestBatch(t, mp, 7), hint: engine.ChangesHandle_Snapshot},
+		{data: makeBufferedTestBatch(t, mp, 8), tombstone: makeBufferedTestBatch(t, mp, 3), hint: engine.ChangesHandle_Tail_wip},
+		{tombstone: makeBufferedTestBatch(t, mp, 9), hint: engine.ChangesHandle_Tail_done},
+	}
 	resources := newTestVisibleStateResources()
 	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("test visible-state buffer limit")
 	resources.failAt = 2
 	handle := &PartitionChangesHandle{
-		mp: mp, visibleResources: resources,
-		currentChangeHandle: &batchSequenceChangesHandle{data: []*batch.Batch{first, second}},
+		mp: mp, visibleResources: resources, snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
+		currentChangeHandle: &stubChangesHandle{next: func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+			if len(input) == 0 {
+				return nil, nil, engine.ChangesHandle_Tail_done, nil
+			}
+			item := input[0]
+			input = input[1:]
+			return item.data, item.tombstone, item.hint, nil
+		}},
 	}
-
-	err := handle.bufferCurrentRange(context.Background(), mp)
-	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity))
-	require.Empty(t, handle.bufferedBatches)
+	defer func() { require.NoError(t, handle.Close()) }()
+	check := func(bat *batch.Batch, expected []int64) {
+		t.Helper()
+		if expected == nil {
+			require.Nil(t, bat)
+			return
+		}
+		require.NotNil(t, bat)
+		defer bat.Clean(mp)
+		require.Equal(t, expected, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+	}
+	for _, expected := range []struct {
+		data, tombstone []int64
+		hint            engine.ChangesHandle_Hint
+	}{
+		{data: []int64{7}, hint: engine.ChangesHandle_Snapshot},
+		{data: []int64{8}, tombstone: []int64{3}, hint: engine.ChangesHandle_Tail_wip},
+		{tombstone: []int64{9}, hint: engine.ChangesHandle_Tail_done},
+	} {
+		data, tombstone, hint, err := handle.Next(t.Context(), mp)
+		require.NoError(t, err)
+		require.Equal(t, expected.hint, hint)
+		check(data, expected.data)
+		check(tombstone, expected.tombstone)
+	}
 	require.Zero(t, resources.reserved)
-	require.Equal(t, 2, resources.reserveCnt)
 	require.Equal(t, baseline, mp.CurrNB())
 }
 
@@ -154,16 +183,24 @@ func TestPartitionChangesHandleBufferCurrentRangeCleansBatchReturnedWithError(t 
 	require.Positive(t, mp.CurrNB())
 
 	wantErr := moerr.NewInternalErrorNoCtx("partial change batch")
+	resources := newTestVisibleStateResources()
+	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("test visible-state buffer limit")
+	first := true
 	handle := &PartitionChangesHandle{
-		visibleResources: newTestVisibleStateResources(),
+		visibleResources: resources,
 		currentChangeHandle: &stubChangesHandle{
 			next: func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+				if first {
+					first = false
+					return makeBufferedTestBatch(t, mp, 7), nil, engine.ChangesHandle_Tail_wip, nil
+				}
 				return data, nil, engine.ChangesHandle_Tail_wip, wantErr
 			},
 		},
 	}
 
 	require.ErrorIs(t, handle.bufferCurrentRange(context.Background(), mp), wantErr)
+	require.Zero(t, resources.reserved)
 	require.Zero(t, mp.CurrNB())
 }
 
@@ -181,10 +218,10 @@ func TestPartitionChangesHandleCloseUsesQueuedBatchAllocator(t *testing.T) {
 
 	handle := &PartitionChangesHandle{
 		mp: handleMP,
-		bufferedBatches: []queuedChangeBatch{{
+		stagedRange: &changeRangeBuffer{queued: []queuedChangeBatch{{
 			data: data,
 			mp:   batchMP,
-		}},
+		}}},
 	}
 	require.NoError(t, handle.Close())
 	require.Zero(t, batchMP.CurrNB())
@@ -292,22 +329,6 @@ type stubChangesHandle struct {
 	closed bool
 	next   func(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error)
 }
-
-type batchSequenceChangesHandle struct {
-	data []*batch.Batch
-	idx  int
-}
-
-func (s *batchSequenceChangesHandle) Next(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
-	if s.idx >= len(s.data) {
-		return nil, nil, engine.ChangesHandle_Tail_done, nil
-	}
-	data := s.data[s.idx]
-	s.idx++
-	return data, nil, engine.ChangesHandle_Tail_done, nil
-}
-
-func (s *batchSequenceChangesHandle) Close() error { return nil }
 
 func makeBufferedTestBatch(t *testing.T, mp *mpool.MPool, value int64) *batch.Batch {
 	t.Helper()
