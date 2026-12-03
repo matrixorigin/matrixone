@@ -126,11 +126,15 @@ func (f *metricWriterFactory) DrainMetricUploads(ctx context.Context, account, t
 		return ctx.Err()
 	}
 	writer := metricFileWriter{fs: f.fs, publisher: publisher}
-	for len(publisher.pending) > 0 {
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := writer.retryPending(ctx, 0); err != nil {
+		retry := writer.startRetry(ctx, "", false)
+		if retry == nil {
+			return nil
+		}
+		if err := retry.wait(ctx); err != nil {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -138,7 +142,6 @@ func (f *metricWriterFactory) DrainMetricUploads(ctx context.Context, account, t
 			}
 		}
 	}
-	return nil
 }
 
 func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, enableSqlWriter bool) table.WriterFactory {
