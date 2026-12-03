@@ -1354,7 +1354,9 @@ pcs_status_report(){
         fail(label " 未受 Pacemaker 管理")
         permanent = 1
       } else if (started[resource] != 1) fail(label " 未 Started")
-      else if (active != "-" && node[resource] != active) fail(label " 与 DRBD Promoted 节点 " active " 不在同一侧")
+      # 缺少唯一主节点时，主角色检查已报错，无法确认资源同侧就绪。
+      else if (active == "-") return
+      else if (node[resource] != active) fail(label " 与 DRBD Promoted 节点 " active " 不在同一侧")
       else print "pass-" resource, label " Started（" active "）"
     }
     function read_nodes(line, nodes) {
