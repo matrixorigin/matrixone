@@ -180,7 +180,7 @@ func TestParseJsonlStringColumn(t *testing.T) {
 		`true`, `false`, `{"foo":2,"bar":"zoo"}`, `[1, "a", null, {"z":1,"a":[]}]`, `{}`, `[]`,
 	}
 	line := "[" + strings.Join(values, ",") + "]"
-	var cols []string
+	cols := make([]string, 0, len(values))
 	for i := range values {
 		cols = append(cols, fmt.Sprintf("c%d:string", i))
 	}

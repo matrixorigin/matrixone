@@ -207,7 +207,7 @@ func BenchmarkCorpus(b *testing.B) {
 var jsonlCorpus = sync.OnceValues(func() ([]byte, [][]byte) {
 	r := rand.New(rand.NewSource(2))
 	var all []byte
-	var lines [][]byte
+	lines := make([][]byte, 0, 20000)
 	n := 0
 	for range 20000 {
 		start := len(all)
