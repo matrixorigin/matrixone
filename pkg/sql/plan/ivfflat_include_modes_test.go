@@ -321,7 +321,7 @@ func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
 	require.Equal(t, []*Expr{direct, directAlias}, removed)
 }
 
-func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncIndex(t *testing.T) {
+func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPostMode(t *testing.T) {
 	t.Run("sync post", func(t *testing.T) {
 		builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 		scanTag := scanNode.BindingTags[0]
@@ -410,8 +410,8 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncIn
 		_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, colRefCnt, nil)
 		require.NoError(t, err)
 
-		require.Empty(t, scanNode.FilterList)
-		require.Zero(t, colRefCnt[[2]int32{scanTag, 1}])
+		require.Len(t, scanNode.FilterList, 1)
+		require.Equal(t, 1, colRefCnt[[2]int32{scanTag, 1}])
 	})
 }
 
