@@ -99,7 +99,7 @@ func TestTableColumnLimitPartitionCopyStorage(t *testing.T) {
 					}, nil)
 					return fn(txn)
 				})
-			storage := partitionservice.NewStorage("column-limit-test", sqlExec, nil)
+			storage := partitionservice.NewStorage(sqlExec, nil, DecodePartitionExpressions)
 			err = storage.Create(parent, def, create, metadata, nil)
 			if tc.failSecond {
 				require.ErrorIs(t, err, injected)

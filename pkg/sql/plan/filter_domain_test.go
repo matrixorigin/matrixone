@@ -16,10 +16,14 @@ package plan
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,6 +79,227 @@ func TestRewriteInDomainMaximalOR(t *testing.T) {
 	}
 }
 
+func TestNormalizeStandaloneOrInDomains(t *testing.T) {
+	ctx, builder, tag, col := setupInDomainRewriteTest(t)
+	arms := make([]*planpb.Expr, 10)
+	for arm := range arms {
+		values := make([]int64, 10)
+		for i := range values {
+			values[i] = int64(arm*10 + i)
+		}
+		if arm == 9 {
+			values[9] = 0 // 100 listed values, 99 distinct keys.
+		}
+		arms[arm] = makeInt64InExpr(t, ctx, col, values...)
+	}
+	filter, err := combinePlanDisjunction(ctx.GetContext(), arms)
+	require.NoError(t, err)
+	setSingleScanFilters(builder, tag, filter)
+	builder.rewriteInDomainNotInFilters(0)
+
+	expected := make([]int64, 99)
+	for i := range expected {
+		expected[i] = int64(i)
+	}
+	requireInValues(t, singleFilter(t, builder), expected...)
+	again := builder.normalizeColumnDomain(builder.qry.Nodes[0].FilterList)
+	require.Equal(t, builder.qry.Nodes[0].FilterList, again)
+}
+
+func TestNormalizeStandaloneOrInKeepsResiduals(t *testing.T) {
+	ctx, builder, tag, col := setupInDomainRewriteTest(t)
+	other := DeepCopyExpr(col)
+	other.GetCol().ColPos = 1
+	other.GetCol().Name = "other"
+	nullable := makeInt64InWithNullExpr(t, ctx, col, 1, 2)
+	filter, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{
+		nullable,
+		makeInt64EqualExpr(t, ctx, col, 3),
+		makeInt64InExpr(t, ctx, other, 7, 8),
+		makeInt64InExpr(t, ctx, col, 2, 4),
+	})
+	require.NoError(t, err)
+	setSingleScanFilters(builder, tag, filter)
+	builder.rewriteInDomainNotInFilters(0)
+
+	var leaves []*planpb.Expr
+	flattenLogicalExpressions(singleFilter(t, builder), "or", &leaves)
+	require.Len(t, leaves, 3)
+	require.True(t, findInExprWithValues(leaves[2], 1, 2, 3, 4))
+	require.True(t, findInExprWithValues(leaves[1], 7, 8))
+	require.True(t, leaves[0].GetF() != nil && leaves[0].GetF().Func.ObjName == "=", "NULL comparison must remain for UNKNOWN")
+	nullLiteral := stripConstLiteralCasts(leaves[0].GetF().Args[1]).GetLit()
+	require.NotNil(t, nullLiteral)
+	require.True(t, nullLiteral.Isnull)
+}
+
+func TestNormalizeStandaloneOrInKeepsDynamicArm(t *testing.T) {
+	ctx, builder, _, col := setupInDomainRewriteTest(t)
+	dynamic := makeInt64InExpr(t, ctx, col, 5, 6)
+	dynamic.GetF().Args[1].GetList().List[1] = &planpb.Expr{
+		Typ:  col.Typ,
+		Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+	}
+	filter, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{
+		makeInt64InExpr(t, ctx, col, 1, 2),
+		dynamic,
+		makeInt64InExpr(t, ctx, col, 2, 3),
+	})
+	require.NoError(t, err)
+	rewritten := builder.normalizeColumnDomain([]*planpb.Expr{filter})
+	require.Len(t, rewritten, 1)
+	var leaves []*planpb.Expr
+	flattenLogicalExpressions(rewritten[0], "or", &leaves)
+	require.Len(t, leaves, 2)
+	require.Same(t, dynamic, leaves[0], "the parameter arm must retain its original evaluation")
+	requireInValues(t, leaves[1], 1, 2, 3)
+}
+
+func TestPlanOrOfPrimaryKeyInLists(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	addIndexHintChoiceTableForTest(mock)
+	table := mock.ctxt.tables["index_hint_t"]
+	table.Cols[0].Typ = planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	table.Indexes = nil
+
+	arms := make([]string, 10)
+	for arm := range arms {
+		values := make([]string, 10)
+		for i := range values {
+			values[i] = fmt.Sprint(arm*10 + i)
+		}
+		if arm == 9 {
+			values[9] = "0"
+		}
+		arms[arm] = "id in (" + strings.Join(values, ",") + ")"
+	}
+	query, err := runOneStmt(mock, t, "select id from index_hint_t where "+strings.Join(arms, " or "))
+	require.NoError(t, err)
+	var filter *planpb.Expr
+	for _, node := range query.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "index_hint_t" {
+			require.Len(t, node.FilterList, 1)
+			filter = node.FilterList[0]
+			break
+		}
+	}
+	require.NotNil(t, filter)
+	fn := filter.GetF()
+	require.NotNil(t, fn)
+	require.Equal(t, "in", fn.Func.ObjName)
+	values, ok := inRHSValues(fn.Args[1], fn.Args[0].Typ)
+	require.True(t, ok)
+	require.Len(t, values, 99)
+	seen := make(map[int64]struct{}, len(values))
+	for _, value := range values {
+		v, valid := int64ConstValue(value)
+		require.True(t, valid)
+		seen[v] = struct{}{}
+	}
+	for i := int64(0); i < 99; i++ {
+		require.Contains(t, seen, i)
+	}
+}
+
+func TestNormalizeOrInPreservesThreeValuedResult(t *testing.T) {
+	ctx, builder, _, col := setupInDomainRewriteTest(t)
+	original, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{
+		makeInt64InWithNullExpr(t, ctx, col, 1, 2),
+		makeInt64InExpr(t, ctx, col, 2, 3),
+	})
+	require.NoError(t, err)
+	rewritten := builder.normalizeColumnDomain([]*planpb.Expr{DeepCopyExpr(original)})
+	require.Len(t, rewritten, 1)
+	require.True(t, findInExprWithValues(rewritten[0], 1, 2, 3), "the non-NULL IN arms must be merged")
+
+	proc := ctx.GetProcess()
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	defer input.Clean(proc.Mp())
+	for _, row := range []struct {
+		value int64
+		null  bool
+	}{{1, false}, {2, false}, {3, false}, {4, false}, {0, true}} {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], row.value, row.null, proc.Mp()))
+	}
+	input.SetRowCount(5)
+	before, err := colexec.NewExpressionExecutor(proc, original)
+	require.NoError(t, err)
+	defer before.Free()
+	after, err := colexec.NewExpressionExecutor(proc, rewritten[0])
+	require.NoError(t, err)
+	defer after.Free()
+	beforeValues, err := before.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	afterValues, err := after.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	for row := uint64(0); row < 5; row++ {
+		require.Equal(t, beforeValues.IsNull(row), afterValues.IsNull(row), "row %d nullness", row)
+		if !beforeValues.IsNull(row) {
+			require.Equal(t, vector.GetFixedAtNoTypeCheck[bool](beforeValues, int(row)),
+				vector.GetFixedAtNoTypeCheck[bool](afterValues, int(row)), "row %d result", row)
+		}
+	}
+}
+
+func TestNormalizeInDomainPreservesValueSensitivePredicates(t *testing.T) {
+	for _, operator := range []string{"isnull", "not"} {
+		for _, outerDomain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/outer=%t", operator, outerDomain), func(t *testing.T) {
+				ctx, builder, _, a := setupInDomainRewriteTest(t)
+				b := DeepCopyExpr(a)
+				b.GetCol().ColPos = 1
+				inner, err := combinePlanConjunction(ctx.GetContext(), []*planpb.Expr{
+					makeInt64InExpr(t, ctx, a, 1, 2),
+					makeInt64InExpr(t, ctx, a, 3, 4),
+				})
+				require.NoError(t, err)
+				predicate, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), operator, []*planpb.Expr{inner})
+				require.NoError(t, err)
+				filters := []*planpb.Expr{predicate}
+				if outerDomain {
+					filters = append(filters, makeInt64InExpr(t, ctx, b, 7, 8))
+				}
+				original, err := combinePlanConjunction(ctx.GetContext(), filters)
+				require.NoError(t, err)
+				rewritten, err := combinePlanConjunction(ctx.GetContext(), builder.normalizeColumnDomain([]*planpb.Expr{DeepCopyExpr(original)}))
+				require.NoError(t, err)
+
+				proc := ctx.GetProcess()
+				input := batch.NewWithSize(2)
+				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				defer input.Clean(proc.Mp())
+				for _, row := range []struct {
+					a, b int64
+					null bool
+				}{{0, 7, true}, {1, 7, false}, {3, 7, false}, {9, 7, false}, {0, 9, true}} {
+					require.NoError(t, vector.AppendFixed(input.Vecs[0], row.a, row.null, proc.Mp()))
+					require.NoError(t, vector.AppendFixed(input.Vecs[1], row.b, false, proc.Mp()))
+				}
+				input.SetRowCount(5)
+				before, err := colexec.NewExpressionExecutor(proc, original)
+				require.NoError(t, err)
+				defer before.Free()
+				after, err := colexec.NewExpressionExecutor(proc, rewritten)
+				require.NoError(t, err)
+				defer after.Free()
+				want, err := before.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				got, err := after.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				for row := uint64(0); row < 5; row++ {
+					require.Equal(t, want.IsNull(row), got.IsNull(row), "row %d nullness", row)
+					if !want.IsNull(row) {
+						require.Equal(t, vector.GetFixedAtNoTypeCheck[bool](want, int(row)),
+							vector.GetFixedAtNoTypeCheck[bool](got, int(row)), "row %d result", row)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRewriteInDomainORResidualsAndNull(t *testing.T) {
 	ctx, builder, _, outer := setupInDomainRewriteTest(t)
 	fact := DeepCopyExpr(outer)
@@ -122,6 +347,46 @@ func TestRewriteInDomainORUnchangedIdentity(t *testing.T) {
 	require.False(t, changed)
 	require.Same(t, expr, result)
 	require.Equal(t, int32(42), result.AuxId)
+}
+
+func TestRewriteInDomainMaximalAND(t *testing.T) {
+	ctx, builder, _, a := setupInDomainRewriteTest(t)
+	b := DeepCopyExpr(a)
+	b.GetCol().ColPos = 1
+	residual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*planpb.Expr{b, MakePlan2Int64ConstExprWithType(0)})
+	require.NoError(t, err)
+
+	t.Run("merge across nested conjunction", func(t *testing.T) {
+		inner := makeAndExpr(t, ctx, makeInt64InExpr(t, ctx, a, 1, 2, 3), DeepCopyExpr(residual))
+		predicate := makeAndExpr(t, ctx, inner, makeInt64InExpr(t, ctx, a, 2, 3, 4))
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.True(t, changed)
+		require.True(t, findInExprWithValues(rewritten, 2, 3))
+	})
+
+	t.Run("retain child rewrite when parent cannot merge", func(t *testing.T) {
+		child, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{
+			makeInt64InExpr(t, ctx, a, 1, 2), makeInt64InExpr(t, ctx, a, 2, 3),
+		})
+		require.NoError(t, err)
+		predicate := makeAndExpr(t, ctx, DeepCopyExpr(residual), child)
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.True(t, changed)
+		require.Same(t, predicate, rewritten)
+		require.True(t, findInExprWithValues(rewritten, 1, 2, 3))
+	})
+
+	t.Run("unchanged long conjunction", func(t *testing.T) {
+		terms := make([]*planpb.Expr, 2048)
+		for i := range terms {
+			terms[i] = DeepCopyExpr(residual)
+		}
+		predicate, err := combinePlanConjunction(ctx.GetContext(), terms)
+		require.NoError(t, err)
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.False(t, changed)
+		require.Same(t, predicate, rewritten)
+	})
 }
 
 func makeInt64InExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Expr, values ...int64) *planpb.Expr {
@@ -370,9 +635,8 @@ func TestRewriteInDomainOrBranchNotIn(t *testing.T) {
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
 	builder.rewriteInDomainNotInFilters(0)
 
-	require.Len(t, builder.qry.Nodes[0].FilterList, 2)
-	// outer IN domain keeps; inner NOT IN within OR is rewritten to IN(1,4).
-	require.True(t, findInExprWithValues(builder.qry.Nodes[0].FilterList[1], 1, 4))
+	// The outer IN excludes the other OR arm's 99 after the union is merged.
+	requireInValues(t, singleFilter(t, builder), 1, 4)
 }
 
 func TestRewriteInDomainIgnoresOtherColumn(t *testing.T) {
@@ -637,8 +901,7 @@ func TestRewriteInDomainNotInFuncOrBranch(t *testing.T) {
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
 	builder.rewriteInDomainNotInFilters(0)
 
-	require.Len(t, builder.qry.Nodes[0].FilterList, 2)
-	require.True(t, findInExprWithValues(builder.qry.Nodes[0].FilterList[1], 1, 4))
+	requireInValues(t, singleFilter(t, builder), 1, 4)
 }
 
 // TestRewriteInDomainBareNotEqualInOrBranch covers a bare `<>` sitting inside an
@@ -659,8 +922,7 @@ func TestRewriteInDomainBareNotEqualInOrBranch(t *testing.T) {
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
 	builder.rewriteInDomainNotInFilters(0)
 
-	require.Len(t, builder.qry.Nodes[0].FilterList, 2)
-	require.True(t, findInExprWithValues(builder.qry.Nodes[0].FilterList[1], 1, 3, 4))
+	requireInValues(t, singleFilter(t, builder), 1, 3, 4)
 }
 
 // TestRewriteInDomainNestedAndMergesMultipleIns covers a nested AND where
@@ -684,16 +946,8 @@ func TestRewriteInDomainNestedAndMergesMultipleIns(t *testing.T) {
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
 	builder.rewriteInDomainNotInFilters(0)
 
-	require.Len(t, builder.qry.Nodes[0].FilterList, 2)
-	// inner AND(a NOT IN (2,3), a <> 3) under outer IN(1,2,3,4) should collapse
-	// into a single IN(1,4); the OR arm becomes (in([1,4]) or (a = 99)).
-	top := builder.qry.Nodes[0].FilterList[1].GetF()
-	require.Equal(t, "or", top.Func.ObjName)
-	// First arm of the OR should now be a single IN([1,4]), not an AND of two INs.
-	firstArm := top.Args[0].GetF()
-	require.NotNil(t, firstArm)
-	require.Equal(t, "in", firstArm.Func.ObjName)
-	require.True(t, findInExprWithValues(top.Args[0], 1, 4))
+	// The inner AND and OR union collapse to IN(1,4); the outer IN removes 99.
+	requireInValues(t, singleFilter(t, builder), 1, 4)
 }
 
 // TestRewriteInDomainAndMergesMultipleIns covers an AND directly under the
@@ -721,14 +975,7 @@ func TestRewriteInDomainAndMergesMultipleIns(t *testing.T) {
 	foldTableScanFilters(ctx.GetProcess(), builder.qry, 0, false)
 	builder.rewriteInDomainNotInFilters(0)
 
-	require.Len(t, builder.qry.Nodes[0].FilterList, 2)
-	top := builder.qry.Nodes[0].FilterList[1].GetF()
-	require.Equal(t, "or", top.Func.ObjName)
-	// Second arm (the rewritten AND) must be a single IN([1,4]).
-	secondArm := top.Args[1].GetF()
-	require.NotNil(t, secondArm)
-	require.Equal(t, "in", secondArm.Func.ObjName)
-	require.True(t, findInExprWithValues(top.Args[1], 1, 4))
+	requireInValues(t, singleFilter(t, builder), 1, 4)
 }
 
 func TestRewriteInDomainNonScanNodeRecurses(t *testing.T) {
@@ -891,7 +1138,7 @@ func TestMergeInsInAndIgnoresSerializedProvenance(t *testing.T) {
 	right := makeStringInExpr(t, ctx, colExpr, "'", "right")
 	andExpr := makeAndExpr(t, ctx, left, right)
 
-	merged, changed := builder.mergeInsInAnd(andExpr)
+	merged, changed := builder.mergeInsInAnd(andExpr, []*planpb.Expr{left, right})
 	require.True(t, changed)
 	require.False(t, IsFalseExpr(merged),
 		"diagnostic provenance changed intersecting IN lists into an empty domain")

@@ -204,7 +204,7 @@ func TestCloneRoutineTransactionModesBeforeTargetCreation(t *testing.T) {
 			bh := &renameTxnExec{raw, op}
 			source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, userDefinedFuncs: []userDefinedFunctionDefinition{{name: "f", args: "{}", retType: "int", body: "select 42", lang: "sql", dbName: "source"}}}
 			stmt := &tree.CloneDatabase{DstDatabase: tree.Identifier("destination"), SrcDatabase: tree.Identifier("source"), AtTsExpr: &tree.AtTimeStamp{}}
-			_, err := handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source)
+			_, err := handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
 			if tc.ok {
 				require.NoError(t, err)
 				require.Contains(t, raw.executedSQLs, "create database `destination`")
@@ -418,7 +418,7 @@ func TestCloneProcedureRejectsBeforeSessionMutation(t *testing.T) {
 	require.NoError(t, err)
 	source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, hasFkCycle: true, storedProcedures: []storedProcedureDefinition{{name: "p", args: "[]", lang: "sql", body: "begin select 1; end", dbName: "source"}}}
 	stmt := &tree.CloneDatabase{DstDatabase: "destination", SrcDatabase: "source", AtTsExpr: &tree.AtTimeStamp{}}
-	_, err = handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source)
+	_, err = handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
 	require.ErrorContains(t, err, "requires pessimistic RC")
 	require.Empty(t, raw.executedSQLs)
 	after, err := ses.GetSessionSysVar("foreign_key_checks")

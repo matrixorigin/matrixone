@@ -275,6 +275,9 @@ message Function {
   // overload while optimizers still distinguish it from an implicit cast.
   // Older CNs safely ignore this unknown field and execute the legacy overload.
   bool syntax_explicit_cast = 5;
+  // Selects main's conversion rules for an untagged ENUM call when its
+  // operands do not identify the writer. 4.2 used release-specific rules.
+  bool mysql_enum_conversion = 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
 }

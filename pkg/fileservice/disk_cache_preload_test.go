@@ -491,6 +491,7 @@ func TestS3FSWholeObjectPreloadSkippedByGroup(t *testing.T) {
 	require.NoError(t, s.Write(ctx, IOVector{FilePath: "foo", Entries: []IOEntry{{Size: 3, Data: []byte("abc")}}}))
 	read := func(ctx context.Context, policy Policy) Policy {
 		vec := &IOVector{FilePath: "foo", Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 1}}}
+		defer vec.Release()
 		require.NoError(t, s.Read(ctx, vec))
 		require.Equal(t, []byte("b"), vec.Entries[0].Data)
 		return vec.Policy
