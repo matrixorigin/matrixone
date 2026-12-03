@@ -213,19 +213,6 @@ so they do not distort the centroids or the int8/uint8 bounds.
 
 **Search vectors.** A query vector the index cannot store is rejected with the same error.
 
-**IVF-Flat relational Top-K.** `MAX_BAD_RECORDS` controls index admission, not
-which rows an unoptimized SQL sort may evaluate. If the planner does not find an
-IVF rewrite (for example, a membership-filtered derived Top-K under its own
-consumer sort), keep its existing relational sort and propagate SQL distance
-errors. A recognized tolerant async IVF rewrite that falls back to qualify rows
-before pagination or preserve SQL NULL ordering retains the existing IVF
-treatment only of current, storage-rejected rows whose SQL scores overflow.
-It still ranks finite scores and retains NULL scores. This fallback's internal
-predicate may run on peer CNs: as for other pipeline expressions, the
-[shutdown-upgrade contract](physical-index-access.md#ownership-failure-and-compatibility)
-requires the same binary on every executing CN. No persisted index format or
-worker capability gate changes.
-
 **Asynchronous build.** It writes the index in statements that commit one at a time, so a build
 stopped by the limit keeps the entries and ignored rows written before it stopped; REINDEX starts
 both over.

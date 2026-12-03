@@ -931,7 +931,6 @@ var predefinedFunids = map[int]int{
 	MO_IS_PHYSICAL_INDEX:     633,
 	MO_ASSERT_SNAPSHOT_AFTER: 636,
 	FK_IGNORE_CHECK:          637,
-	MO_IVF_EXACT_RANKABLE:    638,
 	NOT_NULL_ASSERT:          639,
 	FUNCTION_END_NUMBER:      640,
 }
