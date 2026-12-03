@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The default backend: with the jsonv2 experiment, on by default from Go 1.27,
-// encoding/json is built on encoding/json/v2 (backend_std.go), and the
-// Tokenizer reads with jsontext.
+// The default backend: encoding/json (backend_std.go), which Go builds on
+// encoding/json/v2, and a jsontext Tokenizer. It does not test the jsonv2
+// experiment's build tag, which goes away once v2 is permanent: a build with
+// GOEXPERIMENT=nojsonv2, which has no jsontext, fails and must use json_std.
 
-//go:build !json_std && !json_segmentio && goexperiment.jsonv2
+//go:build !json_std && !json_segmentio
 
 package json
 

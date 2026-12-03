@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The Tokenizer of json_std, and of the default backend in a build without
-// the jsonv2 experiment.
+// The Tokenizer of json_std.
 
-//go:build json_std || (!json_segmentio && !goexperiment.jsonv2)
+//go:build json_std
 
 package json
 

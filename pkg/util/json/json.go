@@ -17,9 +17,9 @@
 //
 // The parser is a backend chosen at build time:
 //
-//	(default)       encoding/json, which the jsonv2 experiment (on by default
-//	                from Go 1.27) builds on encoding/json/v2, with a jsontext
-//	                Tokenizer
+//	(default)       encoding/json, which Go builds on encoding/json/v2, with a
+//	                jsontext Tokenizer; needs encoding/json/v2, so a build with
+//	                GOEXPERIMENT=nojsonv2 must use json_std
 //	json_std        encoding/json with a Tokenizer on Decoder.Token
 //	json_segmentio  github.com/segmentio/encoding/json
 //

@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Classic encoding/json (GOEXPERIMENT=nojsonv2) reads one byte past a value
-// before returning it, so this holds for the default and json_segmentio
-// backends only.
+// Classic encoding/json (GOEXPERIMENT=nojsonv2, json_std) reads one byte past
+// a value before returning it, so this is not checked for json_std.
 
-//go:build goexperiment.jsonv2 || json_segmentio
+//go:build !json_std
 
 package json
 
