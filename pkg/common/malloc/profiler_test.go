@@ -116,22 +116,47 @@ func testProfiler(t *testing.T, w io.Writer) {
 
 func TestParallelProfilerWrite(t *testing.T) {
 	profiler := NewProfiler[testSampleValues]("test")
-	wg := new(sync.WaitGroup)
-	n := 64
-	wg.Add(n)
-	for i := 0; i < n; i++ {
+	const workers, writesPerWorker = 64, 8
+	var ready, done sync.WaitGroup
+	ready.Add(workers)
+	done.Add(workers)
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
 		go func() {
-			defer wg.Done()
-			for i := 0; i < 64; i++ {
+			defer done.Done()
+			ready.Done()
+			<-start
+			for i := 0; i < writesPerWorker; i++ {
 				values := profiler.Sample(0, 1)
 				values.N.Add(1)
 				if err := profiler.Write(io.Discard); err != nil {
-					panic(err)
+					errs <- err
+					return
 				}
 			}
 		}()
 	}
-	wg.Wait()
+	ready.Wait()
+	close(start)
+	done.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	var buf bytes.Buffer
+	if err := profiler.Write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	p, err := profile.Parse(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var samples int64
+	for _, sample := range p.Sample {
+		samples += sample.Value[0]
+	}
+	assert.EqualValues(t, workers*writesPerWorker, samples)
 }
 
 func BenchmarkProfilerAddSample(b *testing.B) {
