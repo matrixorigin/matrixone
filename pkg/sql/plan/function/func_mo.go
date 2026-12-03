@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1065,97 +1066,387 @@ var (
 	}
 )
 
-// enum("a","b","c") -> CastIndexToValue(1) -> "a"
-// CastIndexToValue returns enum type index according to the value
-func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
-	indexs := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
-
-	for i := uint64(0); i < uint64(length); i++ {
-		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
-		indexVal, indexnull := indexs.GetValue(i)
-		if typeEnumNull || indexnull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		} else {
-			// MySQL stores an invalid ENUM value as index 0. It is distinct from
-			// NULL and displays as the empty string.
-			if indexVal == 0 {
-				if err := rs.AppendBytes([]byte{}, false); err != nil {
-					return err
-				}
-				continue
-			}
-			typeEnumVal := functionUtil.QuickBytesToStr(typeEnum)
-			var enumVlaue string
-
-			enumVlaue, err := types.ParseEnumIndex(typeEnumVal, indexVal)
-			if err != nil {
-				return err
-			}
-
-			if err = rs.AppendBytes([]byte(enumVlaue), false); err != nil {
-				return err
-			}
+// The binary comparison key is transient. Stored ENUM and index values remain ordinals.
+func enumGeneralCIKey(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	input := vector.GenerateFunctionStrParameter(args[0])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	var scratch []byte
+	for row := 0; row < rows; row++ {
+		value, null := input.GetStrValue(uint64(row))
+		scratch = scratch[:0]
+		if !null {
+			scratch = types.AppendEnumGeneralCIKey(scratch, bytes.TrimRight(value, " "))
+		}
+		if err := out.AppendBytes(scratch, null); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// enum("a","b","c") -> CastValueToIndex("a") -> 1
-// CastValueToIndex returns enum type index according to the value
-func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	rs := vector.MustFunctionResult[types.Enum](result)
-	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
-	enumValues := vector.GenerateFunctionStrParameter(ivecs[1])
-	var valueIndex *enumValueIndex
-	indexAttempted := false
-	allowAdjustment := allowEnumSetAdjustment(proc)
-	var warnings process.WarningAccumulator
-	defer warnings.Reset()
+// The optional third argument is an explicit codec tag; two-argument plans
+// always retain the legacy interpretation, even for framing-looking payloads.
+type enumDomainParameter struct {
+	payload  *vector.Vector
+	encoding *vector.Vector
+	constant bool
+	ready    bool
+	members  types.EnumMembers
+	null     bool
+}
 
+func (p *enumDomainParameter) init(ivecs []*vector.Vector) {
+	var encoding *vector.Vector
+	if len(ivecs) >= 3 {
+		encoding = ivecs[2]
+	}
+	p.initVectors(ivecs[0], encoding)
+}
+
+func (p *enumDomainParameter) initVectors(payload, encoding *vector.Vector) {
+	*p = enumDomainParameter{
+		payload: payload, encoding: encoding,
+		constant: payload.IsConst() && (encoding == nil || encoding.IsConst()),
+	}
+}
+
+func (p *enumDomainParameter) decode(row uint64) (types.EnumMembers, bool, error) {
+	if p.payload.IsNull(row) {
+		return nil, true, nil
+	}
+	var encoding int64
+	if p.encoding != nil {
+		if p.encoding.IsNull(row) {
+			return nil, true, nil
+		}
+		encoding = vector.GetFixedAtNoTypeCheck[int64](p.encoding, int(row))
+		if encoding < 0 || encoding > int64(types.EnumEncodingFramed) {
+			return nil, false, moerr.NewInvalidInputNoCtxf("unsupported ENUM member encoding %d", encoding)
+		}
+	}
+	members, err := types.DecodeEnumMembers(functionUtil.QuickBytesToStr(p.payload.GetBytesAt(int(row))), uint32(encoding))
+	return members, false, err
+}
+
+func (p *enumDomainParameter) get(row uint64) (types.EnumMembers, bool, error) {
+	if !p.constant {
+		return p.decode(row)
+	}
+	if !p.ready {
+		var err error
+		p.members, p.null, err = p.decode(row)
+		if err != nil {
+			return nil, false, err
+		}
+		p.ready = true
+	}
+	return p.members, p.null, nil
+}
+
+// CastIndexToValue renders stored ordinals. Ordinal zero is the error member,
+// distinct from a declared empty label at a nonzero ordinal.
+func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	var domain enumDomainParameter
+	domain.init(ivecs)
+	indexes := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
 	for i := uint64(0); i < uint64(length); i++ {
-		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
-		enumValue, enumValNull := enumValues.GetStrValue(i)
-		if typeEnumNull || enumValNull {
-			if err := rs.Append(0, true); err != nil {
+		members, domainNull, err := domain.get(i)
+		if err != nil {
+			return err
+		}
+		index, valueNull := indexes.GetValue(i)
+		if domainNull || valueNull {
+			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
-		} else {
-			typeEnumVal := functionUtil.QuickBytesToStr(typeEnum)
-			enumStr := functionUtil.QuickBytesToStr(enumValue)
-			if !indexAttempted && ivecs[0].IsConst() {
-				indexAttempted = true
-				valueIndex = buildEnumValueIndexForBatch(typeEnumVal, length)
-			}
-
-			var (
-				index     types.Enum
-				truncated bool
-				err       error
-			)
-			if valueIndex != nil {
-				index, truncated, err = valueIndex.parse(enumStr)
-			} else {
-				index, truncated, err = types.ParseEnumAssignment(typeEnumVal, enumStr)
-			}
+			continue
+		}
+		var value string
+		if index != 0 {
+			value, err = members.Value(index)
 			if err != nil {
 				return err
 			}
-			if truncated {
-				if err := recordEnumSetTruncation(proc, &warnings, allowAdjustment, "ENUM", enumStr); err != nil {
-					return err
-				}
-			}
+		}
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(value), false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-			if err := rs.Append(index, false); err != nil {
+// enumAssignmentTarget owns the target lookup for the batch. Old expression
+// shapes omit collation and continue to use legacy member matching.
+type enumAssignmentTarget struct {
+	rows       int
+	ready      bool
+	domain     enumDomainParameter
+	identities *vector.Vector
+	constant   bool
+	members    types.EnumMembers
+	identity   uint32
+	legacy     *enumValueIndex
+	collated   *types.EnumCollatedIndex
+	null       bool
+}
+
+func (t *enumAssignmentTarget) init(args []*vector.Vector, rows int) {
+	t.rows = rows
+	t.domain.init(args)
+	t.constant = t.domain.constant
+	if len(args) >= 4 {
+		t.identities = args[3]
+		t.constant = t.constant && args[3].IsConst()
+	}
+}
+
+func (t *enumAssignmentTarget) decode(row uint64, rows int) error {
+	members, null, err := t.domain.get(row)
+	if err != nil {
+		return err
+	}
+	t.null = null
+	// An absent codec leaves the interpretation unknown and the conversion
+	// NULL. A NULL member list with a known codec still validates its identity.
+	if null && t.domain.encoding != nil && t.domain.encoding.IsNull(row) {
+		return nil
+	}
+	var id int64
+	if t.identities != nil {
+		if t.identities.IsNull(row) {
+			t.null = true
+			return nil
+		}
+		id = vector.GetFixedAtNoTypeCheck[int64](t.identities, int(row))
+		if id < 0 || id > int64(^uint32(0)) {
+			return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
+		}
+	}
+	t.members, t.identity = members, uint32(id)
+	if err := types.ValidateEnumCollation(t.identity); err != nil {
+		return err
+	}
+	if !t.null && rows >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels {
+		if t.identity == types.EnumCollationLegacy {
+			t.legacy = newEnumValueIndex(members)
+		} else {
+			t.collated, err = types.NewEnumCollatedIndex(members, t.identity)
+		}
+	}
+	return err
+}
+
+func (t *enumAssignmentTarget) at(row uint64) error {
+	if !t.constant {
+		return t.decode(row, 1)
+	}
+	if !t.ready {
+		if err := t.decode(row, t.rows); err != nil {
+			return err
+		}
+		t.ready = true
+	}
+	return nil
+}
+
+func (t *enumAssignmentTarget) assign(proc *process.Process, warnings *process.WarningAccumulator, adjust bool, label string) (types.Enum, error) {
+	var ordinal types.Enum
+	var truncated bool
+	var err error
+	switch {
+	case t.legacy != nil:
+		ordinal, truncated, err = t.legacy.parse(label)
+	case t.collated != nil:
+		ordinal, truncated, err = t.collated.Parse(label)
+	default:
+		ordinal, truncated, err = t.members.Assign(label, t.identity)
+	}
+	if err == nil && truncated {
+		err = recordEnumSetTruncation(proc, warnings, adjust, "ENUM", label)
+	}
+	return ordinal, err
+}
+
+func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	var target enumAssignmentTarget
+	target.init(ivecs, length)
+	rs := vector.MustFunctionResult[types.Enum](result)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	adjust := allowEnumSetAdjustment(proc)
+	var warnings process.WarningAccumulator
+	defer warnings.Reset()
+	for i := uint64(0); i < uint64(length); i++ {
+		if ivecs[1].IsNull(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := target.at(i); err != nil {
+			return err
+		}
+		value, null := values.GetStrValue(i)
+		null = null || target.null
+		var ordinal types.Enum
+		if !null {
+			var err error
+			ordinal, err = target.assign(proc, &warnings, adjust, functionUtil.QuickBytesToStr(value))
+			if err != nil {
 				return err
 			}
 		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
 	}
 	warnings.Flush(proc)
+	return nil
+}
+
+// castRuntimeEnumAssignment fuses a SQL-authored label conversion with its
+// assignment when a parameter or expression supplies source metadata.
+func castRuntimeEnumAssignment(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	var source, target enumAssignmentTarget
+	source.init(args[:4], length)
+	target.init([]*vector.Vector{args[4], args[1], args[5], args[6]}, length)
+	values := vector.GenerateFunctionStrParameter(args[1])
+	rs := vector.MustFunctionResult[types.Enum](result)
+	adjust := allowEnumSetAdjustment(proc)
+	var warnings process.WarningAccumulator
+	defer warnings.Reset()
+	for i := uint64(0); i < uint64(length); i++ {
+		label, null := values.GetStrValue(i)
+		var ordinal types.Enum
+		if !null {
+			if err := source.at(i); err != nil {
+				return err
+			}
+			if err := target.at(i); err != nil {
+				return err
+			}
+			null = source.null || target.null
+			if !null {
+				var err error
+				ordinal, err = source.assign(proc, &warnings, adjust, functionUtil.QuickBytesToStr(label))
+				if err != nil {
+					return err
+				}
+				if ordinal != 0 && (source.identity != target.identity || !slices.Equal(source.members, target.members)) {
+					ordinal, err = target.assign(proc, &warnings, adjust, source.members[ordinal-1])
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
+	}
+	warnings.Flush(proc)
+	return nil
+}
+
+// The typed overload takes target members, the source ordinal, target codec
+// and collation, then source members and codec. Only nonzero ordinals have a
+// source label. A corrupt source ordinal is a read error, even under IGNORE.
+func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	var target enumAssignmentTarget
+	target.init(ivecs, length)
+	var source enumDomainParameter
+	source.initVectors(ivecs[4], ivecs[5])
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
+	rs := vector.MustFunctionResult[types.Enum](result)
+	// A schema copy must not turn a previously valid row into error ordinal
+	// zero. Ordinary DML retains the session's warning and IGNORE semantics.
+	adjust := allowEnumSetAdjustment(proc) && proc.Ctx.Value(defines.AlterCopyOpt{}) == nil
+	var warnings process.WarningAccumulator
+	defer warnings.Reset()
+	for i := uint64(0); i < uint64(length); i++ {
+		if ivecs[1].IsNull(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := target.at(i); err != nil {
+			return err
+		}
+		members, sourceNull, err := source.get(i)
+		if err != nil {
+			return err
+		}
+		value, null := values.GetValue(i)
+		null = null || sourceNull || target.null
+		var ordinal types.Enum
+		if !null && value != 0 {
+			label, err := members.Value(value)
+			if err != nil {
+				return err
+			}
+			ordinal, err = target.assign(proc, &warnings, adjust, label)
+			if err != nil {
+				return err
+			}
+		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
+	}
+	warnings.Flush(proc)
+	return nil
+}
+
+// EnumDisplayToIndex recovers an ordinal from a value rendered by the same
+// ENUM domain. Exact bytes matter here: case-folded lookup can select another
+// member and change the displayed result. An empty display without an empty
+// member represents the error ordinal zero.
+func EnumDisplayToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	rs := vector.MustFunctionResult[types.Enum](result)
+	var domain enumDomainParameter
+	domain.init(ivecs)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	var exact map[string]types.Enum
+	for i := uint64(0); i < uint64(length); i++ {
+		members, domainNull, err := domain.get(i)
+		if err != nil {
+			return err
+		}
+		value, valueNull := values.GetStrValue(i)
+		if domainNull || valueNull {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if exact == nil && domain.constant && (length >= enumValueIndexMinRows && len(domain.members) >= enumValueIndexMinLabels) {
+			exact = make(map[string]types.Enum, len(domain.members))
+			for i, member := range domain.members {
+				if _, exists := exact[member]; !exists {
+					exact[member] = types.Enum(i + 1)
+				}
+			}
+		}
+		name := functionUtil.QuickBytesToStr(value)
+		var index types.Enum
+		if exact != nil {
+			index = exact[name]
+		} else {
+			for j, member := range members {
+				if member == name {
+					index = types.Enum(j + 1)
+					break
+				}
+			}
+		}
+		if index == 0 && name != "" {
+			return moerr.NewInternalErrorNoCtxf("ENUM display value %q is not in its source domain", name)
+		}
+		if err := rs.Append(index, false); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1168,17 +1459,6 @@ const (
 // path: benchmarks show that hash/fold overhead does not amortize for fewer
 // than eight labels, especially for numeric and case-insensitive inputs. The
 // index is reserved for batches large enough to amortize both maps.
-func buildEnumValueIndexForBatch(enumValues string, length int) *enumValueIndex {
-	if length < enumValueIndexMinRows {
-		return nil
-	}
-	labelCount := strings.Count(enumValues, ",") + 1
-	if labelCount < enumValueIndexMinLabels || labelCount > types.MaxEnumLen {
-		return nil
-	}
-	return buildEnumValueIndex(enumValues)
-}
-
 // enumValueIndex makes every label lookup O(1) after Unicode case folding. The
 // exact map keeps the planner-generated display-to-index path allocation-free
 // per row, while foldedIndexes preserves ParseEnum's case-insensitive behavior.
@@ -1190,12 +1470,7 @@ type enumValueIndex struct {
 	trimmedIndexes map[string]types.Enum
 }
 
-func buildEnumValueIndex(enumValues string) *enumValueIndex {
-	if enumValues == "" {
-		return nil
-	}
-
-	values := strings.Split(enumValues, ",")
+func newEnumValueIndex(values []string) *enumValueIndex {
 	if len(values) > types.MaxEnumLen {
 		return nil
 	}
@@ -1264,24 +1539,34 @@ func CastIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultW
 
 func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Enum](result)
-	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
+	var domain enumDomainParameter
+	domain.init(ivecs)
 	enumIndexValues := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
 	allowAdjustment := allowEnumSetAdjustment(proc)
 	var warnings process.WarningAccumulator
 	defer warnings.Reset()
 
 	for i := uint64(0); i < uint64(length); i++ {
-		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
+		if ivecs[1].IsNull(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		members, typeEnumNull, err := domain.get(i)
+		if err != nil {
+			return err
+		}
 		enumValueIndex, enumValNull := enumIndexValues.GetValue(i)
 		if typeEnumNull || enumValNull {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 		} else {
-			typeEnumVal := functionUtil.QuickBytesToStr(typeEnum)
-			index, truncated, err := types.ParseEnumNumberAssignment(typeEnumVal, uint64(enumValueIndex))
-			if err != nil {
-				return err
+			index := types.Enum(enumValueIndex)
+			truncated := enumValueIndex == 0 || uint64(enumValueIndex) > uint64(len(members))
+			if truncated {
+				index = 0
 			}
 			if truncated {
 				if err := recordEnumSetTruncation(proc, &warnings, allowAdjustment, "ENUM", enumValueIndex); err != nil {

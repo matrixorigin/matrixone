@@ -90,7 +90,7 @@ func (g *ignoredRows) pkString(pk any) string {
 		}
 	}
 	if e, ok := pk.(types.Enum); ok {
-		if label, err := types.ParseEnumIndex(g.pkEnum, e); err == nil {
+		if label, err := types.EnumLabel(g.pkEnum, g.pkType.GetEnumEncoding(), e); err == nil {
 			return label
 		}
 	}
@@ -100,7 +100,7 @@ func (g *ignoredRows) pkString(pk any) string {
 // pkLiteral returns the SQL literal of the primary key pk.
 func (g *ignoredRows) pkLiteral(ctx context.Context, pk any) (string, error) {
 	if e, ok := pk.(types.Enum); ok {
-		return vectorindex.EnumPkLiteral(e, g.pkEnum), nil
+		return vectorindex.EnumPkLiteral(e, g.pkEnum, g.pkType.GetEnumEncoding(), g.pkType.GetEnumCollation()), nil
 	}
 	lit, err := convertColIntoSql(ctx, pk, g.pkType, nil)
 	return string(lit), err
@@ -126,7 +126,10 @@ func newIgnoredRows(dbName string, tableDef *plan.TableDef, indexdefs []*plan.In
 			return nil, err
 		}
 		pk := tableDef.Cols[tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]].Typ
-		pkType := &types.Type{Oid: types.T(pk.Id), Width: pk.Width, Scale: pk.Scale}
+		pkType, err := types.TypeFromPlan(pk)
+		if err != nil {
+			return nil, err
+		}
 		if tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName {
 			// the serial of a composite key is written in hex, as the index writers do
 			pkType.Oid = types.T_varbinary
@@ -135,7 +138,7 @@ func newIgnoredRows(dbName string, tableDef *plan.TableDef, indexdefs []*plan.In
 			db:      dbName,
 			tbl:     idx.IndexTableName,
 			table:   sqlquote.QualifiedIdent(dbName, idx.IndexTableName),
-			pkType:  pkType,
+			pkType:  &pkType,
 			serial:  tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName,
 			pkEnum:  pk.Enumvalues,
 			limit:   limit,

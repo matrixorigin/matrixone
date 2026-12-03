@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -157,7 +156,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	}
 
 	escapeEnabled := !escapeIsNull && len(escapeBytes) != 0
-	if !escapeIsNull && len(escapeBytes) == 0 && likeNoBackslashEscapes(proc) {
+	if !escapeIsNull && len(escapeBytes) == 0 && sessionNoBackslashEscapes(proc) {
 		return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 	}
 
@@ -892,25 +891,6 @@ func nextByteLikeToken(pattern []byte, at int, escape []byte, escapeEnabled bool
 	default:
 		return byteLikeLiteral, pattern[at : at+1], at + 1
 	}
-}
-
-func likeNoBackslashEscapes(proc *process.Process) bool {
-	if proc == nil || proc.Base == nil {
-		return false
-	}
-
-	mode := proc.GetSessionInfo().SqlMode
-	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
-		if value, err := resolver("sql_mode", true, false); err == nil {
-			if sessionMode, ok := value.(string); ok {
-				mode = sessionMode
-			}
-		}
-	}
-	if mode == process.EmptySqlModeSentinel {
-		mode = ""
-	}
-	return mysql.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES")
 }
 
 // Probe only once per 256 fast-path rows; leave error retrieval on the cold path.

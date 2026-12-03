@@ -53,7 +53,7 @@ func patch(path string) error {
 	next := start + relativeNext + 1
 	body := data[start:next]
 	old := []byte("\treturn nil\n}\n")
-	replacement := []byte("\treturn m.validateOwnStringLiteralForm()\n}\n")
+	replacement := []byte("\treturn m.finishUnmarshal()\n}\n")
 	if !bytes.Contains(body, replacement) {
 		position := bytes.LastIndex(body, old)
 		if position < 0 {

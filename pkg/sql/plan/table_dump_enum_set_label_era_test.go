@@ -422,7 +422,7 @@ func TestBareSameDeclarationEnumSetTargetKeepsStoredBitmap(t *testing.T) {
 		{parenSet, moSetCastIndexToValueFun, true},
 		{diffSet, moSetCastIndexToValueFun, false},
 		{sameEnum, moEnumCastIndexToValueFun, true},
-		{diffEnum, moEnumCastIndexToValueFun, false},
+		{diffEnum, moEnumCastValueToIndexFun, false},
 	} {
 		proc := newPlanTestProcess(t)
 		compiler := NewMockCompilerContext(false, proc)

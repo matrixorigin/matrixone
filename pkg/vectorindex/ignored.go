@@ -66,15 +66,17 @@ func IgnoredReason(err error) string {
 
 // EnumPkLiteral returns the SQL literal of the ENUM key e whose members are members. It holds the
 // stored number, so it writes a number that names no member, as INSERT IGNORE stores, in strict mode.
-func EnumPkLiteral(e types.Enum, members string) string {
+func EnumPkLiteral(e types.Enum, members string, encoding, identity uint32) string {
 	p := types.NewPacker()
 	defer p.Close()
 	p.EncodeEnum(e)
-	quoted := strings.Split(members, ",")
-	for i, m := range quoted {
-		quoted[i] = sqlquote.String(m)
-	}
-	return fmt.Sprintf("SERIAL_EXTRACT(X'%s', 0 AS ENUM(%s))", hex.EncodeToString(p.GetBuf()), strings.Join(quoted, ","))
+	return EnumFromSerialSQL("X'"+hex.EncodeToString(p.GetBuf())+"'", members, encoding, identity)
+}
+
+// EnumFromSerialSQL restores the catalog declaration as the SERIAL_EXTRACT
+// result type. Re-parsing labels as DDL would normalize released domains.
+func EnumFromSerialSQL(serial, members string, encoding, identity uint32) string {
+	return fmt.Sprintf("mo_enum_from_serial(%s,%s,%d,%d)", serial, sqlquote.String(members), encoding, identity)
 }
 
 // SerialPkString returns the composite primary key whose serial is b as the hex literal X'...', in

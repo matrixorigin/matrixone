@@ -15,6 +15,7 @@
 package external
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -190,17 +191,18 @@ func TestIsPaddedSetInput(t *testing.T) {
 	}
 }
 
-func TestIsEnumMember(t *testing.T) {
+func TestCSVEnumEmptyMember(t *testing.T) {
 	for _, tc := range []struct {
-		def, name string
-		want      bool
+		payload  string
+		encoding uint32
+		null     bool
 	}{
-		{" ,red,", " ", true}, {" ,red,", "", true}, {" ,red,", "RED", true},
-		{"red,blue", "", false}, {"red,blue", "blue", true}, {"red,blue", " red", false},
-		{"", "", true}, {"", "red", false}, {",", "", true},
+		{" ,red,", 0, false}, {"red,blue", 0, true}, {"", 0, false},
+		{"1#0:", 1, false}, {"1#3:a,b", 1, true},
 	} {
-		require.Equal(t, tc.want, isEnumMember(tc.def, tc.name), "%q in %q", tc.name, tc.def)
+		col := newEnumCSVColumn(plan.Type{Id: int32(types.T_enum), Enumvalues: tc.payload, Charset: tc.encoding})
+		require.NoError(t, col.err)
+		_, null := normalizeEnumSetCSVValue(context.Background(), types.T_enum, tc.payload, "", &col)
+		require.Equal(t, tc.null, null)
 	}
-	// the empty-to-NULL decision runs per row and must not allocate
-	require.Zero(t, testing.AllocsPerRun(100, func() { isEnumMember("red,green,blue", "") }))
 }

@@ -410,7 +410,8 @@ func (b *CDCStatementBuilder) buildDeletePrefix(fromTs, toTs types.TS) []byte {
 	return append(prefix, b.deleteStem...)
 }
 
-// formatInsertRow formats a row for INSERT statement: (val1,val2,...)
+// formatInsertRow formats a row for INSERT statement: (val1,val2,...).
+// Preserve stored ENUM ordinals as numbers. The receiving session applies its SQL mode.
 func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([]byte, error) {
 	buf := make([]byte, 0, 256) // Estimated row size
 	buf = append(buf, '(')

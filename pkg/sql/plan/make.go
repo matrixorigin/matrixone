@@ -1129,57 +1129,87 @@ func makePlan2CastExprWithName(ctx context.Context, expr *Expr, targetType Type,
 }
 
 func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {
-	var err error
 	if targetType.Id != int32(types.T_enum) {
 		return expr, nil
 	}
-	if isEnumPlanType(&expr.Typ) && expr.Typ.Enumvalues == targetType.Enumvalues {
-		expr.Typ = targetType
-		return expr, nil
+	if _, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.GetEnumEncoding()); err != nil {
+		return nil, err
 	}
-	sourceExpr := expr
-
-	astArgs := []tree.Expr{
-		tree.NewNumVal(targetType.Enumvalues, targetType.Enumvalues, false, tree.P_char),
+	if err := types.ValidateEnumCollation(targetType.EnumCollation); err != nil {
+		return nil, err
 	}
-
-	// bind ast function's args
-	args := make([]*Expr, len(astArgs)+1)
-	binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
-	for idx, arg := range astArgs {
-		if idx == len(args)-1 {
-			continue
+	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
+		expr = raw
+	}
+	if fn := untypedEnumOrdinalHelper(expr); fn != nil {
+		domain, known := enumOrdinalHelperDomain(expr.Typ, fn)
+		switch {
+		case known:
+			expr = DeepCopyExpr(expr)
+			expr.Typ = domain
+		case fn.Func.ObjName == moEnumCastValueToIndexFun:
+			// Resolve both domains in one call when the source definition
+			// is supplied at execution. Each argument is evaluated once.
+			args := append([]*Expr(nil), fn.Args...)
+			for len(args) < 4 {
+				args = append(args, makePlan2Int64ConstExprWithType(0))
+			}
+			args = append(args, makePlan2StringConstExprWithType(targetType.Enumvalues),
+				makePlan2Int64ConstExprWithType(int64(targetType.GetEnumEncoding())),
+				makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)))
+			converted, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastValueToIndexFun, args)
+			if err != nil {
+				return nil, err
+			}
+			converted.Typ = targetType
+			return converted, nil
+		default:
+			return nil, moerr.NewNotSupported(ctx, "ENUM ordinal conversion requires a known source domain")
 		}
-		argExpr, err := binder.BindExpr(arg, 0, false)
-		if err != nil {
+	}
+	funcName := moEnumCastValueToIndexFun
+	var args []*Expr
+	switch {
+	case isEnumPlanType(&expr.Typ):
+		if err := types.ValidateEnumCollation(expr.Typ.EnumCollation); err != nil {
 			return nil, err
 		}
-		args[idx] = argExpr
+		if expr.Typ.EnumCollation == targetType.EnumCollation && types.EnumMembersEqual(expr.Typ.Enumvalues, expr.Typ.GetEnumEncoding(), targetType.Enumvalues, targetType.GetEnumEncoding()) {
+			expr.Typ = targetType
+			return expr, nil
+		}
+		// A stored ordinal identifies its label in the source domain. Pass
+		// the source once so NULL and the error ordinal survive the remap.
+		args = []*Expr{
+			makePlan2StringConstExprWithType(targetType.Enumvalues), expr,
+			makePlan2Int64ConstExprWithType(int64(targetType.GetEnumEncoding())),
+			makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)),
+			makePlan2StringConstExprWithType(expr.Typ.Enumvalues),
+			makePlan2Int64ConstExprWithType(int64(expr.Typ.GetEnumEncoding())),
+		}
+	case types.T(expr.Typ.Id).IsInteger():
+		if expr.Typ.Id != int32(types.T_int64) && expr.Typ.Id != int32(types.T_uint64) {
+			id := types.T_int64
+			if types.T(expr.Typ.Id).IsUnsignedInt() {
+				id = types.T_uint64
+			}
+			var err error
+			expr, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(id)})
+			if err != nil {
+				return nil, err
+			}
+		}
+		funcName = moEnumCastIndexValueToIndexFun
+		args = mysqlSpecialTypeArgs(&targetType, expr)
+	default:
+		args = enumValueToIndexArgs(&targetType, expr)
 	}
-	if types.T(sourceExpr.Typ.Id).IsInteger() && sourceExpr.Typ.Id != int32(types.T_int64) && sourceExpr.Typ.Id != int32(types.T_uint64) {
-		numericType := Type{Id: int32(types.T_int64)}
-		if types.T(sourceExpr.Typ.Id).IsUnsignedInt() {
-			numericType.Id = int32(types.T_uint64)
-		}
-		sourceExpr, err = appendCastBeforeExpr(ctx, sourceExpr, numericType)
-		if err != nil {
-			return nil, err
-		}
+	converted, err := BindFuncExprImplByPlanExpr(ctx, funcName, args)
+	if err != nil {
+		return nil, err
 	}
-	args[len(args)-1] = sourceExpr
-	if types.T(sourceExpr.Typ.Id).IsInteger() {
-		expr, err = BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexValueToIndexFun, args)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		expr, err = BindFuncExprImplByPlanExpr(ctx, moEnumCastValueToIndexFun, args)
-		if err != nil {
-			return nil, err
-		}
-	}
-	expr.Typ = targetType
-	return expr, nil
+	converted.Typ = targetType
+	return converted, nil
 }
 
 func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {
@@ -1319,7 +1349,7 @@ func isSameColumnType(t1 Type, t2 Type) bool {
 	if t1.Id != t2.Id || t1.Charset != t2.Charset {
 		return false
 	}
-	if t1.Enumvalues != t2.Enumvalues {
+	if t1.Enumvalues != t2.Enumvalues || t1.EnumCollation != t2.EnumCollation {
 		return false
 	}
 	if t1.Width == t2.Width && t1.Scale == t2.Scale {

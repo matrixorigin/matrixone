@@ -159,3 +159,6 @@ CREATE TABLE t1(password VARCHAR(100));
 INSERT INTO t1 VALUES ('weak'), ('Password123'), ('Password123!'), ('VeryStrongP@ssw0rd123!');
 SELECT * FROM t1 WHERE VALIDATE_PASSWORD_STRENGTH(password) >= 50;
 DROP TABLE t1;
+
+# V2 round trip, released V1 wire format, and invalid compressed data.
+SELECT UNCOMPRESS_V2(COMPRESS_V2(REPEAT('A', 40))) = REPEAT('A', 40) AS v2_roundtrip, UNCOMPRESS_V2(UNHEX('2800000072241200020000FFFF')) = REPEAT('A', 40) AS v1_fixture, UNCOMPRESS_V2(X'00') IS NULL AS invalid_frame;

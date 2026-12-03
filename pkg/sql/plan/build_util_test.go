@@ -1844,10 +1844,10 @@ func TestEmptyDomainTypeReplay(t *testing.T) {
 		oid               types.T
 		domain, formatted string
 	}{
-		{"enum('')", types.T_enum, "", "ENUM('')"}, {"set('')", types.T_uint64, ",", "SET('')"}, {"set('   ')", types.T_uint64, ",", "SET('')"}, {"bigint unsigned", types.T_uint64, "", "BIGINT UNSIGNED"},
+		{"enum('')", types.T_enum, "1#0:", "ENUM('')"}, {"set('')", types.T_uint64, ",", "SET('')"}, {"set('   ')", types.T_uint64, ",", "SET('')"}, {"bigint unsigned", types.T_uint64, "", "BIGINT UNSIGNED"},
 		// ENUM labels lose trailing (not leading) spaces at CREATE, as in MySQL.
-		{"enum('   ')", types.T_enum, "", "ENUM('')"},
-		{"enum('a  ','  B ','c')", types.T_enum, "a,  B,c", "ENUM('a','  B','c')"},
+		{"enum('   ')", types.T_enum, "1#0:", "ENUM('')"},
+		{"enum('a  ','  B ','c')", types.T_enum, "3#1:a3:  B1:c", "ENUM('a','  B','c')"},
 	} {
 		t.Run(tc.ddl, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+tc.ddl+")", 1)
@@ -1891,7 +1891,10 @@ func TestEnumDDLRejectsMembersEqualAfterTrim(t *testing.T) {
 	defer stmt.Free()
 	typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 	require.NoError(t, err)
-	require.Equal(t, " a,a", typ.Enumvalues)
+	members, err := types.EnumMembersFromPlan(typ)
+	require.NoError(t, err)
+	require.Equal(t, types.EnumMembers{" a", "a"}, members)
+	require.Equal(t, types.EnumEncodingFramed, typ.GetEnumEncoding())
 }
 
 // Catalogs written before CREATE-time trimming may store ENUM domains that new
@@ -1928,7 +1931,10 @@ func TestEnumReplayPreservesLegacyDomain(t *testing.T) {
 	defer freeChanged()
 	typ, err = getColumnTypeFromAst(replayCtx, changed, uint32(types.CharsetUTF8), replay)
 	require.NoError(t, err)
-	require.Equal(t, "red,blue", typ.Enumvalues)
+	members, err := types.EnumMembersFromPlan(typ)
+	require.NoError(t, err)
+	require.Equal(t, types.EnumMembers{"red", "blue"}, members)
+	require.Equal(t, types.EnumEncodingFramed, typ.GetEnumEncoding())
 }
 
 func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T) {

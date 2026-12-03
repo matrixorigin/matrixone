@@ -23,11 +23,15 @@ import (
 
 type boundExpressionProjection uint8
 
+// Independent comparison permissions compose without adding binding eras.
+// Only SQL-origin proof enables either syntax-marker recovery permission.
 const (
-	boundExpressionNormalized boundExpressionProjection = iota
-	boundExpressionHistorical
-	boundExpressionLegacyOrigin
-	boundExpressionCatalogColumnScope
+	boundExpressionNormalized         boundExpressionProjection = 0
+	boundExpressionHistorical         boundExpressionProjection = 1 << 0
+	boundExpressionCastOrigin         boundExpressionProjection = 1 << 1
+	boundExpressionDisplayOrigin      boundExpressionProjection = 1 << 2
+	boundExpressionLegacyOrigin                                 = boundExpressionHistorical | boundExpressionCastOrigin | boundExpressionDisplayOrigin
+	boundExpressionCatalogColumnScope boundExpressionProjection = 1 << 3
 )
 
 // sameProjectedBoundExpression compares read-only views instead of cloning whole
@@ -47,17 +51,17 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 		return proto.Equal(a, b)
 	}
 	left, right := *a, *b
-	switch projection {
-	case boundExpressionCatalogColumnScope:
+	if projection == boundExpressionCatalogColumnScope {
 		// Only compare independently rebound CREATE and catalog trees
 		// under this projection. Differences in structure or other type
 		// fields still make the SQL-only archive ambiguous.
 		left.Typ.Table, right.Typ.Table = "", ""
 		left.Typ.NotNullable, right.Typ.NotNullable = false, false
-	case boundExpressionHistorical, boundExpressionLegacyOrigin:
+	}
+	if projection&boundExpressionHistorical != 0 {
 		omitHistoricalFloatCoercibility(&left, &right)
-		fallthrough
-	default:
+	}
+	if projection != boundExpressionCatalogColumnScope {
 		normalizeBoundExpressionType(&left.Typ)
 		normalizeBoundExpressionType(&right.Typ)
 	}
@@ -70,13 +74,12 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 			lf, rf := *x.F, *y.F
 			leftChildren, rightChildren = lf.Args, rf.Args
 			lf.Args, rf.Args = nil, nil
-			if projection == boundExpressionLegacyOrigin {
+			if projection&(boundExpressionCastOrigin|boundExpressionDisplayOrigin) != 0 {
 				// The old marker recovery did not descend through a missing Func.
 				if rf.Func == nil {
 					childProjection = boundExpressionNormalized
 				} else {
-					id, overload := function.DecodeOverloadID(rf.Func.Obj)
-					if id == function.CAST && overload == 0 && !lf.SyntaxExplicitCast {
+					if boundExpressionRecoversSyntax(&lf, &rf, projection) {
 						rf.SyntaxExplicitCast = false
 					}
 				}
@@ -136,19 +139,27 @@ func boundExpressionTypeNeedsNormalization(typ planpb.Type) bool {
 }
 
 func boundExpressionNeedsHistoricalProjection(a, b *planpb.Expr, projection boundExpressionProjection) bool {
-	if projection != boundExpressionHistorical && projection != boundExpressionLegacyOrigin {
-		return false
-	}
-	candidate := *b
-	omitHistoricalFloatCoercibility(a, &candidate)
-	if candidate.Typ.CollationCoercibility != b.Typ.CollationCoercibility || candidate.Typ.CollationCoercibilitySet != b.Typ.CollationCoercibilitySet {
-		return true
-	}
-	if projection == boundExpressionLegacyOrigin {
-		if x, y := a.GetF(), b.GetF(); x != nil && y != nil && y.Func != nil {
-			id, overload := function.DecodeOverloadID(y.Func.Obj)
-			return id == function.CAST && overload == 0 && !x.SyntaxExplicitCast && y.SyntaxExplicitCast
+	if projection&boundExpressionHistorical != 0 {
+		candidate := *b
+		omitHistoricalFloatCoercibility(a, &candidate)
+		if candidate.Typ.CollationCoercibility != b.Typ.CollationCoercibility || candidate.Typ.CollationCoercibilitySet != b.Typ.CollationCoercibilitySet {
+			return true
 		}
 	}
-	return false
+	return projection&(boundExpressionCastOrigin|boundExpressionDisplayOrigin) != 0 &&
+		boundExpressionRecoversSyntax(a.GetF(), b.GetF(), projection)
+}
+
+// Only a complete SQL-origin witness may account for a missing syntax marker.
+// All other fields and argument edges still participate in protobuf equality.
+func boundExpressionRecoversSyntax(stored, candidate *planpb.Function, projection boundExpressionProjection) bool {
+	if stored == nil || candidate == nil || stored.Func == nil || candidate.Func == nil ||
+		stored.Func.Obj != candidate.Func.Obj || stored.SyntaxExplicitCast || !candidate.SyntaxExplicitCast {
+		return false
+	}
+	if projection&boundExpressionDisplayOrigin != 0 && isExplicitMySQLSpecialTypeDisplayFunction(candidate) {
+		return true
+	}
+	id, overload := function.DecodeOverloadID(candidate.Func.Obj)
+	return projection&boundExpressionCastOrigin != 0 && id == function.CAST && overload == 0
 }

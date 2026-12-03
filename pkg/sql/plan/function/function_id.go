@@ -14,6 +14,8 @@
 
 package function
 
+import "github.com/matrixorigin/matrixone/pkg/pb/plan"
+
 const (
 	Distinct     = 0x8000000000000000
 	DistinctMask = 0x7FFFFFFFFFFFFFFF
@@ -976,11 +978,19 @@ const (
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
 	FK_IGNORE_CHECK          = 637
-	MO_IVF_EXACT_RANKABLE    = 638
-	NOT_NULL_ASSERT          = 639
+
+	// 638 remains reserved for 4.2-dev IVF_EXACT_PK_IN (see #33558).
+	// The public compression V2 functions keep their 4.2-dev IDs and overloads.
+	COMPRESS_V2   = 639
+	UNCOMPRESS_V2 = 640
+
+	ENUM_DISPLAY_TO_INDEX = plan.EnumDisplayToIndexFunctionID
+	ENUM_GENERAL_CI_KEY   = 642
+	MO_IVF_EXACT_RANKABLE = 643
+	NOT_NULL_ASSERT       = 644
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 640
+	FUNCTION_END_NUMBER = 645
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1184,6 +1194,8 @@ var functionIdRegister = map[string]int32{
 	"addtime":                        ADDTIME,
 	"compress":                       COMPRESS,
 	"uncompress":                     UNCOMPRESS,
+	"compress_v2":                    COMPRESS_V2,
+	"uncompress_v2":                  UNCOMPRESS_V2,
 	"uncompressed_length":            UNCOMPRESSED_LENGTH,
 	"random_bytes":                   RANDOM_BYTES,
 	"validate_password_strength":     VALIDATE_PASSWORD_STRENGTH,
@@ -1468,6 +1480,8 @@ var functionIdRegister = map[string]int32{
 	"lastval":                        LASTVAL,
 	"cast_index_to_value":            CAST_INDEX_TO_VALUE,
 	"cast_value_to_index":            CAST_VALUE_TO_INDEX,
+	"_enum_general_ci_key":           ENUM_GENERAL_CI_KEY,
+	"_enum_display_to_index":         ENUM_DISPLAY_TO_INDEX,
 	"cast_index_value_to_index":      CAST_INDEX_VALUE_TO_INDEX,
 	"cast_index_to_set_value":        CAST_INDEX_TO_SET_VALUE,
 	"cast_set_value_to_index":        CAST_SET_VALUE_TO_INDEX,

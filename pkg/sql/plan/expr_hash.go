@@ -360,7 +360,8 @@ func exprStructuralEqual(a, b *plan.Expr) bool {
 		if !objectRefEqual(av.F.Func, bv.F.Func) {
 			return false
 		}
-		if !routineCallEqual(av.F.RoutineCall, bv.F.RoutineCall) {
+		if !routineCallEqual(av.F.RoutineCall, bv.F.RoutineCall) ||
+			isExplicitMySQLSpecialTypeDisplayFunction(av.F) != isExplicitMySQLSpecialTypeDisplayFunction(bv.F) {
 			return false
 		}
 		if len(av.F.Args) != len(bv.F.Args) {

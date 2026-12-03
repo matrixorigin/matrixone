@@ -121,26 +121,36 @@ func TestLogicalTableUsesColumnsFromAllSchemaVersions(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 
+	const addedSeqNum = 5
 	oldStats := writeLogicalSchemaObject(t, fs, types.Uuid{1}, []uint16{0, 1}, int32(1), "old", "")
-	newStats := writeLogicalSchemaObject(t, fs, types.Uuid{2}, []uint16{0, 1, 2}, int32(2), "new", "added")
+	newStats := writeLogicalSchemaObject(t, fs, types.Uuid{2}, []uint16{0, 1, addedSeqNum}, int32(2), "new", "added")
+	emptyStats := writeLogicalSchemaObject(t, fs, types.Uuid{3}, []uint16{0, 1, addedSeqNum}, int32(3), "empty", "")
 	entries := []*ObjectEntryInfo{
 		{ObjectStats: oldStats, CreateTime: types.BuildTS(1, 0)},
 		{ObjectStats: newStats, CreateTime: types.BuildTS(2, 0)},
+		{ObjectStats: emptyStats, CreateTime: types.BuildTS(3, 0)},
 	}
 	reader := &CheckpointReader{ctx: ctx, fs: fs, mp: mpool.MustNewZero()}
 
 	view, err := reader.BuildLogicalTableView(ctx, types.BuildTS(10, 0), entries, nil)
 	require.NoError(t, err)
-	require.Equal(t, []uint16{0, 1, 2}, view.ColSeqNums)
-	require.Len(t, view.Rows, 2)
+	require.Equal(t, []uint16{0, 1, addedSeqNum}, view.ColSeqNums)
+	require.Len(t, view.Rows, 3)
 	require.Equal(t, []string{"1", "old", ""}, view.DataRow(view.Rows[0]))
 	require.Equal(t, []string{"2", "new", "added"}, view.DataRow(view.Rows[1]))
+	require.Equal(t, []string{"3", "empty", ""}, view.DataRow(view.Rows[2]))
+
+	metadataView, err := reader.buildLogicalTableViewLimited(ctx, types.BuildTS(10, 0), entries, nil, 0, 0, addedSeqNum)
+	require.NoError(t, err)
+	require.Equal(t, []string{"1", "old", "NULL"}, metadataView.DataRow(metadataView.Rows[0]))
+	require.Equal(t, []string{"2", "new", "added"}, metadataView.DataRow(metadataView.Rows[1]))
+	require.Equal(t, []string{"3", "empty", ""}, metadataView.DataRow(metadataView.Rows[2]))
 
 	var csv bytes.Buffer
 	err = reader.streamTableCSV(ctx, &csv, &TableSchema{Columns: []TableColumn{
 		{Name: "id", SQLType: "INT", PhysicalPosition: 0},
 		{Name: "name", SQLType: "VARCHAR", PhysicalPosition: 1},
-		{Name: "added", SQLType: "VARCHAR", PhysicalPosition: 2},
+		{Name: "added", SQLType: "VARCHAR", PhysicalPosition: addedSeqNum},
 	}}, types.BuildTS(10, 0), entries, nil, CSVExportOptions{
 		IncludeMetadata: true,
 		RowOrder:        CSVRowOrderLexical,
@@ -148,6 +158,7 @@ func TestLogicalTableUsesColumnsFromAllSchemaVersions(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, csv.String(), "1,\"old\",\\N\n")
 	require.Contains(t, csv.String(), "2,\"new\",\"added\"\n")
+	require.Contains(t, csv.String(), "3,\"empty\",\"\"\n")
 }
 
 func writeLogicalSchemaObject(

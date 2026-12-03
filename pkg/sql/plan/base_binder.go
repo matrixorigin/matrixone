@@ -157,6 +157,17 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
+		if ref, ok := exprImpl.Func.FunctionReference.(*tree.UnresolvedName); err == nil && ok && expr != nil {
+			name := strings.ToLower(ref.ColName())
+			gc, generated := b.impl.(*GeneratedColBinder)
+			if (!generated || gc.displayMySQLSpecialTypes) &&
+				(name == moEnumCastIndexToValueFun || name == moSetCastIndexToValueFun) && isEnumOrSetDisplayValueExpr(expr) {
+				// An explicit display call is text chosen by the SQL author. Retain that
+				// boundary with existing conversion provenance, without inserting
+				// a runtime cast or changing the native result declaration.
+				expr.GetF().SyntaxExplicitCast = true
+			}
+		}
 
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
@@ -314,7 +325,16 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
 		if makeTypeByPlan2Type(typ).IsNumeric() {
-			expr, _ = storedMySQLSpecialTypeExpr(expr)
+			if slot := b.ctx.mysqlSpecialGroupStorageSlotFor(expr); slot != nil {
+				expr = slot
+			} else if b.ctx != nil && (isEnumPlanType(b.numericSourceType(expr)) || expr.GetSub() != nil && isSetPlanType(b.numericSourceType(expr))) {
+				expr, err = b.mysqlSpecialNumericOperand(b.GetContext(), expr)
+				if err != nil {
+					return
+				}
+			} else {
+				expr, _ = storedMySQLSpecialTypeExpr(expr)
+			}
 		} else if types.T(typ.Id) == types.T_bool {
 			// The explicit CAST ... AS BOOL shares the boolean-truth storage
 			// contract: a projected display label (GROUP BY / DISTINCT /
@@ -919,6 +939,19 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 				},
 			},
 		}
+		group := GetColExpr(expr.Typ, b.ctx.groupTag, groupPos)
+		if stored := b.ctx.mysqlSpecialGroupStorageSlotFor(group); stored != nil {
+			expr.Typ = stored.Typ
+			expr.GetCorr().ColPos = stored.GetCol().ColPos
+			if !b.bindRawMySQLSpecialType {
+				// SET's hidden bitmap is a plain uint64. Its visible group
+				// still owns the declaration needed to display that bitmap.
+				if declaration := b.ctx.mysqlSpecialOrderTypeForExpr(group); declaration != nil {
+					expr.Typ = *declaration
+					return makeEnumOrSetDisplayValue(b.GetContext(), expr)
+				}
+			}
+		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 		}
@@ -949,37 +982,23 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	preserveSpecialValue := typ != nil && b.mysqlSpecialTargetType != nil &&
-		typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues &&
 		((isEnumPlanType(typ) && isEnumPlanType(b.mysqlSpecialTargetType)) ||
-			(isSetPlanType(typ) && isSetPlanType(b.mysqlSpecialTargetType)))
+			(isSetPlanType(typ) && isSetPlanType(b.mysqlSpecialTargetType) &&
+				typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues))
 	// ENUM and SET have distinct storage and display representations. Keep their
 	// display value by default. Numeric and bitwise expression binders explicitly
 	// enable raw storage binding so they follow MySQL's numeric semantics.
 	_, physicalMySQLSpecialRef := b.ctx.physicalMySQLSpecialRefs[astExpr]
+	if !physicalMySQLSpecialRef && isEnumOrSetPlanType(typ) {
+		if source, ok := b.GetContext().Value(defines.IndexBackfillSourceID{}).(uint64); ok && source != 0 {
+			binding := b.ctx.bindingByTag[relPos]
+			physicalMySQLSpecialRef = binding != nil && binding.tableID == source
+		}
+	}
 	if !b.bindRawMySQLSpecialType && !physicalMySQLSpecialRef && !preserveSpecialValue && isEnumOrSetPlanType(typ) {
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 			return
-		}
-		indexToValueFun, _, _, funErr := mysqlSpecialTypeFuncNames(typ)
-		if funErr != nil {
-			return nil, funErr
-		}
-		astArgs := []tree.Expr{
-			tree.NewNumVal(typ.Enumvalues, typ.Enumvalues, false, tree.P_char),
-		}
-
-		// bind ast function's args
-		args := make([]*Expr, len(astArgs)+1)
-		for idx, arg := range astArgs {
-			if idx == len(args)-1 {
-				continue
-			}
-			expr, err := b.impl.BindExpr(arg, depth, false)
-			if err != nil {
-				return nil, err
-			}
-			args[idx] = expr
 		}
 		// Keep correlation depth on the wrapped reference so an outer
 		// ENUM/SET column resolves through the outer scope instead of
@@ -1007,12 +1026,10 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 				},
 			}
 		}
-		args[len(args)-1] = ref
 		if virtualRead != nil {
-			args[len(args)-1] = virtualRead
+			ref = virtualRead
 		}
-
-		return BindFuncExprImplByPlanExpr(b.GetContext(), indexToValueFun, args)
+		return makeEnumOrSetDisplayValue(b.GetContext(), ref)
 	}
 
 	if colPos != NotFound {
@@ -3690,6 +3707,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 			}
 		}
 	}
+	if funcRef.NumParts == 1 && strings.EqualFold(funcName, "mo_enum_from_serial") {
+		return b.bindEnumFromSerial(astExpr.Exprs, depth)
+	}
 	if strings.EqualFold(funcName, "grouping") {
 		return b.bindGroupingFuncExpr(astExpr)
 	}
@@ -4949,7 +4969,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 					b.integerArgumentSourceContext = true
 					expr, err = b.impl.BindExpr(arg, depth, false)
 					b.integerArgumentSourceContext = previous
-					if err == nil {
+					if err == nil && !(name == "hex" && b.ctx != nil && isEnumOrSetPlanType(b.ctx.mysqlSpecialOrderTypeForExpr(expr))) {
 						expr, err = b.integerArgumentStorageSource(expr)
 					}
 				}
@@ -5105,6 +5125,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		return nil, rewriteErr
 	}
 	args = rewrittenArgs
+	if b.ctx != nil {
+		args, rewriteErr = rewriteEnumTextPredicate(b.GetContext(), name, args, b.ctx.mysqlSpecialOrderTypeForExpr)
+		if rewriteErr != nil {
+			return nil, rewriteErr
+		}
+	}
 	// Preserve the source expression behind derived columns before the generic
 	// plan binder loses that query-block boundary. A derived column can have a
 	// binary-shaped common type while still carrying text rows at runtime.
@@ -6721,7 +6747,7 @@ func rewriteFindInSetSetProvenance(
 		}
 		return []*Expr{args[0], bitmap, makePlan2StringConstExprWithType(storageType.Enumvalues)}, true, nil
 	}
-	if builder != nil && setTypeHasEmptyMember(storageType) {
+	if builder != nil && setTypeHasEmptyMember(storageType) && builder.canMaterializeSetBitmap(args[1]) {
 		if bitmap, ok := builder.materializeProjectedSetBitmap(args[1], nil); ok {
 			rewritten := make([]*Expr, 0, 3)
 			rewritten = append(rewritten, args[0], bitmap)
@@ -7104,6 +7130,10 @@ func isPositiveIntegerLiteral(lit *plan.Literal) bool {
 	}
 }
 
+// Serial functions encode typed storage, not column presentation. Only a
+// direct column (optionally parenthesized) with an implicit wrapper proves
+// column storage. An alias may expand to an authored function; preserve its
+// explicit marker, just as for an authored function or CHAR cast in the SQL.
 func bindSerialFuncOverExprList(ctx context.Context, name string, args []*Expr) (*plan.Expr, bool, error) {
 	if name != function.SerialFunctionName && name != function.SerialFullFunctionName {
 		return nil, false, nil
@@ -8721,6 +8751,10 @@ func bindFuncExprImplByPlanExpr(
 		(!containsVolatileFunction(args[0]) || args[0].AuxId < 0) {
 		return bindBetweenAsComparisons(ctx, args)
 	}
+	args, err = rewriteEnumTextPredicate(ctx, name, args, storedEnumDisplayType)
+	if err != nil {
+		return nil, err
+	}
 	args, err = normalizeExpressionCollations(ctx, name, args)
 	if err != nil {
 		return nil, err
@@ -8884,7 +8918,7 @@ func bindFuncExprImplByPlanExpr(
 			return nil, moerr.NewInvalidArg(ctx, "function "+name, len(args))
 		}
 	}
-	if name == moEnumCastValueToIndexFun && len(args) == 3 {
+	if name == moEnumCastValueToIndexFun && len(args) == 3 && args[2].Typ.Id == int32(types.T_bool) {
 		mode := args[2].GetLit()
 		if !allowInternalFunctionArgs || args[2].Typ.Id != int32(types.T_bool) ||
 			mode == nil || !mode.GetBval() {
@@ -10457,7 +10491,7 @@ func bindFuncExprImplByPlanExpr(
 		// The runtime type omits ENUM members. Preserve the declared result
 		// domain so assignment restores the stored ordinal without converting
 		// it through a different (or empty) domain.
-		Typ.Enumvalues = args[2].Typ.Enumvalues
+		Typ = args[2].Typ
 	}
 	Typ.NotNullable = function.DeduceNotNullableForBinding(ctx, funcID, args)
 	if err := setExpressionCollation(ctx, name, args, &Typ); err != nil {
@@ -13784,10 +13818,12 @@ func makeEnumOrSetDisplayValue(ctx context.Context, expr *Expr) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BindFuncExprImplByPlanExpr(ctx, indexToValueFun, []*Expr{
-		makePlan2StringConstExprWithType(expr.Typ.Enumvalues),
-		expr,
-	})
+	display, err := BindFuncExprImplByPlanExpr(ctx, indexToValueFun, mysqlSpecialTypeArgs(&expr.Typ, expr))
+	if err == nil && isEnumPlanType(&expr.Typ) && expr.Typ.EnumCollation != 0 {
+		applyTextCharsetToPlanType(&display.Typ, expr.Typ.EnumCollation)
+		display.Typ.CollationCoercibility, display.Typ.CollationCoercibilitySet = 2, true
+	}
+	return display, err
 }
 
 func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
@@ -13819,7 +13855,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || len(fn.Args) != 2 || fn.Args[1] == nil {
+	if fn == nil || fn.Func == nil || fn.SyntaxExplicitCast || fn.Func.ObjName != moEnumCastIndexToValueFun || (len(fn.Args) != 2 && len(fn.Args) != 3) || fn.Args[1] == nil {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -13917,12 +13953,17 @@ func mysqlSpecialNumericInList(name string, args []*Expr) bool {
 	if list == nil || len(list.List) == 0 {
 		return false
 	}
+	hasNumeric := false
 	for _, member := range list.List {
+		if lit := member.GetLit(); lit != nil && lit.Isnull {
+			continue
+		}
 		if !makeTypeByPlan2Expr(member).IsNumeric() {
 			return false
 		}
+		hasNumeric = true
 	}
-	return true
+	return hasNumeric
 }
 
 // useStoredMySQLSpecialTypesForNumericSubquery applies the numeric operand
@@ -14106,7 +14147,7 @@ func isSetDisplayValueExpr(expr *Expr) bool {
 		return false
 	}
 	fn := expr.GetF()
-	return fn != nil && fn.Func != nil && fn.Func.ObjName == moSetCastIndexToValueFun
+	return fn != nil && fn.Func != nil && !fn.SyntaxExplicitCast && fn.Func.ObjName == moSetCastIndexToValueFun
 }
 
 func isEnumOrSetDisplayValueExpr(expr *Expr) bool {
@@ -14117,7 +14158,24 @@ func isEnumOrSetDisplayValueExpr(expr *Expr) bool {
 		return false
 	}
 	fn := expr.GetF()
-	return fn != nil && fn.Func != nil && fn.Func.ObjName == moEnumCastIndexToValueFun
+	return fn != nil && fn.Func != nil && !fn.SyntaxExplicitCast && fn.Func.ObjName == moEnumCastIndexToValueFun
+}
+
+func isExplicitMySQLSpecialTypeDisplayFunction(fn *plan.Function) bool {
+	if fn == nil || fn.Func == nil || !fn.SyntaxExplicitCast {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	return id == function.CAST_INDEX_TO_VALUE || id == function.CAST_INDEX_TO_SET_VALUE
+}
+
+// Rebinding a helper may update its arguments, but cannot turn an authored
+// text conversion into an implicit adapter. A different overload owns new semantics.
+func preserveExplicitMySQLSpecialTypeDisplayMetadata(original, rebound *plan.Function) {
+	if isExplicitMySQLSpecialTypeDisplayFunction(original) && rebound != nil && rebound.Func != nil &&
+		original.Func.Obj == rebound.Func.Obj {
+		rebound.SyntaxExplicitCast = true
+	}
 }
 
 func quoteEnumOrSetDisplayValueAsJSON(ctx context.Context, expr *Expr) (*Expr, error) {

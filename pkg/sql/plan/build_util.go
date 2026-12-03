@@ -21,6 +21,7 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -148,7 +149,7 @@ func GetFunctionTypeFromAst(typRef tree.ResolvableTypeReference) (types.Type, er
 	if typ.NumericAttributes != 0 {
 		return types.Type{}, moerr.NewNotSupportedNoCtx("Python UDF does not support attributed DECIMAL declarations")
 	}
-	return types.NewWithCharset(types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset)), nil
+	return types.TypeFromPlan(typ)
 }
 
 func GetFunctionTypeStrFromAst(typRef tree.ResolvableTypeReference) (string, error) {
@@ -189,26 +190,10 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 	}
 	// AST-authored types are new metadata. Assign their explicit charset here so
 	// CharsetLegacy remains reserved for types decoded from pre-collation catalogs.
-	ret.Charset = uint32(types.CharsetType(types.T(ret.Id)))
+	if !isEnumPlanType(&ret) {
+		ret.Charset = uint32(types.CharsetType(types.T(ret.Id)))
+	}
 	return ret, nil
-}
-
-// rawEnumDomainKey marks a replayed ENUM declaration whose labels must be kept
-// exactly as stored rather than normalized as a new declaration.
-type rawEnumDomainKey struct{}
-
-// replayedEnumDomainUnchanged reports whether column re-declares, during
-// persisted DDL replay, the exact ENUM domain its source column already stores.
-func replayedEnumDomainUnchanged(column *tree.ColumnTableDef, astType *tree.T, replay *persistedDDLReplay) bool {
-	if replay == nil || astType == nil ||
-		defines.MysqlType(astType.InternalType.Oid) != defines.MYSQL_TYPE_ENUM {
-		return false
-	}
-	preserved := replay.columns[strings.ToLower(column.Name.ColName())]
-	if preserved == nil || preserved.columnType.Id != int32(types.T_enum) {
-		return false
-	}
-	return preserved.columnType.Enumvalues == strings.Join(astType.InternalType.EnumValues, ",")
 }
 
 // getColumnTypeFromAst resolves a DDL declaration before applying its charset's
@@ -218,6 +203,16 @@ func getColumnTypeFromAst(
 	column *tree.ColumnTableDef,
 	tableCharset uint32,
 	replay *persistedDDLReplay,
+) (plan.Type, error) {
+	return getColumnTypeFromAstWithEnumDefault(ctx, column, tableCharset, replay, "")
+}
+
+func getColumnTypeFromAstWithEnumDefault(
+	ctx context.Context,
+	column *tree.ColumnTableDef,
+	tableCharset uint32,
+	replay *persistedDDLReplay,
+	unsupportedEnumDefault string,
 ) (plan.Type, error) {
 	astType, isVarchar := column.Type.(*tree.T)
 	isVarchar = isVarchar && strings.EqualFold(astType.InternalType.FamilyString, "varchar")
@@ -231,23 +226,71 @@ func getColumnTypeFromAst(
 		bounded.InternalType.DisplayWith = types.MaxVarcharLen
 		parseType = &bounded
 	}
-	typCtx := ctx
-	if replayedEnumDomainUnchanged(column, astType, replay) {
-		// LIKE/CLONE/COPY replay of an existing column renders its stored labels
-		// verbatim. Keep that authoritative domain and its ordinals instead of
-		// applying the CREATE-time trimming, which can reject or renumber
-		// definitions stored before trimming existed (e.g. ENUM(' ','red','')).
-		typCtx = context.WithValue(ctx, rawEnumDomainKey{}, true)
-	}
-	typ, err := getTypeFromAst(typCtx, parseType)
-	if err != nil {
-		return plan.Type{}, err
+	var typ plan.Type
+	var err error
+	enumColumn := astType != nil && defines.MysqlType(astType.InternalType.Oid) == defines.MYSQL_TYPE_ENUM
+	if enumColumn {
+		typ.Id = int32(types.T_enum)
+	} else {
+		typ, err = getTypeFromAst(ctx, parseType)
+		if err != nil {
+			return plan.Type{}, err
+		}
 	}
 	if isVarchar && astType.InternalType.DisplayWith > types.MaxVarcharLen {
 		typ.Width = astType.InternalType.DisplayWith
 	}
+	if isEnumPlanType(&typ) && unsupportedEnumDefault != "" && column.ReplayEnumCollation == nil {
+		explicit := false
+		for _, attr := range column.Attributes {
+			if _, ok := attr.(*tree.AttributeCollate); ok {
+				explicit = true
+			}
+		}
+		if !explicit {
+			return plan.Type{}, moerr.NewNotSupportedf(ctx, "ENUM cannot inherit unsupported table collation %s; specify a supported column COLLATE", unsupportedEnumDefault)
+		}
+	}
 	if err = applyDefaultAndColumnAttributesToType(ctx, &typ, tableCharset, column.Attributes); err != nil {
 		return plan.Type{}, err
+	}
+	if column.ReplayEnumCollation != nil && isEnumPlanType(&typ) {
+		typ.EnumCollation = *column.ReplayEnumCollation
+	}
+	if enumColumn {
+		values := astType.InternalType.EnumValues
+		if replay != nil {
+			if source := replay.columns[strings.ToLower(column.Name.ColName())]; source != nil && isEnumPlanType(&source.columnType) {
+				old, err := types.EnumMembersFromPlan(source.columnType)
+				if err != nil {
+					return plan.Type{}, err
+				}
+				if slices.Equal(old, values) {
+					typ.Enumvalues, typ.Charset = source.columnType.Enumvalues, source.columnType.Charset
+					return typ, nil
+				}
+			}
+		}
+		members := values
+		replayLegacy := column.ReplayEnumCollation != nil && *column.ReplayEnumCollation == types.EnumCollationLegacy
+		if !replayLegacy && typ.EnumCollation == types.EnumCollationLegacy {
+			for _, attr := range column.Attributes {
+				if coll, ok := attr.(*tree.AttributeCollate); ok && strings.EqualFold(coll.Collate, legacyEnumCollationName) {
+					replayLegacy = true
+					break
+				}
+			}
+		}
+		if !replayLegacy {
+			members, err = types.NormalizeEnumMembers(ctx, values, typ.EnumCollation)
+			if err != nil {
+				return plan.Type{}, err
+			}
+		}
+		typ.Enumvalues, typ.Charset, err = types.EncodeEnumMembers(members)
+		if err != nil {
+			return plan.Type{}, err
+		}
 	}
 	if internal {
 		// Trusted internal DDL includes bootstrap and versioned catalog upgrades.
@@ -521,14 +564,12 @@ func getTypeFromAstWithoutCharset(ctx context.Context, typ tree.ResolvableTypeRe
 				return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
 			}
 
-			if raw, _ := ctx.Value(rawEnumDomainKey{}).(bool); raw {
-				return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
-			}
-			enumValues, err := types.NormalizeEnumValues(ctx, n.InternalType.EnumValues)
+			members, err := types.NormalizeEnumValues(ctx, n.InternalType.EnumValues)
 			if err != nil {
 				return plan.Type{}, err
 			}
-			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(enumValues, ",")}, nil
+			payload, encoding, err := types.EncodeEnumMembers(members)
+			return plan.Type{Id: int32(types.T_enum), Enumvalues: payload, Charset: encoding}, err
 		case defines.MYSQL_TYPE_SET:
 			setValues, err := types.EncodeSetValues(n.InternalType.EnumValues)
 			if err != nil {
@@ -589,8 +630,14 @@ func applyDefaultAndColumnAttributesToType(
 				return moerr.NewNotSupported(ctx, "invisible columns")
 			}
 		case *tree.AttributeCharset:
+			if isEnumPlanType(colType) && attribute.Charset == "" {
+				return moerr.NewInvalidInput(ctx, "empty ENUM CHARACTER SET")
+			}
 			columnCharset = attribute.Charset
 		case *tree.AttributeCollate:
+			if isEnumPlanType(colType) && attribute.Collate == "" {
+				return moerr.NewInvalidInput(ctx, "empty ENUM COLLATE")
+			}
 			columnCollation = attribute.Collate
 		case *tree.AttributeSRID:
 			if !isGeometry {
@@ -600,6 +647,13 @@ func applyDefaultAndColumnAttributesToType(
 			srid = sridAttr.Value
 			sridDefined = true
 		}
+	}
+	if isEnumPlanType(colType) && strings.EqualFold(columnCollation, legacyEnumCollationName) {
+		if columnCharset != "" {
+			return moerr.NewInvalidInput(ctx, "legacy ENUM replay collation cannot specify a character set")
+		}
+		colType.EnumCollation = types.EnumCollationLegacy
+		return nil
 	}
 	// Charset and collation clauses are independent attributes. Resolve both
 	// after scanning the list so a compatible COLLATE wins regardless of
@@ -625,6 +679,32 @@ func applyDefaultAndColumnAttributesToType(
 		return moerr.NewInvalidInputf(ctx,
 			"COLLATION '%s' is not valid for CHARACTER SET '%s'",
 			columnCollation, columnCharset)
+	}
+	if isEnumPlanType(colType) {
+		if columnCharset != "" && columnCollation != "" && !enumCharsetCollationCompatible(columnCharset, columnCollation) {
+			return moerr.NewInvalidInputf(ctx, "COLLATION '%s' is not valid for CHARACTER SET '%s'", columnCollation, columnCharset)
+		}
+		if columnCollation != "" && !exactEnumCollationName(columnCollation) {
+			return moerr.NewNotSupportedf(ctx, "ENUM collation %s", columnCollation)
+		}
+		if (strings.EqualFold(columnCharset, "utf8") || strings.EqualFold(columnCharset, "utf8mb3") || strings.EqualFold(columnCharset, "utf32")) && columnCollation == "" {
+			return moerr.NewNotSupportedf(ctx, "ENUM CHARACTER SET %s requires a supported explicit collation", columnCharset)
+		}
+		identity := tableCharset
+		if columnCharset != "" {
+			identity = charset
+		}
+		if columnCollation != "" {
+			identity = collation
+		}
+		if identity == types.EnumCollationUTF8UnicodeCI {
+			return moerr.NewNotSupported(ctx, "ENUM utf8mb3 collation")
+		}
+		if err := types.ValidateEnumCollation(identity); err != nil {
+			return err
+		}
+		colType.EnumCollation = identity
+		return nil
 	}
 	// Resolve the effective identity before applying it. In particular, a binary
 	// table default converts VARCHAR to VARBINARY; applying that conversion before
@@ -763,6 +843,7 @@ func tableDefaultCharset(ctx CompilerContext, options []tree.TableOption) (uint3
 	var tableCharsetName string
 	var tableCollationName string
 	hasTableCollation := false
+	legacyReplayDefault := false
 	for _, option := range options {
 		switch opt := option.(type) {
 		case *tree.TableOptionCharset:
@@ -774,6 +855,12 @@ func tableDefaultCharset(ctx CompilerContext, options []tree.TableOption) (uint3
 			}
 		case *tree.TableOptionCollate:
 			tableCollationName = opt.Collate
+			legacyReplayDefault = strings.EqualFold(opt.Collate, legacyTableCollationName)
+			if legacyReplayDefault {
+				tableCollation = uint32(types.CharsetLegacy)
+				hasTableCollation = true
+				continue
+			}
 			var ok bool
 			tableCollation, ok = collationForName(opt.Collate)
 			if !ok {
@@ -781,6 +868,9 @@ func tableDefaultCharset(ctx CompilerContext, options []tree.TableOption) (uint3
 			}
 			hasTableCollation = true
 		}
+	}
+	if legacyReplayDefault && tableCharsetName != "" {
+		return 0, moerr.NewInvalidInput(ctx.GetContext(), "legacy table replay collation cannot specify a character set")
 	}
 	if tableCharsetName != "" && tableCollationName != "" &&
 		!charsetAndCollationCompatible(tableCharsetName, tableCollationName) {

@@ -53,6 +53,7 @@ type columnLoader struct {
 	// VARCHAR)
 	id       types.T
 	typ      types.Type
+	enum     enumCSVColumn
 	typeName string // the SQL type in error messages
 
 	trim, isSet, enumOrSet, isBit, esqlTemporal  bool
@@ -155,6 +156,7 @@ func newColumnLoader(key columnLoaderKey, param *ExternalParam) *columnLoader {
 		colId:    col.ColId,
 		typ:      typ,
 		typeName: sqlTypeName(typ),
+		enum:     newEnumCSVColumn(col.Typ),
 	}
 	// SET is stored as uint64 but is a logical string type: it must not get
 	// the numeric empty-to-zero fill or numeric-prefix rewriting ("0" may be a
@@ -234,9 +236,8 @@ func newColumnLoader(key columnLoaderKey, param *ExternalParam) *columnLoader {
 			return vector.AppendFixed(vec, d, false, mp)
 		}
 	case id == types.T_enum:
-		members := col.Typ.Enumvalues
-		l.appendValue = func(_ *columnLoader, vec *vector.Vector, field csvparser.Field, _ *ExternalParam, _ *process.Process, mp *mpool.MPool) error {
-			v, err := types.ParseEnum(members, field.Val)
+		l.appendValue = func(l *columnLoader, vec *vector.Vector, field csvparser.Field, _ *ExternalParam, proc *process.Process, mp *mpool.MPool) error {
+			v, err := l.enum.parse(proc.Ctx, field.Val)
 			if err != nil {
 				return err
 			}
@@ -301,7 +302,7 @@ func (l *columnLoader) load(vec *vector.Vector, line []csvparser.Field, rowIdx i
 	field := getFieldFromLine(line, l.colName, l.colId, param, l.key.fieldIndex)
 	emptyIsNull := false
 	if l.enumOrSet {
-		field.Val, emptyIsNull = normalizeEnumSetCSVValue(l.id, param.Cols[l.colIdx].Typ.Enumvalues, field.Val)
+		field.Val, emptyIsNull = normalizeEnumSetCSVValue(proc.Ctx, l.id, param.Cols[l.colIdx].Typ.Enumvalues, field.Val, &l.enum)
 	} else if l.trim {
 		field.Val = strings.TrimSpace(field.Val)
 	}

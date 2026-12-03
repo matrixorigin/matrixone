@@ -60,11 +60,13 @@ func (c *Compile) productL2Ignored(node *plan.Node) (*productl2.Ignored, error) 
 		}
 	}
 	ig := &productl2.Ignored{
-		Storage:    ivfflat.NewStorage(types.T(cfg.KeyPartType), q, min, max, bounded),
-		Pk:         -1,
-		Serial:     cfg.PKey == catalog.CPrimaryKeyColName,
-		Enum:       types.T(cfg.PKeyType) == types.T_enum,
-		EnumValues: cfg.PKeyEnum,
+		Storage:       ivfflat.NewStorage(types.T(cfg.KeyPartType), q, min, max, bounded),
+		Pk:            -1,
+		Serial:        cfg.PKey == catalog.CPrimaryKeyColName,
+		Enum:          types.T(cfg.PKeyType) == types.T_enum,
+		EnumValues:    cfg.PKeyEnum,
+		EnumEncoding:  cfg.PKeyEnumEncoding,
+		EnumCollation: cfg.PKeyEnumCollation,
 	}
 	if cfg.IgnoredTable != "" {
 		ig.Db, ig.Table, ig.Limit = cfg.DbName, cfg.IgnoredTable, cfg.MaxBadRecords

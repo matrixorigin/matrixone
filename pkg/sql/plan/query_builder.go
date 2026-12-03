@@ -1387,7 +1387,7 @@ func (builder *QueryBuilder) sharedCTEScanOutputCanPrune(scan *plan.Node, pos in
 		return false
 	}
 	typ := sink.ProjectList[pos].Typ
-	if expr.Typ.Id != typ.Id || expr.Typ.Width != typ.Width || expr.Typ.Scale != typ.Scale || expr.Typ.Enumvalues != typ.Enumvalues || expr.Typ.Charset != typ.Charset {
+	if expr.Typ.Id != typ.Id || expr.Typ.Width != typ.Width || expr.Typ.Scale != typ.Scale || expr.Typ.Enumvalues != typ.Enumvalues || expr.Typ.EnumCollation != typ.EnumCollation || expr.Typ.Charset != typ.Charset {
 		return false
 	}
 	col := expr.GetCol()
@@ -4968,7 +4968,21 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			}
 		}
 
+		projectList := builder.qry.Nodes[nodeID].ProjectList
 		for i, expr := range subCtx.results {
+			// A set operation compares values across input domains. Raw
+			// ENUM results (such as ordinal helpers) must expose their labels
+			// before ordinary common-type selection can merge the inputs.
+			if isEnumPlanType(&projectList[i].Typ) {
+				if err := builder.requireProjectedEnumDomain(projectList[i]); err != nil {
+					return 0, err
+				}
+				expr, err = makeEnumOrSetDisplayValue(builder.GetContext(), projectList[i])
+				if err != nil {
+					return 0, err
+				}
+				projectList[i] = expr
+			}
 			projectTypList[i][idx] = makeTypeByPlan2Expr(expr)
 		}
 		subCtxList[idx] = subCtx
@@ -7709,7 +7723,7 @@ func uniqueNumericStarOutput(outputs []numericProjectionStarOutput, name string)
 }
 
 func sameNumericProjectionTarget(left, right Type) bool {
-	return left.Id == right.Id && left.Width == right.Width && left.Scale == right.Scale && left.Enumvalues == right.Enumvalues
+	return left.Id == right.Id && left.Width == right.Width && left.Scale == right.Scale && left.Enumvalues == right.Enumvalues && left.EnumCollation == right.EnumCollation && left.GetEnumEncoding() == right.GetEnumEncoding()
 }
 
 func mergeNumericProjectionTargets(left, right Type) (Type, bool) {
@@ -10286,6 +10300,13 @@ func (builder *QueryBuilder) bindProjection(
 		if err = rejectStandaloneIntervalExpr(builder.GetContext(), proj, "SELECT list"); err != nil {
 			return
 		}
+		// Preserve an ordinal helper's literal domain before this projection
+		// is exposed as a column reference to its consumers.
+		if fn := untypedEnumOrdinalHelper(proj); fn != nil {
+			if domain, known := enumOrdinalHelperDomain(proj.Typ, fn); known {
+				proj.Typ = domain
+			}
+		}
 		exprKey, keyErr := projectExprKey(proj)
 		if keyErr != nil {
 			err = keyErr
@@ -11581,7 +11602,7 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	var orderKeyExpr *plan.Expr
 	if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
-		if len(fn.Args) != 2 || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
+		if len(fn.Args) < 2 || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
 			return expr, nil
 		}
 		if ctx.isDistinct && !mysqlSpecialOrderTypeReversible(&fn.Args[1].Typ) {
@@ -14156,7 +14177,6 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if err = plan.RequireLegacyCollations(tableDef); err != nil {
 			return 0, "", err
 		}
-
 		// Empty-result rewrites can remove scans, not semantic dependencies.
 		// Capture evidence before optimization, including intermediate Views,
 		// snapshots, and ordinary tables that may later be replaced by Views.

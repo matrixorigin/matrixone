@@ -743,6 +743,16 @@ func NewIvfflatSqlWriter(algo string, jobID JobID, info *ConsumerInfo, tabledef 
 		w.srcType[i+1] = w.partsType[i]
 	}
 
+	for _, pos := range w.srcPos {
+		if typ := tabledef.Cols[pos].Typ; typ.Id == int32(types.T_enum) {
+			if _, err := types.TypeFromPlan(typ); err != nil {
+				return nil, err
+			}
+			if _, err := types.EnumMembersFromPlan(typ); err != nil {
+				return nil, err
+			}
+		}
+	}
 	w.centroids_tbl = centroids_tbl
 	w.entries_tbl = entries_tbl
 	w.meta_tbl = meta_tbl
@@ -909,18 +919,11 @@ func (w *IvfflatSqlWriter) toIvfflatUpsert(upsert bool) ([]byte, error) {
 			cnames = append(cnames, fmt.Sprintf("src%d", i))
 		}
 		if w.srcType[i].Oid == types.T_enum {
-			// Runtime types omit ENUM members; reconstruct the domain from the
-			// catalog-loaded source column, including SQL escaping of labels.
-			members := strings.Split(w.tabledef.Cols[w.srcPos[i]].Typ.Enumvalues, ",")
-			for j, member := range members {
-				members[j] = sqlquote.String(member)
-			}
-			typstr = "ENUM(" + strings.Join(members, ",") + ")"
-			// Keep tuple bytes through the CTE and join. Referencing an ENUM
-			// column there would convert it to its display label (losing 0).
-			// Decode only in the final assignment projection.
+			typ := w.tabledef.Cols[w.srcPos[i]].Typ
+			// Keep the serialized value across the CTE; reconstruct its exact
+			// catalog type at the final assignment, including ordinal zero.
 			coldefs = append(coldefs, fmt.Sprintf("column_%d as %s", i, sqlquote.Ident(cnames[i])))
-			projCols = append(projCols, fmt.Sprintf("SERIAL_EXTRACT(%s, 0 as %s)", cnames[i], typstr))
+			projCols = append(projCols, vectorindex.EnumFromSerialSQL(cnames[i], typ.Enumvalues, typ.GetEnumEncoding(), typ.EnumCollation))
 		} else {
 			coldefs = append(coldefs, fmt.Sprintf("CAST(column_%d as %s) as %s", i, typstr, sqlquote.Ident(cnames[i])))
 			projCols = append(projCols, cnames[i])
@@ -989,15 +992,18 @@ func (w *IvfflatSqlWriter) toIvfflatUpsert(upsert bool) ([]byte, error) {
 
 	sql += fmt.Sprintf("WITH centroid as (SELECT * FROM %s WHERE `%s` = (%s) ), ", sqlquote.QualifiedIdent(w.info.DBName, w.centroids_tbl), catalog.SystemSI_IVFFLAT_TblCol_Centroids_version, versql)
 	sql += fmt.Sprintf("src as (SELECT %s FROM (VALUES %s) as __mo_iscp_values) ", cols, string(w.vbuf))
+	pk := w.tabledef.Cols[w.pkPos].Typ
 	centroidx, err := vectorindex.CentroidxArgs(w.ivfparam.OpType, w.indexdef[0].IndexAlgoParams, vectorindex.IndexTableConfig{
-		DbName:        w.info.DBName,
-		MetadataTable: w.meta_tbl,
-		IgnoredTable:  w.ignored_tbl,
-		MaxBadRecords: w.maxBadRecords,
-		PKey:          w.tabledef.Pkey.PkeyColName,
-		PKeyType:      int32(w.pkType.Oid),
-		PKeyEnum:      w.tabledef.Cols[w.tabledef.Name2ColIndex[w.tabledef.Pkey.PkeyColName]].Typ.Enumvalues,
-		KeyPartType:   int32(w.partsType[0].Oid),
+		DbName:            w.info.DBName,
+		MetadataTable:     w.meta_tbl,
+		IgnoredTable:      w.ignored_tbl,
+		MaxBadRecords:     w.maxBadRecords,
+		PKey:              w.tabledef.Pkey.PkeyColName,
+		PKeyType:          int32(w.pkType.Oid),
+		PKeyEnum:          pk.Enumvalues,
+		PKeyEnumEncoding:  pk.GetEnumEncoding(),
+		PKeyEnumCollation: pk.EnumCollation,
+		KeyPartType:       int32(w.partsType[0].Oid),
 	})
 	if err != nil {
 		return nil, err

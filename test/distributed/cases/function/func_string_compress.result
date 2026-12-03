@@ -223,3 +223,6 @@ Password123
 Password123!
 VeryStrongP@ssw0rd123!
 DROP TABLE t1;
+SELECT UNCOMPRESS_V2(COMPRESS_V2(REPEAT('A', 40))) = REPEAT('A', 40) AS v2_roundtrip, UNCOMPRESS_V2(UNHEX('2800000072241200020000FFFF')) = REPEAT('A', 40) AS v1_fixture, UNCOMPRESS_V2(X'00') IS NULL AS invalid_frame;
+v2_roundtrip    v1_fixture    invalid_frame
+1    1    1

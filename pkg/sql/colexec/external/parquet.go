@@ -2598,9 +2598,10 @@ func (h *ParquetHandler) getMapperWithStaging(sc *parquet.Column, dt plan.Type, 
 			)
 		}
 	case types.T_enum:
+		members, domainErr := types.EnumMembersFromPlan(dt)
 		if st.Kind() != parquet.ByteArray && st.Kind() != parquet.FixedLenByteArray {
 			if isParquetIntegerSource(st, false) {
-				enumValues := dt.Enumvalues
+
 				mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
 					return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Enum(0), func(v parquet.Value) (types.Enum, error) {
 						val, err := parquetValueToUint64(proc.Ctx, st, v)
@@ -2610,19 +2611,29 @@ func (h *ParquetHandler) getMapperWithStaging(sc *parquet.Column, dt plan.Type, 
 						if val > math.MaxUint16 {
 							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows enum index", val)
 						}
-						return types.ParseEnumValue(enumValues, uint16(val))
+						if domainErr != nil {
+							return 0, domainErr
+						}
+						if val == 0 || uint64(val) > uint64(len(members)) {
+							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet ENUM ordinal %d out of range", val)
+						}
+						return types.Enum(val), nil
 					})
 				}
 			}
 			break
 		}
-		enumValues := dt.Enumvalues
+
 		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
-			return processStringToFixed(proc.Ctx, mp, page, proc, vec,
+			return processStringToFixedWithTrim(proc.Ctx, mp, page, proc, vec,
 				func(data []byte) (types.Enum, error) {
-					return types.ParseEnum(enumValues, util.UnsafeBytesToString(data))
+					if domainErr != nil {
+						return 0, domainErr
+					}
+					return members.ParseStrict(proc.Ctx, util.UnsafeBytesToString(data), dt.EnumCollation)
 				},
 				types.Enum(0),
+				dt.EnumCollation == types.EnumCollationLegacy,
 			)
 		}
 	case types.T_array_float32:

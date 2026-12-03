@@ -324,9 +324,13 @@ func (t *Type) MarshalToSizedBuffer(data []byte) (int, error) {
 		return 0, err
 	}
 	binary.BigEndian.PutUint16(data[0:], uint16(t.Oid))
-	binary.BigEndian.PutUint16(data[2:], uint16(t.CollationVersion)<<8|uint16(t.Charset))
+	revision := t.CollationVersion
+	if t.Oid == T_enum {
+		revision = 0
+	}
+	binary.BigEndian.PutUint16(data[2:], uint16(revision)<<8|uint16(t.Charset))
 	binary.BigEndian.PutUint16(data[4:], uint16(t.notNull))
-	binary.BigEndian.PutUint16(data[6:], 0)
+	binary.BigEndian.PutUint16(data[6:], uint16(t.GetEnumEncoding()))
 	binary.BigEndian.PutUint32(data[8:], Int32ToUint32(t.Size))
 	binary.BigEndian.PutUint32(data[12:], Int32ToUint32(t.Width))
 	binary.BigEndian.PutUint32(data[16:], Int32ToUint32(t.Scale))
@@ -354,7 +358,7 @@ func (t *Type) Unmarshal(data []byte) error {
 		return moerr.NewInvalidInputNoCtx("short type encoding")
 	}
 	oid := binary.BigEndian.Uint16(data[0:])
-	if oid > 255 || binary.BigEndian.Uint16(data[4:]) > 1 || binary.BigEndian.Uint16(data[6:]) != 0 {
+	if oid > 255 || binary.BigEndian.Uint16(data[4:]) > 1 {
 		return moerr.NewInvalidInputNoCtx("invalid type encoding header")
 	}
 	decoded := Type{
@@ -362,6 +366,18 @@ func (t *Type) Unmarshal(data []byte) error {
 		Size:  Uint32ToInt32(binary.BigEndian.Uint32(data[8:])),
 		Width: Uint32ToInt32(binary.BigEndian.Uint32(data[12:])),
 		Scale: Uint32ToInt32(binary.BigEndian.Uint32(data[16:])),
+	}
+	encoding := uint32(binary.BigEndian.Uint16(data[6:]))
+	if decoded.Oid == T_enum {
+		if decoded.CollationVersion != 0 {
+			return moerr.NewInvalidInputNoCtx("invalid ENUM collation header")
+		}
+		if err := ValidateEnumEncoding(encoding); err != nil {
+			return err
+		}
+		decoded.CollationVersion = uint8(encoding)
+	} else if encoding != 0 {
+		return moerr.NewInvalidInputNoCtx("invalid type encoding header")
 	}
 	if err := decoded.ValidateCollation(); err != nil {
 		return err
@@ -373,6 +389,12 @@ func (t *Type) Unmarshal(data []byte) error {
 // ValidateCollation validates a type without admitting new SQL semantics.
 // Numeric CAST's private Charset=255 marker is not a string identity.
 func (t Type) ValidateCollation() error {
+	if t.Oid == T_enum {
+		if err := ValidateEnumEncoding(t.GetEnumEncoding()); err != nil {
+			return err
+		}
+		return ValidateEnumCollation(uint32(t.Charset))
+	}
 	if t.Oid.IsMySQLString() {
 		return collation.ValidateMetadata(uint32(t.Charset), uint32(t.CollationVersion))
 	}
@@ -872,7 +894,9 @@ func (t Type) GetArrayElementSize() int {
 }
 
 func (t Type) Eq(b Type) bool {
-	if t.CollationVersion != b.CollationVersion {
+	// ENUM values have the same physical ordinal layout in both codecs.
+	// The planner checks the column definitions when assigning between them.
+	if t.Oid != T_enum && t.CollationVersion != b.CollationVersion {
 		return false
 	}
 	switch t.Oid {

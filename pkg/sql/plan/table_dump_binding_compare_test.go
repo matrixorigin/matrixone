@@ -215,6 +215,26 @@ func TestTableDumpBoundComparisonPreservesNormalization(t *testing.T) {
 	require.True(t, sameTableDumpBoundExpression(leaf, canonical))
 }
 
+func TestTableDumpBoundComparisonComposesHistoricalDisplayProjection(t *testing.T) {
+	stored := &planpb.Expr{
+		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 1},
+		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
+			Value: &planpb.Literal_Sval{Sval: "a"},
+		}},
+	}
+	rebound := proto.Clone(stored).(*planpb.Expr)
+	rebound.Typ.CollationCoercibility = 4
+	rebound.Typ.CollationCoercibilitySet = true
+
+	const combined = boundExpressionHistorical | boundExpressionDisplayOrigin
+	require.True(t, sameProjectedBoundExpression(stored, rebound, boundExpressionHistorical))
+	require.True(t, sameProjectedBoundExpression(stored, rebound, combined))
+	require.False(t, sameProjectedBoundExpression(stored, rebound, boundExpressionDisplayOrigin))
+
+	rebound.Typ.CollationCoercibility = 0 // Explicit COLLATE cannot be recovered.
+	require.False(t, sameProjectedBoundExpression(stored, rebound, combined))
+}
+
 func BenchmarkTableDumpBoundComparison(b *testing.B) {
 	expr := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 7}}}}
 	for _, tc := range []struct {

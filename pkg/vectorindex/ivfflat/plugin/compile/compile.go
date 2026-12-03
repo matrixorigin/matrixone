@@ -616,6 +616,7 @@ func ivfIndexEntriesTable(
 		switch c.Name {
 		case cfg.PKey:
 			cfg.PKeyType, cfg.PKeyEnum = c.Typ.Id, c.Typ.Enumvalues
+			cfg.PKeyEnumEncoding, cfg.PKeyEnumCollation = c.Typ.GetEnumEncoding(), c.Typ.EnumCollation
 		case indexColumnName:
 			cfg.KeyPartType = c.Typ.Id
 		}

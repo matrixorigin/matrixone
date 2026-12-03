@@ -49,7 +49,9 @@ type Ignored struct {
 	// Enum reports that the primary key is an ENUM, which a probe may carry as its serial.
 	Enum bool `json:"enum,omitempty"`
 	// EnumValues are the members of an ENUM primary key.
-	EnumValues string `json:"enum_values,omitempty"`
+	EnumValues    string `json:"enum_values,omitempty"`
+	EnumEncoding  uint32 `json:"enum_encoding,omitempty"`
+	EnumCollation uint32 `json:"enum_collation,omitempty"`
 	// Limit is the number of rows the table may hold.
 	Limit int64 `json:"limit,omitempty"`
 }
@@ -137,7 +139,7 @@ func (ig *Ignored) pkLiteral(proc *process.Process, vec *vector.Vector, j int) (
 		if err != nil {
 			return "", err
 		}
-		return vectorindex.EnumPkLiteral(e, ig.EnumValues), nil
+		return vectorindex.EnumPkLiteral(e, ig.EnumValues, ig.EnumEncoding, ig.EnumCollation), nil
 	}
 	return iscp.SqlLiteral(proc.Ctx, vec, j)
 }
@@ -169,7 +171,7 @@ func enumKey(vec *vector.Vector, j int) (types.Enum, error) {
 func (ig *Ignored) pkString(vec *vector.Vector, j int, lit string) string {
 	if ig.Enum {
 		if e, err := enumKey(vec, j); err == nil {
-			if label, err := types.ParseEnumIndex(ig.EnumValues, e); err == nil {
+			if label, err := types.EnumLabel(ig.EnumValues, ig.EnumEncoding, e); err == nil {
 				return label
 			}
 			return strconv.FormatUint(uint64(e), 10)

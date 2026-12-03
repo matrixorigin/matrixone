@@ -217,27 +217,33 @@ func TestInternalNumericMetadataDeclaredEnumSetLabels(t *testing.T) {
 	})
 }
 
-// TestInternalDeclaredLabelEncodingBoundaryOracle pins the section-2.3
-// boundary for the colliding ENUM declaration class - the pre-existing
-// attr_enum encoding defect (strings.Join with no escaping) keeps its
-// separately-designed follow-up; the corrected metadata interprets the
-// persisted string under its documented format, the comma-separated member
-// list as stored. ENUM('a,b') and ENUM('a','b') both persist "a,b" and both
-// report the two-member lengths with no numeric metadata, the unambiguous
-// control ENUM('ab','c') reports exactly 2/8, and SET stays unambiguous by
-// construction through its declaration-time comma rejection.
+// TestInternalDeclaredLabelEncodingBoundaryOracle verifies that column
+// metadata uses the stored member boundaries for both released and framed
+// ENUM definitions.
 func TestInternalDeclaredLabelEncodingBoundaryOracle(t *testing.T) {
 	enumColumn := types.T_enum.ToType()
+	framedColumn := enumColumn
+	framedColumn.CollationVersion = uint8(types.EnumEncodingFramed)
+	encode := func(members ...string) string {
+		t.Helper()
+		payload, encoding, err := types.EncodeEnumMembers(members)
+		require.NoError(t, err)
+		require.Equal(t, types.EnumEncodingFramed, encoding)
+		return payload
+	}
+	comma, split, empty := encode("a,b"), encode("a", "b"), encode("")
 
 	runInternalMetadataOverload(t, INTERNAL_CHAR_LENGTH, []internalMetadataRow{
-		{name: "colliding ENUM('a,b') reports the boundary value", column: enumColumn, labels: "a,b", want: 1},
-		{name: "collision twin ENUM('a','b') reports exactly MySQL", column: enumColumn, labels: "a,b", want: 1},
-		{name: "control ENUM('ab','c') reports exactly MySQL", column: enumColumn, labels: "ab,c", want: 2},
+		{name: "legacy comma is stored as a separator", column: enumColumn, labels: "a,b", want: 1},
+		{name: "framed comma remains one member", column: framedColumn, labels: comma, want: 3},
+		{name: "framed separate members", column: framedColumn, labels: split, want: 1},
+		{name: "framed empty member", column: framedColumn, labels: empty, want: 0},
 	})
 	runInternalMetadataOverload(t, INTERNAL_CHAR_SIZE, []internalMetadataRow{
-		{name: "colliding ENUM('a,b') reports the boundary value", column: enumColumn, labels: "a,b", want: 4},
-		{name: "collision twin ENUM('a','b') reports exactly MySQL", column: enumColumn, labels: "a,b", want: 4},
-		{name: "control ENUM('ab','c') reports exactly MySQL", column: enumColumn, labels: "ab,c", want: 8},
+		{name: "legacy comma is stored as a separator", column: enumColumn, labels: "a,b", want: 4},
+		{name: "framed comma remains one member", column: framedColumn, labels: comma, want: 12},
+		{name: "framed separate members", column: framedColumn, labels: split, want: 4},
+		{name: "framed empty member", column: framedColumn, labels: empty, want: 0},
 	})
 	runInternalMetadataOverload(t, INTERNAL_NUMERIC_PRECISION, []internalMetadataRow{
 		{name: "colliding ENUM('a,b') keeps numeric metadata null", column: enumColumn, labels: "a,b", want: 0, missing: true},

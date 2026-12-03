@@ -4038,14 +4038,16 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 			return -1, err
 		}
 		cfg, err := json.Marshal(vectorindex.IndexTableConfig{
-			DbName:        idxRefs[0].SchemaName,
-			MetadataTable: indexTableDefs[0].Name,
-			IgnoredTable:  ignoredDef.IndexTableName,
-			MaxBadRecords: limit,
-			PKey:          tableDef.Cols[posOriginPk].Name,
-			PKeyType:      typeOriginPk.Id,
-			PKeyEnum:      typeOriginPk.Enumvalues,
-			KeyPartType:   typeOriginVecColumn.Id,
+			DbName:            idxRefs[0].SchemaName,
+			MetadataTable:     indexTableDefs[0].Name,
+			IgnoredTable:      ignoredDef.IndexTableName,
+			MaxBadRecords:     limit,
+			PKey:              tableDef.Cols[posOriginPk].Name,
+			PKeyType:          typeOriginPk.Id,
+			PKeyEnum:          typeOriginPk.Enumvalues,
+			PKeyEnumEncoding:  typeOriginPk.GetEnumEncoding(),
+			PKeyEnumCollation: typeOriginPk.EnumCollation,
+			KeyPartType:       typeOriginVecColumn.Id,
 		})
 		if err != nil {
 			return -1, err
@@ -4364,7 +4366,7 @@ func appendDeleteIndexTablePlan(
 	builder *QueryBuilder,
 	bindCtx *BindContext,
 	uniqueObjRef *ObjectRef,
-	uniqueTableDef *TableDef,
+	uniqueTableDef *TableDef, baseTableDef *TableDef,
 	indexdef *IndexDef,
 	typMap map[string]plan.Type,
 	posMap map[string]int,
@@ -4556,6 +4558,25 @@ func appendDeleteIndexTablePlan(
 		return -1, err
 	}
 	joinConds = []*Expr{condExpr}
+	if indexNeedsOwnerMatch(baseTableDef, indexdef, prefixLengths) {
+		ownerPos, ok := uniqueTableDef.Name2ColIndex[catalog.IndexTablePrimaryColName]
+		if !ok || ownerPos < 0 || int(ownerPos) >= len(uniqueTableDef.Cols) {
+			return -1, moerr.NewInternalError(builder.GetContext(), "index owner is missing")
+		}
+		pk := baseTableDef.Pkey.PkeyColName
+		pos, ok := posMap[pk]
+		typ, hasType := typMap[pk]
+		if !ok || !hasType || pos < 0 {
+			return -1, moerr.NewInternalError(builder.GetContext(), "old index owner is missing")
+		}
+		owner := GetColExpr(uniqueTableDef.Cols[ownerPos].Typ, indexTag, ownerPos)
+		base := GetColExpr(typ, sourceTag, int32(pos))
+		eq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{owner, base})
+		if err != nil {
+			return -1, err
+		}
+		joinConds = append(joinConds, eq)
+	}
 
 	buildExpr := &plan.Expr{
 		Typ: condExpr.GetF().Args[1].Typ,
@@ -6128,7 +6149,7 @@ func buildDeleteRegularIndex(ctx CompilerContext, builder *QueryBuilder, bindCtx
 	} else {
 		lastNodeId = appendSinkScanNode(builder, bindCtx, delCtx.sourceStep)
 		lastNodeId, err = appendDeleteIndexTablePlan(
-			builder, bindCtx, uniqueObjRef, uniqueTableDef, indexdef, typMap, posMap,
+			builder, bindCtx, uniqueObjRef, uniqueTableDef, delCtx.tableDef, indexdef, typMap, posMap,
 			lastNodeId, isUk, preserveProjection, preserveActionRows, rebuildFromAction || localFKAction,
 			localFKAction,
 		)

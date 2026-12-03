@@ -474,7 +474,14 @@ func tableDumpManifestCreateSQL(
 	if def == nil {
 		return "", nil, moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
+	hasEnum := tableDumpHasEnum(def)
+	if def.DefaultCharset == uint32(types.CharsetLegacy) && def.EnumUnsupportedDefault != "" {
+		return "", nil, moerr.NewNotSupportedNoCtx("cannot replay split ENUM and text table defaults")
+	}
 	if !canReconstructTableSchema(def) {
+		if hasEnum {
+			return "", nil, moerr.NewNotSupportedNoCtx("DUMP TABLE cannot faithfully reconstruct ENUM metadata")
+		}
 		return def.Createsql, nil, nil
 	}
 	clone := sqlplan.CloneTableDefForPlan(def, true)
@@ -489,6 +496,10 @@ func tableDumpManifestCreateSQL(
 		// and CREATE LIKE so dump/load preserves both the table default and any
 		// partially migrated column overrides.
 		normalizeTableDumpLegacyTextMetadata(clone)
+		if hasEnum && def.DefaultCharset == uint32(types.CharsetLegacy) {
+			// Keep the table's ENUM inheritance while normalizing old text.
+			clone.DefaultCharset = uint32(types.CharsetLegacy)
+		}
 	}
 	ordinals := preserveTableDumpAnonymousChecks(ctx, clone)
 	clone.Createsql = ""
@@ -497,6 +508,18 @@ func tableDumpManifestCreateSQL(
 		return "", nil, moerr.NewInternalErrorNoCtxf("cannot reconstruct table schema: %v", err)
 	}
 	return canonical, ordinals, nil
+}
+
+func tableDumpHasEnum(def *plan.TableDef) bool {
+	if def.EnumUnsupportedDefault != "" {
+		return true
+	}
+	for _, col := range def.Cols {
+		if col != nil && !col.Hidden && types.T(col.Typ.Id) == types.T_enum {
+			return true
+		}
+	}
+	return false
 }
 
 func preserveTableDumpAnonymousChecks(ctx context.Context, def *plan.TableDef) sqlplan.TableDumpCheckOrdinals {
@@ -2164,7 +2187,7 @@ func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 }
 
 func tableDumpReleasedV1MemberListType(keyword string, typ *plan.Type) (string, bool) {
-	if typ.Scale != 0 || typ.Enumvalues == "" {
+	if typ.Scale != 0 || typ.Enumvalues == "" || typ.GetEnumEncoding() != 0 {
 		return "", false
 	}
 	members := strings.Split(typ.Enumvalues, ",")

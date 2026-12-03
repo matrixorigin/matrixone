@@ -1,4 +1,5 @@
 DROP TABLE IF EXISTS ces0010;
+DROP TABLE IF EXISTS t_enum;
 CREATE TABLE ces0010 (
   `CPBPDIV` varchar(10) NOT NULL DEFAULT '',
   `CPBPCD` varchar(10) NOT NULL DEFAULT '',
@@ -54,3 +55,5 @@ select * from ces0010;
 
 create table t_enum(a int,b enum('1','2','3','4','5'));
 show create table t_enum;
+drop table t_enum;
+drop table ces0010;

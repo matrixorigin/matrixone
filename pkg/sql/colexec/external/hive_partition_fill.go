@@ -101,22 +101,33 @@ func validatePartitionValue(strVal, colName string, colType tree.HivePartColType
 	if typ == types.T_any {
 		return nil
 	}
-	vec := vector.NewVec(types.NewWithCharset(typ, colType.Width, colType.Scale, uint8(colType.Charset)), proc.Mp())
 	col := &plan.ColDef{
 		Name: colName,
 		Typ: plan.Type{
-			Id:          colType.Id,
-			Width:       colType.Width,
-			Scale:       colType.Scale,
-			Enumvalues:  colType.Enumvalues,
-			Charset:     colType.Charset,
-			NotNullable: !colType.NullAbility,
+			Id:               colType.Id,
+			Width:            colType.Width,
+			Scale:            colType.Scale,
+			Enumvalues:       colType.Enumvalues,
+			Charset:          colType.Charset,
+			EnumCollation:    colType.EnumCollation,
+			CollationVersion: colType.CollationVersion,
+			NotNullable:      !colType.NullAbility,
 		},
 		Default: &plan.Default{NullAbility: colType.NullAbility},
 	}
-	err := fillConstantVector(vec, strVal, col, 1, proc, filePath)
-	vec.Free(proc.Mp())
-	return err
+	// The compact descriptors of existing string partitions have a charset
+	// but may omit its revision. Only ENUM needs its full native type here.
+	native := types.NewWithCharset(typ, colType.Width, colType.Scale, uint8(colType.Charset))
+	if typ == types.T_enum {
+		var err error
+		native, err = types.TypeFromPlan(col.Typ)
+		if err != nil {
+			return err
+		}
+	}
+	vec := vector.NewVec(native, proc.Mp())
+	defer vec.Free(proc.Mp())
+	return fillConstantVector(vec, strVal, col, 1, proc, filePath)
 }
 
 // fillVirtualColumns fills partition columns and __mo_filepath for a batch.
@@ -213,7 +224,11 @@ func fillConstantVectorWithPool(
 		}
 		return vector.SetConstFixed(vec, v, rowCount, mp)
 	case typ == types.T_enum:
-		v, err := types.ParseEnum(col.Typ.Enumvalues, strVal)
+		members, err := types.EnumMembersFromPlan(col.Typ)
+		if err != nil {
+			return wrapErr(err)
+		}
+		v, err := members.ParseStrict(proc.Ctx, strVal, col.Typ.EnumCollation)
 		if err != nil {
 			return wrapErr(err)
 		}

@@ -11,10 +11,10 @@ insert into vector_ivfflat_async_pk values
 create index idx_ivf_async_pk using ivfflat on vector_ivfflat_async_pk(embedding)
 lists=1 op_type "vector_l2_ops" async;
 create table vector_ivfflat_async_enum(
-id enum('cold','hot','warm') primary key,
-status enum('warm','cold','hot'),
+id enum('cold','hot','warm') collate __mo_enum_legacy_main_v1 primary key,
+status enum('warm','cold','hot') collate __mo_enum_legacy_main_v1,
 embedding vecf32(2),
-stored enum('','2','1')
+stored enum('','2','1') collate __mo_enum_legacy_main_v1
 );
 insert into vector_ivfflat_async_enum values
 ('cold', 'hot', '[0,0]', null), (2, 2, '[1,0]', null);
@@ -159,8 +159,8 @@ execute s2;
 deallocate prepare s2;
 drop table vector_ivfflat_fake_pk;
 create table vector_ivfflat_sync_enum(
-id enum('cold','hot','warm') primary key,
-status enum('warm','cold','hot'),
+id enum('cold','hot','warm') collate __mo_enum_legacy_main_v1 primary key,
+status enum('warm','cold','hot') collate __mo_enum_legacy_main_v1,
 embedding vecf32(2)
 );
 insert into vector_ivfflat_sync_enum values
@@ -221,9 +221,9 @@ select attname as column_name, attr_enum as enum_values from mo_catalog.mo_colum
 where att_database = database() and att_relname = @enum_async_entries
 and attname in ('__mo_index_pri_col', '__mo_index_include_status')
 order by attname;
-➤ column_name[12,-1,0]  ¦  enum_values[12,-1,0]  𝄀
-__mo_index_include_status  ¦  warm,cold,hot  𝄀
-__mo_index_pri_col  ¦  cold,hot,warm
+➤ column_name[12,256,0]  ¦  enum_values[12,65535,0]  𝄀
+__mo_index_include_status  ¦  3#4:warm4:cold3:hot  𝄀
+__mo_index_pri_col  ¦  3#4:cold3:hot4:warm
 set @enum_async_q = concat(
 'select __mo_index_pri_col as id, __mo_index_pri_col+0 as pk_ordinal, ',
 '__mo_index_include_status as status, __mo_index_include_status+0 as status_ordinal ',

@@ -462,6 +462,10 @@ func (exec *txnExecutor) exec(
 		}()
 	}
 	//------------------------------------------------------------------------------------------------------------------
+	// A nested internal statement owns its binding scope as well.
+	if id := statementOption.IndexBackfillSourceID(); id != 0 || exec.ctx.Value(defines.IndexBackfillSourceID{}) != nil {
+		exec.ctx = context.WithValue(exec.ctx, defines.IndexBackfillSourceID{}, id)
+	}
 	if statementOption.IgnoreForeignKey() {
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.IgnoreForeignKey{},

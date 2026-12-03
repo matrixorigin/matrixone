@@ -1578,6 +1578,43 @@ func TestCheckSchemaCompatibility_GeneratedColumnsRemainVisible(t *testing.T) {
 	}
 }
 
+func TestDataBranchEnumDomainEncoding(t *testing.T) {
+	legacy := plan.Type{Id: int32(types.T_enum), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}
+	framed := legacy
+	framed.Enumvalues, framed.Charset = "1#1:a", types.EnumEncodingFramed
+	table := func(typ plan.Type) *plan.TableDef {
+		return &plan.TableDef{
+			Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+			Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "e", Typ: typ},
+			},
+		}
+	}
+
+	t.Run("equivalent domains", func(t *testing.T) {
+		require.True(t, isDataBranchLogicalTypeEquivalent(legacy, framed))
+		common, visible, targetOnly, err := checkSchemaCompatibility(table(framed), table(legacy))
+		require.NoError(t, err)
+		require.Equal(t, []int{0, 1}, common)
+		require.Equal(t, common, visible)
+		require.Empty(t, targetOnly)
+	})
+	t.Run("same payload different ordinal meaning", func(t *testing.T) {
+		collision := legacy
+		collision.Enumvalues = framed.Enumvalues
+		require.False(t, isDataBranchLogicalTypeEquivalent(collision, framed))
+		_, _, _, err := checkSchemaCompatibility(table(framed), table(collision))
+		require.ErrorContains(t, err, "different type attributes")
+	})
+	t.Run("invalid framing", func(t *testing.T) {
+		bad := framed
+		bad.Enumvalues = "1#2:a"
+		_, _, _, err := checkSchemaCompatibility(table(bad), table(bad))
+		require.ErrorContains(t, err, "different type attributes")
+	})
+}
+
 func TestCheckSchemaCompatibility_RejectsGeneratedAndOrdinaryMismatch(t *testing.T) {
 	ordinaryDef := &plan.TableDef{
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
@@ -2304,6 +2341,7 @@ func TestCheckSchemaCompatibility_RejectsDifferentTypeAttributes(t *testing.T) {
 		{"varchar width", plan.Type{Id: int32(types.T_varchar), Width: 20}, func(typ *plan.Type) { typ.Width = 80 }},
 		{"decimal scale", plan.Type{Id: int32(types.T_decimal64), Width: 12, Scale: 2}, func(typ *plan.Type) { typ.Scale = 0 }},
 		{"enum definition", plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}, func(typ *plan.Type) { typ.Enumvalues = "red,green" }},
+		{"enum collation", plan.Type{Id: int32(types.T_enum), Enumvalues: "A,a", EnumCollation: types.EnumCollationUTF8Bin}, func(typ *plan.Type) { typ.EnumCollation = types.EnumCollationGeneralCI }},
 		{"type nullability", plan.Type{Id: int32(types.T_varchar), Width: 20}, func(typ *plan.Type) { typ.NotNullable = true }},
 		{"auto increment", plan.Type{Id: int32(types.T_int64)}, func(typ *plan.Type) { typ.AutoIncr = true }},
 	} {

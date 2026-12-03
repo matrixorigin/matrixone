@@ -119,6 +119,7 @@ type StatementOption struct {
 	preparedParamValues       []ParamValue
 	alterCopyOpt              *plan.AlterCopyOpt
 	prePipelineLockTableID    uint64
+	indexBackfillSourceID     uint64
 	disableDropAutoIncrement  bool
 	skipDataBranchReclaim     bool
 	keepAutoIncrement         uint64

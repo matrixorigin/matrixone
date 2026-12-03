@@ -2148,8 +2148,8 @@ func ctasViewTypeDefaultOrigin(typ plan.Type) (string, bool) {
 		return "''", true
 	}
 	if isEnumPlanType(&typ) {
-		elements := strings.Split(typ.Enumvalues, ",")
-		if len(elements) == 0 {
+		elements, err := types.EnumMembersFromPlan(typ)
+		if err != nil || len(elements) == 0 {
 			return "", false
 		}
 		return "'" + formatStrInSingleQuotes(elements[0]) + "'", true
@@ -3046,6 +3046,9 @@ func buildCreateTable(
 		// CHECK expressions are stored in source-session SQL syntax. Exclude them
 		// from the temporary SQL skeleton because the rewrite parser uses the
 		// current/default SQL mode, then restore the structured metadata below.
+		if tableDef.EnumUnsupportedDefault != "" && tableDef.DefaultCharset == uint32(types.CharsetLegacy) {
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "CREATE TABLE LIKE cannot replay split ENUM and text defaults")
+		}
 		likeSkeletonDef := normalizeLegacyTextCollationForCreateLike(tableDef)
 		if sub != nil {
 			ctx.SetQueryingSubscription(previousSubscription)
@@ -3064,6 +3067,14 @@ func buildCreateTable(
 			return nil, err
 		}
 		if stmtLike, ok := newStmt.(*tree.CreateTable); ok {
+			for _, item := range stmtLike.Defs {
+				if col, ok := item.(*tree.ColumnTableDef); ok {
+					if old := FindColumn(tableDef.Cols, col.Name.ColName()); old != nil && isEnumPlanType(&old.Typ) {
+						id := old.Typ.EnumCollation
+						col.ReplayEnumCollation = &id
+					}
+				}
+			}
 			// The subscription binding belongs to the LIKE source only. The
 			// rewritten statement names the local target, so plan it with the
 			// caller's subscription context instead of the publisher binding.
@@ -3719,7 +3730,7 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 	// retain its historical bytewise ordering. SHOW CREATE uses the same public
 	// compatibility spelling for catalog rows that still contain legacy text.
 	clone := DeepCopyTableDef(tableDef, true)
-	if clone.DefaultCharset == uint32(types.CharsetLegacy) {
+	if clone.DefaultCharset == uint32(types.CharsetLegacy) && !ordinaryTableHasEnumColumn(clone) {
 		clone.DefaultCharset = uint32(types.CharsetUTF8MB4Bin)
 	}
 	for _, col := range clone.Cols {
@@ -3855,6 +3866,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	createTable.TableDef.DefaultCharset = tableCharset
+	useServerEnumDefault := defaults == nil || defaults.Version == 0
+	if defines.IsInternalExecutor(ctx.GetContext()) && DatabaseDefaultsSystemDatabase(createTable.Database) {
+		// Bootstrap and tenant catalog initialization must be possible before
+		// the distributed authoring gate opens. Their system DDLs retain the
+		// historical normalized server default; explicit options still get a
+		// marker and go through the ordinary protocol admission checks.
+		useServerEnumDefault = false
+	}
+	createTable.TableDef.EnumUnsupportedDefault = enumUnsupportedTableDefault(ctx, stmt.Options, useServerEnumDefault)
 	if types.IsUnicodeCollation(uint8(tableCharset)) {
 		createTable.TableDef.CollationVersion = uint32(types.CollationVersionV1)
 	} else {
@@ -3886,7 +3906,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return moerr.NewErrTooManyFields(ctx.GetContext())
 				}
 			}
-			cType, err := getColumnTypeFromAst(ctx.GetContext(), def, tableCharset, replay)
+			cType, err := getColumnTypeFromAstWithEnumDefault(ctx.GetContext(), def, tableCharset, replay, createTable.TableDef.EnumUnsupportedDefault)
 			if err != nil {
 				return err
 			}
@@ -3913,7 +3933,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	for _, item := range stmt.Defs {
 		switch def := item.(type) {
 		case *tree.ColumnTableDef:
-			colType, err := getColumnTypeFromAst(ctx.GetContext(), def, tableCharset, replay)
+			colType, err := getColumnTypeFromAstWithEnumDefault(ctx.GetContext(), def, tableCharset, replay, createTable.TableDef.EnumUnsupportedDefault)
 			if err != nil {
 				return err
 			}
@@ -4870,6 +4890,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			return err
 		}
 	}
+	if hasLegacyTableReplayOption(stmt.Options) && (stmt.IsClusterTable || stmt.Temporary || !ordinaryTableHasEnumColumn(createTable.TableDef)) {
+		return moerr.NewNotSupported(ctx.GetContext(), "legacy table replay collation requires an ordinary table with an ENUM column")
+	}
 	return nil
 }
 
@@ -5164,7 +5187,7 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
 		return bound, false
 	}
-	if len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+	if !isEnumOrSetDisplayValueExpr(bound) || len(fn.Args) < 2 || fn.Args[0] == nil || fn.Args[1] == nil {
 		return bound, false
 	}
 	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != colTypes[index].Enumvalues {
@@ -5207,7 +5230,7 @@ func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, col
 		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
 			return false
 		}
-		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
+		return mysqlSpecialOrderTypesCompatible(&colTypes[i], &target)
 	}
 	return false
 }
@@ -5629,17 +5652,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			colDef := &ColDef{
 				Name: catalog.IndexTablePrimaryColName,
 				Alg:  plan.CompressType_Lz4,
-				Typ: plan.Type{
-					// don't copy auto increment
-					Id:                       colMap[pkeyName].Typ.Id,
-					Width:                    colMap[pkeyName].Typ.Width,
-					Scale:                    colMap[pkeyName].Typ.Scale,
-					Charset:                  colMap[pkeyName].Typ.Charset,
-					CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-					CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-					CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-					CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-				},
+				Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 				Default: &plan.Default{
 					NullAbility:  false,
 					Expr:         nil,
@@ -5860,17 +5873,7 @@ func buildMasterSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, co
 		pkColDef := &ColDef{
 			Name: catalog.MasterIndexTablePrimaryColName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:                       colMap[pkeyName].Typ.Id,
-				Width:                    colMap[pkeyName].Typ.Width,
-				Scale:                    colMap[pkeyName].Typ.Scale,
-				Charset:                  colMap[pkeyName].Typ.Charset,
-				CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-				CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-				CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-				CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-			},
+			Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,
@@ -6004,10 +6007,8 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		colDef := &ColDef{
 			Name: keyName,
 			Alg:  plan.CompressType_Lz4,
-			// Keep legacy primary-key payloads unchanged. A versioned
-			// Unicode key is opaque binary, just like the unique-index
-			// hidden table above; otherwise a storage consumer can apply the
-			// source collation a second time.
+			// A versioned Unicode comparison key is opaque binary. Other
+			// single-part PK keys retain the stored value type and domain.
 			Typ: indexTablePrimaryKeyTypeWithFormat(colMap[pkeyName], keyFormat),
 			Default: &plan.Default{
 				NullAbility:  false,
@@ -6046,17 +6047,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		colDef := &ColDef{
 			Name: catalog.IndexTablePrimaryColName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:                       colMap[pkeyName].Typ.Id,
-				Width:                    colMap[pkeyName].Typ.Width,
-				Scale:                    colMap[pkeyName].Typ.Scale,
-				Charset:                  colMap[pkeyName].Typ.Charset,
-				CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-				CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-				CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-				CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-			},
+			Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,
@@ -7786,7 +7777,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	if err := applyAlterTableCharsetDefault(ctx, currentTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	if currentTableDef.DefaultCharset != tableDef.DefaultCharset || currentTableDef.CollationVersion != tableDef.CollationVersion {
+	if currentTableDef.DefaultCharset != tableDef.DefaultCharset || currentTableDef.CollationVersion != tableDef.CollationVersion || currentTableDef.EnumUnsupportedDefault != tableDef.EnumUnsupportedDefault {
 		// Default/schema replacement and index actions must share the same
 		// evolving definition; otherwise replacement resurrects dropped indexes.
 		alterTable.CopyTableDef = currentTableDef
@@ -9855,12 +9846,14 @@ func validateAndSetHivePartitionOptions(ctx context.Context, proc *process.Proce
 			nullable = col.Default.NullAbility
 		}
 		colTypes = append(colTypes, tree.HivePartColType{
-			Id:          col.Typ.Id,
-			Width:       col.Typ.Width,
-			Scale:       col.Typ.Scale,
-			Enumvalues:  col.Typ.Enumvalues,
-			Charset:     col.Typ.Charset,
-			NullAbility: nullable,
+			Id:               col.Typ.Id,
+			Width:            col.Typ.Width,
+			Scale:            col.Typ.Scale,
+			Enumvalues:       col.Typ.Enumvalues,
+			EnumCollation:    col.Typ.EnumCollation,
+			CollationVersion: col.Typ.CollationVersion,
+			Charset:          col.Typ.Charset,
+			NullAbility:      nullable,
 		})
 	}
 

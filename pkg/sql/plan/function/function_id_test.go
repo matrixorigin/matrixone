@@ -19,8 +19,10 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -931,9 +933,13 @@ var predefinedFunids = map[int]int{
 	MO_IS_PHYSICAL_INDEX:     633,
 	MO_ASSERT_SNAPSHOT_AFTER: 636,
 	FK_IGNORE_CHECK:          637,
-	MO_IVF_EXACT_RANKABLE:    638,
-	NOT_NULL_ASSERT:          639,
-	FUNCTION_END_NUMBER:      640,
+	COMPRESS_V2:              639,
+	UNCOMPRESS_V2:            640,
+	ENUM_DISPLAY_TO_INDEX:    641,
+	ENUM_GENERAL_CI_KEY:      642,
+	MO_IVF_EXACT_RANKABLE:    643,
+	NOT_NULL_ASSERT:          644,
+	FUNCTION_END_NUMBER:      645,
 }
 
 func Test_funids(t *testing.T) {
@@ -1004,4 +1010,75 @@ func TestEWMAndTemporalFunctionRegistryCoexist(t *testing.T) {
 	require.Error(t, err)
 	_, err = GetFunctionByName(context.Background(), "__mo_temporal_datetime_bound", []types.Type{types.T_timestamp.ToType(), n, n, n, types.T_bool.ToType()})
 	require.Error(t, err)
+}
+
+// The 4.2 registry allocates these IDs before this main branch does. A
+// release plan must never dispatch to an unrelated main built-in. The
+// unimplemented families can be added here later at their original IDs.
+func TestReleaseFunctionIDsDoNotAliasMain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   int32
+	}{
+		{"_ivf_exact_pk_in", 638},
+		{"compress_v2", 639},
+		{"uncompress_v2", 640},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := (&planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: tc.name, Obj: int64(tc.id) << 32},
+			}}}).Marshal()
+			require.NoError(t, err)
+			var restored planpb.Expr
+			require.NoError(t, restored.Unmarshal(wire))
+			require.Equal(t, int64(tc.id)<<32, restored.GetF().Func.Obj)
+
+			for name, actual := range functionIdRegister {
+				if actual == tc.id {
+					require.Equal(t, tc.name, name, "reserved release function ID %d", tc.id)
+				}
+			}
+			id, named := functionIdRegister[tc.name]
+			_, executable := GetFunctionByIdWithoutError(restored.GetF().Func.Obj)
+			require.Equal(t, named, executable)
+			if named {
+				require.Equal(t, tc.id, id)
+			}
+		})
+	}
+}
+
+func TestReleasedEnumDisplayExecutesAtReassignedID(t *testing.T) {
+	expr := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+		Func: &planpb.ObjectRef{ObjName: "_enum_display_to_index", Obj: 568 << 32},
+		Args: []*planpb.Expr{{}, {}, {}},
+	}}}
+	wire, err := expr.Marshal()
+	require.NoError(t, err)
+	var restored planpb.Expr
+	require.NoError(t, restored.Unmarshal(wire))
+	require.Equal(t, int64(641)<<32, restored.GetF().Func.Obj)
+
+	varchar := types.T_varchar.ToType()
+	bound, err := GetFunctionByName(t.Context(), "_enum_display_to_index", []types.Type{varchar, varchar, types.T_int64.ToType()})
+	require.NoError(t, err)
+	require.Equal(t, restored.GetF().Func.Obj, bound.GetEncodedOverloadID())
+
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	pool := proc.Mp()
+	domain, err := vector.NewConstBytes(varchar, []byte("2#1:a1:A"), 1, pool)
+	require.NoError(t, err)
+	defer domain.Free(pool)
+	label, err := vector.NewConstBytes(varchar, []byte("A"), 1, pool)
+	require.NoError(t, err)
+	defer label.Free(pool)
+	encoding, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.EnumEncodingFramed), 1, pool)
+	require.NoError(t, err)
+	defer encoding.Free(pool)
+	got, err := RunFunctionDirectly(proc, restored.GetF().Func.Obj, []*vector.Vector{domain, label, encoding}, 1)
+	require.NoError(t, err)
+	defer got.Free(pool)
+	require.Equal(t, types.T_enum, got.GetType().Oid)
+	require.Equal(t, types.Enum(2), vector.GetFixedAtNoTypeCheck[types.Enum](got, 0))
 }

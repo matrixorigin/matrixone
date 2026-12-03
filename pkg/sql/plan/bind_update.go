@@ -2209,6 +2209,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 			idxTableNodeID := builder.appendNode(idxScanNodes[i][j], bindCtx)
 
+			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			if err != nil {
+				return 0, err
+			}
 			lookupColName := indexLookupColumnName(idxDef)
 			rightPkPos := idxTableDef.Name2ColIndex[lookupColName]
 			pkTyp := idxTableDef.Cols[rightPkPos].Typ
@@ -2237,11 +2241,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 			} else {
 				args := make([]*plan.Expr, len(idxDef.Parts))
-
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
-				if err != nil {
-					return 0, err
-				}
 
 				var colPos int32
 				var ok bool
@@ -2284,10 +2283,27 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
+			joinCond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 				leftExpr,
 				rightExpr,
 			})
+
+			if err != nil {
+				return 0, err
+			}
+			joins := []*Expr{joinCond}
+			if indexNeedsOwnerMatch(tableDef, idxDef, prefixLengths) {
+				pos, ok := oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName]
+				if !ok {
+					return 0, moerr.NewInternalError(builder.GetContext(), "old index owner is missing")
+				}
+				owner := GetColExpr(selectNode.ProjectList[pos].Typ, selectNodeTag, int32(pos))
+				ownerCond, err := builder.bindIndexOwnerProbe(owner, builder.qry.Nodes[idxTableNodeID], rightPkPos)
+				if err != nil {
+					return 0, err
+				}
+				joins = append(joins, ownerCond)
+			}
 
 			joinType := plan.Node_LEFT
 			if !isMultiTargetUpdate && !pkNeedUpdate[i] && !idxDef.Unique && !isSpatialIndexDef(idxDef) {
@@ -2297,7 +2313,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				NodeType: plan.Node_JOIN,
 				Children: []int32{lastNodeID, idxTableNodeID},
 				JoinType: joinType,
-				OnList:   []*plan.Expr{joinCond},
+				OnList:   joins,
 			}, bindCtx)
 		}
 	}

@@ -417,6 +417,10 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				builder.deleteIndexScanTables[idxTag] = deleteIndexScan{tableID: idxTableDef.TblId}
 			}
 
+			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			if err != nil {
+				return 0, err
+			}
 			lookupColName := indexLookupColumnName(idxDef)
 			rightPkPos := idxTableDef.Name2ColIndex[lookupColName]
 			pkTyp := idxTableDef.Cols[rightPkPos].Typ
@@ -446,10 +450,6 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 					},
 				}
 			} else if !indexTableStoresSerializedKey(idxDef) {
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
-				if err != nil {
-					return 0, err
-				}
 				partName := indexPrimaryPartName(idxDef)
 				colPos, ok := colName2Idx[i][partName]
 				if !ok {
@@ -467,10 +467,6 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				}
 			} else {
 				args := make([]*plan.Expr, argsLen)
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
-				if err != nil {
-					return 0, err
-				}
 				var colPos int32
 				var ok bool
 				for k, colName := range idxDef.Parts {
@@ -502,10 +498,27 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				}
 			}
 
-			joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
+			joinCond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
 				leftExpr,
 				rightExpr,
 			})
+
+			if err != nil {
+				return 0, err
+			}
+			joins := []*Expr{joinCond}
+			if indexNeedsOwnerMatch(tableDef, idxDef, prefixLengths) {
+				pos, ok := colName2Idx[i][tableDef.Pkey.PkeyColName]
+				if !ok {
+					return 0, moerr.NewInternalError(builder.GetContext(), "old index owner is missing")
+				}
+				owner := GetColExpr(selectNode.ProjectList[pos].Typ, selectNodeTag, int32(pos))
+				ownerCond, err := builder.bindIndexOwnerProbe(owner, builder.qry.Nodes[idxTableNodeID], rightPkPos)
+				if err != nil {
+					return 0, err
+				}
+				joins = append(joins, ownerCond)
+			}
 
 			joinType := plan.Node_INNER
 			if idxDef.Unique || isSpatialIndexDef(idxDef) {
@@ -516,7 +529,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				NodeType: plan.Node_JOIN,
 				Children: []int32{lastNodeID, idxTableNodeID},
 				JoinType: joinType,
-				OnList:   []*plan.Expr{joinCond},
+				OnList:   joins,
 			}, bindCtx)
 		}
 	}

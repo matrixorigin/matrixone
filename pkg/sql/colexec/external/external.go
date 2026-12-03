@@ -1146,6 +1146,7 @@ func isLegalLine(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparse
 type fieldValidator struct {
 	name            string
 	enumValues      string
+	enum            enumCSVColumn
 	id              types.T
 	enumOrSet, trim bool
 	emptyIsNull     bool
@@ -1163,6 +1164,7 @@ func newFieldValidators(ctx context.Context, param *tree.ExternParam, cols []*pl
 		v := fieldValidator{
 			name:       col.Name,
 			enumValues: col.Typ.Enumvalues,
+			enum:       newEnumCSVColumn(col.Typ),
 			id:         id,
 			enumOrSet:  id == types.T_enum || isSet,
 		}
@@ -1178,7 +1180,7 @@ func newFieldValidators(ctx context.Context, param *tree.ExternParam, cols []*pl
 			}
 		case id == types.T_enum:
 			v.valid = func(ctx context.Context, field csvparser.Field) bool {
-				_, err := types.ParseEnumWithContext(ctx, col.Typ.Enumvalues, field.Val)
+				_, err := v.enum.parse(ctx, field.Val)
 				return err == nil
 			}
 		case id == types.T_bit:
@@ -1232,7 +1234,7 @@ func isLegalLineWithValidators(ctx context.Context, param *tree.ExternParam, val
 		field := fields[idx]
 		emptyIsNull := false
 		if v.enumOrSet {
-			field.Val, emptyIsNull = normalizeEnumSetCSVValueWithContext(ctx, v.id, v.enumValues, field.Val)
+			field.Val, emptyIsNull = normalizeEnumSetCSVValue(ctx, v.id, v.enumValues, field.Val, &v.enum)
 		} else if v.trim {
 			field.Val = strings.TrimSpace(field.Val)
 		}
@@ -1351,31 +1353,6 @@ func getNullFlag(nullMap map[string][]string, attr, field string) bool {
 	return false
 }
 
-// isEnumMember reports, without allocating, whether name is a declared member
-// of the ENUM definition, using the same comma split and case folding as
-// types.ParseEnum.
-func isEnumMember(enumValues, name string) bool {
-	// A raw padded legacy label wins before the trailing-space spelling.
-	for {
-		remaining := enumValues
-		for {
-			item, rest, more := strings.Cut(remaining, ",")
-			if strings.EqualFold(item, name) {
-				return true
-			}
-			if !more {
-				break
-			}
-			remaining = rest
-		}
-		trimmed := strings.TrimRight(name, " ")
-		if trimmed == name {
-			return false
-		}
-		name = trimmed
-	}
-}
-
 // isPaddedSetInput reports whether val has outer whitespace, as
 // strings.TrimSpace (unicode.IsSpace) would remove it, and is already valid
 // input for the SET definition, as native INSERT parses it. Trimming such a
@@ -1399,21 +1376,46 @@ func isPaddedSetInputWithContext(ctx context.Context, setValues, val string) boo
 	return types.MatchSetNameWithContext(ctx, setValues, val)
 }
 
-// normalizeEnumSetCSVValue shares the member-aware trim and empty-to-NULL
-// policy between row conversion and strict parallel-read boundary detection.
-// Callers use it only for ENUM or uint64 with SET domain metadata, and apply
-// explicit NULL markers to the returned text before parsing it.
-func normalizeEnumSetCSVValue(id types.T, definition, val string) (text string, emptyIsNull bool) {
-	return normalizeEnumSetCSVValueWithContext(moerr.Context(), id, definition, val)
+type enumCSVColumn struct {
+	members  types.EnumMembers
+	identity uint32
+	err      error
 }
 
-func normalizeEnumSetCSVValueWithContext(ctx context.Context, id types.T, definition, val string) (text string, emptyIsNull bool) {
+func newEnumCSVColumn(t plan.Type) enumCSVColumn {
+	if types.T(t.Id) != types.T_enum {
+		return enumCSVColumn{}
+	}
+	members, err := types.EnumMembersFromPlan(t)
+	return enumCSVColumn{members: members, identity: t.EnumCollation, err: err}
+}
+
+func (col *enumCSVColumn) parse(ctx context.Context, value string) (types.Enum, error) {
+	if col.err != nil {
+		return 0, col.err
+	}
+	return col.members.ParseStrict(ctx, value, col.identity)
+}
+
+// normalizeEnumSetCSVValue shares member-aware trimming and empty-to-NULL
+// handling between row conversion and parallel-read boundary detection.
+func normalizeEnumSetCSVValue(ctx context.Context, id types.T, definition, val string, col *enumCSVColumn) (string, bool) {
 	if id == types.T_enum {
-		if isEnumMember(definition, val) {
+		if col.err != nil {
 			return val, false
 		}
-		val = strings.TrimSpace(val)
-		return val, len(val) == 0 && !isEnumMember(definition, "")
+		if col.identity == types.EnumCollationLegacy {
+			trimmed := strings.TrimSpace(val)
+			if trimmed != val && col.members.LegacyLabelOrdinal(val) != 0 {
+				return val, false
+			}
+			return trimmed, trimmed == "" && col.members.LegacyLabelOrdinal("") == 0
+		}
+		if val == "" {
+			ordinal, _, err := col.members.Assign(val, col.identity)
+			return val, err == nil && ordinal == 0
+		}
+		return val, false
 	}
 	if !isPaddedSetInputWithContext(ctx, definition, val) {
 		val = strings.TrimSpace(val)

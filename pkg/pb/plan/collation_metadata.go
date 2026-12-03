@@ -18,7 +18,51 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
+// EnumDisplayToIndexFunctionID is the main registry ID. Released 4.2 used
+// 568, which main had already assigned to PERCENTILE_DISC.
+const EnumDisplayToIndexFunctionID = 641
+
+// Both branches persisted function names as well as numeric overload IDs.
+// The exact name and signature disambiguate the two collisions in released
+// ENUM plans without renumbering an existing main function.
+func (m *Expr) finishUnmarshal() error {
+	if fn := m.GetF(); fn != nil && fn.Func != nil {
+		switch fn.Func.Obj {
+		case 568 << 32:
+			if fn.Func.ObjName == "_enum_display_to_index" && len(fn.Args) == 3 {
+				fn.Func.Obj = EnumDisplayToIndexFunctionID << 32
+			}
+		case 307<<32 | 1:
+			if fn.Func.ObjName == "cast_index_value_to_index" && len(fn.Args) == 3 {
+				fn.Func.Obj = 307<<32 | 3
+			}
+		}
+	}
+	return m.validateOwnStringLiteralForm()
+}
+
+// Field 8 stores the ENUM member encoding in released 4.2 plans. Other
+// types use the same wire field for their charset identity.
+func (t Type) GetEnumEncoding() uint32 {
+	if t.Id == 66 {
+		return t.Charset
+	}
+	return 0
+}
+
 func (t Type) ValidateCollation() error {
+	// T_enum is 66 in the stable physical type encoding. Its identity is
+	// distinct from the collation carried by ordinary text expressions.
+	if t.EnumCollation != 0 {
+		if t.Id != 66 {
+			return moerr.NewInvalidInputNoCtx("ENUM collation on non-ENUM type")
+		}
+		switch t.EnumCollation {
+		case 2, 3, 10:
+		default:
+			return moerr.NewInvalidInputNoCtx("unsupported ENUM collation")
+		}
+	}
 	if t.Id < 0 || t.Id > 255 || t.Charset > 255 || t.CollationVersion > uint32(collation.RevisionV1) {
 		return moerr.NewNotSupportedNoCtx("unknown type collation metadata")
 	}
@@ -31,6 +75,12 @@ func (t Type) ValidateCollation() error {
 	if t.CollationVersion != 0 {
 		return moerr.NewInvalidInputNoCtx("collation revision on a non-string type")
 	}
+	if t.Id == 66 {
+		if t.GetEnumEncoding() > 1 {
+			return moerr.NewInvalidInputNoCtx("unsupported ENUM member encoding")
+		}
+		return nil
+	}
 	if t.Charset == 255 {
 		return nil
 	} // Existing numeric CAST marker.
@@ -41,6 +91,7 @@ func (t Type) ValidateCollation() error {
 // when the current physical vector types happen to match.
 func (t Type) SameCollation(other Type) bool {
 	return t.Charset == other.Charset && t.CollationVersion == other.CollationVersion &&
+		t.EnumCollation == other.EnumCollation &&
 		t.CollationCoercibility == other.CollationCoercibility &&
 		t.CollationCoercibilitySet == other.CollationCoercibilitySet &&
 		t.CollationMergeConflict == other.CollationMergeConflict
@@ -48,6 +99,9 @@ func (t Type) SameCollation(other Type) bool {
 
 func (t *TableDef) ValidateCollation() error {
 	if err := collation.ValidateMetadata(t.DefaultCharset, t.CollationVersion); err != nil {
+		return err
+	}
+	if err := collation.ValidateEnumUnsupportedDefault(t.DefaultCharset, t.EnumUnsupportedDefault); err != nil {
 		return err
 	}
 	if err := collation.ValidateKeyFormat(t.KeyFormat); err != nil {

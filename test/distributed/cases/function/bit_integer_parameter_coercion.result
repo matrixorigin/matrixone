@@ -33,9 +33,9 @@ select id,export_set(if(id=5,d1,f),'Y','N','',4),export_set(case when id=4 then 
 create table domains(id int,u bigint unsigned,s bigint,bits bit(64),e enum('one','two'),v varchar(32));
 insert into domains values (1,18446744073709551615,-2,0xffffffffffffffff,'two','-2tail'),(2,9223372036854775808,-9223372036854775808,0x8000000000000000,'one','18446744073709551615'),(3,null,null,null,null,null);
 select id,hex(u),hex(s),hex(bits),hex(e),hex(v),hex(char(u)),hex(char(e)),make_set(e,'a','b'),export_set(e,'Y','N','',4),export_set(v,'Y','N','',4) from domains order by id;
-➤ id[4,32,0]  ¦  hex(u)[12,16,0]  ¦  hex(s)[12,16,0]  ¦  hex(bits)[12,16,0]  ¦  hex(e)[12,16,0]  ¦  hex(v)[12,256,0]  ¦  hex(char(u))[12,8,0]  ¦  hex(char(e))[12,8,0]  ¦  make_set(e, a, b)[12,3,0]  ¦  export_set(e, Y, N, , 4)[12,64,0]  ¦  export_set(v, Y, N, , 4)[12,64,0]  𝄀
-1  ¦  FFFFFFFFFFFFFFFF  ¦  FFFFFFFFFFFFFFFE  ¦  FFFFFFFFFFFFFFFF  ¦  2  ¦  2D327461696C  ¦  FFFFFFFF  ¦  02  ¦  b  ¦  NYNN  ¦  NYYY  𝄀
-2  ¦  8000000000000000  ¦  8000000000000000  ¦  8000000000000000  ¦  1  ¦  3138343436373434303733373039353531363135  ¦  00  ¦  01  ¦  a  ¦  YNNN  ¦  YYYY  𝄀
+➤ id[4,32,0]  ¦  hex(u)[12,16,0]  ¦  hex(s)[12,16,0]  ¦  hex(bits)[12,16,0]  ¦  hex(e)[-1,16383,0]  ¦  hex(v)[12,256,0]  ¦  hex(char(u))[12,8,0]  ¦  hex(char(e))[12,8,0]  ¦  make_set(e, a, b)[12,3,0]  ¦  export_set(e, Y, N, , 4)[12,64,0]  ¦  export_set(v, Y, N, , 4)[12,64,0]  𝄀
+1  ¦  FFFFFFFFFFFFFFFF  ¦  FFFFFFFFFFFFFFFE  ¦  FFFFFFFFFFFFFFFF  ¦  74776F  ¦  2D327461696C  ¦  FFFFFFFF  ¦  02  ¦  b  ¦  NYNN  ¦  NYYY  𝄀
+2  ¦  8000000000000000  ¦  8000000000000000  ¦  8000000000000000  ¦  6F6E65  ¦  3138343436373434303733373039353531363135  ¦  00  ¦  01  ¦  a  ¦  YNNN  ¦  YYYY  𝄀
 3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦    ¦    ¦  null  ¦  null  ¦  null
 select id,export_set(u,'Y','N','',4),export_set(bits,'Y','N','',4),make_set(s,'a','b','c'),export_set(if(id=1,s,u),'Y','N','',4) from domains order by id;
 ➤ id[4,32,0]  ¦  export_set(u, Y, N, , 4)[12,64,0]  ¦  export_set(bits, Y, N, , 4)[12,64,0]  ¦  make_set(s, a, b, c)[12,5,0]  ¦  export_set(if(id = 1, s, u), Y, N, , 4)[12,64,0]  𝄀
