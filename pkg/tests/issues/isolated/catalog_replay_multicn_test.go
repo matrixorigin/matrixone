@@ -19,16 +19,43 @@ import (
 	"database/sql"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 )
+
+type failCatalogColumnsOnce struct {
+	executor.SQLExecutor
+	query   string
+	claimed atomic.Bool
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (f *failCatalogColumnsOnce) Exec(ctx context.Context, sql string, options executor.Options) (executor.Result, error) {
+	if sql == f.query && f.claimed.CompareAndSwap(false, true) {
+		close(f.entered)
+		select {
+		case <-f.resume:
+			return executor.Result{}, moerr.NewInternalError(ctx, "injected catalog column read failure")
+		case <-ctx.Done():
+			return executor.Result{}, ctx.Err()
+		}
+	}
+	return f.SQLExecutor.Exec(ctx, sql, options)
+}
 
 func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	mode := "lazy"
@@ -37,6 +64,10 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 			op.Adjust(func(c *embed.ServiceConfig) {
 				c.CN.Frontend.SkipCheckUser = false
 				c.CN.Engine.CatalogSubscriptionMode = mode
+				if mode == "lazy" {
+					c.CN.Engine.CatalogIdleMode = "evict"
+					c.CN.Engine.CatalogIdleTTL.Duration = time.Second
+				}
 			})
 		}
 	}))
@@ -112,6 +143,154 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	check("after_start", 1)
 	check("before_start", 0)
 	require.False(t, cold.CanServeAccount(id, types.MaxTs().ToTimestamp()))
+
+	t.Run("failed activation does not resurrect a dropped database", func(t *testing.T) {
+		b := open("mixed_b#root#accountadmin", full)
+		execSQLRequire(t, ctx, b, "create database transient_db")
+		_, err := cold.AcquireLogtailReadBarrier(ctx)
+		require.NoError(t, err)
+		le := lazy.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
+		rt := runtime.ServiceRuntime(lazy.ServiceID())
+		prev, ok := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+		require.True(t, ok)
+		f := &failCatalogColumnsOnce{SQLExecutor: prev.(executor.SQLExecutor), query: catalog.BuildMoColumnsBatchQuery([]uint32{id}), entered: make(chan struct{}), resume: make(chan struct{})}
+		rt.SetGlobalVariables(runtime.InternalSQLExecutor, f)
+		defer rt.SetGlobalVariables(runtime.InternalSQLExecutor, prev)
+		resume := sync.OnceFunc(func() { close(f.resume) })
+		defer resume()
+		done := make(chan error, 1)
+		go func() { done <- le.ActivateTenantCatalog(ctx, id) }()
+		select {
+		case <-f.entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		item := func(name string) *cache.DatabaseItem {
+			return &cache.DatabaseItem{AccountId: id, Name: name, Ts: types.MaxTs().ToTimestamp()}
+		}
+		partial, _ := le.GetLatestCatalogCache().WithoutActivity().LookupDatabase(item("transient_db"))
+		require.True(t, partial, "the failed attempt must already have written the database")
+		execSQLRequire(t, ctx, b, "drop database transient_db")
+		require.Eventually(t, func() bool {
+			return cold.DebugCatalogAccountState(id).DelayedApplyCount != 0
+		}, 10*time.Second, 25*time.Millisecond)
+		resume()
+		require.ErrorContains(t, <-done, "injected catalog column read failure")
+		state := cold.DebugCatalogAccountState(id)
+		require.Equal(t, "evicted", state.State)
+		require.False(t, state.InWantedAccounts)
+		execSQLRequire(t, ctx, b, "create database after_failure")
+		_, err = cold.AcquireLogtailReadBarrier(ctx)
+		require.NoError(t, err)
+		raw := le.GetLatestCatalogCache().WithoutActivity()
+		found, _ := raw.LookupDatabase(item("transient_db"))
+		require.False(t, found, "discard the partial replay")
+		found, _ = raw.LookupDatabase(item("after_failure"))
+		require.False(t, found, "later logtail must not repopulate a failed cache")
+
+		tenant := open("mixed_b#root#accountadmin", lazy)
+		defer tenant.Close()
+		var dbName string
+		err = tenant.QueryRowContext(ctx, "show databases like 'after_failure'").Scan(&dbName)
+		require.NoError(t, err)
+		require.Equal(t, "after_failure", dbName)
+		found, visible := le.GetLatestCatalogCache().LookupDatabase(item("after_failure"))
+		require.True(t, visible && found)
+		found, visible = le.GetLatestCatalogCache().LookupDatabase(item("transient_db"))
+		require.True(t, visible)
+		require.False(t, found)
+	})
+
+	t.Run("idle catalog rebuild sees replacement schema", func(t *testing.T) {
+		require.True(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
+		execSQLRequire(t, ctx, a, "insert into mixed.after_start values(17)")
+		execSQLRequire(t, ctx, a, "create snapshot mixed_before_replace for account")
+		require.NoError(t, a.Close())
+		require.Eventually(t, func() bool {
+			return cold.DebugCatalogAccountState(owner).State == "evicted"
+		}, 20*time.Second, 50*time.Millisecond)
+		writer := open("mixed_a#root#accountadmin", full)
+		execSQLRequire(t, ctx, writer, "drop table mixed.after_start")
+		execSQLRequire(t, ctx, writer, "create table mixed.after_start(replacement bigint)")
+		execSQLRequire(t, ctx, writer, "insert into mixed.after_start values(41)")
+		execSQLRequire(t, ctx, reader, "create publication mixed_pub database mixed account mixed_a,mixed_b")
+		execSQLRequire(t, ctx, reader, "alter publication mixed_pub account all")
+		subscriber := open("mixed_b#root#accountadmin", lazy)
+		require.NoError(t, subscriber.PingContext(ctx))
+		require.False(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
+		tenant := open("mixed_a#root#accountadmin", lazy)
+		require.NoError(t, tenant.PingContext(ctx))
+		require.True(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
+		var oldValue int
+		require.NoError(t, tenant.QueryRowContext(ctx, "select id from mixed.after_start {snapshot=mixed_before_replace}").Scan(&oldValue))
+		require.Equal(t, 17, oldValue)
+		execSQLRequire(t, ctx, subscriber, "create database mixed_alias from sys publication mixed_pub")
+		var value int
+		require.NoError(t, subscriber.QueryRowContext(ctx, "select replacement from mixed_alias.after_start").Scan(&value))
+		require.Equal(t, 41, value)
+	})
+
+	t.Run("restore reads the dropped source without reviving it", func(t *testing.T) {
+		execSQLRequire(t, ctx, reader, "create account history_src admin_name 'root' identified by '111'")
+		execSQLRequire(t, ctx, reader, "create account history_dst admin_name 'root' identified by '111'")
+		source := open("history_src#root#accountadmin", lazy)
+		execSQLRequire(t, ctx, source, "create database hist")
+		execSQLRequire(t, ctx, source, "create table hist.t(id int primary key)")
+		execSQLRequire(t, ctx, source, "insert into hist.t values(73)")
+		execSQLRequire(t, ctx, reader, "create snapshot hist_snap for account history_src")
+		execSQLRequire(t, ctx, reader, "create pitr hist_pitr for account history_src range 1 'h'")
+		at := time.Now().Format("2006-01-02 15:04:05.000000000")
+		execSQLRequire(t, ctx, source, "insert into hist.t values(99)")
+		var sourceID uint32
+		require.NoError(t, sys.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='history_src'").Scan(&sourceID))
+		require.NoError(t, source.Close())
+		require.Eventually(t, func() bool {
+			return cold.DebugCatalogAccountState(sourceID).State == "evicted"
+		}, 20*time.Second, 50*time.Millisecond)
+		execSQLRequire(t, ctx, reader, "drop account history_src")
+		var n int
+		require.NoError(t, sys.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name='history_src'").Scan(&n))
+		require.Zero(t, n)
+
+		checkData := func(tenant string) {
+			t.Helper()
+			db := open(tenant+"#root#accountadmin", full)
+			defer db.Close()
+			var sum int
+			require.NoError(t, db.QueryRowContext(ctx, "select sum(id) from hist.t").Scan(&sum))
+			require.Equal(t, 73, sum)
+			old := cold.DebugCatalogAccountState(sourceID)
+			require.False(t, old.InWantedAccounts)
+			require.False(t, cold.CanServeAccount(sourceID, types.MaxTs().ToTimestamp()))
+		}
+		execSQLRequire(t, ctx, sys, "restore account history_src {snapshot=hist_snap} to account history_dst")
+		checkData("history_dst")
+
+		// The old ID is not in the new stream's subscriptions.
+		resumed := make(chan struct{}, 1)
+		cold.SetReconnectHandler(func() {
+			select {
+			case resumed <- struct{}{}:
+			default:
+			}
+		})
+		defer cold.SetReconnectHandler(nil)
+		require.NoError(t, cold.Disconnect())
+		select {
+		case <-resumed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, checkLogtailResumed(ctx, lazy.RawService().(cnservice.Service)))
+		require.Equal(t, "absent", cold.DebugCatalogAccountState(sourceID).State)
+		execSQLRequire(t, ctx, sys, fmt.Sprintf("restore account history_src from pitr hist_pitr '%s'", at))
+		checkData("history_src")
+		require.Equal(t, "evicted", cold.DebugCatalogAccountState(sourceID).State)
+
+		execSQLRequire(t, ctx, reader, "drop account history_src")
+		execSQLRequire(t, ctx, reader, "restore account history_src {snapshot=hist_snap}")
+		checkData("history_src")
+	})
 }
 
 func TestCatalogReplayMultiCN(t *testing.T) {

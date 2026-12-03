@@ -32,21 +32,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func withLazyCatalog(authenticated bool) embed.Option {
+func withLazyCatalog() embed.Option {
 	return embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() == metadata.ServiceType_CN {
 			op.Adjust(func(c *embed.ServiceConfig) {
 				c.CN.Engine.CatalogSubscriptionMode = "lazy"
-				if authenticated {
-					c.CN.Frontend.SkipCheckUser = false
-				}
 			})
 		}
 	})
 }
 
 func TestLazyCatalogReconnectRestoresReadyAccounts(t *testing.T) {
-	c, err := embed.NewCluster(embed.WithCNCount(1), withLazyCatalog(false))
+	c, err := embed.NewCluster(embed.WithCNCount(1), withLazyCatalog())
 	require.NoError(t, err)
 	require.NoError(t, c.Start())
 	defer func() {
@@ -152,7 +149,7 @@ func TestLazyCatalogReconnectRestoresReadyAccounts(t *testing.T) {
 }
 
 func TestLazyCatalogReconnectPreservesCheckpointAndInMemoryCatalogMix(t *testing.T) {
-	c, err := embed.NewCluster(embed.WithCNCount(1), withLazyCatalog(false))
+	c, err := embed.NewCluster(embed.WithCNCount(1), withLazyCatalog())
 	require.NoError(t, err)
 	require.NoError(t, c.Start())
 	defer func() {

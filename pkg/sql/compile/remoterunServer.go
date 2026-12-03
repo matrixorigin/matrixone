@@ -738,7 +738,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 				runCompile.remoteCatalogPins = nil
 			}()
 		}
-		if runErr = runCompile.activateRemoteTenantCatalog(runCompile.proc.Ctx); runErr != nil {
+		if runErr = runCompile.prepareRemoteTenantCatalog(runCompile.proc.Ctx, nil); runErr != nil {
 			return runErr
 		}
 
@@ -1161,7 +1161,7 @@ func (receiver *messageReceiverOnServer) acquireMessage() (*pipeline.Message, er
 	return message, nil
 }
 
-func (c *Compile) activateRemoteTenantCatalog(ctx context.Context) error {
+func (c *Compile) prepareRemoteTenantCatalog(ctx context.Context, at *timestamp.Timestamp) error {
 	activator, ok := c.e.(engine.TenantCatalogActivator)
 	if !ok {
 		return nil
@@ -1173,6 +1173,9 @@ func (c *Compile) activateRemoteTenantCatalog(ctx context.Context) error {
 	// Sys catalog replay bootstraps the engine and may itself send pipelines.
 	if accountID == catalog.System_Account {
 		return nil
+	}
+	if at != nil {
+		return engine.EnsureTenantCatalogHistory(ctx, c.e, accountID, *at)
 	}
 	// Remote operators can resolve names without authenticating a local session.
 	if c.remoteCatalogPins != nil {

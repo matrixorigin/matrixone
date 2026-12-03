@@ -96,7 +96,7 @@ message ActivateAccountForCatalogResponse {
 
 `lazyCatalogCNState`：per-account `{state, readyTS}`、`pendingSeq`、`accountDCA`、`wantedAccounts`、`inflightActivations`（sync.Map）、`activationHistory`（circular buffer）、`catchingUpCount`（atomic fast path）。
 
-同一 CN 对同一账户只执行一次并发激活，由 CN 而非首个调用者负责。调用方超时或取消只结束自己的等待；即使已无等待者，激活仍会继续，成功后保留订阅。目前没有空闲 TTL。CN 关闭时取消并等待激活退出。
+同一 CN 对同一账户只执行一次并发激活，由 CN 而非首个调用者负责。调用方超时或取消只结束自己的等待；即使已无等待者，激活仍会继续，成功后保留订阅。[空闲 TTL](lazy_catalog_cache_idle_eviction.md) 默认关闭；启用后可卸载缓存，但不会取消当前流的订阅。CN 关闭时取消并等待激活退出。
 
 ### Activation 流程
 
@@ -105,7 +105,7 @@ message ActivateAccountForCatalogResponse {
 3. `catching_up` + 初始化 `accountDCA` + 分配 `seq` + 发送 request。
 4. Response → apply tails 到 `PartitionState` → `WaitLogTailAppliedAt(targetTS)` → `replayCatalogCacheForAccount` → drain `accountDCA` → `readyTS` → `ready`。
 
-失败回退：`catching_up → inactive`，丢弃 `accountDCA`，TN `abortActivation`。
+TN 在确认前先把目标水位送入该流的普通 apply 队列。CN 若在三表回放中途失败，保持该账户写入隔离，分批清除本次已写的缓存，再丢弃 DCA 并回到 inactive；已经成功的 TN 订阅不需要回滚。
 response apply 失败进入现有接收错误/重连路径；已失效 seq 的 replay completion 进入同一有限重试路径，而不是重新创建 ready 状态。
 
 ### Reconnect 重试
@@ -114,8 +114,8 @@ response apply 失败进入现有接收错误/重连路径；已失效 seq 的 r
 
 ### DCA 两级架构
 
-- **Global DCA**：startup/reconnect 期间阻止 cache apply 抢跑。Replay 后 drain。
-- **Per-account DCA**：runtime activation 期间隔离一个 tenant 的 catch-up。
+- **Global DCA**：startup/reconnect 的回放结束时一次取走已排队的增量，后来者在正常写锁之后执行，不需要等待 DDL 流量出现空档。
+- **Per-account DCA**：首次激活和 TTL 重建共用每账户 32 MiB、每 CN 48 MiB 的延迟增量预算。满额只取消当前账户的尝试，其他账户继续消费。
 
 两级互不阻塞。`consumeEntry` 路由：`PartitionState` 无条件更新 → global DCA 判断 → per-account DCA 判断 → 直接 apply。
 
@@ -154,6 +154,10 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 ```
 
 激活只对当前 CN 生效，不广播；换到另一 CN 要重新确认。已 ready 的租户不会重复加载。
+
+**sys 发布其他租户的源库：** `mo_pubs.database_id` 绑定源库，但不记录其实际所属账户。
+当发布改为 `ACCOUNT ALL`（或源账户已不在具名名单里）时，名单不能用于定位冷的源账户。
+在订阅者实际使用的那台 lazy CN 上，先让**源库所属租户**登录并保持会话，或由 sys 执行上述显式激活，再建库或访问订阅；只登录订阅者或 sys 不够。换 CN 或源账户被 TTL 卸载后需要重新激活。full CN 不受此限制。
 
 ## 7. Frontend
 

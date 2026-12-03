@@ -74,7 +74,7 @@ func TestActivationResponseDoesNotDeliverFailedTail(t *testing.T) {
 	c := &e.pClient
 	c.lazyCatalog = newLazyCatalogCNState()
 	c.lazyCatalog.enable()
-	seq, response := c.lazyCatalog.beginCatchingUp(10)
+	seq, response := c.lazyCatalog.beginCatchingUp(10, nil)
 	table := api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_TABLES_ID, DbName: catalog.MO_CATALOG, TbName: catalog.MO_TABLES}
 	part := e.GetOrCreateLatestPart(t.Context(), 0, table.DbId, table.TbId)
 	require.NoError(t, part.Lock(t.Context()))
@@ -352,19 +352,30 @@ func TestDca(t *testing.T) {
 	assert.False(t, pClient.dcaTryDelay(false, func() {}))
 }
 
-func TestDcaConfirmAndApplyDrainsNewClosuresBeforeReplay(t *testing.T) {
+func TestDcaConfirmHandsNewDeltasToNormalApply(t *testing.T) {
 	pClient := &PushClient{}
 	pClient.dcaReset()
 
 	order := make([]int, 0, 2)
+	entered, handedOff, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	assert.True(t, pClient.dcaTryDelay(false, func() {
 		order = append(order, 1)
-		assert.True(t, pClient.dcaTryDelay(false, func() {
-			order = append(order, 2)
-		}))
+		close(entered)
+		<-handedOff
 	}))
-
+	go func() {
+		defer close(done)
+		<-entered
+		apply := func() { order = append(order, 2) }
+		delayed := pClient.dcaTryDelay(false, apply)
+		close(handedOff)
+		assert.False(t, delayed)
+		if !delayed {
+			pClient.applyCatalogCacheChange(apply)
+		}
+	}()
 	pClient.dcaConfirmAndApply()
+	<-done
 	assert.Equal(t, []int{1, 2}, order)
 	assert.False(t, pClient.dcaTryDelay(false, func() {}))
 }

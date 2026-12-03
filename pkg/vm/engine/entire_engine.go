@@ -161,6 +161,10 @@ func (e *EntireEngine) ActivateTenantCatalog(ctx context.Context, accountID uint
 
 func (e *EntireEngine) TracksTenantCatalog() bool { return TracksTenantCatalog(e.Engine) }
 
+func (e *EntireEngine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at timestamp.Timestamp) error {
+	return EnsureTenantCatalogHistory(ctx, e.Engine, id, at)
+}
+
 func (e *EntireEngine) AcquireTenantCatalog(ctx context.Context, id uint32) (func(), error) {
 	return AcquireTenantCatalog(ctx, e.Engine, id)
 }

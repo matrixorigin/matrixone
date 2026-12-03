@@ -59,10 +59,11 @@ type catalogIdleAttempt struct {
 }
 
 type catalogIdleIntent struct {
-	done   chan struct{}
-	err    error
-	subSeq uint64              // one outstanding TN request per stream
-	minCut timestamp.Timestamp // delivered history must be included in the local cut
+	done        chan struct{}
+	err         error
+	historyOnly bool
+	subSeq      uint64              // one outstanding TN request per stream
+	minCut      timestamp.Timestamp // delivered history must be included in the local cut
 }
 
 // frame serializes only catalog dispatch and short handoffs. All remaining
@@ -340,7 +341,10 @@ func (s *lazyCatalogCNState) scanIdleCatalog(ctx context.Context) {
 		}
 		p.frame.Lock()
 		s.mu.Lock()
-		ok := p.cache == cc && (!p.evict || !p.to.IsEmpty()) && s.candidateLocked(id, p.now())
+		ok := p.cache == cc && s.candidateLocked(id, p.now())
+		if ok && p.evict {
+			ok = !p.to.IsEmpty() && !p.to.Less(s.accounts[id].readyTS)
+		}
 		if ok && p.evict {
 			s.setStateLocked(s.accounts[id], accountEvicting)
 			delete(s.wantedAccounts, id)
@@ -411,7 +415,7 @@ func (s *lazyCatalogCNState) routeIdleEntry(cc *cache.CatalogCache, entry *api.E
 	}
 	// Dispatch is the only producer and holds frame. Concurrent drains can
 	// only increase the remaining budget while we encode outside lazy.mu.
-	room := min(idleAttemptBytes-a.bytes, idleTotalBytes-p.bytes)
+	room := min(idleAttemptBytes-a.bytes, s.remainingDCABytesLocked())
 	s.mu.RUnlock()
 	if entry.ProtoSize()+idleEntryOverhead > room {
 		a.cancel(errIdleDCAFull)
@@ -433,35 +437,78 @@ func (s *lazyCatalogCNState) routeIdleEntry(cc *cache.CatalogCache, entry *api.E
 	return true, nil
 }
 
-func (c *PushClient) recoverIdleCatalog(ctx, owner context.Context, e *Engine, id uint32) (bool, error) {
+// TTL only removes cache rows. These states already have the account's TN
+// history in this stream's PartitionState, even if no live cache can be served.
+func (s *lazyCatalogCNState) hasCatalogHistoryLocked(id uint32) bool {
+	if s.idle.cache == nil || s.accounts[id] == nil {
+		return false
+	}
+	switch s.accounts[id].state {
+	case accountReady, accountReadyDraining, accountEvicting, accountEvicted, accountRebuilding:
+		return true
+	}
+	return false
+}
+
+func waitCatalogChange(ctx, owner context.Context, changed <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-owner.Done():
+		return owner.Err()
+	case <-changed:
+		return nil
+	}
+}
+
+func (s *lazyCatalogCNState) needsIdleRecoveryLocked(id uint32) bool {
+	entry := s.accounts[id]
+	// Without an intent, resubscribing means a cold attempt failed before
+	// its ACK. A live caller must subscribe, not assume a local replay cut.
+	return s.idle.intents[id] != nil || (entry != nil && entry.state.filtersIdleUpdates() && entry.state != accountResubscribing)
+}
+
+func (c *PushClient) recoverIdleCatalog(ctx, owner context.Context, e *Engine, id uint32, historyOnly bool) (bool, error) {
 	s := c.lazyCatalog
 	p := s.idle
 	for {
 		s.mu.Lock()
+		if historyOnly && s.hasCatalogHistoryLocked(id) {
+			s.mu.Unlock()
+			return true, nil
+		}
 		r := p.intents[id]
 		if r == nil {
-			entry := s.accounts[id]
-			if entry == nil || (entry.state != accountEvicting && entry.state != accountEvicted && entry.state != accountRebuilding) {
+			if !historyOnly && !s.needsIdleRecoveryLocked(id) {
 				s.mu.Unlock()
 				return false, nil
+			}
+			// Cold activation also installs the three historical tails. Never send
+			// a second activation while that stream request is outstanding.
+			if flight, ok := s.inflightActivations.Load(id); historyOnly && ok {
+				act := flight.(*inflightActivation)
+				s.mu.Unlock()
+				if err := waitCatalogChange(ctx, owner, act.done); err != nil {
+					return true, err
+				}
+				if act.err != nil {
+					return true, act.err
+				}
+				continue
 			}
 			if len(p.intents) >= idleMaxIntents || p.bytes >= idleTotalBytes {
 				change := p.changed
 				s.mu.Unlock()
-				select {
-				case <-ctx.Done():
-					return true, ctx.Err()
-				case <-owner.Done():
-					return true, owner.Err()
-				case <-change:
-					continue
+				if err := waitCatalogChange(ctx, owner, change); err != nil {
+					return true, err
 				}
+				continue
 			}
 			if ctx.Err() != nil {
 				s.mu.Unlock()
 				return true, ctx.Err()
 			}
-			r = &catalogIdleIntent{done: make(chan struct{})}
+			r = &catalogIdleIntent{done: make(chan struct{}), historyOnly: historyOnly}
 			p.intents[id] = r
 			s.mu.Unlock()
 			finish := func(err error) {
@@ -475,17 +522,25 @@ func (c *PushClient) recoverIdleCatalog(ctx, owner context.Context, e *Engine, i
 			if !c.runOwned(func() { finish(c.runCatalogRecovery(owner, e, id, r)) }) {
 				finish(context.Canceled)
 			}
+		} else if historyOnly && !r.historyOnly {
+			// Reconnect may still be restoring the subscription. Its ACK wakes
+			// us without waiting for (or requiring) live-cache reconstruction.
+			change := p.changed
+			s.mu.Unlock()
+			if err := waitCatalogChange(ctx, owner, change); err != nil {
+				return true, err
+			}
+			continue
 		} else {
 			s.mu.Unlock()
 		}
-		select {
-		case <-ctx.Done():
-			return true, ctx.Err()
-		case <-owner.Done():
-			return true, owner.Err()
-		case <-r.done:
-			return true, r.err
+		if err := waitCatalogChange(ctx, owner, r.done); err != nil {
+			return true, err
 		}
+		if r.err == nil && !historyOnly && r.historyOnly {
+			continue // A live caller still needs a cache rebuild.
+		}
+		return true, r.err
 	}
 }
 
@@ -499,7 +554,12 @@ func (c *PushClient) runCatalogRecovery(owner context.Context, e *Engine, id uin
 			return owner.Err()
 		case p.workers <- struct{}{}:
 		}
-		err := c.rebuildIdleOnce(owner, e, id, r)
+		var err error
+		if r.historyOnly {
+			err = c.restoreIdleSubscription(owner, id, r)
+		} else {
+			err = c.rebuildIdleOnce(owner, e, id, r)
+		}
 		<-p.workers
 		if err == nil || owner.Err() != nil || errors.Is(err, errIdleAccountGone) || moerr.IsMoErrCode(err, moerr.ErrBadConfig) || moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 			return err
@@ -530,8 +590,7 @@ func (c *PushClient) restoreIdleSubscription(ctx context.Context, id uint32, r *
 		}
 		s.mu.Lock()
 		p := s.idle
-		entry := s.accounts[id]
-		if p.cache == nil || (entry != nil && (entry.state == accountEvicted || entry.state == accountReady)) {
+		if p.cache == nil || s.hasCatalogHistoryLocked(id) {
 			missing := p.cache == nil
 			s.mu.Unlock()
 			sub.mu.Unlock()
@@ -613,7 +672,7 @@ boundary:
 		goto boundary
 	}
 	cut := p.to
-	if cut.IsEmpty() || cut.Less(r.minCut) {
+	if cut.IsEmpty() || cut.Less(entry.readyTS) || cut.Less(r.minCut) {
 		if p.frontierWait == nil {
 			p.frontierWait = make(chan struct{})
 		}

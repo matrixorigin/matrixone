@@ -55,10 +55,15 @@ import (
 type remoteCatalogTestEngine struct {
 	engine.Engine
 	activate func(context.Context, uint32) error
+	history  func(context.Context, uint32, timestamp.Timestamp) error
 }
 
 func (e *remoteCatalogTestEngine) ActivateTenantCatalog(ctx context.Context, accountID uint32) error {
 	return e.activate(ctx, accountID)
+}
+
+func (e *remoteCatalogTestEngine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at timestamp.Timestamp) error {
+	return e.history(ctx, id, at)
 }
 
 func TestActivateRemoteTenantCatalog(t *testing.T) {
@@ -88,7 +93,7 @@ func TestActivateRemoteTenantCatalog(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.Ctx = tc.ctx
 			c := &Compile{e: e, proc: proc}
-			require.ErrorIs(t, c.activateRemoteTenantCatalog(tc.ctx), tc.wantErr)
+			require.ErrorIs(t, c.prepareRemoteTenantCatalog(tc.ctx, nil), tc.wantErr)
 			require.Equal(t, tc.calls, calls)
 		})
 	}
@@ -99,11 +104,20 @@ func TestActivateRemoteTenantCatalog(t *testing.T) {
 			t.Fatal("activation requires an account")
 			return nil
 		}}, proc: proc}
-		require.Error(t, c.activateRemoteTenantCatalog(proc.Ctx))
+		require.Error(t, c.prepareRemoteTenantCatalog(proc.Ctx, nil))
 	})
 	t.Run("engine without lazy catalog", func(t *testing.T) {
 		c := &Compile{e: mock_frontend.NewMockEngine(gomock.NewController(t))}
-		require.NoError(t, c.activateRemoteTenantCatalog(t.Context()))
+		require.NoError(t, c.prepareRemoteTenantCatalog(t.Context(), nil))
+	})
+	t.Run("snapshot does not activate a live account", func(t *testing.T) {
+		at := timestamp.Timestamp{PhysicalTime: 32, LogicalTime: 7}
+		c := &Compile{e: &remoteCatalogTestEngine{history: func(_ context.Context, id uint32, got timestamp.Timestamp) error {
+			require.Equal(t, uint32(42), id)
+			require.Equal(t, at, got)
+			return wantErr
+		}}}
+		require.ErrorIs(t, c.prepareRemoteTenantCatalog(ctx, &at), wantErr)
 	})
 }
 
