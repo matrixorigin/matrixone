@@ -1225,8 +1225,10 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	scanTag := scanNode.BindingTags[0]
 	partType := scanNode.TableDef.Cols[partPos].Typ
 	ordinarySort := vecCtx.rankOption == nil
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
+	// Stored NULL vectors are not ANN candidates. Only relax the old
+	// restriction for a literal probe against the current source snapshot.
+	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
+	if nullableSource && (vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || IsSnapshotValid(scanNode.ObjRef.GetSnapshot())) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
@@ -1252,6 +1254,14 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		lit := vecLitArg.GetLit()
 		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
+		}
+		// The reader checks width even on an empty or all-NULL source, where
+		// the relational expression need not evaluate a distance at all.
+		if nullableSource {
+			t := types.T(partType.Id)
+			if !t.IsArrayRelate() || partType.Width <= 0 || len(lit.GetVecVal()) != int(partType.Width)*t.ToType().GetArrayElementSize() {
+				return nil, nil
+			}
 		}
 	}
 
