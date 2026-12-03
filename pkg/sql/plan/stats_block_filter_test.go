@@ -24,6 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -270,7 +272,7 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 		require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
 		data, err := v.MarshalBinary()
 		require.NoError(t, err)
-		return MakeInExpr(ctx, column(1), int32(len(values)), data, false)
+		return sqlutil.MakeInExpr(ctx, column(1), int32(len(values)), data, false)
 	}
 
 	type testCase struct {

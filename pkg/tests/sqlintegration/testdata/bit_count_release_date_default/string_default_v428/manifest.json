@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "folded_string",
+  "create_sql": "CREATE TABLE folded_string(id INT PRIMARY KEY,b BIGINT DEFAULT (BIT_COUNT(CAST('3.9' AS DOUBLE))))",
+  "schema_hash": "049908f62e9963a43462545b0edca66be73bf2c40ced981d5b03896ccbab916a",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "folded_string",
+      "schema_hash": "049908f62e9963a43462545b0edca66be73bf2c40ced981d5b03896ccbab916a",
+      "objects": [
+        {
+          "name": "01a2373e-9ed4-7794-b0df-ffeb5e2874e3_00000",
+          "stats": "AaI3Pp7Ud5Sw3//rXih04wAAMDFhMjM3M2UtOWVkNC03Nzk0LWIwZGYtZmZlYjVlMjg3NGUzXzAwMDAwAcUBAABjAQAANwUAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FmgDAADBBwAAAg==",
+          "tombstone": false,
+          "size": 872,
+          "sha256": "134ba57f35b79ba9515b69f1b9af6d99e14fe24a7c912eaca373c9dbda6be029",
+          "fixture_path": "objects/01a2373e-9ed4-7794-b0df-ffeb5e2874e3_00000"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "native",
+  "create_sql": "CREATE TABLE native (id INT PRIMARY KEY, d DOUBLE, yr YEAR, flag BOOL, uid UUID, fixed_val BINARY(4),\n        bytes_val VARBINARY(4), b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED)",
+  "schema_hash": "54d8d0e924fa62e3a39cdd0f4ce3820aa7376429aec74929e7361bef02e1dfd5",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "native",
+      "schema_hash": "54d8d0e924fa62e3a39cdd0f4ce3820aa7376429aec74929e7361bef02e1dfd5",
+      "objects": [
+        {
+          "name": "01a23798-fe30-71b0-87fb-76525192b5e0_00000",
+          "stats": "AaI3mP4wcbCH+3ZSUZK14AAAMDFhMjM3OTgtZmUzMC03MWIwLTg3ZmItNzY1MjUxOTJiNWUwXzAwMDAwAfEDAAB/AgAABwsAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FrAGAACWEQAAAg==",
+          "tombstone": false,
+          "size": 1712,
+          "sha256": "3a2d4d54e509e03eb41438096231bbd22d655dd59b753e8da662393a4495813c",
+          "fixture_path": "objects/01a23798-fe30-71b0-87fb-76525192b5e0_00000"
+        }
+      ]
+    }
+  ]
+}

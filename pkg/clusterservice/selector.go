@@ -144,16 +144,19 @@ func (s Selector) MatchCN(cn metadata.CNService) bool {
 // MatchCN reports whether a CN matches the selector while reusing glob
 // patterns across repeated matches in the same snapshot.
 func (m *SelectorMatcher) MatchCN(selector Selector, cn metadata.CNService) bool {
-	if m == nil {
-		return selector.filterCN(cn)
-	}
-	if selector.labelOp == EQ_Globbing {
+	return m.Bind(selector).filterCN(cn)
+}
+
+// Bind shares this matcher's compiled patterns with a selector for the same
+// service snapshot. A previously bound selector keeps its cache.
+func (m *SelectorMatcher) Bind(selector Selector) Selector {
+	if m != nil && selector.labelOp == EQ_Globbing && selector.regexpCache == nil {
 		m.once.Do(func() {
 			m.regexpCache = newRegexCache(0)
 		})
 		selector.regexpCache = m.regexpCache
 	}
-	return selector.filterCN(cn)
+	return selector
 }
 
 func (s Selector) emptyLabel() bool {

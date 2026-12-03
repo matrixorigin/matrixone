@@ -855,7 +855,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsSkipsExistingTarget(t *testing.
 			DstDatabase: tree.Identifier("destination"),
 			SrcDatabase: tree.Identifier("missing_source"),
 		},
-		nil,
+		nil, nil,
 	)
 	require.NoError(t, err)
 	require.Empty(t, receipts)
@@ -878,7 +878,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 			ses,
 			mock_frontend.NewMockBackgroundExec(ctrl),
 			stmt,
-			nil,
+			nil, nil,
 		)
 		require.Error(t, err)
 	})
@@ -905,7 +905,7 @@ func TestHandleCloneDatabaseWithSourceIfNotExistsPropagatesLookupErrors(t *testi
 			ses,
 			bh,
 			stmt,
-			nil,
+			nil, nil,
 		)
 		require.ErrorIs(t, err, wantErr)
 	})
@@ -940,7 +940,7 @@ func TestHandleCloneDatabaseWithSourceAuthorizesTargetBeforeIfNotExistsCheck(t *
 			toAccountId:     2,
 			snapshot:        &plan.Snapshot{},
 			requestSnapshot: &plan.Snapshot{},
-		},
+		}, nil,
 	)
 	require.EqualError(t, err, "internal error: only sys can clone table to another account")
 	require.False(t, lockCalled)
@@ -993,7 +993,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 
 		_, err := handleCloneDatabaseWithSource(
 			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
-			ses, bh, newStatement(), newSource(),
+			ses, bh, newStatement(), newSource(), nil,
 		)
 		require.NoError(t, err)
 		require.Len(t, bh.executedSQLs, 10)
@@ -1022,7 +1022,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 
 		_, err := handleCloneDatabaseWithSource(
 			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
-			ses, bh, newStatement(), newSource(),
+			ses, bh, newStatement(), newSource(), nil,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Len(t, bh.executedSQLs, 8)
@@ -1052,7 +1052,7 @@ func TestHandleCloneDatabaseWithSourceRestoresRoutines(t *testing.T) {
 
 		_, err := handleCloneDatabaseWithSource(
 			newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl),
-			ses, bh, newStatement(), source,
+			ses, bh, newStatement(), source, nil,
 		)
 		require.ErrorContains(t, err, "imported python function f_imported is not supported")
 		require.Empty(t, bh.executedSQLs)

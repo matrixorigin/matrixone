@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "source_database": "review_restore",
+  "source_table": "indexed",
+  "create_sql": "CREATE TABLE indexed (id INT PRIMARY KEY, d DOUBLE, s BIGINT GENERATED ALWAYS AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, KEY ix_d(d))",
+  "schema_hash": "2f9a3978f7fea90c2c820eee894543f2b8707b812848287388f0b5289174842e",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "indexed",
+      "schema_hash": "2f9a3978f7fea90c2c820eee894543f2b8707b812848287388f0b5289174842e",
+      "objects": [
+        {
+          "name": "01a23529-016b-7a86-8799-bffc4df05d3b_00000",
+          "stats": "AaI1KQFreoaHmb/8TfBdOwAAMDFhMjM1MjktMDE2Yi03YTg2LTg3OTktYmZmYzRkZjA1ZDNiXzAwMDAwASgCAACaAQAALwYAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FgIEAABXCQAAAg==",
+          "tombstone": false,
+          "size": 1026,
+          "sha256": "533f08e4f01e68ce48830840158e788656bdb10763030fae3a9d0e06e8299b9c",
+          "fixture_path": "objects/01a23529-016b-7a86-8799-bffc4df05d3b_00000"
+        }
+      ]
+    },
+    {
+      "role": "index",
+      "index_name": "ix_d",
+      "source_table": "__mo_index_secondary_01a23528-fd2d-7f02-b31d-520bb2996924",
+      "schema_hash": "cc4b228fb63d97cae51f5628c4a3c08c6fe9c2a72ac24e710107597fc834208e",
+      "objects": [
+        {
+          "name": "01a23528-fd7a-72f6-8931-09cdaf5d8667_00000",
+          "stats": "AaI1KP16cvaJMQnNr12GZwAAMDFhMjM1MjgtZmQ3YS03MmY2LTg5MzEtMDljZGFmNWQ4NjY3XzAwMDAwAc4BAABbAQAANwUAAAMAAAABAAAAADoVAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABCHADzMzMzMzMzoVAQAAAAAAAAAAAAAAAAAAAAAAAAyAPWkDAADRBwAAAg==",
+          "tombstone": false,
+          "size": 873,
+          "sha256": "51fa028cbc5db424865851d2318ea1657c1a1654e9f0b00ce8f98fef903a6ef8",
+          "fixture_path": "objects/01a23528-fd7a-72f6-8931-09cdaf5d8667_00000"
+        }
+      ]
+    }
+  ]
+}

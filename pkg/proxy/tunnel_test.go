@@ -915,6 +915,12 @@ func TestAdmitTransfer(t *testing.T) {
 	})
 }
 
+func setTestTransferIntent(tun *tunnel, typ transferType) {
+	tun.mu.Lock()
+	defer tun.mu.Unlock()
+	tun.setTransferIntent(typ)
+}
+
 func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	rt := runtime.DefaultRuntime()
 	runtime.SetupServiceBasedRuntime("", rt)
@@ -929,23 +935,25 @@ func TestTransferCannotStartClearsInTransferForRetry(t *testing.T) {
 	tun.mu.scp.src = newMySQLConn("", nil, 0, nil, nil, false, 0)
 	tun.mu.scp.mu.inTxn = true
 
-	queue := make(chan *tunnel, 1)
-	deliver := newTunnelDeliver(queue, logger)
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	tun.mu.sc = &mockServerConn{cn: &CNServer{uuid: "draining"}}
+	queue := make(chan transferRequest, 1)
+	deliver := newTunnelDeliver(queue, logger, nil)
+	request := transferRequest{tunnel: tun, source: "draining", typ: transferByScaling}
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 
 	queued := <-queue
-	require.Same(t, tun, queued)
-	require.Error(t, queued.transfer(ctx))
-	require.True(t, tun.transferIntent.Load())
-	defer tun.setTransferIntent(false)
+	require.Equal(t, request, queued)
+	require.Error(t, queued.tunnel.transfer(ctx, queued.typ))
+	require.True(t, tun.hasTransferIntent())
+	defer setTestTransferIntent(tun, noTransferIntent)
 
 	tun.mu.Lock()
 	require.False(t, tun.mu.inTransfer)
 	tun.mu.Unlock()
 
-	deliver.Deliver(tun, transferByScaling)
-	require.Equal(t, 1, deliver.Count())
+	deliver.deliver(request)
+	require.Len(t, queue, 1)
 }
 
 func TestTransferSyncInTransferLatch(t *testing.T) {
@@ -957,6 +965,8 @@ func TestTransferSyncInTransferLatch(t *testing.T) {
 	t.Run("skip_when_async_transfer_in_progress", func(t *testing.T) {
 		tun := newTunnel(ctx, logger, newCounterSet())
 		tun.mu.inTransfer = true
+		setTestTransferIntent(tun, transferByRebalance)
+		t.Cleanup(func() { setTestTransferIntent(tun, noTransferIntent) })
 
 		require.NoError(t, tun.transferSync(ctx))
 
@@ -972,11 +982,11 @@ func TestTransferSyncInTransferLatch(t *testing.T) {
 		tun.mu.scp = &pipe{}
 		tun.mu.scp.src = newMySQLConn("", nil, 0, nil, nil, false, 0)
 		tun.mu.scp.mu.inTxn = true
-		tun.setTransferIntent(true)
-		defer tun.setTransferIntent(false)
+		setTestTransferIntent(tun, transferByRebalance)
+		defer setTestTransferIntent(tun, noTransferIntent)
 
 		require.Error(t, tun.transferSync(ctx))
-		require.True(t, tun.transferIntent.Load())
+		require.True(t, tun.hasTransferIntent())
 
 		tun.mu.Lock()
 		require.False(t, tun.mu.inTransfer)
@@ -992,41 +1002,33 @@ func TestSetTransferIntentUpdatesGaugeOnStateChange(t *testing.T) {
 	tun := newTunnel(context.Background(), logger, newCounterSet())
 	before := testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge)
 
-	tun.setTransferIntent(true)
+	setTestTransferIntent(tun, transferByRebalance)
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(true)
+	setTestTransferIntent(tun, transferByRebalance)
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(false)
+	setTestTransferIntent(tun, noTransferIntent)
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferIntent(false)
+	setTestTransferIntent(tun, noTransferIntent)
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 }
 
-func TestSetTransferIntentUsesAttemptedTransferType(t *testing.T) {
-	rt := runtime.DefaultRuntime()
-	runtime.SetupServiceBasedRuntime("", rt)
-	logger := rt.Logger()
-
-	tun := newTunnel(
-		context.Background(),
-		logger,
-		newCounterSet(),
-		withRebalancePolicy(RebalancePolicyPassive),
-	)
+func TestPassiveTransferIntentAndClose(t *testing.T) {
+	tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), newCounterSet(),
+		withRebalancePolicy(RebalancePolicyPassive))
+	t.Cleanup(func() { require.NoError(t, tun.Close()) })
 	before := testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge)
-
-	attemptedType := transferByScaling
-	tun.setTransferType(transferByRebalance)
-	tun.setTransferIntentForType(true, attemptedType)
-	require.True(t, tun.transferIntent.Load())
+	setTestTransferIntent(tun, transferByEvacuation)
+	require.False(t, tun.hasTransferIntent())
+	setTestTransferIntent(tun, transferByScaling)
+	require.True(t, tun.hasTransferIntent())
 	require.Equal(t, before+1, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 
-	tun.setTransferType(transferByRebalance)
-	tun.setTransferIntent(false)
-	require.False(t, tun.transferIntent.Load())
+	require.NoError(t, tun.Close())
+	setTestTransferIntent(tun, transferByScaling)
+	require.False(t, tun.hasTransferIntent())
 	require.Equal(t, before, testutil.ToFloat64(v2.ProxyConnectionsTransferIntentGauge))
 }
 
@@ -1315,7 +1317,7 @@ func TestFinalFetchKeepsTransferBlockedUntilTerminator(t *testing.T) {
 			tun := newTunnel(context.Background(), runtime.DefaultRuntime().Logger(), newCounterSet())
 			defer tun.ctxCancel()
 			tun.clientDeprecatesEOF = tc.deprecatesEOF
-			tun.transferIntent.Store(true)
+			tun.transferIntent.Store(uint32(transferByRebalance))
 			csp, scp := &pipe{}, &pipe{}
 			tun.mu.started = true
 			tun.mu.csp, tun.mu.scp = csp, scp
@@ -1382,7 +1384,7 @@ type finalFetchTransferClientConn struct {
 	buildCalled chan struct{}
 }
 
-func (c *finalFetchTransferClientConn) BuildConnWithServer(context.Context, string) (ServerConn, error) {
+func (c *finalFetchTransferClientConn) BuildConnWithServer(context.Context, transferSource) (ServerConn, error) {
 	c.buildCalls.Add(1)
 	select {
 	case c.buildCalled <- struct{}{}:
@@ -1532,8 +1534,8 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 				}
 				require.True(t, tun.mu.csp.clientMessageActive.Load())
 			}
-			tun.setTransferIntent(true)
-			defer tun.setTransferIntent(false)
+			setTestTransferIntent(tun, transferByRebalance)
+			defer setTestTransferIntent(tun, noTransferIntent)
 			firstRow := makeBinaryBigIntRow(528384)
 			secondRow := makeBinaryBigIntRow(1)
 			secondRow[3] = 2
@@ -2368,8 +2370,8 @@ func TestSyncTransferWaiterStopsWhenResponseForwardingFails(t *testing.T) {
 	tun.mu.started = true
 	tun.mu.csp = csp
 	tun.mu.scp = scp
-	tun.setTransferIntent(true)
-	defer tun.setTransferIntent(false)
+	setTestTransferIntent(tun, transferByRebalance)
+	defer setTestTransferIntent(tun, noTransferIntent)
 
 	pipeDone := make(chan error, 1)
 	go func() { pipeDone <- scp.kickoff(ctx, csp, nil) }()
@@ -2704,14 +2706,14 @@ func Test_transfer(t *testing.T) {
 	tun.mu.Unlock()
 
 	///test 1
-	err := tun.transfer(ctx)
+	err := tun.transfer(ctx, transferByRebalance)
 	assert.Error(t, err)
 
 	///test 2
 	p2.mu.Lock()
 	p2.mu.started = false
 	p2.mu.Unlock()
-	err = tun.transfer(ctx)
+	err = tun.transfer(ctx, transferByRebalance)
 	assert.Error(t, err)
 
 	///test 3
@@ -2721,19 +2723,13 @@ func Test_transfer(t *testing.T) {
 	p1.mu.Lock()
 	p1.mu.started = false
 	p1.mu.Unlock()
-	err = tun.transfer(ctx)
+	err = tun.transfer(ctx, transferByRebalance)
 	assert.NoError(t, err)
 
-	///test 4
-	p2.mu.Lock()
-	p2.mu.started = false
-	p2.mu.Unlock()
-	p1.mu.Lock()
-	p1.mu.started = false
-	p1.mu.Unlock()
-	err = tun.transferSync(ctx)
-	assert.Error(t, err)
-
+	// The canceled restart closed the tunnel and released its reservation.
+	require.True(t, tun.mu.closed)
+	require.NoError(t, tun.transferSync(ctx))
+	require.False(t, tun.mu.inTransfer)
 }
 
 func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
@@ -2773,6 +2769,7 @@ func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
 	tun.mu.csp = &pipe{}
 	require.True(t, tun.mu.csp.tryArmSyncTransfer(false))
 	tun.mu.scp.syncTransferArmed = true
+	setTestTransferIntent(tun, transferByRebalance)
 	err := tun.mu.scp.handleTransferIntent(ctx, tun.mu.csp)
 	require.Error(t, err)
 	require.Equal(t, 0, cache.popCount)
@@ -2793,6 +2790,8 @@ func TestSyncTransferPublicationDrainStop(t *testing.T) {
 			tun.mu.csp = csp
 			tun.mu.scp = &pipe{}
 			tun.mu.started = true
+			setTestTransferIntent(tun, transferByRebalance)
+			t.Cleanup(func() { setTestTransferIntent(tun, noTransferIntent) })
 			_, claimed, err := csp.claimClientMessage(t.Context(), nil, false)
 			require.NoError(t, err)
 			require.True(t, claimed)

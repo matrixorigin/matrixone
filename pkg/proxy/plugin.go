@@ -49,11 +49,12 @@ func (r *pluginRouter) admittedPluginCN(
 		// Test/plugin adapters without the production cluster router retain the
 		// existing contract. Production always takes the branch below.
 		return &CNServer{
-			reqLabel: ci.labelInfo,
-			cnLabel:  selected.Labels,
-			uuid:     selected.ServiceID,
-			addr:     selected.SQLAddress,
-			hash:     ci.hash,
+			reqLabel:       ci.labelInfo,
+			cnLabel:        selected.Labels,
+			pluginSelected: true,
+			uuid:           selected.ServiceID,
+			addr:           selected.SQLAddress,
+			hash:           ci.hash,
 		}, true
 	}
 	var current metadata.CNService
@@ -71,14 +72,9 @@ func (r *pluginRouter) admittedPluginCN(
 	if !found {
 		return nil, false
 	}
-	return &CNServer{
-		reqLabel:            ci.labelInfo,
-		cnLabel:             current.Labels,
-		uuid:                current.ServiceID,
-		addr:                current.SQLAddress,
-		hash:                ci.hash,
-		admissionGeneration: current.ViewMetadataAdmissionGeneration,
-	}, true
+	cn := cnForClient(ci, &current)
+	cn.pluginSelected = true
+	return cn, true
 }
 
 func newPluginRouter(sid string, r Router, p Plugin) *pluginRouter {
@@ -126,7 +122,7 @@ func (r *pluginRouter) ConnectRouteSelectedContext(
 // traffic must not consume a recovery probe that belongs to new-session
 // routing.
 func (r *pluginRouter) RouteForTransfer(
-	ctx context.Context, sid string, ci clientInfo, filter func(string) bool,
+	ctx context.Context, sid string, ci clientInfo, source transferSource, filter func(string) bool,
 ) (*CNServer, error) {
 	re, err := r.plugin.RecommendCN(ctx, ci)
 	if err != nil {
@@ -142,32 +138,31 @@ func (r *pluginRouter) RouteForTransfer(
 		if re.CN == nil {
 			return nil, moerr.NewInternalErrorNoCtx("no CN server selected")
 		}
-		if filter != nil && filter(re.CN.SQLAddress) {
-			if rr, ok := r.Router.(transferRouter); ok {
-				return rr.RouteForTransfer(ctx, sid, ci, filter)
+		if base, ok := r.Router.(*router); ok && base.moCluster != nil {
+			cn, err := base.routeForTransfer(ctx, ci, source, filter, re.CN)
+			if err == nil && cn.pluginSelected {
+				v2.ProxyConnectSelectCounter.Inc()
 			}
-			return r.Router.Route(ctx, sid, ci, filter)
+			return cn, err
 		}
-		cn, admitted := r.admittedPluginCN(re.CN, ci)
-		if !admitted {
-			if rr, ok := r.Router.(transferRouter); ok {
-				return rr.RouteForTransfer(ctx, sid, ci, filter)
+		if !source.excludes(re.CN.ServiceID, re.CN.SQLAddress, filter) {
+			if cn, admitted := r.admittedPluginCN(re.CN, ci); admitted {
+				v2.ProxyConnectSelectCounter.Inc()
+				return cn, nil
 			}
-			return r.Router.Route(ctx, sid, ci, filter)
 		}
-		v2.ProxyConnectSelectCounter.Inc()
-		return cn, nil
 	case plugin.Reject:
 		v2.ProxyConnectRejectCounter.Inc()
 		return nil, withCode(moerr.NewInfoNoCtx(re.Message), codeAuthFailed)
 	case plugin.Bypass:
-		if rr, ok := r.Router.(transferRouter); ok {
-			return rr.RouteForTransfer(ctx, r.sid, ci, filter)
-		}
-		return r.Router.Route(ctx, r.sid, ci, filter)
+		sid = r.sid
 	default:
 		return nil, moerr.NewInternalErrorNoCtxf("unknown recommended action %d", re.Action)
 	}
+	if rr, ok := r.Router.(transferRouter); ok {
+		return rr.RouteForTransfer(ctx, sid, ci, source, filter)
+	}
+	return r.Router.Route(ctx, sid, ci, filter)
 }
 
 func (r *pluginRouter) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {

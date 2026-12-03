@@ -67,7 +67,7 @@ Step 5: Runtime reader construction and object/block collection
 - `getRelData` uses `expandRanges` to call `rel.Ranges` with a `RangesParam`:
   - `Policy` decides committed/uncommitted coverage.
   - `Rsp` (`RangesShuffleParam`) carries CN count/index and shuffle ranges.
-- `rel.Ranges` uses `readutil.FilterObjects`, which applies `ShouldSkipObjByShuffle`:
+- `rel.Ranges` uses `readutil.FilterObjects`, which applies `shuffle.ShouldSkipObject`:
   - Range shuffle uses sort-key zone maps.
   - Hash shuffle uses object ID hashing.
   - Appendable objects are kept on the local CN.
@@ -75,7 +75,7 @@ Step 5: Runtime reader construction and object/block collection
   - Local CN: `Policy_CollectAllData` with shuffle param.
   - Remote CN: `Policy_CollectCommittedPersistedData` with shuffle param, then attach tombstones from coordinator.
 - Files: `pkg/sql/compile/scope.go`, `pkg/sql/compile/compile.go`,
-  `pkg/sql/plan/shuffle.go`, `pkg/vm/engine/readutil/exec_util.go`,
+  `pkg/vm/engine/shuffle/shuffle.go`, `pkg/vm/engine/readutil/exec_util.go`,
   `pkg/vm/engine/types.go`.
 
 Step 6: TableScan execution on each CN
@@ -113,7 +113,7 @@ Multi-CN scan construction
 Object/block collection and shuffle
 - `pkg/sql/compile/scope.go`: `getRelData`, `buildReaders`.
 - `pkg/sql/compile/compile.go`: `expandRanges` (wraps `rel.Ranges`).
-- `pkg/sql/plan/shuffle.go`: `ShouldSkipObjByShuffle`, `CalcRangeShuffleIDXForObj`.
+- `pkg/vm/engine/shuffle/shuffle.go` implements `ShouldSkipObject` and `ObjectRangeBucket`.
 - `pkg/vm/engine/readutil/exec_util.go`: `FilterObjects` (applies shuffle skip).
 - `pkg/vm/engine/types.go`: `RangesParam`, `RangesShuffleParam`, `DataCollectPolicy`.
 

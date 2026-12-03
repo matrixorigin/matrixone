@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -153,6 +154,13 @@ func (r *stubRelation) GetTableID(ctx context.Context) uint64 {
 		return r.tableID
 	}
 	return 1
+}
+
+func (r *stubRelation) GetTableIdentity() defines.TableIdentity {
+	if id := r.tableDef.GetLogicalId(); id != 0 {
+		return defines.TableIdentity{LogicalID: id}
+	}
+	return defines.TableIdentity{LogicalID: r.tableID}
 }
 
 func (r *stubRelation) GetPrimaryKeys(ctx context.Context) ([]*engine.Attribute, error) {
