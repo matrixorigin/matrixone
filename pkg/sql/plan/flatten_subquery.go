@@ -97,6 +97,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 	if expr == nil {
 		return nodeID, nil, nil
 	}
+	if builder.odkuValidationParams != nil {
+		return nodeID, expr, nil
+	}
 	var err error
 
 	switch exprImpl := expr.Expr.(type) {
@@ -217,9 +220,8 @@ func (builder *QueryBuilder) expressionHasVaryingScalarSubquery(expr *plan.Expr)
 	return visit(expr)
 }
 
-// scalarResultMayChangeWhenRepeated is stricter than the general optimizer
-// predicate: only expression forms with a clear row-stability contract may
-// be cached as the result of a flattened scalar subquery.
+// scalarResultMayChangeWhenRepeated reports whether evaluating the same row
+// again could change the result or repeat a side effect.
 func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 	if expr == nil {
 		return true
@@ -237,6 +239,9 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 		return item.T == nil
 	case *plan.Expr_Lit:
 		return item.Lit == nil || (item.Lit.Src != nil && scalarResultMayChangeWhenRepeated(item.Lit.Src))
+	case *plan.Expr_Vec:
+		// Constant IN lists can be encoded as an immutable literal vector.
+		return item.Vec == nil
 	case *plan.Expr_List:
 		if item.List == nil {
 			return true
@@ -250,12 +255,16 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 	case *plan.Expr_F:
 		// CannotFold covers per-evaluation changes. IsRealTimeRelated only
 		// prevents PREPARE-time folding; statement-stable results such as NOW()
-		// remain reusable within this expression's flattening scope.
-		if item.F == nil || item.F.Func == nil || exprMayChangeWhenRepeated(expr) {
+		// remain reusable for the same row within the statement.
+		if item.F == nil || item.F.Func == nil {
+			return true
+		}
+		overload, ok := function.GetFunctionByIdWithoutError(item.F.Func.Obj)
+		if !ok || overload.CannotFold() {
 			return true
 		}
 		functionID, _ := function.DecodeOverloadID(item.F.Func.Obj)
-		if functionID == function.RANDOM_BYTES || strings.EqualFold(item.F.Func.ObjName, "random_bytes") {
+		if function.HasExecutionSideEffects(functionID) || functionID == function.RANDOM_BYTES || strings.EqualFold(item.F.Func.ObjName, "random_bytes") {
 			return true
 		}
 		for _, arg := range item.F.Args {
@@ -265,7 +274,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 		}
 		return false
 	default:
-		// Subqueries, variables, windows, vectors and unknown plan forms need
+		// Subqueries, variables, windows and unknown plan forms need
 		// an explicit evaluation contract before they can be reused.
 		return true
 	}
@@ -307,7 +316,7 @@ func (builder *QueryBuilder) scalarSubqueryPlanMayVary(rootID int32) bool {
 		for _, exprs := range [][]*plan.Expr{
 			node.ProjectList, node.FilterList, node.OnList, node.GroupBy, node.AggList,
 			node.WinSpecList, node.TblFuncExprList, node.BlockFilterList, node.FillVal,
-			node.OnUpdateExprs, node.TimeWindowPartitionBy,
+			node.TimeWindowPartitionBy,
 			{node.Limit, node.Offset, node.Interval, node.Sliding, node.Timestamp, node.WEnd},
 		} {
 			for _, expr := range exprs {
@@ -386,6 +395,16 @@ func (builder *QueryBuilder) flattenSubquery(
 		// Pulling predicates out of an empty input can remove their parameters
 		// from the reachable plan used for prepared-statement metadata.
 		return 0, nil, moerr.NewNYI(builder.GetContext(), "prepared correlated subquery with LIMIT 0")
+	}
+	if rootLimitIsZero && subquery.Typ == plan.SubqueryRef_SCALAR {
+		if scan, ok := builder.emptyCorrelatedScalarScan(subID, subquery, subCtx); ok {
+			if builder.zeroScalarRootCtx == nil {
+				return 0, nil, moerr.NewNYI(builder.GetContext(),
+					"correlated scalar LIMIT 0 in a nested query may lose a table dependency")
+			}
+			id, result := builder.flattenEmptyCorrelatedScalar(nodeID, scan, subCtx, ctx)
+			return id, result, nil
+		}
 	}
 
 	// Strip unnecessary subqueries which have no FROM clause
@@ -840,7 +859,7 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 	}
 
 	project := ctx.projects[0]
-	projectCorr := project.GetCorr()
+	projectCorr := directScalarProjectionCorr(project)
 	direct := projectCorr != nil
 	if direct {
 		if projectCorr.Depth != 1 {
@@ -880,7 +899,7 @@ func (builder *QueryBuilder) analyzeCorrelatedScalarProjection(subID int32, ctx 
 			if len(node.ProjectList) == 0 {
 				return nil
 			}
-			if direct {
+			if project.GetCorr() != nil {
 				corr := node.ProjectList[0].GetCorr()
 				if corr == nil || corr.RelPos != projectCorr.RelPos || corr.ColPos != projectCorr.ColPos || corr.Depth != projectCorr.Depth {
 					return nil
@@ -985,6 +1004,18 @@ func (builder *QueryBuilder) liftCorrelatedScalarProjection(ctx *BindContext, no
 	return lift(DeepCopyExpr(expr))
 }
 
+// An ENUM display with its own literal domain reads the same outer row as
+// its ordinal. Preserve that direct reference for conditional and empty scalars.
+func directScalarProjectionCorr(expr *plan.Expr) *plan.CorrColRef {
+	if corr := expr.GetCorr(); corr != nil {
+		return corr
+	}
+	if corr := enumDisplayColumn(expr).GetCorr(); corr != nil && corr.Depth == 1 {
+		return corr
+	}
+	return nil
+}
+
 // scalarProjectionLiftable accepts only expression variants that the existing
 // depth rewrite traverses and whose value is stable across repeated evaluation.
 func scalarProjectionLiftable(expr *plan.Expr) bool {
@@ -1025,11 +1056,13 @@ func scalarProjectionLiftable(expr *plan.Expr) bool {
 	}
 }
 
-// These non-foldable conversions depend on the current statement's IGNORE
-// mode. A verified literal domain and the mode remain unchanged across the
-// join; the scalar match marker still guards their evaluation.
+// A literal domain and the statement's IGNORE mode remain fixed across the
+// join. The scalar match marker still guards evaluation of the conversion.
 func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool {
 	f := expr.GetF()
+	if id == function.CAST_INDEX_TO_VALUE {
+		return enumDisplayColumn(expr) != nil
+	}
 	if f == nil || len(f.Args) < 2 || f.Args[0] == nil || f.Args[1] == nil ||
 		types.T(f.Args[0].Typ.Id) != types.T_varchar || types.T(f.Args[1].Typ.Id) != types.T_varchar {
 		return false
@@ -1044,24 +1077,30 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 	}
 	switch id {
 	case function.CAST_VALUE_TO_INDEX:
-		var encoding uint32
-		switch {
-		case overloadIndex == 0 && len(f.Args) == 2:
-		case overloadIndex == 1 && len(f.Args) == 3 && f.Args[2] != nil && types.T(f.Args[2].Typ.Id) == types.T_int64:
-			tag := f.Args[2].GetLit()
+		if !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != value.Sval {
+			return false
+		}
+		expected := enumValueToIndexArgs(&expr.Typ, f.Args[1])
+		// The ENUM cast overloads append encoding for framed domains and
+		// encoding plus collation for explicitly collated domains.
+		if len(f.Args) != len(expected) || overloadIndex != int32(len(expected)-2) {
+			return false
+		}
+		for i := 2; i < len(f.Args); i++ {
+			arg := f.Args[i]
+			if arg == nil || types.T(arg.Typ.Id) != types.T_int64 {
+				return false
+			}
+			tag := arg.GetLit()
 			if tag == nil || tag.Isnull || tag.Src != nil {
 				return false
 			}
-			v, valid := tag.Value.(*plan.Literal_I64Val)
-			if !valid || v.I64Val < 0 || v.I64Val > int64(types.EnumEncodingFramed) {
+			v, ok := tag.Value.(*plan.Literal_I64Val)
+			if !ok || v.I64Val != expected[i].GetLit().GetI64Val() {
 				return false
 			}
-			encoding = uint32(v.I64Val)
-		default:
-			return false
 		}
-		return types.T(expr.Typ.Id) == types.T_enum && expr.Typ.Enumvalues == value.Sval &&
-			expr.Typ.EnumEncoding == encoding && mysqlSpecialOrderTypeReversible(&expr.Typ)
+		return mysqlSpecialOrderTypeReversible(&expr.Typ)
 	case function.CAST_SET_VALUE_TO_INDEX:
 		if overloadIndex != 0 || len(f.Args) != 2 || types.T(expr.Typ.Id) != types.T_uint64 ||
 			expr.Typ.Enumvalues != "" || expr.Typ.EnumEncoding != 0 {

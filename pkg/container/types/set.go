@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 const MaxSetMembers = 64
@@ -42,7 +43,7 @@ func NormalizeSetValues(values []string) ([]string, error) {
 		}
 
 		trimmed := strings.TrimRight(value, " ")
-		key := strings.ToLower(trimmed)
+		key := sqlcompat.ToLower(trimmed)
 		if _, ok := normalized[key]; ok {
 			return nil, moerr.NewInvalidInputNoCtxf("duplicate set member %q", value)
 		}
@@ -78,6 +79,15 @@ func ParseSetValue(setStr string, bits uint64) (uint64, error) {
 		return 0, err
 	}
 	return descriptor.parseValue(bits)
+}
+
+// MaskSetValue removes bits that are outside the declared SET domain.
+func MaskSetValue(setStr string, bits uint64) (uint64, error) {
+	descriptor, err := getSetDescriptor(setStr)
+	if err != nil {
+		return 0, err
+	}
+	return bits & descriptor.validBitmap, nil
 }
 
 func ParseSetIndex(setStr string, bits uint64) (string, error) {
@@ -125,7 +135,7 @@ func buildSetDescriptor(setStr string) (*setDescriptor, error) {
 	for i, value := range values {
 		bit := uint64(1) << uint(i)
 		valueToBit[value] = bit
-		normalizedToOrigin[strings.ToLower(value)] = value
+		normalizedToOrigin[sqlcompat.ToLower(value)] = value
 		validBitmap |= bit
 	}
 
@@ -144,7 +154,7 @@ func (d *setDescriptor) parseName(name string) (uint64, bool) {
 
 	setBits := uint64(0)
 	for _, item := range strings.Split(name, ",") {
-		normalized := strings.ToLower(strings.TrimRight(item, " "))
+		normalized := sqlcompat.ToLower(strings.TrimRight(item, " "))
 		origin, ok := d.normalizedToOrigin[normalized]
 		if !ok {
 			return 0, false

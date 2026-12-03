@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/proxy"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -327,7 +328,10 @@ func testHandle(h *testHandler) {
 	// read extra info from proxy.
 	extraInfo := proxy.ExtraInfo{}
 	reader := bufio.NewReader(h.conn.RawConn())
-	_ = extraInfo.Decode(reader)
+	if err := extraInfo.Decode(reader); err == nil {
+		h.connID = extraInfo.ConnectionID
+		h.mysqlProto.SetU32(frontend.CONNID, h.connID)
+	}
 	// server writes init handshake.
 	_ = h.mysqlProto.WritePacket(h.mysqlProto.MakeHandshakePayload())
 	// server reads auth information from client.
@@ -554,7 +558,7 @@ func TestServerConn_Create(t *testing.T) {
 		"k2": "v2",
 	})
 	// server not started.
-	sc, err := newServerConn(cn1, nil, nil, 0)
+	sc, err := newServerConn(cn1, nil, 0)
 	require.Error(t, err)
 	require.Nil(t, sc)
 
@@ -566,7 +570,7 @@ func TestServerConn_Create(t *testing.T) {
 		require.NoError(t, stopFn())
 	}()
 
-	sc, err = newServerConn(cn1, nil, nil, 0)
+	sc, err = newServerConn(cn1, nil, 0)
 	require.NoError(t, err)
 	require.NotNil(t, sc)
 	sc.Close()
@@ -577,7 +581,7 @@ func TestServerConn_Connect(t *testing.T) {
 	temp := os.TempDir()
 	addr := fmt.Sprintf("%s/%d.sock", temp, time.Now().Nanosecond())
 	require.NoError(t, os.RemoveAll(addr))
-	cn1 := testMakeCNServer("cn11", addr, 0, "", labelInfo{})
+	cn1 := testMakeCNServer("cn11", addr, 42, "", labelInfo{})
 	cn1.reqLabel = newLabelInfo("t1", map[string]string{
 		"k1": "v1",
 		"k2": "v2",
@@ -589,13 +593,13 @@ func TestServerConn_Connect(t *testing.T) {
 		require.NoError(t, stopFn())
 	}()
 
-	sc, err := newServerConn(cn1, nil, tp.re, 0)
+	sc, err := newServerConn(cn1, tp.re, 0)
 	require.NoError(t, err)
 	require.NotNil(t, sc)
 	defer sc.Close()
 	_, err = sc.HandleHandshake(&frontend.Packet{Payload: []byte{1}}, time.Second*3)
 	require.NoError(t, err)
-	require.NotEqual(t, 0, int(sc.ConnID()))
+	require.Equal(t, uint32(42), sc.ConnID())
 	err = sc.Close()
 	require.NoError(t, err)
 }
@@ -612,9 +616,8 @@ func TestServerConn_HandleHandshakeClearsReadDeadline(t *testing.T) {
 	stopFn := startTestCNServer(t, tp.ctx, addr, nil)
 	defer func() { require.NoError(t, stopFn()) }()
 
-	sc, err := newServerConn(cn, nil, tp.re, 0)
+	impl, err := newServerConn(cn, tp.re, 0)
 	require.NoError(t, err)
-	impl := sc.(*serverConn)
 	defer impl.Close()
 
 	// Replace the transport in both serverConn and its frontend protocol so
@@ -627,6 +630,234 @@ func TestServerConn_HandleHandshakeClearsReadDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, tracked.readDeadline().IsZero(),
 		"the frontend handshake deadline must not survive into the tunnel")
+}
+
+func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
+	const authTimeout = 3 * time.Second
+	type observation struct {
+		id    uint32
+		login []byte
+		err   error
+	}
+	startBackend := func(t *testing.T, name string, mismatch bool) (string, <-chan observation) {
+		t.Helper()
+		dir, err := os.MkdirTemp(os.TempDir(), "mo-id-")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+		addr := dir + "/" + name + ".sock"
+		observed := make(chan observation, 1)
+		ctx := t.Context()
+		stop := startTestCNServer(t, ctx, addr, nil, withHandle(func(h *testHandler) {
+			defer h.close()
+			reader := bufio.NewReader(h.conn.RawConn())
+			var extra proxy.ExtraInfo
+			if err := extra.Decode(reader); err != nil {
+				// The fixture readiness probe sends no preface.
+				return
+			}
+			result := observation{id: extra.ConnectionID}
+			defer func() {
+				select {
+				case observed <- result:
+				case <-ctx.Done():
+				}
+			}()
+			greetingID := extra.ConnectionID
+			if mismatch {
+				greetingID++
+			}
+			h.mysqlProto.SetU32(frontend.CONNID, greetingID)
+			greeting := h.mysqlProto.MakeHandshakePayload()
+			if result.err = h.mysqlProto.WritePacket(greeting); result.err != nil {
+				return
+			}
+			if mismatch {
+				// A single byte distinguishes authentication forwarding from
+				// the EOF sent by the Proxy when it rejects the greeting.
+				var login [1]byte
+				n, err := reader.Read(login[:])
+				result.login, result.err = login[:n], err
+				return
+			}
+			packet, err := h.conn.Read(goetty.ReadOptions{})
+			if err != nil {
+				result.err = err
+				return
+			}
+			result.login = append([]byte(nil), packet.(*frontend.Packet).Payload...)
+			result.err = h.mysqlProto.WritePacket(h.mysqlProto.MakeOKPayload(0, 0, 0, 0, ""))
+		}))
+		t.Cleanup(func() { require.NoError(t, stop()) })
+		return "unix://" + addr, observed
+	}
+	waitBackend := func(t *testing.T, observed <-chan observation) observation {
+		t.Helper()
+		select {
+		case result := <-observed:
+			return result
+		case <-time.After(authTimeout):
+			t.Fatal("backend did not observe the handshake outcome")
+			return observation{}
+		}
+	}
+
+	t.Run("zero ID mismatch preserves old registration", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		manager := newConnManager()
+		re := &rebalancer{connManager: manager, diagnosticLogger: logutil.NewRateLimitedLogger(zap.New(core))}
+		r := newRouter(nil, re, manager, false, withAuthTimeout(authTimeout),
+			withCNHealthCheckFailThreshold(1)).(*router)
+		tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+		oldCN := &CNServer{uuid: "old"}
+		old := &serverConn{cnServer: oldCN}
+		old.register(manager, tun)
+		t.Cleanup(func() { require.NoError(t, old.Close()) })
+
+		addr, observed := startBackend(t, "bad", true)
+		bad := &CNServer{uuid: oldCN.uuid, addr: addr, salt: testSlat}
+		require.Same(t, bad, manager.selectOne(bad.hash, []*CNServer{bad}))
+		require.Equal(t, 2, manager.count())
+		sc, response, err := r.ConnectRouteSelected(bad, testPacket, tun)
+		if sc != nil {
+			t.Cleanup(func() { _ = sc.Close() })
+		}
+		require.Nil(t, sc)
+		require.Nil(t, response)
+		require.ErrorContains(t, err, "connection ID mismatch: expected 0, received 1")
+		require.True(t, isRetryableErr(err))
+		require.False(t, isTimeoutErr(err))
+		result := waitBackend(t, observed)
+		require.Zero(t, result.id)
+		require.Empty(t, result.login)
+		require.ErrorIs(t, result.err, io.EOF)
+		require.Zero(t, r.health.unhealthyCount())
+		entries := logs.FilterMessage("backend handshake failed").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, "read-initial-handshake", entries[0].ContextMap()["stage"])
+		require.Equal(t, result.id, entries[0].ContextMap()["connection_id"])
+		require.Equal(t, err.Error(), entries[0].ContextMap()["error"])
+		require.Equal(t, 1, manager.count())
+		require.True(t, manager.getCNTunnels(oldCN.hash)[oldCN.uuid].exists(tun))
+		require.Equal(t, []*tunnel{tun}, manager.getTunnelsByCNID(oldCN.uuid))
+		current, err := manager.GetCNServerByConnID(0)
+		require.NoError(t, err)
+		require.Same(t, oldCN, current)
+
+		addr, observed = startBackend(t, "good", false)
+		good := &CNServer{uuid: "good", addr: addr, salt: testSlat}
+		sc, response, err = r.Connect(good, testPacket, tun)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sc.Close()) })
+		require.True(t, isOKPacket(response))
+		require.Zero(t, sc.ConnID())
+		result = waitBackend(t, observed)
+		require.Zero(t, result.id)
+		require.Equal(t, testPacket.Payload, result.login)
+		require.NoError(t, result.err)
+		require.NoError(t, old.Close())
+		current, err = manager.GetCNServerByConnID(0)
+		require.NoError(t, err)
+		require.Same(t, good, current)
+		require.Equal(t, 1, manager.count())
+	})
+
+	t.Run("migration with a Unix address alias keeps the source indexed", func(t *testing.T) {
+		tp := newTestProxyHandler(t)
+		t.Cleanup(tp.closeFn)
+		core, logs := observer.New(zapcore.WarnLevel)
+		tp.re.diagnosticLogger = logutil.NewRateLimitedLogger(zap.New(core))
+		addr, observed := startBackend(t, "same", true)
+		const uuid = "same-cn"
+		labels := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
+		tp.hc.updateCN(uuid, addr, labels)
+		tp.mc.ForceRefresh(true)
+
+		manager := tp.re.connManager
+		r := newRouter(tp.mc, tp.re, manager, false, withAuthTimeout(authTimeout)).(*router)
+		tun := newTunnel(t.Context(), tp.logger, nil)
+		t.Cleanup(func() { require.NoError(t, tun.Close()) })
+		// A connected Unix socket reports its path without the advertised scheme.
+		prevAddr := strings.TrimPrefix(addr, "unix://")
+		source := &CNServer{uuid: uuid, addr: prevAddr, connID: 42}
+		manager.connect(source, tun)
+		t.Cleanup(func() { manager.disconnect(source, tun) })
+		candidate, err := r.RouteForTransfer(t.Context(), "", clientInfo{
+			labelInfo: labelInfo{Tenant: "t1"},
+		}, func(address string) bool { return address == prevAddr })
+		require.NoError(t, err)
+		require.Equal(t, source.uuid, candidate.uuid)
+		require.Equal(t, addr, candidate.addr)
+		candidate.connID, candidate.salt = source.connID, testSlat
+		sc, response, err := r.Connect(candidate, testPacket, tun)
+		if sc != nil {
+			t.Cleanup(func() { require.NoError(t, sc.Close()) })
+		}
+		require.ErrorContains(t, err, "connection ID mismatch: expected 42, received 43")
+		require.Nil(t, sc)
+		require.Nil(t, response)
+		result := waitBackend(t, observed)
+		require.Equal(t, source.connID, result.id)
+		require.Empty(t, result.login)
+		require.ErrorIs(t, result.err, io.EOF)
+		entries := logs.FilterMessage("backend handshake failed").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, result.id, entries[0].ContextMap()["connection_id"])
+
+		current, err := manager.GetCNServerByConnID(source.connID)
+		require.NoError(t, err)
+		require.Same(t, source, current)
+		require.Equal(t, 1, manager.count())
+		require.True(t, manager.getCNTunnels(source.hash)[uuid].exists(tun))
+		require.Equal(t, []*tunnel{tun}, manager.getTunnelsByCNID(uuid))
+	})
+
+	t.Run("first login retries on another CN", func(t *testing.T) {
+		tp := newTestProxyHandler(t)
+		t.Cleanup(tp.closeFn)
+		badAddr, badObserved := startBackend(t, "bad", true)
+		goodAddr, goodObserved := startBackend(t, "good", false)
+		labels := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
+		tp.hc.updateCN("a-bad", badAddr, labels)
+		tp.hc.updateCN("z-good", goodAddr, labels)
+		tp.mc.ForceRefresh(true)
+		r := newRouter(tp.mc, tp.re, tp.re.connManager, false, withAuthTimeout(authTimeout),
+			withCNHealthCheckFailThreshold(1)).(*router)
+		cc, cleanup := createNewClientConn(t)
+		t.Cleanup(cleanup)
+		client := cc.(*clientConn)
+		client.router = r
+		client.clientInfo.labelInfo = labelInfo{Tenant: "t1"}
+		client.handshakePack = testPacket
+		client.tun = newTunnel(t.Context(), tp.logger, nil)
+		local, remote := net.Pipe()
+		t.Cleanup(func() { _ = local.Close() })
+		t.Cleanup(func() { _ = remote.Close() })
+		writer := &writeCountingConn{Conn: local}
+		client.mysqlProto.UseConn(writer)
+		// Give the good CN an existing session so the first selection does
+		// not depend on the order of equally loaded candidates.
+		baselineCN := &CNServer{connID: 1, uuid: "z-good", hash: client.clientInfo.hash}
+		baselineTunnel := newTunnel(t.Context(), tp.logger, nil)
+		tp.re.connManager.connect(baselineCN, baselineTunnel)
+		t.Cleanup(func() { tp.re.connManager.disconnect(baselineCN, baselineTunnel) })
+
+		sc, err := client.connectToBackend("")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sc.Close()) })
+		require.Equal(t, "z-good", sc.GetCNServer().uuid)
+		require.Equal(t, client.ConnID(), sc.ConnID())
+		require.Equal(t, 1, writer.writeCount)
+		bad := waitBackend(t, badObserved)
+		require.Equal(t, client.ConnID(), bad.id)
+		require.Empty(t, bad.login)
+		require.ErrorIs(t, bad.err, io.EOF)
+		good := waitBackend(t, goodObserved)
+		require.Equal(t, client.ConnID(), good.id)
+		require.Equal(t, testPacket.Payload, good.login)
+		require.NoError(t, good.err)
+		require.Zero(t, r.health.unhealthyCount())
+		require.Equal(t, 2, tp.re.connManager.count())
+	})
 }
 
 func TestCNServerConnectClosesSessionOnInvalidSalt(t *testing.T) {
@@ -693,8 +924,13 @@ func TestServerConnExecStmtContextInterruptsSessionTimeout(t *testing.T) {
 		require.True(t, allocator.CheckBalance())
 	}()
 
+	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(deadline)
+	defer cancel(nil)
 	requestRead := make(chan error, 1)
 	go func() {
+		defer cancel(context.DeadlineExceeded)
 		header := make([]byte, frontend.PacketHeaderLength)
 		if _, err := io.ReadFull(remote, header); err != nil {
 			requestRead <- err
@@ -705,15 +941,10 @@ func TestServerConnExecStmtContextInterruptsSessionTimeout(t *testing.T) {
 		requestRead <- err
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	started := time.Now()
 	_, err = sc.ExecStmtContext(ctx, internalStmt{cmdType: cmdQuery, s: "set transferred=1"}, nil)
-	require.Error(t, err)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(started), time.Second,
-		"context must override frontend's default 24-hour session read timeout")
 	require.NoError(t, <-requestRead)
+	require.NoError(t, deadline.Err(), "request receipt must trigger cancellation")
 }
 
 func TestServerConnRejectsOversizedBackendPacket(t *testing.T) {
@@ -856,7 +1087,7 @@ func TestServerConn_HandleHandshakeEarlyReadFailureIsNotTimeout(t *testing.T) {
 		}
 	}
 
-	sc, err := newServerConn(cn1, nil, tp.re, 0)
+	sc, err := newServerConn(cn1, tp.re, 0)
 	require.NoError(t, err)
 	require.NotNil(t, sc)
 	defer sc.Close()
@@ -1072,7 +1303,7 @@ func TestServerConn_ExecStmt(t *testing.T) {
 	temp := os.TempDir()
 	addr := fmt.Sprintf("%s/%d.sock", temp, time.Now().Nanosecond())
 	require.NoError(t, os.RemoveAll(addr))
-	cn1 := testMakeCNServer("cn11", addr, 0, "", labelInfo{})
+	cn1 := testMakeCNServer("cn11", addr, 42, "", labelInfo{})
 	cn1.reqLabel = newLabelInfo("t1", map[string]string{
 		"k1": "v1",
 		"k2": "v2",
@@ -1084,13 +1315,13 @@ func TestServerConn_ExecStmt(t *testing.T) {
 		require.NoError(t, stopFn())
 	}()
 
-	sc, err := newServerConn(cn1, nil, tp.re, 0)
+	sc, err := newServerConn(cn1, tp.re, 0)
 	require.NoError(t, err)
 	require.NotNil(t, sc)
 	defer sc.Close()
 	_, err = sc.HandleHandshake(&frontend.Packet{Payload: []byte{1}}, time.Second*3)
 	require.NoError(t, err)
-	require.NotEqual(t, 0, int(sc.ConnID()))
+	require.Equal(t, uint32(42), sc.ConnID())
 	resp := make(chan []byte, 10)
 	_, err = sc.ExecStmt(internalStmt{cmdType: cmdQuery, s: "kill query"}, resp)
 	require.NoError(t, err)
@@ -1099,29 +1330,26 @@ func TestServerConn_ExecStmt(t *testing.T) {
 	require.True(t, ok)
 }
 
-func TestServerConnParseConnID(t *testing.T) {
+func TestParseBackendConnID(t *testing.T) {
 	t.Run("too short error", func(t *testing.T) {
-		s := &serverConn{}
 		p := &frontend.Packet{
 			Payload: []byte{10},
 		}
-		err := s.parseConnID(p)
+		_, err := parseBackendConnID(p)
 		require.Error(t, err)
 	})
 
 	t.Run("no string", func(t *testing.T) {
-		s := &serverConn{}
 		p := &frontend.Packet{
 			Length:  8,
 			Payload: []byte{10},
 		}
 		p.Payload = append(p.Payload, []byte("v1")...)
-		err := s.parseConnID(p)
+		_, err := parseBackendConnID(p)
 		require.Error(t, err)
 	})
 
 	t.Run("no conn id", func(t *testing.T) {
-		s := &serverConn{}
 		p := &frontend.Packet{
 			Length:  5,
 			Payload: []byte{10},
@@ -1129,12 +1357,11 @@ func TestServerConnParseConnID(t *testing.T) {
 		p.Payload = append(p.Payload, []byte("v1")...)
 		p.Payload = append(p.Payload, []byte{0}...)
 		p.Payload = append(p.Payload, []byte{2, 0, 0, 0}...)
-		err := s.parseConnID(p)
+		_, err := parseBackendConnID(p)
 		require.Error(t, err)
 	})
 
 	t.Run("no error", func(t *testing.T) {
-		s := &serverConn{}
 		p := &frontend.Packet{
 			Length:  8,
 			Payload: []byte{10},
@@ -1142,14 +1369,14 @@ func TestServerConnParseConnID(t *testing.T) {
 		p.Payload = append(p.Payload, []byte("v1")...)
 		p.Payload = append(p.Payload, []byte{0}...)
 		p.Payload = append(p.Payload, []byte{2, 0, 0, 0}...)
-		err := s.parseConnID(p)
+		id, err := parseBackendConnID(p)
 		require.NoError(t, err)
+		require.Equal(t, uint32(2), id)
 	})
 }
 
 func TestCachedServerConnRebindsManagerAcrossReuseGenerations(t *testing.T) {
 	manager := newConnManager()
-	rebalancer := &rebalancer{connManager: manager}
 	newTestTunnel := func() *tunnel {
 		tun := newTunnel(context.Background(), runtime.DefaultRuntime().Logger(), nil)
 		t.Cleanup(func() { require.NoError(t, tun.Close()) })
@@ -1164,18 +1391,17 @@ func TestCachedServerConnRebindsManagerAcrossReuseGenerations(t *testing.T) {
 			labelInfo{},
 		)
 		sc := &serverConn{
-			cnServer:   cn,
-			connID:     id,
-			rebalancer: rebalancer,
+			cnServer: cn,
+			connID:   id,
 		}
-		sc.tunnelOwner.tun = origin
-		manager.connect(cn, origin)
+		sc.register(manager, origin)
 		return sc, cn
 	}
 	contains := func(cn *CNServer, tun *tunnel) bool {
 		manager.Lock()
 		defer manager.Unlock()
-		return manager.cnTunnels[cn.uuid].exists(tun)
+		_, registered := manager.cnTunnels[cn.uuid][tun]
+		return registered
 	}
 
 	origin1 := newTestTunnel()

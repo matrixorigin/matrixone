@@ -138,7 +138,7 @@ var (
 	insertIntoSecondaryIndexTableWithPKeyFormat = "insert into  `%s`.`%s` select serial_full(%s), %s from `%s`.`%s`;"
 	insertIntoSingleIndexTableWithoutPKeyFormat = "insert into  `%s`.`%s` select (%s) from `%s`.`%s` where (%s) is not null;"
 	insertIntoIndexTableWithoutPKeyFormat       = "insert into  `%s`.`%s` select serial(%s) from `%s`.`%s` where serial(%s) is not null;"
-	insertIntoMasterIndexTableFormat            = "insert into  `%s`.`%s` select serial_full('%s', %s, %s), %s from `%s`.`%s`;"
+	insertIntoMasterIndexTableFormat            = "insert into  %s.%s select serial_full('%s', %s, %s), %s from %s.%s;"
 )
 
 var (
@@ -158,11 +158,12 @@ func genInsertIndexTableSql(originTableDef *plan.TableDef, indexDef *plan.IndexD
 	if err != nil {
 		return "", err
 	}
-	temp := partsToIndexExprStr(indexDef.Parts, prefixLengths)
+	parts := indexDef.Parts
 	spatialIndex := catalog.IsRTreeIndexAlgo(indexDef.IndexAlgo)
-	if spatialIndex && len(indexDef.Parts) > 0 {
-		temp = partsToIndexExprStr(indexDef.Parts[:1], prefixLengths)
+	if spatialIndex && len(parts) > 0 {
+		parts = parts[:1]
 	}
+	temp := strings.Join(indexPartExpressions(parts, prefixLengths), ",")
 	if len(originTableDef.Pkey.PkeyColName) == 0 {
 		if len(indexDef.Parts) == 1 || spatialIndex {
 			insertSQL = fmt.Sprintf(insertIntoSingleIndexTableWithoutPKeyFormat, DBName, indexDef.IndexTableName, temp, DBName, originTableDef.Name, temp)
@@ -216,7 +217,7 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 		}
 		pKeyMsg += ")"
 	} else {
-		pKeyMsg = quoteMySQLQualifiedIdent(pkeyName)
+		pKeyMsg = quoteMySQLIdent(pkeyName)
 	}
 
 	colSeqNumMap := make(map[string]string)
@@ -230,8 +231,8 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 	for i, part := range indexDef.Parts {
 		resolvedPart := catalog.ResolveAlias(part)
 		insertSQLs[i] = fmt.Sprintf(insertIntoMasterIndexTableFormat,
-			DBName, indexDef.IndexTableName,
-			colSeqNumMap[resolvedPart], quoteMySQLQualifiedIdent(resolvedPart), pKeyMsg, pKeyMsg, DBName, originTableDef.Name)
+			quoteMySQLIdent(DBName), quoteMySQLIdent(indexDef.IndexTableName),
+			colSeqNumMap[resolvedPart], quoteMySQLIdent(resolvedPart), pKeyMsg, pKeyMsg, quoteMySQLIdent(DBName), quoteMySQLIdent(originTableDef.Name))
 	}
 
 	return insertSQLs
@@ -284,19 +285,19 @@ func genInsertMOIndexesSql(eg engine.Engine, proc *process.Process, databaseId s
 					fmt.Fprintf(buffer, "%s, ", databaseId)
 
 					// 4.index.IndexName
-					fmt.Fprintf(buffer, "'%s', ", indexDef.IndexName)
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(indexDef.IndexName))
 
 					// 5. index_type
 					index_type := indexMetadataType(indexDef.Unique, indexDef.IndexAlgo)
-					fmt.Fprintf(buffer, "'%s', ", index_type)
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(index_type))
 
 					//6. algorithm
 					var algorithm = indexDef.IndexAlgo
-					fmt.Fprintf(buffer, "'%s', ", algorithm)
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(algorithm))
 
 					//7. algorithm_table_type
 					var algorithm_table_type = indexDef.IndexAlgoTableType
-					fmt.Fprintf(buffer, "'%s', ", algorithm_table_type)
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(algorithm_table_type))
 
 					//8. algorithm_params
 					var algorithm_params = indexDef.IndexAlgoParams
@@ -309,10 +310,10 @@ func genInsertMOIndexesSql(eg engine.Engine, proc *process.Process, databaseId s
 					fmt.Fprintf(buffer, "%d, ", INDEX_HIDDEN_NO)
 
 					// 11. index vec_comment
-					fmt.Fprintf(buffer, "'%s', ", indexDef.Comment)
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(indexDef.Comment))
 
 					// 12. index vec_column_name
-					fmt.Fprintf(buffer, "'%s', ", getOriginName(part))
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(getOriginName(part)))
 
 					// 13. index vec_ordinal_position
 					fmt.Fprintf(buffer, "%d, ", i+1)
@@ -320,7 +321,8 @@ func genInsertMOIndexesSql(eg engine.Engine, proc *process.Process, databaseId s
 					// 14. index vec_options
 					if indexDef.Option != nil {
 						if indexDef.Option.ParserName != "" {
-							fmt.Fprintf(buffer, "'parser=%s,ngram_token_size=%d', ", indexDef.Option.ParserName, indexDef.Option.NgramTokenSize)
+							options := fmt.Sprintf("parser=%s,ngram_token_size=%d", indexDef.Option.ParserName, indexDef.Option.NgramTokenSize)
+							fmt.Fprintf(buffer, "%s, ", sqlquote.String(options))
 						}
 					} else {
 						fmt.Fprintf(buffer, "%s, ", NULL_VALUE)
@@ -328,7 +330,7 @@ func genInsertMOIndexesSql(eg engine.Engine, proc *process.Process, databaseId s
 
 					// 15. index vec_index_table
 					if indexDef.TableExist {
-						fmt.Fprintf(buffer, "'%s')", indexDef.IndexTableName)
+						fmt.Fprintf(buffer, "%s)", sqlquote.String(indexDef.IndexTableName))
 					} else {
 						fmt.Fprintf(buffer, "%s)", NULL_VALUE)
 					}
@@ -382,7 +384,7 @@ func genInsertMOIndexesSql(eg engine.Engine, proc *process.Process, databaseId s
 					fmt.Fprintf(buffer, "'%s', ", EMPTY_STRING)
 
 					// 12. index vec_column_name
-					fmt.Fprintf(buffer, "'%s', ", getOriginName(colName))
+					fmt.Fprintf(buffer, "%s, ", sqlquote.String(getOriginName(colName)))
 
 					// 13. index vec_ordinal_position
 					fmt.Fprintf(buffer, "%d, ", i+1)
@@ -501,21 +503,17 @@ func (s *Scope) checkTableWithValidIndexes(c *Compile, relation engine.Relation)
 	return nil
 }
 
-func partsToIndexExprStr(parts []string, prefixLengths map[string]int) string {
-	var temp string
+func indexPartExpressions(parts []string, prefixLengths map[string]int) []string {
+	expressions := make([]string, len(parts))
 	for i, part := range parts {
 		part = catalog.ResolveAlias(part)
-		partExpr := quoteMySQLQualifiedIdent(part)
+		expr := quoteMySQLQualifiedIdent(part)
 		if length := prefixLengths[part]; length > 0 {
-			partExpr = fmt.Sprintf("substring(%s, 1, %d)", partExpr, length)
+			expr = fmt.Sprintf("substring(%s, 1, %d)", expr, length)
 		}
-		if i == 0 {
-			temp += partExpr
-		} else {
-			temp += "," + partExpr
-		}
+		expressions[i] = expr
 	}
-	return temp
+	return expressions
 }
 
 func quoteMySQLIdent(ident string) string {

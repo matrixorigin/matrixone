@@ -81,12 +81,6 @@ func BenchmarkInsert(b *testing.B) {
 
 	originStr := "0123456789"
 	testExpr := tree.NewNumVal(originStr, originStr, false, tree.P_char)
-	targetT := &plan.Expr{
-		Typ: targetType,
-		Expr: &plan.Expr_T{
-			T: &plan.TargetType{},
-		},
-	}
 	ctx := context.TODO()
 	for i := 0; i < b.N; i++ {
 		binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
@@ -94,7 +88,7 @@ func BenchmarkInsert(b *testing.B) {
 		if err != nil {
 			break
 		}
-		_, err = forceCastExpr2(ctx, expr, typ, targetT)
+		_, err = forceAssignmentCastExpr(ctx, expr, targetType)
 		if err != nil {
 			break
 		}
@@ -415,16 +409,11 @@ func nodeHasTextToCharOrVarcharCast(node *plan.Node) bool {
 			return true
 		}
 	}
-	if node.DedupJoinCtx != nil {
-		for _, expr := range node.DedupJoinCtx.UpdateColExprList {
+	if c := node.PreInsertUkCtx.GetOdkuActions(); c != nil {
+		for _, expr := range c.UpdateExprs {
 			if exprHasTextToCharOrVarcharCast(expr) {
 				return true
 			}
-		}
-	}
-	for _, expr := range node.OnUpdateExprs {
-		if exprHasTextToCharOrVarcharCast(expr) {
-			return true
 		}
 	}
 	if node.RowsetData != nil {
@@ -516,16 +505,11 @@ func planHasTextToVarcharCastWithNameAndWidth(p *Plan, funcName string, width in
 				return true
 			}
 		}
-		if node.DedupJoinCtx != nil {
-			for _, expr := range node.DedupJoinCtx.UpdateColExprList {
+		if c := node.PreInsertUkCtx.GetOdkuActions(); c != nil {
+			for _, expr := range c.UpdateExprs {
 				if visit(expr) {
 					return true
 				}
-			}
-		}
-		for _, expr := range node.OnUpdateExprs {
-			if visit(expr) {
-				return true
 			}
 		}
 		if node.RowsetData != nil {
@@ -2739,7 +2723,7 @@ func TestUpdateFallbackGeneratedColumnsUseDefaultAfterRewrite(t *testing.T) {
 
 	node := requireFallbackSourceProjectNode(t, logicPlan.GetQuery(),
 		len(mock.ctxt.tables["emp"].Cols)+2+len(mock.ctxt.tables["dept"].Cols)+1, "default-marker")
-	if !nodeContainsStringLiteral(node, "job-default") {
+	if !exprContainsStringLiteral(node.ProjectList[len(mock.ctxt.tables["emp"].Cols)+1], "job-default") {
 		t.Fatalf("generated column should use expanded DEFAULT expression, got %v", node.ProjectList)
 	}
 }
@@ -2757,7 +2741,7 @@ func TestUpdateFallbackGeneratedColumnsUseOnUpdateAfterRewrite(t *testing.T) {
 
 	node := requireFallbackSourceProjectNode(t, logicPlan.GetQuery(),
 		len(mock.ctxt.tables["emp"].Cols)+2+len(mock.ctxt.tables["dept"].Cols)+1, "on-update-marker")
-	if !nodeContainsStringLiteral(node, "job-on-update") {
+	if !exprContainsStringLiteral(node.ProjectList[len(mock.ctxt.tables["emp"].Cols)+1], "job-on-update") {
 		t.Fatalf("generated column should use ON UPDATE expression, got %v", node.ProjectList)
 	}
 }
@@ -2774,7 +2758,7 @@ func TestUpdateFallbackGeneratedColumnChainUsesFreshExpr(t *testing.T) {
 	}
 
 	query := logicPlan.GetQuery()
-	assertFallbackUpdateAggDedupWithAnyValue(t, query)
+	assertFallbackUpdateAggDedupWithFirstRow(t, query)
 
 	// Verify the generated-column chain without depending on the order of the
 	// appended update/recompute slots (that order is sensitive to map iteration
@@ -2935,7 +2919,7 @@ func TestUpdateFallbackGeneratedColumnMultiTableNonFirstHasGenerated(t *testing.
 	deptCols := len(mock.ctxt.tables["dept"].Cols)
 	expectedLen := empCols + 1 + deptCols + 1 + 1 // emp SET + dept SET + dname generated
 	node := requireFallbackSourceProjectNode(t, query, expectedLen, "non-first-gen")
-	if !nodeContainsStringLiteral(node, "non-first-gen") {
+	if !exprContainsStringLiteral(node.ProjectList[expectedLen-1], "non-first-gen") {
 		t.Fatalf("generated column on non-first table should contain the SET value, got %v", node.ProjectList)
 	}
 }
@@ -2959,12 +2943,8 @@ func TestUpdateFallbackGeneratedColumnChainAfterOptimize(t *testing.T) {
 	// Position of generated sal: after emp cols (9) + SET comm (1) = index 10
 	generatedExpr := requireFallbackSourceProjectExpr(t, logicPlan.GetQuery(), expectedLen,
 		empCols+1, "chain-opt-marker")
-	if generatedExpr == nil {
-		t.Fatal("generated column position after optimization should not be nil")
-	}
-	// The generated expr should be a non-nil expression (DeepCopy of the SET value).
-	// We don't check the exact contents since substituteColRefsInExpr deep-copies,
-	// but we verify the expression exists at the expected position.
+	require.NotNil(t, generatedExpr, "generated column should survive optimization")
+	require.False(t, exprContainsColName(generatedExpr, "comm"), "read the SET value, not old comm")
 }
 
 func TestUpdateGeneratedColumnDerivedTableSourceOnFKTable(t *testing.T) {
@@ -3081,28 +3061,26 @@ func makeStringConstExpr(typ plan.Type, value string) *plan.Expr {
 }
 
 func requireFallbackSourceProjectNode(t *testing.T, query *Query, projectLen int, marker string) *Node {
+	t.Helper()
 	for _, node := range query.Nodes {
 		if !isFallbackSourceProjectNode(query, node, projectLen, marker) {
 			continue
 		}
-		return node
+		view := &Node{ProjectList: make([]*Expr, len(node.ProjectList))}
+		for i, expr := range node.ProjectList {
+			view.ProjectList[i] = traceFallbackProjectExpr(query, node, expr)
+		}
+		return view
 	}
 	t.Fatalf("missing fallback source project with length %d and marker %q", projectLen, marker)
 	return nil
 }
 
 func requireFallbackSourceProjectExpr(t *testing.T, query *Query, projectLen int, pos int, marker string) *plan.Expr {
-	for _, node := range query.Nodes {
-		if !isFallbackSourceProjectNode(query, node, projectLen, marker) {
-			continue
-		}
-		if pos >= len(node.ProjectList) {
-			continue
-		}
-		return node.ProjectList[pos]
-	}
-	t.Fatalf("missing fallback source project with length %d and marker %q", projectLen, marker)
-	return nil
+	t.Helper()
+	node := requireFallbackSourceProjectNode(t, query, projectLen, marker)
+	require.Less(t, pos, len(node.ProjectList))
+	return node.ProjectList[pos]
 }
 
 func isFallbackSourceProjectNode(query *Query, node *Node, projectLen int, marker string) bool {
@@ -3116,11 +3094,30 @@ func isFallbackSourceProjectNode(query *Query, node *Node, projectLen int, marke
 		}
 	}
 	for _, expr := range node.ProjectList {
-		if exprContainsStringLiteral(expr, marker) {
+		if exprContainsStringLiteral(traceFallbackProjectExpr(query, node, expr), marker) {
 			return true
 		}
 	}
 	return false
+}
+
+// Follow optimized physical slot references through adjacent projections to
+// prove origins without requiring generated expressions inline the SET value.
+func traceFallbackProjectExpr(query *Query, node *Node, expr *Expr) *Expr {
+	if col := expr.GetCol(); col != nil && col.RelPos == 0 && len(node.Children) == 1 {
+		child := query.Nodes[node.Children[0]]
+		if child.NodeType == plan.Node_PROJECT && col.ColPos >= 0 && int(col.ColPos) < len(child.ProjectList) {
+			return traceFallbackProjectExpr(query, child, child.ProjectList[col.ColPos])
+		}
+	}
+	if expr.GetF() != nil {
+		out := DeepCopyExpr(expr)
+		for i, arg := range out.GetF().Args {
+			out.GetF().Args[i] = traceFallbackProjectExpr(query, node, arg)
+		}
+		return out
+	}
+	return expr
 }
 
 func hasUpdateFromDedupAnyValueAgg(query *Query, groupByLen int) bool {
@@ -3241,15 +3238,6 @@ func queryContainsExpr(query *Query, accept func(*plan.Expr) bool) bool {
 	return false
 }
 
-func nodeContainsStringLiteral(node *Node, value string) bool {
-	for _, expr := range node.ProjectList {
-		if exprContainsStringLiteral(expr, value) {
-			return true
-		}
-	}
-	return false
-}
-
 func assertFallbackUpdateProjectLength(t *testing.T, query *Query, projectLen int) {
 	for _, node := range query.Nodes {
 		if node.NodeType != plan.Node_PROJECT || len(node.ProjectList) != projectLen || len(node.Children) != 1 {
@@ -3264,23 +3252,23 @@ func assertFallbackUpdateProjectLength(t *testing.T, query *Query, projectLen in
 	t.Fatalf("missing fallback update project with length %d", projectLen)
 }
 
-func assertFallbackUpdateAggDedupWithAnyValue(t *testing.T, query *Query) {
+func assertFallbackUpdateAggDedupWithFirstRow(t *testing.T, query *Query) {
 	foundAgg := false
-	foundAnyValue := false
+	foundFirstRow := false
 	for _, node := range query.Nodes {
 		if node.NodeType != plan.Node_AGG {
 			continue
 		}
 		foundAgg = true
 		for _, expr := range node.AggList {
-			if exprContainsFuncName(expr, "any_value") {
-				foundAnyValue = true
+			if exprContainsFuncName(expr, "_first_row") {
+				foundFirstRow = true
 				break
 			}
 		}
 	}
-	if !foundAgg || !foundAnyValue {
-		t.Fatalf("fallback update should build agg dedup path with any_value, foundAgg=%v foundAnyValue=%v", foundAgg, foundAnyValue)
+	if !foundAgg || !foundFirstRow {
+		t.Fatalf("fallback update should build agg dedup path with _first_row, foundAgg=%v foundFirstRow=%v", foundAgg, foundFirstRow)
 	}
 }
 
@@ -3622,7 +3610,7 @@ func TestInsertAddsCheckConstraintFilter(t *testing.T) {
 		})
 	}
 
-	t.Run("ODKU without unique key asserts on legacy fallback", func(t *testing.T) {
+	t.Run("ODKU without unique key enforces insert check", func(t *testing.T) {
 		mock := NewMockOptimizer(true)
 		tableDef := mock.ctxt.tables["fake_pk_t"]
 		tableDef.Indexes = nil
@@ -3883,9 +3871,8 @@ func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
 	mock := NewMockOptimizer(true)
 
 	// fake_pk_t has no real PK, only unique key(a). ON DUPLICATE KEY UPDATE must
-	// be planned on the modern DEDUP JOIN + MULTI_UPDATE path (using the unique
-	// key for conflict detection), not fall back to the legacy
-	// Node_ON_DUPLICATE_KEY operator.
+	// use the ordered action owner and MULTI_UPDATE writer, with the unique key
+	// selecting conflicts even without a user-declared primary key.
 	logicPlan, err := runOneStmt(mock, t,
 		"INSERT INTO fake_pk_t VALUES (1, 'x') ON DUPLICATE KEY UPDATE b = 'y'")
 	if err != nil {
@@ -3896,17 +3883,17 @@ func TestInsertOnDupFakePKUsesModernPath(t *testing.T) {
 	assert.NotNil(t, query)
 
 	hasMultiUpdate := false
-	hasDedupJoin := false
+	hasActionOwner := false
 	for _, node := range query.Nodes {
 		switch {
 		case node.NodeType == plan.Node_MULTI_UPDATE:
 			hasMultiUpdate = true
-		case node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP:
-			hasDedupJoin = true
+		case node.PreInsertUkCtx.GetOdkuActions() != nil:
+			hasActionOwner = true
 		}
 	}
 	assert.True(t, hasMultiUpdate, "fake-PK ODKU plan should contain MULTI_UPDATE node")
-	assert.True(t, hasDedupJoin, "fake-PK ODKU plan should contain DEDUP JOIN node")
+	assert.True(t, hasActionOwner, "fake-PK ODKU plan should contain the ordered action owner")
 }
 
 func TestInsertOnDupFKUsesModernPath(t *testing.T) {
@@ -4142,12 +4129,8 @@ func TestInsertOnDupRealPKUniqueKeyConflictUpdates(t *testing.T) {
 	// conflicting row instead of raising a duplicate-entry error.
 	//
 	// The modern plan achieves this by resolving a single UPDATE target row up
-	// front: target_pk = coalesce(pk-existence-probe, uk1_pri, uk2_pri, ...),
-	// treating PRIMARY as the 0th index. The main DEDUP-update join then keys on
-	// target_pk so a cross-row UK conflict lands on the existing row's UPDATE.
-	// The per-UK FAIL dedup join is intentionally kept as in-batch protection
-	// (two brand-new rows sharing a new UK value still error, avoiding a
-	// duplicated unique-index entry).
+	// Snapshot probes prefetch the first eligible original row. The action
+	// operator selects targets against live statement keys and evaluates updates.
 	logicPlan, err := runOneStmt(mock, t,
 		"INSERT INTO dept VALUES (1, 'Sales', 'NY') ON DUPLICATE KEY UPDATE loc = 'LA'")
 	if err != nil {
@@ -4158,15 +4141,14 @@ func TestInsertOnDupRealPKUniqueKeyConflictUpdates(t *testing.T) {
 	assert.NotNil(t, query)
 
 	hasMultiUpdate := false
-	hasUpdateDedupJoin := false
+	hasActionOwner := false
 	hasTargetPkResolve := false
 	for _, node := range query.Nodes {
 		if node.NodeType == plan.Node_MULTI_UPDATE {
 			hasMultiUpdate = true
 		}
-		if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-			node.OnDuplicateAction == plan.Node_UPDATE {
-			hasUpdateDedupJoin = true
+		if node.PreInsertUkCtx.GetOdkuActions() != nil {
+			hasActionOwner = true
 		}
 		for _, expr := range node.ProjectList {
 			if exprContainsFuncName(expr, "coalesce") {
@@ -4175,10 +4157,10 @@ func TestInsertOnDupRealPKUniqueKeyConflictUpdates(t *testing.T) {
 		}
 	}
 	assert.True(t, hasMultiUpdate, "real-PK ODKU plan should contain MULTI_UPDATE node")
-	assert.True(t, hasUpdateDedupJoin,
-		"real-PK ODKU plan should contain a DEDUP JOIN with OnDuplicateAction=UPDATE")
+	assert.True(t, hasActionOwner,
+		"real-PK ODKU plan should contain one ordered action owner")
 	assert.True(t, hasTargetPkResolve,
-		"real-PK ODKU must resolve a coalesce(pk, uk...) target so unique-key "+
+		"real-PK ODKU must prefetch the coalesce(pk, uk...) original so unique-key "+
 			"conflicts update the existing row (MySQL-aligned), not just dedup on PK")
 }
 
@@ -5553,9 +5535,28 @@ func TestReplaceAndChildInsertUseCanonicalForeignKeyLockOrder(t *testing.T) {
 		"REPLACE must lock the base table first and hidden unique indexes by physical table name")
 }
 
+func TestExactAccountLockScope(t *testing.T) {
+	ctx := NewEmptyCompilerContext()
+	proc := &process.Process{Ctx: t.Context()}
+	ctx.GetProcessFunc = func() *process.Process { return proc }
+	builder := &QueryBuilder{compCtx: ctx}
+	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
+	require.True(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.False(t, builder.requiresExactAccountRows("app", catalog.MOAccountTable))
+	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MO_TABLES))
+
+	account, index := &plan.LockTarget{RequireExactRows: true}, &plan.LockTarget{}
+	node := &plan.Node{Stats: &plan.Stats{Outcnt: 2}, LockTargets: []*plan.LockTarget{account, index}}
+	builder.upgradeEstimatedRowLocks(node, 1)
+	require.False(t, account.LockTable)
+	require.True(t, index.LockTable)
+}
+
 func TestDeepCopyPreservesSharedLockMode(t *testing.T) {
 	assert.Nil(t, DeepCopyLockTarget(nil))
 	target := &plan.LockTarget{
+		RequireExactRows:     true,
 		TableId:              42,
 		ObjRef:               &plan.ObjectRef{Obj: 42, ObjName: "parent"},
 		Mode:                 lockpb.LockMode_Shared,
@@ -5571,6 +5572,7 @@ func TestDeepCopyPreservesSharedLockMode(t *testing.T) {
 		assert.Equal(t, int32(11), copied.PrimaryColRelPos)
 		assert.Equal(t, int32(12), copied.FilterColRelPos)
 		assert.Equal(t, int32(13), copied.PartitionColIdxInBat)
+		assert.True(t, copied.RequireExactRows)
 		assert.True(t, copied.HasPartitionCol)
 	}
 

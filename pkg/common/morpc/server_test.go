@@ -19,9 +19,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -411,6 +413,81 @@ func TestStartWriteLoopUsesEarliestBatchDeadline(t *testing.T) {
 	}
 }
 
+type writeDeadlineRecorder struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *writeDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return nil
+}
+
+func TestServerBatchWriteTimeoutAfterQueueDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		batchTimeout time.Duration
+		delivery     time.Duration
+		wantIO       time.Duration
+	}{
+		{"socket limit", 3 * time.Second, 10 * time.Second, 3 * time.Second},
+		{"earlier response deadline", 3 * time.Second, 6 * time.Second, 2 * time.Second},
+		{"no socket limit", 0, 10 * time.Second, 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				codec := newTestCodec()
+				s := newWriterOwnerServer(t, codec)
+				WithServerBatchWriteTimeout(tc.batchTimeout)(s)
+				recorder := &writeDeadlineRecorder{}
+				conn := newTestIOSession(nil, nil)
+				conn.rawConn = recorder
+				cs := newClientSession(s.metrics, conn, codec, func() *Future {
+					f := newFuture(nil)
+					// Runtime finalizers cannot close channels created inside a synctest bubble.
+					runtime.SetFinalizer(f, nil)
+					return f
+				}, nil)
+
+				enqueue := func(id uint64, delivery time.Duration) *Future {
+					ctx, cancel := context.WithTimeout(context.Background(), delivery)
+					t.Cleanup(cancel)
+					f, err := cs.send(RPCMessage{Ctx: ctx, Message: newTestMessage(id)})
+					require.NoError(t, err)
+					t.Cleanup(f.Close)
+					return f
+				}
+				stale := enqueue(1, time.Second)
+				first := enqueue(2, 10*time.Second)
+				second := enqueue(3, tc.delivery)
+				time.Sleep(4 * time.Second) // advance virtual time before starting the writer
+				start := time.Now()
+				s.options.filter = func(msg Message) bool {
+					if msg.GetID() == 3 {
+						time.Sleep(time.Second) // time spent processing the batch also counts
+					}
+					return true
+				}
+				require.NoError(t, s.startWriteLoop(cs))
+				require.ErrorIs(t, stale.waitSendCompleted(), context.DeadlineExceeded)
+				require.NoError(t, first.waitSendCompleted())
+				require.NoError(t, second.waitSendCompleted())
+				require.Equal(t, tc.wantIO-time.Second, <-conn.flushC)
+				require.Len(t, recorder.deadlines, 2)
+				require.Equal(t, start.Add(tc.wantIO), recorder.deadlines[1])
+
+				// A standalone transport heartbeat retains its own deadline.
+				ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+				defer cancel()
+				require.NoError(t, cs.WriteRPCMessage(RPCMessage{
+					Ctx: ctx, internal: true, Message: &flagOnlyMessage{flag: flagPong},
+				}))
+				require.Equal(t, 7*time.Second, <-conn.flushC)
+			})
+		})
+	}
+}
+
 func TestStreamServer(t *testing.T) {
 	testRPCServer(t, func(rs *server) {
 		ctx, cancel := context.WithTimeout(context.TODO(), time.Second*10)
@@ -454,6 +531,7 @@ func TestStreamServer(t *testing.T) {
 }
 
 type testIOSession struct {
+	rawConn    net.Conn
 	out        *buf.ByteBuf
 	writeErr   error
 	writeErrAt int32
@@ -501,7 +579,7 @@ func (s *testIOSession) Flush(timeout time.Duration) error {
 	return s.flushErr
 }
 func (s *testIOSession) RemoteAddress() string { return "" }
-func (s *testIOSession) RawConn() net.Conn     { return nil }
+func (s *testIOSession) RawConn() net.Conn     { return s.rawConn }
 func (s *testIOSession) UseConn(net.Conn)      {}
 func (s *testIOSession) OutBuf() *buf.ByteBuf  { return s.out }
 

@@ -169,35 +169,6 @@ func getStatement(msg []byte) string {
 	return string(msg[5:])
 }
 
-// pickTunnels pick N tunnels from the given tunnels. Simply, just
-// pick the first N tunnels.
-func pickTunnels(tuns tunnelSet, n int) []*tunnel {
-	if len(tuns) == 0 || n <= 0 {
-		return nil
-	}
-	size := n
-	if len(tuns) < n {
-		size = len(tuns)
-	}
-	ret := make([]*tunnel, 0, size)
-	i := 1
-	for t := range tuns {
-		// if the tunnel is in transfer intent state, we need to put it
-		// into the queue to speed up its transfer, and it does not count
-		// in the 'size'.
-		if t.transferIntent.Load() {
-			ret = append(ret, t)
-			continue
-		}
-		ret = append(ret, t)
-		i++
-		if i > size {
-			break
-		}
-	}
-	return ret
-}
-
 // sortMap sorts a complex map instance.
 func sortMap(target map[string]any) map[string]any {
 	sorted := sortSimpleMap(target)

@@ -35,29 +35,30 @@ import (
 )
 
 type HashmapBuilder struct {
-	needDupVec bool
 	// InputBatchRowCount is the physical retained row count published with the
 	// JoinMap. hashMapRowCount is the number of those rows that participate in
 	// the current hashmap and its auxiliary-memory projection. REPLACE may
 	// append delete-only rows which belong to the first count but not the
 	// second.
-	InputBatchRowCount int
-	hashMapRowCount    int
-	hashMapRowCountSet bool
-	TrackNullKeys      bool
-	HasNullKey         bool
-	curVecs            []*vector.Vector // evaluated key vecs for the current batch
-	IntHashMap         *hashmap.IntHashMap
-	StrHashMap         *hashmap.StrHashMap
-	Sels               message.GroupSels
-	keyWidth           int // keyWidth is the width of hash columns, it determines which hash map to use.
-	Batches            colexec.Batches
-	executors          []colexec.ExpressionExecutor
-	uniqueKeys         uniqueKeyBatches
-	uniqueKeySlots     []bool
-	uniqueSels         []int64
-	cachedIntIterator  hashmap.Iterator
-	cachedStrIterator  hashmap.Iterator
+	InputBatchRowCount    int
+	hashMapRowCount       int
+	hashMapRowCountSet    bool
+	TrackNullKeys         bool
+	HasNullKey            bool
+	curVecs               []*vector.Vector // evaluated key vecs for the current batch
+	IntHashMap            *hashmap.IntHashMap
+	StrHashMap            *hashmap.StrHashMap
+	Sels                  message.GroupSels
+	keyWidth              int // keyWidth is the width of hash columns, it determines which hash map to use.
+	Batches               colexec.Batches
+	boundBatchAllocations bool
+	batchRowEnds          []int64
+	executors             []colexec.ExpressionExecutor
+	uniqueKeys            uniqueKeyBatches
+	uniqueKeySlots        []bool
+	uniqueSels            []int64
+	cachedIntIterator     hashmap.Iterator
+	cachedStrIterator     hashmap.Iterator
 
 	IsDedup            bool
 	DedupBuildKeepLast bool
@@ -86,6 +87,7 @@ type HashmapBuilder struct {
 	// must not be retried or re-spilled.
 	runtimeFilterCollectionFallback  bool
 	runtimeFilterKeysRequired        bool
+	membershipKeyChunks              bool
 	optionalRuntimeFilterMaxKeyBytes int
 	optionalRuntimeFilterMaxKeys     int
 	uniqueKeyRowsHint                int
@@ -99,7 +101,7 @@ type HashmapBuilder struct {
 }
 
 func (hb *HashmapBuilder) GetSize() int64 {
-	var sz int64
+	sz := int64(cap(hb.batchRowEnds)) * 8
 	if hb.IntHashMap != nil {
 		sz += hb.IntHashMap.Size()
 	} else if hb.StrHashMap != nil {
@@ -138,6 +140,8 @@ func (hb *HashmapBuilder) GetJoinMap(mp *mpool.MPool) *message.JoinMap {
 	hb.Sels = message.GroupSels{}
 	jmDelRows := hb.DelRows
 	jm := message.NewJoinMap(sels, hb.IntHashMap, hb.StrHashMap, jmDelRows, hb.Batches.Buf, mp)
+	jm.SetBatchRowEnds(hb.batchRowEnds)
+	hb.batchRowEnds = nil
 	jm.SetHasNullKey(hb.HasNullKey)
 	hb.IntHashMap = nil
 	hb.StrHashMap = nil
@@ -153,6 +157,28 @@ func (hb *HashmapBuilder) GetJoinMap(mp *mpool.MPool) *message.JoinMap {
 		releaseDedupBitmap(jmDelRows, mp)
 	})
 	return jm
+}
+
+func (hb *HashmapBuilder) prepareBatchRowEnds(proc *process.Process) error {
+	batches := hb.Batches.Buf
+	for i := 0; i+1 < len(batches); i++ {
+		if batches[i].RowCount() == colexec.DefaultBatchSize {
+			continue
+		}
+		ends, err := mpool.MakeSliceAccounted[int64](len(batches), proc.Mp(),
+			hb.mapAllocationAccount, HashBuildAllocationOwner, HashBuildAllocationSiteBatchRowEnds)
+		if err != nil {
+			return err
+		}
+		var end int64
+		for j, bat := range batches {
+			end += int64(bat.RowCount())
+			ends[j] = end
+		}
+		hb.batchRowEnds = ends
+		break
+	}
+	return nil
 }
 
 func (hb *HashmapBuilder) GetGroupCount() uint64 {
@@ -199,8 +225,12 @@ func (hb *HashmapBuilder) Prepare(
 	dedupDeleteKeepColIdxList []int32,
 	proc *process.Process,
 ) error {
+	if hb.IsDedup {
+		if err := colexec.ValidateDedupAction(hb.OnDuplicateAction); err != nil {
+			return err
+		}
+	}
 	if len(hb.executors) == 0 {
-		needDupVec := false
 		keyWidth := 0
 		for _, expr := range keyCols {
 			typ := expr.Typ
@@ -220,7 +250,6 @@ func (hb *HashmapBuilder) Prepare(
 		if err != nil {
 			return err
 		}
-		hb.needDupVec = needDupVec
 		hb.executors = executors
 		hb.keyExprs = keyCols
 		hb.keyWidth = keyWidth
@@ -248,7 +277,7 @@ func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool)
 		hb.FreeHashMapAndBatches(proc)
 	}
 
-	hb.FreeTemporaryVectors(proc)
+	hb.ClearEvaluatedKeys()
 	hb.InputBatchRowCount = 0
 	hb.hashMapRowCount = 0
 	hb.hashMapRowCountSet = false
@@ -262,6 +291,7 @@ func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool)
 	hb.uniqueKeys.free(proc.Mp())
 	hb.uniqueKeySlots = nil
 	hb.runtimeFilterKeysRequired = false
+	hb.membershipKeyChunks = false
 	hb.optionalRuntimeFilterMaxKeyBytes = 0
 	hb.optionalRuntimeFilterMaxKeys = 0
 	hb.uniqueKeyRowsHint = 0
@@ -276,20 +306,15 @@ func (hb *HashmapBuilder) Free(proc *process.Process) {
 	hb.cachedIntIterator = nil
 	hb.cachedStrIterator = nil
 	hb.FreeHashMapAndBatches(proc)
-	hb.FreeTemporaryVectors(proc)
-	hb.freeIgnoreRows(proc.Mp())
-	hb.freeDelRows(proc.Mp())
-	hb.needDupVec = false
+	hb.ClearEvaluatedKeys()
 	hb.HasNullKey = false
 	hb.Batches.Reset()
-	hb.retainedSpillTailSelected = 0
-	hb.IntHashMap = nil
-	hb.StrHashMap = nil
 	hb.FreeExecutors()
 	hb.uniqueKeys.free(proc.Mp())
 	hb.uniqueKeySlots = nil
 	hb.runtimeFilterCollectionFallback = false
 	hb.runtimeFilterKeysRequired = false
+	hb.membershipKeyChunks = false
 	hb.optionalRuntimeFilterMaxKeyBytes = 0
 	hb.optionalRuntimeFilterMaxKeys = 0
 	hb.uniqueKeyRowsHint = 0
@@ -306,14 +331,8 @@ func (hb *HashmapBuilder) FreeExecutors() {
 	hb.keyExprs = nil
 }
 
-func (hb *HashmapBuilder) FreeTemporaryVectors(proc *process.Process) {
-	if hb.needDupVec {
-		for i := range hb.curVecs {
-			if hb.curVecs[i] != nil {
-				hb.curVecs[i].Free(proc.Mp())
-			}
-		}
-	}
+// ClearEvaluatedKeys drops references borrowed from the inputs and executors.
+func (hb *HashmapBuilder) ClearEvaluatedKeys() {
 	hb.curVecs = nil
 }
 
@@ -327,59 +346,31 @@ func (hb *HashmapBuilder) FreeHashMapAndBatches(proc *process.Process) {
 		hb.StrHashMap = nil
 	}
 	hb.Sels.Free(proc.Mp())
+	mpool.FreeSlice(proc.Mp(), hb.batchRowEnds)
+	hb.batchRowEnds = nil
 	hb.Batches.Clean(proc.Mp())
 	hb.retainedSpillTailSelected = 0
 	hb.freeIgnoreRows(proc.Mp())
 	hb.freeDelRows(proc.Mp())
 }
 
-// evalBatch evaluates join key expressions for one batch, storing results in hb.curVecs.
-// If needDupVec, the previous curVecs are freed first.
+// evalBatch borrows one batch of join keys until the next evaluation.
 func (hb *HashmapBuilder) evalBatch(batchIdx int, proc *process.Process) error {
-	bat := hb.Batches.Buf[batchIdx]
+	input := []*batch.Batch{hb.Batches.Buf[batchIdx]}
 	if hb.curVecs == nil {
 		hb.curVecs = make([]*vector.Vector, len(hb.executors))
-	} else if hb.needDupVec {
-		for i := range hb.curVecs {
-			if hb.curVecs[i] != nil {
-				hb.curVecs[i].Free(proc.Mp())
-				hb.curVecs[i] = nil
-			}
-		}
 	}
-	evalOne := func(idx int) error {
-		vec, evalErr := hb.executors[idx].Eval(proc, []*batch.Batch{bat}, nil)
-		if evalErr != nil {
-			return evalErr
+	for i, exec := range hb.executors {
+		vec, err := exec.Eval(proc, input, nil)
+		if err != nil {
+			// Eval can reserve memory before returning an error.
+			hb.ClearEvaluatedKeys()
+			hb.FreeExecutors()
+			return err
 		}
-		if hb.needDupVec {
-			hb.curVecs[idx], evalErr = vec.DupOffHeap(proc.Mp())
-			if evalErr != nil {
-				return evalErr
-			}
-		} else {
-			hb.curVecs[idx] = vec
-		}
-		return nil
-	}
-	var err error
-	for idx := range hb.executors {
-		if err = evalOne(idx); err != nil {
-			break
-		}
-	}
-	if err != nil {
-		hb.abortExpressionEval(proc)
-		return err
+		hb.curVecs[i] = vec
 	}
 	return nil
-}
-
-func (hb *HashmapBuilder) abortExpressionEval(proc *process.Process) {
-	// Eval may allocate cached child/result vectors before returning an error.
-	// Destroy the complete executor tree so every exact allocation is released.
-	hb.FreeTemporaryVectors(proc)
-	hb.FreeExecutors()
 }
 
 // hasGroupingKey reports whether a direct build key column contains any
@@ -682,22 +673,35 @@ func (hb *HashmapBuilder) buildHashmap(
 		ignoreCandidateOldKey = make([]*vector.Vector, 1)
 	}
 
+	var vecIdx1, vecIdx2, n, nextCancelCheck int
+	estimateSize := !hashOnPK && !hb.IsDedup && hb.InputBatchRowCount > hashmap.HashMapSizeThreshHold
 buildUnits:
-	for i := 0; i < hb.InputBatchRowCount; i += hashmap.UnitLimit {
-		if i%(hashmap.UnitLimit*32) == 0 {
+	for i := 0; i < hb.InputBatchRowCount; i, vecIdx2 = i+n, vecIdx2+n {
+		if i >= nextCancelCheck {
 			if err := checkHashBuildCanceled(proc); err != nil {
 				return err
 			}
 			runtime.Gosched()
+			nextCancelCheck = i + hashmap.UnitLimit*32
 		}
-		n := hb.InputBatchRowCount - i
-		if n > hashmap.UnitLimit {
-			n = hashmap.UnitLimit
+		n = min(hashmap.UnitLimit, hb.InputBatchRowCount-i)
+		if hb.boundBatchAllocations {
+			for vecIdx1 < len(hb.Batches.Buf) && vecIdx2 == hb.Batches.Buf[vecIdx1].RowCount() {
+				vecIdx1++
+				vecIdx2 = 0
+			}
+			if vecIdx1 == len(hb.Batches.Buf) {
+				return process.ErrHashBuildBudgetInvalid
+			}
+			n = min(n, hb.Batches.Buf[vecIdx1].RowCount()-vecIdx2)
+		} else {
+			vecIdx1, vecIdx2 = i/colexec.DefaultBatchSize, i%colexec.DefaultBatchSize
 		}
 
 		// if not hash on primary key, estimate the hashmap size after 8192 rows
 		//preAlloc to improve performance and reduce memory reAlloc
-		if !hashOnPK && !hb.IsDedup && hb.InputBatchRowCount > hashmap.HashMapSizeThreshHold && i == hashmap.HashMapSizeEstimate {
+		if estimateSize && i >= hashmap.HashMapSizeEstimate {
+			estimateSize = false
 			if useIntHashMap {
 				groupCount := hb.IntHashMap.GroupCount()
 				rate := float64(groupCount) / float64(i)
@@ -721,8 +725,6 @@ buildUnits:
 			}
 		}
 
-		vecIdx1 := i / colexec.DefaultBatchSize
-		vecIdx2 := i % colexec.DefaultBatchSize
 		if vecIdx1 != lastBatch {
 			if err = hb.evalBatch(vecIdx1, proc); err != nil {
 				return err
@@ -756,14 +758,6 @@ buildUnits:
 			}
 		}
 		for k, v := range vals[:n] {
-			if hb.IsDedup && hb.OnDuplicateAction == plan.Node_UPDATE {
-				group := int32(v)
-				if zvals[k] == 0 || v == 0 {
-					group = 0
-				}
-				hb.Sels.Insert(group, int32(i+k))
-				continue
-			}
 
 			if zvals[k] == 0 || v == 0 {
 				continue
@@ -1032,7 +1026,10 @@ buildUnits:
 		hb.InputBatchRowCount = hb.Batches.RowCount()
 	}
 
-	return hb.Sels.Finalize(int(hb.GetGroupCount()), hb.InputBatchRowCount, proc.Mp())
+	if err := hb.Sels.Finalize(int(hb.GetGroupCount()), hb.InputBatchRowCount, proc.Mp()); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (hb *HashmapBuilder) resetHashStateForRebuild(proc *process.Process) {
@@ -1049,7 +1046,7 @@ func (hb *HashmapBuilder) resetHashStateForRebuild(proc *process.Process) {
 	}
 	hb.Sels.Free(proc.Mp())
 	hb.uniqueKeys.free(proc.Mp())
-	hb.FreeTemporaryVectors(proc)
+	hb.ClearEvaluatedKeys()
 	for i := range hb.executors {
 		if hb.executors[i] != nil {
 			hb.executors[i].ResetForNextQuery()

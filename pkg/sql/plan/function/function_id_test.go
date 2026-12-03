@@ -737,10 +737,14 @@ var predefinedFunids = map[int]int{
 	SQL_TVF_DISCONNECT:            566,
 	LAST_KAFKA_MESSAGE_ID:         567,
 	ENUM_DISPLAY_TO_INDEX:         568,
+	FIRST_ROW:                     637,
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE: 599,
-	FUNCTION_END_NUMBER:         600,
+	IVF_EXACT_PK_IN:             638,
+	COMPRESS_V2:                 639,
+	UNCOMPRESS_V2:               640,
+	FUNCTION_END_NUMBER:         641,
 }
 
 func Test_funids(t *testing.T) {

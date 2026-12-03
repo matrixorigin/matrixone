@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -43,6 +45,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	client2 "github.com/matrixorigin/matrixone/pkg/queryservice/client"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/version"
@@ -206,17 +209,17 @@ func New(
 		zap.Duration("CNTransferTxnLifespanThreshold", e.config.cnTransferTxnLifespanThreshold),
 	)
 
+	e.localInsertObjects = colexec.NewLocalInsertObjectRegistry(ctx, e.fs, 500_000)
 	return e
 }
 
 func (e *Engine) Close() error {
 	e.workspaceCloseOnce.Do(func() {
+		e.workspaceCloseErr = errors.Join(e.CloseLocalInsertObjects(), e.CloseStatementObjects())
 		deadline := time.Now().Add(unpublishedPendingCloseDrainTimeout)
-		e.workspaceCloseErr = e.closeWorkspaceGC(deadline)
+		e.workspaceCloseErr = errors.Join(e.workspaceCloseErr, e.closeWorkspaceGC(deadline))
 		if e.gcPool != nil {
-			if err := e.gcPool.ReleaseTimeout(max(time.Millisecond, time.Until(deadline))); e.workspaceCloseErr == nil {
-				e.workspaceCloseErr = err
-			}
+			e.workspaceCloseErr = errors.Join(e.workspaceCloseErr, e.gcPool.ReleaseTimeout(max(time.Millisecond, time.Until(deadline))))
 		}
 		e.dynamicCtx.Close()
 		// Keep dependencies reachable for a detached cleanup attempt on timeout.
@@ -226,6 +229,16 @@ func (e *Engine) Close() error {
 		}
 	})
 	return e.workspaceCloseErr
+}
+
+// CloseLocalInsertObjects is called after the CN has drained its pipelines.
+func (e *Engine) CloseLocalInsertObjects() error {
+	if e.localInsertObjects == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return e.localInsertObjects.Close(ctx)
 }
 
 func (e *Engine) fillDefaults() {
@@ -354,7 +367,7 @@ func (e *Engine) loadDatabaseFromStorage(
 	name string,
 	op client.TxnOperator,
 ) (*cache.DatabaseItem, error) {
-	sql := fmt.Sprintf(catalog.MoDatabaseAllQueryFormat, accountID, name)
+	sql := fmt.Sprintf(catalog.MoDatabaseAllQueryFormat, accountID, sqlquote.String(name))
 	now := time.Now()
 	defer func() {
 		if time.Since(now) > time.Second {
@@ -717,7 +730,7 @@ func (e *Engine) Delete(ctx context.Context, name string, op client.TxnOperator)
 		return err
 	}
 	res, err := execReadSql(
-		ctx, op, fmt.Sprintf(catalog.MoDatabaseRowidQueryFormat, accountId, name), true,
+		ctx, op, fmt.Sprintf(catalog.MoDatabaseRowidQueryFormat, accountId, sqlquote.String(name)), true,
 	)
 	if err != nil {
 		return err
@@ -1174,6 +1187,7 @@ func (e *Engine) BuildBlockReaders(
 	}
 
 	hint, mainFilter, owned, err := prepareMembershipFilter(
+		ctx,
 		hint,
 		docfilter.AdmissionForService(e.service),
 	)
@@ -1352,6 +1366,13 @@ func (e *Engine) RunGCScheduler(ctx context.Context) {
 			e.snapshotMgr.MaybeStartGC()
 		}
 	}
+}
+
+func (e *Engine) NewLocalInsertObjectStream() *colexec.LocalInsertObjects {
+	if e.localInsertObjects == nil {
+		return nil
+	}
+	return e.localInsertObjects.NewStream()
 }
 
 // gcPartitionState runs GC for partition states

@@ -147,20 +147,16 @@ type IOVectorCache interface {
 	Close(ctx context.Context)
 }
 
-var slowCacheReadThreshold = time.Second * 0
-
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	return readCacheWith(ctx, cache, vector, cache.Read)
+}
+
+func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
 	if vector.allDone() {
 		return nil
 	}
 
-	if slowCacheReadThreshold > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, slowCacheReadThreshold, moerr.CauseReadCache)
-		defer cancel()
-	}
-
-	err := cache.Read(ctx, vector)
+	err := read(ctx, vector)
 	if err != nil {
 
 		if errors.Is(err, context.DeadlineExceeded) {

@@ -92,7 +92,7 @@ func NewAwsSDKv2(
 	perfCounterSets []*perfcounter.CounterSet,
 ) (*AwsSDKv2, error) {
 
-	if err := args.validate(); err != nil {
+	if err := args.validate(ctx); err != nil {
 		return nil, err
 	}
 
@@ -998,7 +998,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 			defer LogEvent(ctx, str_retryable_reader_new_reader_end)
 			var rang string
 			if max != nil {
-				rang = fmt.Sprintf("bytes=%d-%d", offset, *max)
+				rang = fmt.Sprintf("bytes=%d-%d", offset, *max-1) // HTTP includes the last byte
 			} else {
 				rang = fmt.Sprintf("bytes=%d-", offset)
 			}
@@ -1090,21 +1090,53 @@ func (a *AwsSDKv2) mapError(err error, path string) error {
 	return err
 }
 
-// explicitAWSConfig only consults the environment for the non-secret region.
-// S3 and STS share this mode so role refresh cannot rediscover another principal.
-func explicitAWSConfig(o ObjectStorageArguments, provider aws.CredentialsProvider, client *nethttp.Client) aws.Config {
-	region := o.Region
+func explicitAWSRegion(region string) string {
 	if region == "" {
-		// Preserve region compatibility without discovering environment credentials.
 		region = os.Getenv("AWS_REGION")
 		if region == "" {
 			region = os.Getenv("AWS_DEFAULT_REGION")
 		}
 	}
+	return region
+}
+
+// explicitAWSConfig only consults the environment for the non-secret region.
+// S3 and STS share this mode so role refresh cannot rediscover another principal.
+func explicitAWSConfig(o ObjectStorageArguments, provider aws.CredentialsProvider, client *nethttp.Client) aws.Config {
 	return aws.Config{
-		Region: region, Credentials: provider, HTTPClient: client,
+		Region: explicitAWSRegion(o.Region), Credentials: provider, HTTPClient: client,
 		Logger: logutil.GetS3Logger(), Retryer: func() aws.Retryer { return newAWSRetryer() },
 	}
+}
+
+func (a *AwsSDKv2) sqlReadProvider() string {
+	opts := a.client.Options()
+	if opts.BaseEndpoint != nil {
+		return sqlReadEndpointProvider(*opts.BaseEndpoint)
+	}
+	return awsRegionalReadProvider(opts.Region,
+		opts.EndpointOptions.UseFIPSEndpoint == aws.FIPSEndpointStateEnabled,
+		opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateEnabled,
+	)
+}
+
+func awsRegionalReadProvider(region string, useFIPS, useDualStack bool) string {
+	// The SDK normalizes FIPS region aliases when it binds a request.
+	effectiveRegion := strings.ReplaceAll(region, "-fips-", "-")
+	effectiveRegion = strings.ReplaceAll(effectiveRegion, "fips-", "")
+	effectiveRegion = strings.ReplaceAll(effectiveRegion, "-fips", "")
+	if effectiveRegion == "" {
+		return sqlReadEndpointPrefix
+	}
+	useFIPS = useFIPS || effectiveRegion != region
+	// Resolve the service host locally, without a bucket or credential.
+	endpoint, err := s3.NewDefaultEndpointResolverV2().ResolveEndpoint(context.Background(), s3.EndpointParameters{
+		Region: &effectiveRegion, UseFIPS: &useFIPS, UseDualStack: &useDualStack,
+	})
+	if err != nil {
+		return sqlReadEndpointPrefix
+	}
+	return sqlReadEndpointPrefix + strings.ToLower(endpoint.URI.Host)
 }
 
 func (o ObjectStorageArguments) credentialsProviderForAwsSDKv2(ctx context.Context) (aws.CredentialsProvider, error) {

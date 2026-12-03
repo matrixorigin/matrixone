@@ -214,6 +214,9 @@ message PreInsert {
   bool is_old_update = 10;
   bool is_new_update = 11;
   bool reject_zero_temporal = 12;
+  reserved 13;
+  reserved "preserve_auto_values";
+  repeated string preserved_auto_cols = 14;
 }
 
 message PostDml {
@@ -241,6 +244,7 @@ message LockTarget {
   bool lock_table_at_the_end = 10;
   plan.ObjectRef obj_ref = 11;
   int32 partition_col_idx_in_bat = 12;
+  bool require_exact_rows = 13;
 }
 
 message LockOp {
@@ -310,8 +314,7 @@ message DedupJoin {
   repeated plan.Type dedup_col_types = 11 [(gogoproto.nullable) = false];
   repeated plan.Type left_types = 12 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 13 [(gogoproto.nullable) = false];
-  repeated int32 update_col_idx_list = 14;
-  repeated plan.Expr update_col_expr_list = 15;
+  reserved 14, 15, 22, 23;
   int32 del_col_idx = 16;
   // Parallel arrays for the REPLACE INTO merged main-table scan. Each entry
   // at index i means: at probe time, when the build bucket for a row is hit,
@@ -338,8 +341,7 @@ message RightDedupJoin {
   repeated plan.Type dedup_col_types = 11 [(gogoproto.nullable) = false];
   repeated plan.Type left_types = 12 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 13 [(gogoproto.nullable) = false];
-  repeated int32 update_col_idx_list = 14;
-  repeated plan.Expr update_col_expr_list = 15;
+  reserved 14, 15;
   int32 del_col_idx = 16;
 }
 
@@ -667,8 +669,11 @@ message ProcessInfo {
   // Statement-level INSERT IGNORE semantics used by casts in remote pipelines.
   // Absent in messages from older CNs, which safely decodes as false.
   bool statement_runtime_ignore = 13;
+  // The coordinator installed max_execution_time for this read-only statement.
+  // The RPC context separately carries the effective timeout.
+  bool max_execution_time_active = 14;
   // Set only after the caller has probed the destination's handoff support.
-  uint32 workspace_handoff_version = 14;
+  uint32 workspace_handoff_version = 17;
   bytes workspace_handoff_fragment = 15;
   uint32 workspace_handoff_attempt = 16;
 }

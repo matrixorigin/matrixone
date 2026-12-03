@@ -300,7 +300,7 @@ func TestRemoteWorkspaceHandoffMixedRedeliveryPreservesObjectBlocks(t *testing.T
 func TestRemoteWorkspaceHandoffPartlyRepeatedRecordIsPublishedOnce(t *testing.T) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
 	budget := process.MustNewHashBuildBudget(16<<20, 8<<20)
 	parent, err := budget.OpenGeneration(1)
@@ -392,7 +392,7 @@ func TestRemoteWorkspaceHandoffSharedSourceRefusalStaysUnknown(t *testing.T) {
 		setup func(*Transaction, string)
 	}{
 		{"ccpr", func(txn *Transaction, _ string) { txn.isCCPRTxn = true }},
-		{"clone", func(txn *Transaction, _ string) { txn.isCloneTxn = true }},
+		{"clone", func(txn *Transaction, _ string) { txn.isCloneTxn.Store(true) }},
 		{"existing-owner", func(txn *Transaction, name string) {
 			txn.engine.unpublishedPending.ownedNames = map[string]map[*Transaction]struct{}{name: {txn: {}}}
 		}},
@@ -578,7 +578,7 @@ func TestRemoteWorkspaceHandoffRealWriterAndCoordinatorRecord(t *testing.T) {
 	fs, err := colexec.GetSharedFSFromProc(remote.proc)
 	require.NoError(t, err)
 	remote.engine.fs, coordinator.engine.fs = fs, fs
-	coordinator.cnObjsSummary = make(map[types.Objectid]Summary)
+	coordinator.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	coordinator.batchSelectList = make(map[*batch.Batch][]int64)
 	scope := ioutil.RemoteWorkspaceHandoffScope{
 		Version: ioutil.RemoteWorkspaceHandoffVersion1, TxnID: string(remote.op.Txn().ID),

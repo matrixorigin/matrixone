@@ -273,6 +273,10 @@ func (m *StrHashMap) SetResizeAdmission(admit hashtable.ResizeAdmission) {
 	m.hashMap.SetResizeAdmission(admit)
 }
 
+func (m *StrHashMap) GroupCapacity() uint64 {
+	return m.hashMap.PlanResize(0).TargetMaxElemCount
+}
+
 func (m *StrHashMap) GroupCount() uint64 {
 	return m.rows
 }

@@ -17,6 +17,7 @@ package iscp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -324,28 +325,32 @@ func ftRowDataBytes(pk any, include []any) int {
 	return n
 }
 
-// rowText joins the indexed columns with '\n' (matching fulltext2_create's build
-// tokenization). If ANY indexed column is NULL the doc yields no tokens — the
-// whole-doc-skip the create-TVF's rowTerms does — so CREATE and CDC tokenize a
-// row identically (a doc's searchability must not depend on which path indexed
-// it). For a json parser each column is flattened to its leaf values PER COLUMN
-// (FlattenJSONColumn), exactly as rowTerms does, so CdcTokenizer then just ngrams the
-// flattened text (it no longer re-flattens). A datalink column is resolved to its file
-// CONTENT via load_text (datalinkText) — parity with the sync build's GetPlainText, so
-// identical values index identically whether seen at CREATE or via CDC; a resolution error
-// is propagated (the CDC iteration retries), matching the sync build.
+// rowText joins the non-NULL indexed columns with '\n' (matching
+// fulltext2_create's build tokenization). A SQL NULL content column contributes no
+// text; the other indexed columns remain searchable. For a json parser each column
+// is flattened to its leaf values PER COLUMN (FlattenJSONColumn), exactly as rowTerms
+// does, so CdcTokenizer then just ngrams the flattened text (it no longer re-flattens).
+// A datalink column is resolved to its file CONTENT via load_text (datalinkText) —
+// parity with the sync build's GetPlainText, so identical values index identically
+// whether seen at CREATE or via CDC; a resolution error is propagated (the CDC
+// iteration retries), matching the sync build.
 func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, error) {
-	for _, pos := range w.textPos {
-		if row[pos] == nil {
-			return "", nil
-		}
-	}
 	isJSON := fulltext2.IsJSONParser(w.cfg.Parser)
 	jsonValue := fulltext2.IsJSONValueParser(w.cfg.Parser)
 	var b strings.Builder
 	for i, pos := range w.textPos {
-		if i > 0 {
-			b.WriteByte('\n')
+		value := row[pos]
+		if value == nil {
+			continue
+		}
+		columnType := types.T(w.textTypes[i])
+		if columnType == types.T_datalink {
+			// Like CREATE, pass the resolved file content to the parser.
+			content, err := w.datalinkText(ctx, ftRowText(value))
+			if err != nil {
+				return "", err
+			}
+			value = content
 		}
 		if isJSON {
 			// json_value keeps each value as a separable '\n'-joined whole token (matched
@@ -353,25 +358,34 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 			var ft []byte
 			var err error
 			if jsonValue {
-				ft, err = fulltext2.FlattenJSONValueColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONValueColumn(value)
 			} else {
-				ft, err = fulltext2.FlattenJSONColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONColumn(value)
 			}
 			if err != nil {
+				// Released writers accepted partial-NULL rows without parsing
+				// their JSON text. This includes text read from a DATALINK.
+				// Emit the event so an upsert can replace previous postings.
+				if (columnType.IsMySQLString() || columnType == types.T_datalink) &&
+					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
+					slices.ContainsFunc(w.textPos, func(pos int32) bool { return row[pos] == nil }) {
+					continue
+				}
 				return "", err
+			}
+			if b.Len() > 0 {
+				b.WriteByte('\n')
 			}
 			b.Write(ft)
-		} else if types.T(w.textTypes[i]) == types.T_datalink {
-			// Resolve the datalink to its file CONTENT (parity with the sync build). Any
-			// resolution error is propagated so the CDC iteration retries (see datalinkText);
-			// with no resolver attached (unit tests) it indexes the URL string.
-			dt, err := w.datalinkText(ctx, ftRowText(row[pos]))
-			if err != nil {
-				return "", err
-			}
-			b.Write(dt)
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		if data, ok := value.([]byte); ok {
+			b.Write(data)
 		} else {
-			b.WriteString(ftRowText(row[pos]))
+			b.WriteString(ftRowText(value))
 		}
 	}
 	return b.String(), nil

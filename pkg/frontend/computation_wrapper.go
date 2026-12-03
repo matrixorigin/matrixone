@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -66,9 +67,8 @@ type TxnComputationWrapper struct {
 	runResult *util2.RunResult
 
 	ifIsExeccute bool
-	// stmtBorrowed means PrepareStmt or an ExecStmt caller owns the AST; this
-	// wrapper must not return it to the AST pool. The zero value intentionally
-	// means owned so ordinary wrappers preserve their existing lifecycle.
+	// stmtBorrowed identifies ASTs owned by a prepared handle, plan cache, or
+	// ExecStmt caller. The zero value means the wrapper owns the AST.
 	stmtBorrowed bool
 	uuid         uuid.UUID
 	//holds values of params in the PREPARE
@@ -302,14 +302,24 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
-		cwft.plan, err = buildPlanWithPrepareMode(
-			execCtx.reqCtx,
-			cwft.ses,
-			cwft.ses.GetTxnCompileCtx(),
-			cwft.stmt,
-			execCtx.input.isPreparedExpr(),
-		)
+		cwft.plan, err = withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
+			return buildPlanWithPrepareMode(
+				execCtx.reqCtx,
+				cwft.ses,
+				cwft.ses.GetTxnCompileCtx(),
+				cwft.stmt,
+				execCtx.input.isPreparedExpr(),
+			)
+		})
 		if err != nil {
+			return nil, err
+		}
+	}
+
+	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
+	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
+	if !isPreparedExecution {
+		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
 	}
@@ -333,7 +343,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 	}
 
-	if !cwft.ses.IsBackgroundSession() {
+	if !cwft.ses.IsBackgroundSession() && !isPreparedExecution {
 		cwft.ses.SetPlan(cwft.plan)
 		authStats, err := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), cwft.ses.(*Session))
 		if err != nil {
@@ -342,7 +352,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		stats.PermissionAuth.Add(&authStats)
 	}
 
-	if _, isTextProtExecute := cwft.stmt.(*tree.Execute); isTextProtExecute || execCtx.input.isBinaryProtExecute {
+	if isPreparedExecution {
 		owner, ownerErr := preparedStatementOwner(execCtx.reqCtx, cwft.ses)
 		if ownerErr != nil {
 			return nil, ownerErr
@@ -366,11 +376,6 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			}
 			if !cwft.ses.IsBackgroundSession() {
 				authStats, err := authenticatePreparedStatement(execCtx.reqCtx, owner, stmt, plan, execCtx.prepareStmt)
-				if err != nil {
-					return nil, err
-				}
-				stats.PermissionAuth.Add(&authStats)
-				authStats, err = checkResultQueryPrivilege(cwft.proc, plan, execCtx.reqCtx, cwft.ses.GetService(), owner)
 				if err != nil {
 					return nil, err
 				}
@@ -409,6 +414,14 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.stmt = stmt
 				cwft.stmtBorrowed = true
 			}
+		}
+		if !cwft.ses.IsBackgroundSession() {
+			cwft.ses.SetPlan(cwft.plan)
+			authStats, err := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), owner)
+			if err != nil {
+				return nil, err
+			}
+			stats.PermissionAuth.Add(&authStats)
 		}
 		refreshProcessStmtProfileForPreparedStmt(cwft.proc, stmt)
 		originSQL = sql
@@ -677,9 +690,11 @@ func initExecuteStmtParamWithResolver(
 func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareParamKind {
 	switch mysqlType {
 	case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
-		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR:
+		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_BIT:
 		return vector.PrepareParamInteger
-	case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE:
+	case defines.MYSQL_TYPE_FLOAT:
+		return vector.PrepareParamFloat32
+	case defines.MYSQL_TYPE_DOUBLE:
 		return vector.PrepareParamFloat
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return vector.PrepareParamDecimal
@@ -696,13 +711,22 @@ func initExecuteStmtParamWithResolverInSession(
 	execPlan *plan.Execute,
 	stmtName string,
 	resolve preparedSchemaResolver,
-) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
+) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, err error) {
+	finishBinding := startMaxExecutionBinding(execCtx)
+	defer func() {
+		if finishBinding != nil {
+			err = finishBinding(err)
+		}
+	}()
 	reqCtx := execCtx.reqCtx
 	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
 		stmtName = execPlan.GetName()
 	}
 	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
+		return nil, nil, nil, "", false, err
+	}
+	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner); err != nil {
 		return nil, nil, nil, "", false, err
 	}
 	execCtx.prepareStmt = prepareStmt
@@ -794,7 +818,7 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	needRebuild := prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints
 
 	// Rebuild the plan when catalog schema, session temporary-table name
@@ -838,7 +862,27 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.optimizerHints = currentOptimizerHints
+		prepareStmt.needsRebuild = false
 	}
+
+	// A rebuilt plan and its old cached compile must never be paired, even
+	// when this execution expires before its new compile starts.
+	hadStaleCompile := needRebuild && prepareStmt.compile != nil
+	if hadStaleCompile {
+		prepareStmt.compile.FreeOperator()
+		prepareStmt.compile.SetIsPrepare(false)
+		prepareStmt.compile.Release()
+		prepareStmt.compile = nil
+	}
+
+	if finishBinding != nil {
+		finishBinding(nil)
+		finishBinding = nil
+	}
+	if err := startMaxExecutionForPlan(execCtx, preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
+	}
+	reqCtx = execCtx.reqCtx
 
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears
@@ -849,12 +893,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// query); recompiling would fail with ErrCantCompileForPrepare on every
 	// execution, so leave it to the regular compile path (isPrepare=false).
 	// See: https://github.com/matrixorigin/matrixone/issues/25614
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
-
+	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
@@ -1233,6 +1272,10 @@ func createCompile(
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
 	)
+	if responder := ses.GetResponser(); responder != nil {
+		capability := responder.GetU32(CAPABILITY)
+		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
+	}
 	retCompile.SetIsPrepare(isPrepare)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL
@@ -1284,6 +1327,9 @@ func buildPlanForCompileRetry(
 		ctx, ses, compilerContext, stmt, forcePrepare)
 	if err != nil {
 		return nil, err
+	}
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	// Forced SET-expression plans were already normalized from the parser's
 	// global one-based ordinals. Generic prepared plans retain the existing

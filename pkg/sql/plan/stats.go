@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1367,14 +1368,18 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 		}
 
 	case plan.Node_FILTER:
-		//filters which can not push down to scan nodes. hard to estimate selectivity
-		node.Stats.Outcnt = childStats.Outcnt * 0.05
-		if node.Stats.Outcnt < 1 {
-			node.Stats.Outcnt = 1
-		}
 		node.Stats.Cost = childStats.Cost
-		node.Stats.Selectivity = 0.05
 		node.Stats.BlockNum = childStats.BlockNum
+		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+			// Every input row can pass write validation. Size the downstream
+			// operators for that case, including when IGNORE can skip a row.
+			node.Stats.Outcnt = childStats.Outcnt
+			node.Stats.Selectivity = 1
+			break
+		}
+		// Selectivity is hard to estimate for filters that cannot be pushed down.
+		node.Stats.Outcnt = max(1, childStats.Outcnt*0.05)
+		node.Stats.Selectivity = 0.05
 
 	case plan.Node_FUNCTION_SCAN:
 		if !computeFunctionScan(node.TableDef.TblFunc.Name, node.TblFuncExprList, node.Stats) {
@@ -1408,6 +1413,10 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 			node.Stats.Selectivity = childStats.Selectivity
 			node.Stats.BlockNum = childStats.BlockNum
 		}
+	}
+
+	if builder.repeatedUpdateStats != nil {
+		builder.applyRepeatedUpdateStats(nodeID)
 	}
 
 	// LIMIT caps the output cardinality. It never increases an estimate, and a
@@ -1495,7 +1504,7 @@ func literalUint64ForStats(expr *plan.Expr, builder *QueryBuilder) (uint64, bool
 		return 0, false
 	}
 	value, ok := getLiteralUint64(expr)
-	if !ok && !containsDynamicParam(expr) {
+	if !ok && !containsDynamicParam(expr) && !defines.IsAuthorizationViewBinding(builder.GetContext()) {
 		folded, err := ConstantFold(
 			batch.EmptyForConstFoldBatch,
 			DeepCopyExpr(expr),
@@ -1757,6 +1766,7 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		currentBlockSel := 1.0
 		if s != nil {
 			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
+			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
 			currentBlockSel = estimateFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s)
 		}
 		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。
@@ -2189,6 +2199,9 @@ func orSelectivity(s1, s2 float64) float64 {
 
 func HasShuffleInPlan(qry *plan.Query) bool {
 	for _, node := range qry.GetNodes() {
+		if IsZeroScalarPrivilegeCarrier(node) {
+			continue
+		}
 		if node.NodeType != plan.Node_TABLE_SCAN && node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle {
 			return true
 		}
@@ -2299,6 +2312,9 @@ func CalcQueryDOP(p *plan.Plan, ncpu int32, lencn int, typ ExecType) {
 	qry := p.GetQuery()
 	if typ == ExecTypeTP || ncpu == 1 {
 		for i := range qry.Nodes {
+			if IsZeroScalarPrivilegeCarrier(qry.Nodes[i]) {
+				continue
+			}
 			qry.Nodes[i].Stats.Dop = 1
 		}
 		return
@@ -2319,7 +2335,7 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 	hasExprBasedShuffle := false
 	hasForceOneCN := false
 	for _, node := range qry.GetNodes() {
-		if node == nil {
+		if node == nil || IsZeroScalarPrivilegeCarrier(node) {
 			continue
 		}
 		if node.GetStats().GetForceOneCN() {
@@ -2353,7 +2369,7 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 	canUseMultiCN := !txnHaveDDL && !hasExprBasedShuffle && !hasForceOneCN
 	ret := ExecTypeTP
 	for _, node := range qry.GetNodes() {
-		if node == nil {
+		if node == nil || IsZeroScalarPrivilegeCarrier(node) {
 			continue
 		}
 		switch node.NodeType {
@@ -2469,6 +2485,9 @@ func PrintStats(qry *plan.Query) string {
 	buf := bytes.NewBuffer(make([]byte, 0, 1024*64))
 	buf.WriteString("Print Stats: \n")
 	for _, node := range qry.GetNodes() {
+		if IsZeroScalarPrivilegeCarrier(node) {
+			continue
+		}
 		stats := node.Stats
 		buf.WriteString(fmt.Sprintf("Node ID: %v, Node Type %v, ", node.NodeId, node.NodeType))
 		if stats == nil {

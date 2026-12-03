@@ -17,6 +17,8 @@ package perfcounter
 import (
 	"context"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkUpdate(b *testing.B) {
@@ -27,4 +29,23 @@ func BenchmarkUpdate(b *testing.B) {
 		Update(ctx, func(c *CounterSet) {
 		})
 	}
+}
+
+func TestMergeStatementFileServiceCounters(t *testing.T) {
+	var worker, statement, plan, request, service CounterSet
+	original := globalCounterSet.FileService.S3.Get.Load()
+	ctx := WithCounterSet(t.Context(), &statement, globalCounterSet)
+	ctx = AttachBuildPlanMarkKey(ctx, &plan)
+	ctx = AttachS3RequestKey(ctx, &request)
+	Update(WithCounterSet(t.Context(), &worker), func(c *CounterSet) {
+		c.FileService.S3.Get.Add(1)
+		c.FileService.Cache.Disk.Hit.Add(3)
+	}, &service)
+
+	MergeStatementFileServiceCounters(ctx, &worker)
+	for _, c := range []*CounterSet{&statement, &plan, &request, &service} {
+		require.EqualValues(t, 1, c.FileService.S3.Get.Load())
+		require.EqualValues(t, 3, c.FileService.Cache.Disk.Hit.Load())
+	}
+	require.Equal(t, original+1, globalCounterSet.FileService.S3.Get.Load())
 }

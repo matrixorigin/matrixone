@@ -259,7 +259,7 @@ func TestBackportWorkspaceUnknownCommitProtectsSharedObject(t *testing.T) {
 	makeTxn := func() *Transaction {
 		op, closeOp := client.NewTestTxnOperator(ctx)
 		t.Cleanup(closeOp)
-		txn := &Transaction{op: op, proc: testutil.NewProc(t), engine: e, cnObjsSummary: make(map[types.Objectid]Summary), batchSelectList: make(map[*batch.Batch][]int64), deletedBlocks: &deletedBlocks{offsets: make(map[types.Blockid][]int64)}}
+		txn := &Transaction{op: op, proc: testutil.NewProc(t), engine: e, cnObjsSummary: make(map[uint64]map[types.Objectid]Summary), batchSelectList: make(map[*batch.Batch][]int64), deletedBlocks: &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}}
 		require.NoError(t, txn.proc.SetHashBuildBudgetForTesting(parent))
 		op.AddWorkspace(txn)
 		return txn

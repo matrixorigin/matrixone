@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -255,7 +256,11 @@ func getExprValueWithPrepareMeta(
 		},
 	}
 
-	//2.run the select
+	// SET expressions can read tables through scalar subqueries. Apply the
+	// active role rules to the generated SELECT before executing it.
+	if err := applyRoleRulesToSetExpression(execCtx, ses, compositedSelect, e, preparedExpression); err != nil {
+		return nil, err
+	}
 
 	//run the statement in the same session
 	ses.ClearResultBatches()
@@ -264,7 +269,11 @@ func getExprValueWithPrepareMeta(
 		reqCtx: execCtx.reqCtx,
 		ses:    ses,
 	}
-	defer tempExecCtx.Close()
+	tempExecCtx.inheritAuthorizationSnapshot(execCtx)
+	defer func() {
+		tempExecCtx.Close()
+		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+	}()
 	err = executeStmtInSameSession(
 		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression)
 	if err != nil {
@@ -403,7 +412,7 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 	if !ok || scopes == nil {
 		return false
 	}
-	name = strings.ToLower(name)
+	name = sqlcompat.ToLower(name)
 	for i := len(*scopes) - 1; i >= 0; i-- {
 		if _, ok := (*scopes)[i][name]; ok {
 			return true
@@ -1682,7 +1691,14 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	} else {
 		setColLength(col, typ.Width)
 	}
-	col.SetDecimal(typ.Scale)
+	// Text scale can carry a charset selector. The wire decimals field is
+	// reserved for numeric and temporal precision.
+	switch typ.Oid {
+	case types.T_char, types.T_varchar, types.T_text:
+		col.SetDecimal(0)
+	default:
+		col.SetDecimal(typ.Scale)
+	}
 }
 
 // errCodeRollbackWholeTxn denotes that the error code
@@ -1744,18 +1760,12 @@ func sessionRollsBackTxnOnError(ses FeSession, inputErr error) bool {
 }
 
 func isErrorRollbackWholeTxn(inputErr error) bool {
-	if inputErr == nil {
+	me, ok := errors.AsType[*moerr.Error](inputErr)
+	if !ok || me == nil {
 		return false
 	}
-	me, ok := inputErr.(*moerr.Error)
-	if !ok {
-		// This is not a moerr
-		return false
-	}
-	if _, has := errCodeRollbackWholeTxn[me.ErrorCode()]; has {
-		return true
-	}
-	return false
+	_, rollback := errCodeRollbackWholeTxn[me.ErrorCode()]
+	return rollback
 }
 
 func getRandomErrorRollbackWholeTxn() error {
@@ -1886,7 +1896,9 @@ func (ui *UserInput) isPreparedExpr() bool {
 }
 
 func (ui *UserInput) canUsePlanCache() bool {
-	return ui != nil && !ui.isSetExpression
+	// The SQL cache key does not include the directory proof for case-sensitive role targets.
+	return ui != nil && !ui.isSetExpression && (!ui.rewritePolicy.hasRoleRules() ||
+		ui.rewritePolicy.roleRules.lowerCaseTableNames == 1)
 }
 
 func (ui *UserInput) genSqlSourceType(ses FeSession) {
@@ -2283,8 +2295,6 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	}
 	setColFlag(c)
 
-	c.SetDecimal(col.Typ.Scale)
-
 	// For TIMESTAMPADD function compatibility with MySQL:
 	// GetResultColumnsFromPlan sets the return type based on input type and unit:
 	// - DATE input + date unit → DATE type (MYSQL_TYPE_DATE)
@@ -2514,17 +2524,18 @@ func extractTableDefColumns(erArray []ExecResult, ctx context.Context, dbName, t
 				TblName:    table,
 				DbName:     dbName,
 				ColId:      colNum,
-				Name:       strings.ToLower(colName),
+				Name:       sqlcompat.ToLower(colName),
 				OriginName: colName,
 				Hidden:     isHidden == 1,
 				Typ: plan.Type{
-					Id:           int32(typ.Oid),
-					Width:        typ.Width,
-					Scale:        typ.Scale,
-					Table:        table,
-					Enumvalues:   members,
-					EnumEncoding: typ.GetEnumEncoding(),
-					NotNullable:  !def.NullAbility,
+					Id:            int32(typ.Oid),
+					Width:         typ.Width,
+					Scale:         typ.Scale,
+					Table:         table,
+					Enumvalues:    members,
+					EnumEncoding:  typ.GetEnumEncoding(),
+					EnumCollation: typ.GetEnumCollation(),
+					NotNullable:   !def.NullAbility,
 				},
 				Default: def,
 			})

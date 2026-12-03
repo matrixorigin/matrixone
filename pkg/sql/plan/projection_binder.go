@@ -42,15 +42,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := b.ctx.groupByAst[astStr]; ok {
-		return &plan.Expr{
-			Typ: b.ctx.groups[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.groupTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return b.groupedColumnRef(colPos, 0)
 	}
 
 	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {
@@ -123,10 +115,20 @@ func (b *ProjectionBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32,
 }
 
 func (b *ProjectionBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	role := b.ctx.repeatedUpdateRole
+	if role != nil {
+		b.ctx.repeatedUpdateRole = nil
+		defer func() { b.ctx.repeatedUpdateRole = role }()
+	}
 	return b.havingBinder.BindAggFunc(funcName, astExpr, depth, isRoot)
 }
 
 func (b *ProjectionBinder) BindWinFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
+	role := b.ctx.repeatedUpdateRole
+	if role != nil {
+		b.ctx.repeatedUpdateRole = nil
+		defer func() { b.ctx.repeatedUpdateRole = role }()
+	}
 	return bindWindowFuncExpr(b, b.ctx, funcName, astExpr, depth, isRoot)
 }
 

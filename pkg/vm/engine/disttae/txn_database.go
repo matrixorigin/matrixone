@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -68,7 +69,7 @@ func (db *txnDatabase) Relations(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	sql := fmt.Sprintf(catalog.MoTablesInDBQueryFormat, aid, db.databaseName)
+	sql := fmt.Sprintf(catalog.MoTablesInDBQueryFormat, aid, sqlquote.String(db.databaseName))
 
 	res, err := execReadSql(ctx, db.op, sql, true)
 	if err != nil {
@@ -227,7 +228,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	colPKs = getColPks(accountId, db.databaseName, name, toDelTbl.tableDef.Cols, packer)
 
 	// 1.1 table rowid
-	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, db.databaseName, name)
+	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
 
 	rmFault := func() {}
 
@@ -261,7 +262,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	rowid = vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
 
 	// 1.2 table column rowids
-	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, db.databaseName, name, id), true)
+	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)
 	if err != nil {
 		return nil, err
 	}
@@ -500,8 +501,14 @@ func (db *txnDatabase) createWithID(
 	var packer *types.Packer
 	put := db.getEng().packerPool.Get(&packer)
 	defer put.Put()
-	var compositePk []byte // Declared here to be accessible in both block 3 and block 5
-	{                      // 3. Write create table batch, update tbl.rowiod
+	var compositePk []byte
+	var tableBatch *batch.Batch
+	defer func() {
+		if tableBatch != nil {
+			tableBatch.Clean(m)
+		}
+	}()
+	{ // 3. Write create table batch, update tbl.rowiod
 
 		db := tbl.db
 		if features.IsPartition(tbl.extraInfo.FeatureFlag) {
@@ -533,16 +540,7 @@ func (db *txnDatabase) createWithID(
 
 		compositePk = bat.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)
 
-		note := noteForCreate(tbl.tableId, tbl.tableName)
-		if useAlterNote {
-			note = noteForAlterIns(tbl.tableId, tbl.tableName)
-		}
-		_, err = txn.WriteBatch(INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0])
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
+		tableBatch = bat
 	}
 
 	{ // 4. Write create column batch
@@ -556,11 +554,9 @@ func (db *txnDatabase) createWithID(
 		if useAlterNote {
 			note = noteForAlterIns(tbl.tableId, tbl.tableName)
 		}
-		_, err = txn.WriteBatch(
-			INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-			catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0])
-		if err != nil {
-			bat.Clean(m)
+		ownedTable := tableBatch
+		tableBatch = nil
+		if err = txn.adoptCatalogCreate(note, ownedTable, bat); err != nil {
 			return err
 		}
 	}
@@ -600,7 +596,7 @@ func (db *txnDatabase) loadTableFromStorage(
 	)
 	// query table
 	{
-		tblSql := fmt.Sprintf(catalog.MoTablesAllQueryFormat, accountID, db.databaseName, name)
+		tblSql := fmt.Sprintf(catalog.MoTablesAllQueryFormat, accountID, sqlquote.String(db.databaseName), sqlquote.String(name))
 		var res executor.Result
 		res, err = execReadSql(ctx, db.op, tblSql, true)
 		if err != nil {
@@ -627,7 +623,7 @@ func (db *txnDatabase) loadTableFromStorage(
 
 	{
 		// fresh columns
-		colSql := fmt.Sprintf(catalog.MoColumnsAllQueryFormat, accountID, db.databaseName, name, tblid)
+		colSql := fmt.Sprintf(catalog.MoColumnsAllQueryFormat, accountID, sqlquote.String(db.databaseName), sqlquote.String(name), tblid)
 		var res executor.Result
 		res, err = execReadSql(ctx, db.op, colSql, true)
 		if err != nil {

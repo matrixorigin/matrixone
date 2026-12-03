@@ -151,75 +151,60 @@ func TestInsertIgnoreSpecialTypeOnRemoteCN(t *testing.T) {
 	})
 }
 
+func openBranchTestDatabase(t *testing.T, c embed.Cluster) (*sql.DB, string) {
+	t.Helper()
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+	admin, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, admin.Close()) })
+	name := strings.ToLower(strings.ReplaceAll(testutils.GetDatabaseName(t), "/", "_"))
+	execSQLDB(t, t.Context(), admin, "create database `"+name+"`")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		execSQLDB(t, ctx, admin, "drop database `"+name+"`")
+	})
+	// Select the schema on every pooled connection.
+	db, err := sql.Open("mysql", dsn+name)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return db, name
+}
+
 func TestDataBranchDiffAsFile(t *testing.T) {
-	embed.RunBaseClusterTests(t,
-		func(c embed.Cluster) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*240)
-			defer cancel()
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+		defer cancel()
+		db, dbName := openBranchTestDatabase(t, c)
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
-
-			port := cn1.GetServiceConfig().CN.Frontend.Port
-			dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port)
-			sqlDB, err := sql.Open("mysql", dsn)
-			require.NoError(t, err)
-			defer sqlDB.Close()
-
-			t.Log("single primary key diff with base snapshot")
-			runSinglePKWithBase(t, ctx, sqlDB)
-
-			t.Log("multi primary key diff with base snapshot")
-			runMultiPKWithBase(t, ctx, sqlDB)
-
-			t.Log("single primary key diff without branch base relationship")
-			runSinglePKNoBase(t, ctx, sqlDB)
-
-			t.Log("multi primary key diff without branch base relationship")
-			runMultiPKNoBase(t, ctx, sqlDB)
-
-			t.Log("large composite diff with multi column workload")
-			runLargeCompositeDiff(t, ctx, sqlDB)
-
-			t.Log("diff output splits updates into delete + insert (single pk)")
-			runUpdateSplitDiffAsFile(t, ctx, sqlDB)
-
-			t.Log("diff output splits updates into delete + insert (composite pk)")
-			runCompositeUpdateSplitDiffAsFile(t, ctx, sqlDB)
-
-			t.Log("diff output handles no-pk duplicates and null deletes")
-			runNoPKDuplicateDiffAsFile(t, ctx, sqlDB)
-
-			t.Log("diff output handles mixed types and string edge cases")
-			runComplexTypeDiffAsFile(t, ctx, sqlDB)
-
-			t.Log("sql diff handles rows containing NULL values")
-			runSQLDiffHandlesNulls(t, ctx, sqlDB)
-
-			t.Log("data branch create database populates metadata")
-			runBranchDatabaseMetadata(t, ctx, sqlDB)
-
-			t.Log("csv diff emits large range dataset that can be loaded back")
-			runCSVLoadSimple(t, ctx, sqlDB)
-
-			t.Log("csv diff covers rich data type payloads")
-			runCSVLoadRichTypes(t, ctx, sqlDB)
-
-			t.Log("diff output limit returns subset of full diff")
-			runDiffOutputLimitSubset(t, ctx, sqlDB)
-
-			t.Log("diff output limit without branch relationship returns subset of full diff")
-			runDiffOutputLimitNoBase(t, ctx, sqlDB)
-
-			t.Log("diff output limit with large base workload still returns subset of full diff")
-			runDiffOutputLimitLargeBase(t, ctx, sqlDB)
-
-			t.Log("diff output summary validates complex snapshot and branch divergence scenarios")
-			runDiffOutputSummaryComplex(t, ctx, sqlDB)
-
-			t.Log("diff output to stage and load via datalink")
-			runDiffOutputToStage(t, ctx, sqlDB)
-		})
+		for _, tc := range []struct {
+			name string
+			run  func(*testing.T, context.Context, *sql.DB, string)
+		}{
+			{"single_pk_with_base", runSinglePKWithBase},
+			{"composite_pk_with_base", runMultiPKWithBase},
+			{"single_pk_without_base", runSinglePKNoBase},
+			{"composite_pk_without_base", runMultiPKNoBase},
+			{"large_composite_diff", runLargeCompositeDiff},
+			{"single_pk_update_split", runUpdateSplitDiffAsFile},
+			{"composite_pk_update_split", runCompositeUpdateSplitDiffAsFile},
+			{"no_pk_duplicates_and_null_deletes", runNoPKDuplicateDiffAsFile},
+			{"mixed_types", runComplexTypeDiffAsFile},
+			{"sql_nulls", runSQLDiffHandlesNulls},
+			{"branch_database_metadata", runBranchDatabaseMetadata},
+			{"csv_round_trip", runCSVLoadSimple},
+			{"csv_rich_types", runCSVLoadRichTypes},
+			{"limit_with_base", runDiffOutputLimitSubset},
+			{"limit_without_base", runDiffOutputLimitNoBase},
+			{"limit_large_base", runDiffOutputLimitLargeBase},
+			{"summary", runDiffOutputSummaryComplex},
+			{"stage_round_trip", runDiffOutputToStage},
+		} {
+			t.Run(tc.name, func(t *testing.T) { tc.run(t, ctx, db, dbName) })
+		}
+	})
 }
 
 func dataBranchScaleRows(full, short int) int {
@@ -310,24 +295,16 @@ func runCloneCommitFailureRollbackKeepsSourceFiles(t *testing.T, parentCtx conte
 	require.Equal(t, 50, queryRowCount(t, ctx, db, "select count(*) from src where id mod 100 = 0"))
 }
 
-func runSinglePKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runSinglePKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "single_pk_base"
 	branch := "single_pk_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (id int primary key, value int, note varchar(32))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into `%s` values (1, 10, 'seed'), (2, 20, 'seed'), (3, 30, 'seed')", base))
@@ -350,24 +327,16 @@ func runSinglePKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runMultiPKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runMultiPKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "multi_pk_base"
 	branch := "multi_pk_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (org_id int, event_id int, quantity int, status varchar(16), primary key (org_id, event_id))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into `%s` values (1, 1, 100, 'seed'), (1, 2, 200, 'seed'), (2, 1, 300, 'seed')", base))
@@ -391,24 +360,16 @@ func runMultiPKWithBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runSinglePKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runSinglePKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "single_pk_nobranch_base"
 	target := "single_pk_nobranch_target"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (id int primary key, label varchar(20), amount int)", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (id int primary key, label varchar(20), amount int)", target))
@@ -431,24 +392,16 @@ func runSinglePKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, target, base)
 }
 
-func runMultiPKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runMultiPKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "multi_pk_nobranch_base"
 	target := "multi_pk_nobranch_target"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (region int, device_id int, reading int, note varchar(24), primary key (region, device_id))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (region int, device_id int, reading int, note varchar(24), primary key (region, device_id))", target))
@@ -471,26 +424,18 @@ func runMultiPKNoBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, target, base)
 }
 
-func runLargeCompositeDiff(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runLargeCompositeDiff(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*150)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "composite_base"
 	branch := "composite_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
 	baseRows := dataBranchScaleRows(10000, 2000)
 	insertRows := dataBranchScaleRows(800, 200)
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf(`
 create table %s (
@@ -553,24 +498,16 @@ from generate_series(%d, %d) as g`, branch, baseRows+1, baseRows+insertRows)
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runSQLDiffHandlesNulls(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runSQLDiffHandlesNulls(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*120)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "sql_null_base"
 	branch := "sql_null_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf(`
 create table %s (
@@ -606,25 +543,18 @@ insert into %s values
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runCSVLoadSimple(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runCSVLoadSimple(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*180)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "csv_massive_base"
 	target := "csv_massive_target"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
 	rowCount := dataBranchScaleRows(1000*100, int(objectio.BlockMaxRows)*2)
 
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (a int primary key, b int)", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s like %s", target, base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s select *, * from generate_series(1, %d) g", target, rowCount))
@@ -638,24 +568,17 @@ func runCSVLoadSimple(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, target, base)
 }
 
-func runCSVLoadRichTypes(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runCSVLoadRichTypes(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*180)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "csv_rich_types_base"
 	target := "csv_rich_types_target"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
 
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 	execSQLDB(t, ctx, db, fmt.Sprintf(`
 create table %s (
 	id int primary key,
@@ -688,22 +611,14 @@ insert into %s values
 	assertTablesEqual(t, ctx, db, dbName, target, base)
 }
 
-func runDiffOutputLimitSubset(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runDiffOutputLimitSubset(t *testing.T, parentCtx context.Context, db *sql.DB, _ string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "limit_base"
 	branch := "limit_branch"
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (id int primary key, val int, note varchar(16))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s values (1, 10, 'seed'), (2, 20, 'seed'), (3, 30, 'seed'), (4, 40, 'seed'), (5, 50, 'seed'), (6, 60, 'seed')", base))
@@ -756,22 +671,14 @@ func runDiffOutputLimitSubset(t *testing.T, parentCtx context.Context, db *sql.D
 	}
 }
 
-func runDiffOutputLimitNoBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runDiffOutputLimitNoBase(t *testing.T, parentCtx context.Context, db *sql.DB, _ string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "limit_nobranch_base"
 	target := "limit_nobranch_target"
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (id int primary key, val int, note varchar(16))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (id int primary key, val int, note varchar(16))", target))
@@ -801,23 +708,17 @@ func runDiffOutputLimitNoBase(t *testing.T, parentCtx context.Context, db *sql.D
 	}
 }
 
-func runDiffOutputLimitLargeBase(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runDiffOutputLimitLargeBase(t *testing.T, parentCtx context.Context, db *sql.DB, _ string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*180)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "limit_large_t1"
 	branch := "limit_large_t2"
-	rowCount := dataBranchScaleRows(8192*100, 8192*8)
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
+	// Both the update starting at 1 and the delete starting at 30000 span
+	// storage blocks. Keep five blocks in the race lane and 100 in the full test.
+	rowCount := dataBranchScaleRows(100*int(objectio.BlockMaxRows), 5*int(objectio.BlockMaxRows))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (a int primary key, b int, c time)", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s select *, *, '12:34:56' from generate_series(1, %d)g", base, rowCount))
@@ -830,49 +731,38 @@ func runDiffOutputLimitLargeBase(t *testing.T, parentCtx context.Context, db *sq
 
 	fullStmt := fmt.Sprintf("data branch diff %s against %s", branch, base)
 	fullRows := fetchDiffRowsAsStrings(t, ctx, db, fullStmt)
-	//require.Equal(t, 30, len(fullRows), fmt.Sprintf("full diff: %v", fullRows))
-	fmt.Println("full diff:", len(fullRows))
-
+	require.Greater(t, len(fullRows), int(objectio.BlockMaxRows))
+	fullSet := make(map[string]struct{}, len(fullRows))
+	for _, row := range fullRows {
+		fullSet[strings.Join(row, "||")] = struct{}{}
+	}
 	limitQuery := func(cnt int) {
+		t.Helper()
 		limitStmt := fmt.Sprintf("data branch diff %s against %s output limit %d", branch, base, cnt)
 		limitedRows := fetchDiffRowsAsStrings(t, ctx, db, limitStmt)
-
-		require.NotEmpty(t, limitedRows, "limited diff returned no rows")
-		require.LessOrEqual(t, len(limitedRows), cnt, fmt.Sprintf("limited diff returned too many rows: %v", limitedRows))
-
-		fullSet := make(map[string]struct{}, len(fullRows))
-		for _, row := range fullRows {
-			fullSet[strings.Join(row, "||")] = struct{}{}
-		}
+		require.NotEmpty(t, limitedRows)
+		require.LessOrEqual(t, len(limitedRows), cnt)
 		for _, row := range limitedRows {
 			_, ok := fullSet[strings.Join(row, "||")]
 			require.Truef(t, ok, "limited diff row not contained in full diff: %v", row)
 		}
 	}
 
-	limitQuery(len(fullRows) * 1 / 100)
+	limitQuery(len(fullRows) / 100)
 	limitQuery(len(fullRows) * 20 / 100)
 }
 
-func runDiffOutputSummaryComplex(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runDiffOutputSummaryComplex(t *testing.T, parentCtx context.Context, db *sql.DB, _ string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*150)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	seed := "summary_seed"
 	left := "summary_left"
 	right := "summary_right"
 	standaloneBase := "summary_standalone_base"
 	standaloneTarget := "summary_standalone_target"
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	// Divergent branch scenario to verify both target/base columns can be non-zero per metric.
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table %s (id int primary key, val int)", seed))
@@ -914,28 +804,22 @@ func runDiffOutputSummaryComplex(t *testing.T, parentCtx context.Context, db *sq
 	require.Greater(t, standaloneCount, int64(0), "standalone summary/count should report non-zero diff rows")
 }
 
-func runDiffOutputToStage(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runDiffOutputToStage(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*120)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "stage_base"
 	branch := "stage_branch"
 
 	stageDir := t.TempDir()
-	stageName := "stage_local_" + strings.ToLower(testutils.GetDatabaseName(t))
+	stageName := "stage_local_" + dbName
 	stageURL := fmt.Sprintf("file://%s", stageDir)
 
 	execSQLDB(t, ctx, db, "set role moadmin")
 	execSQLDB(t, ctx, db, fmt.Sprintf("create stage %s url = '%s'", stageName, stageURL))
 	defer execSQLDB(t, ctx, db, fmt.Sprintf("drop stage if exists %s", stageName))
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s`.`%s` (id int primary key, val int)", dbName, base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into `%s`.`%s` values (1, 10), (2, 20), (3, 30)", dbName, base))
@@ -990,24 +874,16 @@ func runDiffOutputToStage(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "split_pk_base"
 	branch := "split_pk_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (id int primary key, score int, note varchar(32))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into `%s` values (1, 10, 'seed'), (2, 20, 'seed'), (3, 30, 'seed')", base))
@@ -1030,24 +906,16 @@ func runUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.D
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runCompositeUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runCompositeUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "split_comp_base"
 	branch := "split_comp_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (org_id int, event_id int, qty int, note varchar(32), primary key (org_id, event_id))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf("insert into `%s` values (1, 1, 10, 'seed'), (1, 2, 20, 'seed'), (2, 1, 30, 'seed')", base))
@@ -1072,24 +940,16 @@ func runCompositeUpdateSplitDiffAsFile(t *testing.T, parentCtx context.Context, 
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runNoPKDuplicateDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runNoPKDuplicateDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*120)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "no_pk_base"
 	branch := "no_pk_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf("create table `%s` (id int, grp int, note varchar(32))", base))
 	execSQLDB(t, ctx, db, fmt.Sprintf(`insert into %s values
@@ -1127,24 +987,16 @@ func runNoPKDuplicateDiffAsFile(t *testing.T, parentCtx context.Context, db *sql
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runComplexTypeDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runComplexTypeDiffAsFile(t *testing.T, parentCtx context.Context, db *sql.DB, dbName string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*120)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
 	base := "complex_base"
 	branch := "complex_branch"
 	diffDir := t.TempDir()
 	diffLiteral := strings.ReplaceAll(diffDir, "'", "''")
-
-	execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-	defer func() {
-		execSQLDB(t, ctx, db, "use mo_catalog")
-		execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-	}()
-	execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
 
 	execSQLDB(t, ctx, db, fmt.Sprintf(`
 create table %s (
@@ -1186,13 +1038,13 @@ create table %s (
 	assertTablesEqual(t, ctx, db, dbName, branch, base)
 }
 
-func runBranchDatabaseMetadata(t *testing.T, parentCtx context.Context, db *sql.DB) {
+func runBranchDatabaseMetadata(t *testing.T, parentCtx context.Context, db *sql.DB, fixtureDB string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(parentCtx, time.Second*90)
 	defer cancel()
 
-	dbName := testutils.GetDatabaseName(t)
+	dbName := fixtureDB + "_metadata"
 	copyDB := dbName + "_copy"
 	tables := []string{"tbl_one", "tbl_two"}
 

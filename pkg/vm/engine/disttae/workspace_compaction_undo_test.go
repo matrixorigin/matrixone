@@ -34,17 +34,17 @@ import (
 func TestCompactionRetiresOnlyCapturedDeletes(t *testing.T) {
 	var a, b types.Blockid
 	b[0] = 1
-	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[types.Blockid][]int64{
+	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[uint64]map[types.Blockid][]int64{42: {
 		a: {1, 2},
 		b: {4},
-	}}}
-	undo := &workspaceCompactionUndo{deleted: map[types.Blockid][]int64{
-		a: {1, 2},
+	}}}}
+	undo := &workspaceCompactionUndo{deleted: map[deletedBlockKey][]int64{
+		{tableID: 42, blockID: a}: {1, 2},
 	}}
 	require.NoError(t, txn.retireCompactionDeletionsLocked(undo))
-	_, exists := txn.deletedBlocks.offsets[a]
+	_, exists := txn.deletedBlocks.offsets[42][a]
 	require.False(t, exists)
-	require.Equal(t, []int64{4}, txn.deletedBlocks.offsets[b])
+	require.Equal(t, []int64{4}, txn.deletedBlocks.offsets[42][b])
 }
 
 func TestCompactionTerminalFinalizationReleasesRetainedAccount(t *testing.T) {
@@ -191,26 +191,26 @@ func TestCompactionRetainedBatchRemainsChargedUntilRetirement(t *testing.T) {
 
 func TestCompactionRejectsConcurrentDeletesOnRewrittenBlock(t *testing.T) {
 	var id types.Blockid
-	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[types.Blockid][]int64{
+	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[uint64]map[types.Blockid][]int64{42: {
 		id: {1, 2},
-	}}}
-	undo := &workspaceCompactionUndo{deleted: map[types.Blockid][]int64{id: {1}}}
+	}}}}
+	undo := &workspaceCompactionUndo{deleted: map[deletedBlockKey][]int64{{tableID: 42, blockID: id}: {1}}}
 	require.True(t, moerr.IsMoErrCode(txn.retireCompactionDeletionsLocked(undo), moerr.ErrInvalidState))
-	require.Equal(t, []int64{1, 2}, txn.deletedBlocks.offsets[id])
+	require.Equal(t, []int64{1, 2}, txn.deletedBlocks.offsets[42][id])
 }
 
 func TestCompactionDoesNotPartiallyRetireChangedSnapshot(t *testing.T) {
 	var a, b types.Blockid
 	b[0] = 1
-	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[types.Blockid][]int64{
+	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: map[uint64]map[types.Blockid][]int64{42: {
 		a: {1},
 		b: {9},
-	}}}
-	undo := &workspaceCompactionUndo{deleted: map[types.Blockid][]int64{
-		a: {1},
-		b: {4},
+	}}}}
+	undo := &workspaceCompactionUndo{deleted: map[deletedBlockKey][]int64{
+		{tableID: 42, blockID: a}: {1},
+		{tableID: 42, blockID: b}: {4},
 	}}
 	require.True(t, moerr.IsMoErrCode(txn.retireCompactionDeletionsLocked(undo), moerr.ErrInvalidState))
-	require.Equal(t, []int64{1}, txn.deletedBlocks.offsets[a])
-	require.Equal(t, []int64{9}, txn.deletedBlocks.offsets[b])
+	require.Equal(t, []int64{1}, txn.deletedBlocks.offsets[42][a])
+	require.Equal(t, []int64{9}, txn.deletedBlocks.offsets[42][b])
 }

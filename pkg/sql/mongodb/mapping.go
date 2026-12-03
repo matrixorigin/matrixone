@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -105,7 +106,7 @@ func ParseTableMappingSpec(
 	mapping.Columns = make([]ColumnMapping, 0, len(columnDefs))
 	for i, column := range columnDefs {
 		planned := plannedColumns[i]
-		if !strings.EqualFold(column.Name.ColName(), planned.Name) {
+		if !sqlcompat.EqualFold(column.Name.ColName(), planned.Name) {
 			return TableMappingSpec{}, moerr.NewInternalError(ctx, "MongoDB parsed and planned column order diverged")
 		}
 		path := planned.Name

@@ -136,11 +136,9 @@ func LoadPersistedColumnData(
 		// The legacy physical-column mapping is intentionally gated by catalog
 		// tombstone identity: an ordinary three-column object can have the same
 		// physical metadata signature.
-		validatedTombstoneCommitTS, err = ioutil.ValidateTombstoneCommitTSColumn(
-			int(location.Rows()),
-			vecs[committsIdx].GetDownstreamVector(),
-		)
-		if err != nil && vecs[committsIdx].IsConstNull() {
+		cnCreated := false
+		if vecs[committsIdx].IsConstNull() {
+			// Resolve supported layouts before validation reports a missing column.
 			objectMeta, metaErr := objectio.FastLoadObjectMeta(ctx, &location, false, rt.Fs)
 			if metaErr != nil {
 				cleanupLoaded(true)
@@ -165,20 +163,22 @@ func LoadPersistedColumnData(
 					}
 					return nil, deletes, nil, err
 				}
-				validatedTombstoneCommitTS, err = ioutil.ValidateTombstoneCommitTSColumn(
-					int(location.Rows()),
-					vecs[committsIdx].GetDownstreamVector(),
-				)
-			} else if isCNCreatedTombstoneBlock(blockMeta) {
+			} else {
 				// CN-created tombstones persist only rowid and primary key. Their
 				// per-object CreatedAt is the logical commit timestamp, so keep
 				// the synthesized const-null vector for the caller to replace.
-				err = nil
+				cnCreated = isCNCreatedTombstoneBlock(blockMeta)
 			}
 		}
-		if err != nil {
-			cleanupLoaded(true)
-			return nil, deletes, nil, err
+		if !cnCreated {
+			validatedTombstoneCommitTS, err = ioutil.ValidateTombstoneCommitTSColumn(
+				int(location.Rows()),
+				vecs[committsIdx].GetDownstreamVector(),
+			)
+			if err != nil {
+				cleanupLoaded(true)
+				return nil, deletes, nil, err
+			}
 		}
 	}
 	if tsForAppendable != nil {

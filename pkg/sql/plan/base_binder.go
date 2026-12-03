@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -122,7 +124,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
 			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
+				name := sqlcompat.ToLower(exprImpl.ColName())
 				for i := len(*tmpScope) - 1; i >= 0; i-- {
 					curScope := (*tmpScope)[i]
 					if _, ok := curScope[name]; ok {
@@ -151,7 +153,13 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 				}
 			}
 		}
-		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
+		if exprImpl.StoredValue {
+			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
+				return b.impl.BindColRef(exprImpl, depth, isRoot)
+			})
+		} else {
+			expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
+		}
 
 	case *tree.SerialExtractExpr:
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
@@ -378,6 +386,9 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 			},
 		},
 	}
+	if b.builder != nil && b.builder.odkuValidationParams != nil {
+		b.builder.odkuValidationParams[param.GetP().Pos] = DeepCopyExpr(param)
+	}
 	if b.numericParamType != nil {
 		return appendCastBeforeExpr(b.GetContext(), param, *b.numericParamType)
 	}
@@ -511,27 +522,37 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
-		expr = &plan.Expr{
-			Typ: b.ctx.groups[groupPos].Typ,
-			Expr: &plan.Expr_Corr{
-				Corr: &plan.CorrColRef{
-					RelPos: b.ctx.groupTag,
-					ColPos: groupPos,
-					Depth:  depth,
-				},
-			},
-		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
+			return nil, err
 		}
-		return
+		return b.groupedColumnRef(groupPos, depth)
 	}
 
 	if colPos != NotFound {
+		rawSpecial := b.bindRawMySQLSpecialType
+		binding := b.ctx.bindingByTag[relPos]
+		if binding != nil && binding.indexBackfillRaw {
+			rawSpecial = true
+		}
 		// Display-wrapped special columns historically do not participate in
 		// this binder's bare-column accounting.
-		if b.bindRawMySQLSpecialType || !isEnumOrSetPlanType(typ) {
+		if rawSpecial || !isEnumOrSetPlanType(typ) {
 			b.boundCols = append(b.boundCols, table+"."+col)
+		}
+		if !rawSpecial {
+			ordinal, err := b.builder.projectedEmptyEnumOrdinal(binding, colPos)
+			if err != nil {
+				return nil, err
+			}
+			if ordinal != nil {
+				relPos, colPos = ordinal.GetCol().RelPos, ordinal.GetCol().ColPos
+				ordinal.Typ.NotNullable = typ.NotNullable
+				typ = &ordinal.Typ
+			}
+		}
+		if role := b.ctx.repeatedUpdateRole; role != nil && depth > 0 {
+			relPos, colPos = role.capture(relPos, colPos, *typ)
 		}
 
 		expr = &plan.Expr{
@@ -557,7 +578,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		// Preserve the column's correlation depth inside its display wrapper.
 		// Numeric contexts use the raw storage value instead.
-		if !b.bindRawMySQLSpecialType && isEnumOrSetPlanType(typ) {
+		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
 		}
 		if err != nil {
@@ -622,6 +643,13 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
+	udfResolutionCount := uint64(0)
+	udfExpansionDepth := uint32(0)
+	if b.builder != nil {
+		udfResolutionCount = b.builder.udfResolutionCount
+		udfExpansionDepth = b.builder.udfExpansionDepth
+	}
 	if b.numericSubqueryTarget != nil && !astExpr.Exists {
 		subCtx.numericProjectionTypes = []Type{*b.numericSubqueryTarget}
 	}
@@ -638,6 +666,8 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 
 	var nodeID int32
 	var err error
+	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
+	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
@@ -652,6 +682,22 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "unsupported select statement: %s", tree.String(astExpr, dialect.MYSQL))
+	}
+	if b.builder.zeroScalarRewriteGeneration != zeroScalarGeneration ||
+		b.builder.zeroScalarRetentionGeneration != zeroScalarRetention {
+		if err := b.builder.retainZeroScalarAuthorizationSources(nodeID, zeroLimitScalarHasControlFunction(astExpr.Select)); err != nil {
+			return nil, err
+		}
+	}
+	subCtx.zeroScalarRootNodeID = nodeID
+
+	if b.builder != nil {
+		subCtx.zeroScalarRootSourceSafe = zeroScalarSourceSafe && udfExpansionDepth == 0 &&
+			b.builder.udfExpansionDepth == 0 && b.builder.udfResolutionCount == udfResolutionCount
+		if subCtx.zeroScalarRootSourceSafe {
+			// SQL UDFs can reuse bound arguments after the original binding.
+			b.builder.hasZeroScalarSourceCandidate = true
+		}
 	}
 
 	rowSize := int32(len(subCtx.results))
@@ -1326,7 +1372,7 @@ func numericScalarVisibleCtes(owner *tree.Select, inherited map[string]*tree.CTE
 		visible[name] = cte
 	}
 	for _, cte := range owner.With.CTEs {
-		visible[strings.ToLower(string(cte.Name.Alias))] = cte
+		visible[sqlcompat.ToLower(string(cte.Name.Alias))] = cte
 	}
 	return visible
 }
@@ -1362,10 +1408,10 @@ func (b *baseBinder) numericScalarSources(
 	sources := make([]numericScalarSource, len(infos))
 	ctes = numericScalarVisibleCtes(owner, ctes)
 	for i := range infos {
-		sources[i].alias = strings.ToLower(infos[i].alias)
-		sources[i].name = strings.ToLower(infos[i].sourceName)
+		sources[i].alias = sqlcompat.ToLower(infos[i].alias)
+		sources[i].name = sqlcompat.ToLower(infos[i].sourceName)
 		if infos[i].source == nil && infos[i].sourceSchema == "" {
-			if cte := ctes[strings.ToLower(infos[i].sourceName)]; cte != nil {
+			if cte := ctes[sqlcompat.ToLower(infos[i].sourceName)]; cte != nil {
 				infos[i].source, infos[i].aliasCols = numericScalarCteSource(cte, infos[i].aliasCols)
 			} else {
 				infos[i].source, infos[i].aliasCols = numericProjectionCteSource(
@@ -1390,7 +1436,7 @@ func (b *baseBinder) numericScalarSources(
 				continue
 			}
 			for _, col := range cols {
-				sources[i].cols = append(sources[i].cols, strings.ToLower(col.Name))
+				sources[i].cols = append(sources[i].cols, sqlcompat.ToLower(col.Name))
 				sources[i].types = append(sources[i].types, numericAstTypedOperand(col.Typ))
 			}
 			sources[i].known = true
@@ -1403,7 +1449,7 @@ func (b *baseBinder) numericScalarSources(
 			continue
 		}
 		for pos := range infos[i].aliasCols {
-			sources[i].cols[pos] = strings.ToLower(string(infos[i].aliasCols[pos]))
+			sources[i].cols[pos] = sqlcompat.ToLower(string(infos[i].aliasCols[pos]))
 		}
 	}
 	return sources, true
@@ -1467,9 +1513,9 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			}
 			col := ""
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = strings.ToLower(selectExpr.As.Origin())
+				col = sqlcompat.ToLower(selectExpr.As.Origin())
 			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = strings.ToLower(name.ColName())
+				col = sqlcompat.ToLower(name.ColName())
 			}
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
@@ -1595,8 +1641,8 @@ func resolveNumericScalarColumn(
 	sources []numericScalarSource,
 	name *tree.UnresolvedName,
 ) (numericAstTypeScan, bool) {
-	column := strings.ToLower(name.ColName())
-	table := strings.ToLower(name.TblName())
+	column := sqlcompat.ToLower(name.ColName())
+	table := sqlcompat.ToLower(name.TblName())
 	found := false
 	var result numericAstTypeScan
 	for _, source := range sources {
@@ -2492,6 +2538,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if strings.EqualFold(funcName, defines.IvfExactPkInName) {
+		return b.bindIvfExactPkIn(astExpr.Exprs, depth)
+	}
 	if strings.EqualFold(funcName, "mod") && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
 	}
@@ -2542,9 +2591,11 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	if err != nil {
 		return nil, err
 	}
-	return bindFuncExprAndConstFold(
-		b.GetContext(), b.builder.compCtx.GetProcess(), name, []*plan.Expr{arg},
-	)
+	return b.bindFunction(name, []*plan.Expr{arg})
+}
+
+func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder.odkuValidationParams != nil)
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -2589,7 +2640,36 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	astArgs []tree.Expr,
 	depth int32,
 	repeatedLeft, repeatedRight bool,
-) (*plan.Expr, error) {
+) (boundExpr *plan.Expr, bindErr error) {
+	zeroScalarRewriteGeneration := uint64(0)
+	zeroScalarRetentionGeneration := uint64(0)
+	if b.builder != nil {
+		zeroScalarRewriteGeneration = b.builder.zeroScalarRewriteGeneration
+		zeroScalarRetentionGeneration = b.builder.zeroScalarRetentionGeneration
+	}
+	var requiredZeroScalarRoots map[int32]struct{}
+	builtinResult := false
+	defer func() {
+		if bindErr != nil || len(requiredZeroScalarRoots) == 0 {
+			return
+		}
+		missing := missingZeroScalarRoots(boundExpr, requiredZeroScalarRoots)
+		if len(missing) == 0 {
+			return
+		}
+		if !builtinResult || b.builder == nil || b.builder.zeroScalarRootCtx == nil || b.builder.isPrepareStatement {
+			boundExpr = nil
+			bindErr = moerr.NewNYI(b.GetContext(), "function with a correlated scalar LIMIT 0 argument may discard its table dependency")
+			return
+		}
+		for _, root := range missing {
+			if err := b.builder.retainZeroScalarAuthorizationSources(root, false); err != nil {
+				boundExpr, bindErr = nil, err
+				return
+			}
+		}
+		b.builder.zeroScalarRetentionGeneration++
+	}()
 	if (name == "utc_time" || name == "utc_timestamp") && len(astArgs) == 1 {
 		if _, ok := astArgs[0].(*tree.NumVal); !ok {
 			return nil, invalidUTCFunctionFSPError(b.GetContext(), name)
@@ -2756,6 +2836,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			}
 		}
 	}
+	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	var err error
 	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
@@ -2776,6 +2857,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 		if len(astArgs) == 2 {
 			//interval expr like 'interval 5 day'
 			if _, ok := astArgs[1].(*tree.TimeUnitExpr); ok {
+				if b.builder != nil && b.builder.zeroScalarRewriteGeneration != zeroScalarRewriteGeneration {
+					return nil, moerr.NewNYI(b.GetContext(), "function with a nested correlated scalar LIMIT 0 argument may discard its table dependency")
+				}
 				// rewrite interval function to ListExpr, and return directly
 				return &plan.Expr{
 					Typ: plan.Type{
@@ -2805,11 +2889,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	if b.builder != nil {
-		e, err := bindFuncExprAndConstFold(b.GetContext(), b.builder.compCtx.GetProcess(), name, args)
+		e, err := b.bindFunction(name, args)
 		if err == nil {
 			if isIfNull {
 				e.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
+			builtinResult = true
 			return e, nil
 		}
 		if !strings.Contains(err.Error(), "not supported") {
@@ -2823,6 +2908,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			if isIfNull {
 				builtinExpr.Typ.NotNullable = args[1].Typ.NotNullable || args[2].Typ.NotNullable
 			}
+			builtinResult = true
 			return builtinExpr, nil
 		}
 		if !strings.Contains(err.Error(), "not supported") {
@@ -2831,7 +2917,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 
 	// not a builtin func, look to resolve udf
-	if b.builder == nil {
+	if b.builder == nil || b.builder.roleRuleRowLocalWrite {
 		return nil, moerr.NewInvalidInputf(
 			b.GetContext(),
 			"function '%s' is not allowed in this expression",
@@ -2843,7 +2929,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
-
+	if (b.builder.zeroScalarRewriteGeneration != zeroScalarRewriteGeneration ||
+		b.builder.zeroScalarRetentionGeneration != zeroScalarRetentionGeneration) && !isIdentitySQLUDF(udf, len(args)) {
+		// This branch cannot reliably prove which sources survive SQL UDF
+		// expansion across independent set-operation bind contexts, so keep
+		// every such call fail-closed rather than risk dropping an auth source.
+		return nil, moerr.NewNYI(b.GetContext(), "SQL UDF with a pre-flattened correlated scalar LIMIT 0 argument")
+	}
 	return bindFuncExprImplUdf(b, name, udf, astArgs, args, depth)
 }
 
@@ -2876,6 +2968,210 @@ func (b *baseBinder) resolvePreparedNumericArgs(name string, args []*Expr) ([]*E
 	return args, nil
 }
 
+func isIdentitySQLUDF(udf *function.Udf, argCount int) bool {
+	if udf == nil || udf.Language != string(tree.SQL) || argCount != 1 {
+		return false
+	}
+	body := strings.ToLower(strings.Join(strings.Fields(udf.Body), " "))
+	return body == "$1"
+}
+
+// A UDF may ignore or rewrite one of its already-bound arguments. Do not
+// allow a subquery optimization selected while binding such an argument to
+// rely on the argument's original source surviving SQL UDF expansion.
+func markSubquerySourcesUnsafe(builder *QueryBuilder, args []*plan.Expr) bool {
+	if builder == nil {
+		return false
+	}
+	containsZeroScalarRewrite := false
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		_ = visitPlanExprTree(arg, func(expr *plan.Expr) error {
+			sub := expr.GetSub()
+			if sub != nil && sub.NodeId >= 0 && int(sub.NodeId) < len(builder.ctxByNode) {
+				rootCtx := builder.ctxByNode[sub.NodeId]
+				if rootCtx != nil {
+					seen := make(map[*BindContext]struct{})
+					for _, candidateCtx := range builder.ctxByNode {
+						if candidateCtx == nil || !bindContextWithinZeroScalarArgument(candidateCtx, rootCtx) {
+							continue
+						}
+						if _, ok := seen[candidateCtx]; ok {
+							continue
+						}
+						seen[candidateCtx] = struct{}{}
+						containsZeroScalarRewrite = containsZeroScalarRewrite || candidateCtx.zeroScalarRewriteInPlan
+						if candidateCtx.zeroScalarRootSourceSafe {
+							candidate := &plan.SubqueryRef{
+								NodeId:  candidateCtx.zeroScalarRootNodeID,
+								Typ:     plan.SubqueryRef_SCALAR,
+								RowSize: int32(len(candidateCtx.results)),
+							}
+							_, eligible := builder.emptyCorrelatedScalarScan(candidateCtx.zeroScalarRootNodeID, candidate, candidateCtx)
+							containsZeroScalarRewrite = containsZeroScalarRewrite || eligible
+						}
+						candidateCtx.zeroScalarRootSourceSafe = false
+					}
+				}
+			}
+			return nil
+		})
+	}
+	return containsZeroScalarRewrite
+}
+
+func bindContextWithinZeroScalarArgument(ctx, argumentRoot *BindContext) bool {
+	for ancestor := ctx; ancestor != nil; ancestor = ancestor.parent {
+		if ancestor == argumentRoot {
+			return true
+		}
+	}
+	return false
+}
+
+func zeroScalarSubqueryRoots(builder *QueryBuilder, args []*plan.Expr) map[int32]struct{} {
+	if builder == nil || !builder.hasZeroScalarSourceCandidate || len(args) == 0 {
+		return nil
+	}
+	var roots map[int32]struct{}
+	for _, arg := range args {
+		_ = visitExecutablePlanExprTree(arg, func(expr *plan.Expr) error {
+			sub := expr.GetSub()
+			if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.Child != nil ||
+				sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) {
+				return nil
+			}
+			ctx := builder.ctxByNode[sub.NodeId]
+			if ctx != nil && ctx.zeroScalarRootSourceSafe {
+				if _, eligible := builder.emptyCorrelatedScalarScan(sub.NodeId, sub, ctx); eligible {
+					if roots == nil {
+						roots = make(map[int32]struct{})
+					}
+					roots[sub.NodeId] = struct{}{}
+				}
+			}
+			return nil
+		})
+	}
+	return roots
+}
+
+func missingZeroScalarRoots(expr *plan.Expr, required map[int32]struct{}) []int32 {
+	if len(required) == 0 {
+		return nil
+	}
+	retained := make(map[int32]struct{}, len(required))
+	_ = visitExecutablePlanExprTree(expr, func(candidate *plan.Expr) error {
+		if sub := candidate.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR {
+			if _, ok := required[sub.NodeId]; ok {
+				retained[sub.NodeId] = struct{}{}
+			}
+		}
+		return nil
+	})
+	var missing []int32
+	for root := range required {
+		if _, ok := retained[root]; !ok {
+			missing = append(missing, root)
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
+func visitExecutablePlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) error {
+	var local [16]*plan.Expr
+	pending := append(local[:0], root)
+	for len(pending) > 0 {
+		expr := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if expr == nil {
+			continue
+		}
+		if err := visit(expr); err != nil {
+			return err
+		}
+		if window := expr.GetW(); window != nil {
+			for i := len(window.OrderBy) - 1; i >= 0; i-- {
+				if window.OrderBy[i] != nil {
+					pending = append(pending, window.OrderBy[i].Expr)
+				}
+			}
+			for i := len(window.PartitionBy) - 1; i >= 0; i-- {
+				pending = append(pending, window.PartitionBy[i])
+			}
+			pending = append(pending, window.WindowFunc)
+		}
+		if sub := expr.GetSub(); sub != nil {
+			pending = append(pending, sub.Child)
+		}
+		if list := expr.GetList(); list != nil {
+			for i := len(list.List) - 1; i >= 0; i-- {
+				pending = append(pending, list.List[i])
+			}
+		}
+		if fn := expr.GetF(); fn != nil {
+			for i := len(fn.Args) - 1; i >= 0; i-- {
+				pending = append(pending, fn.Args[i])
+			}
+		}
+	}
+	return nil
+}
+
+func visitPlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) error {
+	var local [16]*plan.Expr
+	pending := append(local[:0], root)
+	for len(pending) > 0 {
+		expr := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if expr == nil {
+			continue
+		}
+		if err := visit(expr); err != nil {
+			return err
+		}
+		if window := expr.GetW(); window != nil {
+			if window.Frame != nil {
+				if window.Frame.End != nil {
+					pending = append(pending, window.Frame.End.Val)
+				}
+				if window.Frame.Start != nil {
+					pending = append(pending, window.Frame.Start.Val)
+				}
+			}
+			for i := len(window.OrderBy) - 1; i >= 0; i-- {
+				if window.OrderBy[i] != nil {
+					pending = append(pending, window.OrderBy[i].Expr)
+				}
+			}
+			for i := len(window.PartitionBy) - 1; i >= 0; i-- {
+				pending = append(pending, window.PartitionBy[i])
+			}
+			pending = append(pending, window.WindowFunc)
+		}
+		if sub := expr.GetSub(); sub != nil {
+			pending = append(pending, sub.Child)
+		}
+		if list := expr.GetList(); list != nil {
+			for i := len(list.List) - 1; i >= 0; i-- {
+				pending = append(pending, list.List[i])
+			}
+		}
+		if fn := expr.GetF(); fn != nil {
+			for i := len(fn.Args) - 1; i >= 0; i-- {
+				pending = append(pending, fn.Args[i])
+			}
+		}
+		if literal := expr.GetLit(); literal != nil {
+			pending = append(pending, literal.Src)
+		}
+	}
+	return nil
+}
+
 func bindFuncExprImplUdf(
 	b *baseBinder,
 	name string,
@@ -2886,6 +3182,14 @@ func bindFuncExprImplUdf(
 ) (*plan.Expr, error) {
 	if udf == nil {
 		return nil, moerr.NewNotSupportedf(b.GetContext(), "function '%s'", name)
+	}
+	if !isIdentitySQLUDF(udf, len(boundArgs)) && markSubquerySourcesUnsafe(b.builder, boundArgs) {
+		return nil, moerr.NewNYI(b.GetContext(), "SQL UDF with a pre-flattened correlated scalar LIMIT 0 argument")
+	}
+	if b.builder != nil {
+		b.builder.udfResolutionCount++
+		b.builder.udfExpansionDepth++
+		defer func() { b.builder.udfExpansionDepth-- }()
 	}
 
 	switch udf.Language {
@@ -3144,9 +3448,19 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 }
 
 func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name string, args []*Expr) (*plan.Expr, error) {
+	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, false)
+}
+
+func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, validationOnly bool) (*plan.Expr, error) {
 	retExpr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
 	if err != nil {
 		return nil, err
+	}
+
+	// Source authorization consumes only bound object identities. Evaluating a
+	// stored expression here could perform work or side effects before admission.
+	if defines.IsAuthorizationViewBinding(ctx) {
+		return retExpr, nil
 	}
 
 	switch retExpr.GetF().GetFunc().GetObjName() {
@@ -3156,7 +3470,7 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 
 	case "+", "-", "*", "/", "div", "%", "mod", "unary_minus", "unary_plus", "unary_tilde", "cast", "serial", "serial_full":
-		if proc != nil {
+		if proc != nil && !validationOnly {
 			tmpexpr, _ := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(retExpr), proc, false, true)
 			if tmpexpr != nil {
 				retExpr = tmpexpr
@@ -3172,6 +3486,9 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 
 	case "between":
+		if validationOnly {
+			break
+		}
 		if proc == nil {
 			goto between_fallback
 		}
@@ -3268,7 +3585,7 @@ func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name s
 		}
 		if !rangeCheckVal.GetBval() {
 			retExpr = DeepCopyExpr(kAlwaysFalseExpr)
-		} else {
+		} else if !validationOnly {
 			retExpr, _ = ConstantFold(batch.EmptyForConstFoldBatch, retExpr, proc, false, true)
 		}
 	}
@@ -3430,6 +3747,14 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 	}
 
 	switch name {
+	case "grouping":
+		// GROUPING reads the rollup marker on the group key's vector.
+		// Rendering an ENUM label creates a new vector without that marker.
+		for i, arg := range args {
+			if raw := enumDisplayColumn(arg); raw.GetCol() != nil {
+				args[i] = raw
+			}
+		}
 	case "and", "or", "not", "xor":
 		// why not append cast function?
 		// for i := 0; i < len(args); i++ {
@@ -4168,6 +4493,16 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 					}
 				}
 				typ := makePlan2Type(&castType)
+				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
+					castType.Oid == types.T_varchar &&
+					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun) {
+					// An implicit cast would put the argument in a new vector and
+					// lose its source kind. Decode the parameter as VARCHAR directly.
+					param := *args[idx]
+					param.Typ = typ
+					args[idx] = &param
+					continue
+				}
 				args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
 				if err != nil {
 					return nil, err
@@ -4800,6 +5135,7 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 	// as an ordinary bitmap and does not convert it back through SET semantics.
 	bitmap.Typ.Enumvalues = ""
 	bitmap.Typ.EnumEncoding = 0
+	bitmap.Typ.EnumCollation = 0
 	return bitmap, true
 }
 

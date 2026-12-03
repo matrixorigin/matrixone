@@ -15,20 +15,21 @@
 package proxy
 
 import (
+	"time"
+
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
-type TunnelDeliver interface {
-	// Deliver enqueues the tunnel to the transfer queue.
-	// It makes sure that if the tunnel is in the queue or being transferred,
-	// the tunnel will not be enqueue into the tunnel queue.
-	Deliver(*tunnel, transferType)
-
-	// Count returns the number of tunnels in the queue.
-	Count() int
+// A request identifies the source seen by its producer. Rebalance requests
+// also carry the registration sequence to distinguish reconnections to it.
+type transferRequest struct {
+	tunnel   *tunnel
+	source   string
+	sequence uint64
+	typ      transferType
 }
 
 var (
@@ -38,26 +39,26 @@ var (
 )
 
 type tunnelDeliver struct {
-	logger *log.MOLogger
-	queue  chan<- *tunnel
+	logger      *log.MOLogger
+	queue       chan<- transferRequest
+	connManager *connManager
 }
 
-// newTunnelDeliver creates a new tunnel deliver.
-func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) TunnelDeliver {
-	return &tunnelDeliver{
-		logger: logger,
-		queue:  queue,
-	}
+func newTunnelDeliver(queue chan<- transferRequest, logger *log.MOLogger, cm *connManager) *tunnelDeliver {
+	return &tunnelDeliver{logger: logger, queue: queue, connManager: cm}
 }
 
-// Deliver implements the TunnelDeliver interface.
-func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
-	if t == nil {
+// deliver validates the source and claims the transfer under one tunnel lock.
+// A busy tunnel can be reconsidered without waiting on its data path.
+func (d *tunnelDeliver) deliver(request transferRequest) {
+	t := request.tunnel
+	if t == nil || !t.mu.TryLock() {
 		return
 	}
-
-	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.mu.closed || t.migrationDeferred(time.Now()) {
+		return
+	}
 	if !t.mu.started {
 		d.logger.DebugEvent(eventTunnelTransferSkippedNotStarted)
 		return
@@ -68,33 +69,27 @@ func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
 		})
 		return
 	}
-
-	preDeliver := func() {
-		// Set the transfer type according to the parameter.
-		t.setTransferType(typ)
-		// Before enqueue the entry, set the transfer state to true.
-		t.mu.inTransfer = true
+	if t.mu.sc == nil {
+		return
+	}
+	source := t.mu.sc.GetCNServer()
+	if source == nil || source.uuid != request.source {
+		return
+	}
+	// A re-registration on the same CN also invalidates a rebalance selection.
+	// This lock order matches replacement closing its old backend.
+	if request.typ != transferByScaling &&
+		!d.connManager.hasRegistration(source.hash, source.uuid, t, request.sequence) {
+		return
 	}
 
-	// If the queue is full, we reset transfer state and transfer type.
-	queueFullAction := func() {
+	t.mu.inTransfer = true
+	select {
+	case d.queue <- request:
+	default:
 		t.mu.inTransfer = false
-		t.setTransferType(transferByRebalance)
 		d.logger.WarnEventLazy(eventProxyRebalanceQueueFull, func() []zap.Field {
 			return []zap.Field{zap.Uint32("connection-id", t.cc.ConnID()), zap.Int("queue-capacity", cap(d.queue))}
 		})
 	}
-
-	preDeliver()
-
-	select {
-	case d.queue <- t:
-	default:
-		queueFullAction()
-	}
-}
-
-// Count implements the TunnelDeliver interface.
-func (d *tunnelDeliver) Count() int {
-	return len(d.queue)
 }

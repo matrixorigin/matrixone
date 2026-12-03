@@ -23,6 +23,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -259,7 +260,7 @@ func TestInitExecuteStmtParamPreservesNumericProtocolProvenance(t *testing.T) {
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
 		vector.PrepareParamInteger,
-		vector.PrepareParamFloat,
+		vector.PrepareParamFloat32,
 		vector.PrepareParamFloat,
 		vector.PrepareParamDecimal,
 		vector.PrepareParamDecimal,
@@ -300,11 +301,11 @@ func TestBinaryProtocolPrepareParamKind(t *testing.T) {
 		{defines.MYSQL_TYPE_LONG, vector.PrepareParamInteger},
 		{defines.MYSQL_TYPE_LONGLONG, vector.PrepareParamInteger},
 		{defines.MYSQL_TYPE_YEAR, vector.PrepareParamInteger},
-		{defines.MYSQL_TYPE_FLOAT, vector.PrepareParamFloat},
+		{defines.MYSQL_TYPE_BIT, vector.PrepareParamInteger},
+		{defines.MYSQL_TYPE_FLOAT, vector.PrepareParamFloat32},
 		{defines.MYSQL_TYPE_DOUBLE, vector.PrepareParamFloat},
 		{defines.MYSQL_TYPE_DECIMAL, vector.PrepareParamDecimal},
 		{defines.MYSQL_TYPE_NEWDECIMAL, vector.PrepareParamDecimal},
-		{defines.MYSQL_TYPE_BIT, vector.PrepareParamNone},
 		{defines.MYSQL_TYPE_VAR_STRING, vector.PrepareParamNone},
 	} {
 		require.Equal(t, test.want, binaryProtocolPrepareParamKind(test.mysqlType), "type %v", test.mysqlType)
@@ -321,6 +322,7 @@ func TestSQLVariablePrepareParamKind(t *testing.T) {
 		{types.T_int64, vector.PrepareParamInteger},
 		{types.T_uint64, vector.PrepareParamInteger},
 		{types.T_year, vector.PrepareParamInteger},
+		{types.T_float32, vector.PrepareParamFloat32},
 		{types.T_float64, vector.PrepareParamFloat},
 		{types.T_decimal128, vector.PrepareParamDecimal},
 		{types.T_varchar, vector.PrepareParamNone},
@@ -329,6 +331,7 @@ func TestSQLVariablePrepareParamKind(t *testing.T) {
 	}
 	require.Equal(t, vector.PrepareParamBoolean, prepareParamKindFromValue(true))
 	require.Equal(t, vector.PrepareParamInteger, prepareParamKindFromValue(uint64(5)))
+	require.Equal(t, vector.PrepareParamFloat32, prepareParamKindFromValue(float32(5)))
 	require.Equal(t, vector.PrepareParamFloat, prepareParamKindFromValue(float64(5)))
 	require.Equal(t, vector.PrepareParamNone, prepareParamKindFromValue("5"))
 }
@@ -724,6 +727,57 @@ func TestInitExecuteStmtParamUsesTxnSnapshotAfterRebuild(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, snapshot, prepareStmt.Ts)
 	require.Equal(t, ses.getDDLVersion(), prepareStmt.ddlVersion)
+}
+
+func TestTimedPreparedRebuildDiscardsStaleCompile(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnv(t, 101)
+	defer prepared.Close()
+	oldPlan := prepared.PreparePlan
+	prepared.compile = compile.NewCompile("", "", prepared.Sql, "", "", nil,
+		cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+	prepared.needsRebuild = true
+
+	limit := &selectExecutionLimit{
+		deadline:        time.Now().Add(-time.Second),
+		timeoutErr:      moerr.NewQueryTimeout(execCtx.reqCtx),
+		deferUntilBound: true,
+	}
+	execCtx.selectExecutionLimit = limit
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, moerr.IsMoErrCode(limit.finish(err), moerr.ErrQueryTimeout))
+	execCtx.selectExecutionLimit = nil
+	require.NotSame(t, oldPlan, prepared.PreparePlan)
+	require.Nil(t, prepared.compile)
+
+	cached, bound, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	require.Same(t, prepared.PreparePlan.GetDcl().GetPrepare().Plan, bound)
+}
+
+func TestInitExecuteStmtParamRetriesStalePreparedPlan(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnv(t, 101)
+	defer prepared.Close()
+	original := prepared.PreparePlan
+
+	prepared.needsRebuild = true
+	prepared.cloneSQL = "select from"
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.Error(t, err)
+	require.True(t, prepared.needsRebuild)
+	require.Same(t, original, prepared.PreparePlan)
+
+	prepared.cloneSQL = ""
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.NoError(t, err)
+	require.False(t, prepared.needsRebuild)
+	refreshed := prepared.PreparePlan
+	require.NotSame(t, original, refreshed)
+
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.NoError(t, err)
+	require.Same(t, refreshed, prepared.PreparePlan)
 }
 
 func TestInitExecuteStmtParamSkipsPrepareCompileWithoutCache(t *testing.T) {

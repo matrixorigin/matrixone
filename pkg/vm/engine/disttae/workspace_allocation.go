@@ -85,7 +85,15 @@ func (txn *Transaction) copyWorkspaceBatch(src *batch.Batch) (*batch.Batch, erro
 }
 
 func (txn *Transaction) newWorkspaceVector(typ types.Type) (*vector.Vector, error) {
-	selection, err := txn.workspaceAllocation()
+	return txn.newWorkspaceVectorWithLimit(typ, 0)
+}
+
+func (txn *Transaction) newWorkspaceVectorForTable(typ types.Type, database string) (*vector.Vector, error) {
+	return txn.newWorkspaceVectorWithLimit(typ, objectio.CNWorkspaceAllocationLimit(database))
+}
+
+func (txn *Transaction) newWorkspaceVectorWithLimit(typ types.Type, limit uint64) (*vector.Vector, error) {
+	selection, err := txn.workspaceAllocationWithLimit(limit)
 	if err != nil {
 		return nil, err
 	}

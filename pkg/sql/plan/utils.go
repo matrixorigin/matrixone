@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -788,6 +789,11 @@ func extractColRefInFilter(expr *plan.Expr) *ColRef {
 		// expression, not just a constant. Check the entire remaining subtree.
 		allowed := map[[2]int32]bool{{col.RelPos, col.ColPos}: true}
 		for _, arg := range args[1:] {
+			// Prepared IN keeps its parameters in a list until execution.
+			// Column-bearing lists cannot be rewritten by substituteMatchColumn.
+			if list := arg.GetList(); list != nil && len(list.List) > 0 && isRuntimeConstExpr(arg) {
+				continue
+			}
 			if !exprColRefsSubsetOf(arg, allowed) {
 				return nil
 			}
@@ -1973,7 +1979,7 @@ func parseHiveOptionKV(param *tree.ExternParam, key, val string) (bool, error) {
 		for _, p := range strings.Split(val, ",") {
 			p = strings.TrimSpace(p)
 			if p != "" {
-				param.HivePartitionCols = append(param.HivePartitionCols, strings.ToLower(p))
+				param.HivePartitionCols = append(param.HivePartitionCols, sqlcompat.ToLower(p))
 			}
 		}
 		return true, nil
@@ -2426,143 +2432,6 @@ func ReadDir(param *tree.ExternParam) (fileList []string, fileSize []int64, err 
 	return fileList, fileSize, err
 }
 
-// GetUniqueColAndIdxFromTableDef
-// if get table:  t1(a int primary key, b int, c int, d int, unique key(b,c));
-// return : []map[string]int { {'a'=1},  {'b'=2,'c'=3} }
-func GetUniqueColAndIdxFromTableDef(tableDef *TableDef) ([]map[string]int, map[string]bool) {
-	uniqueCols := make([]map[string]int, 0, len(tableDef.Cols))
-	uniqueColNames := make(map[string]bool)
-	if tableDef.Pkey != nil && !onlyHasHiddenPrimaryKey(tableDef) {
-		pkMap := make(map[string]int)
-		for _, colName := range tableDef.Pkey.Names {
-			pkMap[colName] = int(tableDef.Name2ColIndex[colName])
-			uniqueColNames[colName] = true
-		}
-		uniqueCols = append(uniqueCols, pkMap)
-	}
-
-	for _, index := range tableDef.Indexes {
-		if index.Unique {
-			pkMap := make(map[string]int)
-			for _, part := range index.Parts {
-				pkMap[part] = int(tableDef.Name2ColIndex[part])
-				uniqueColNames[part] = true
-			}
-			uniqueCols = append(uniqueCols, pkMap)
-		}
-	}
-	return uniqueCols, uniqueColNames
-}
-
-// GenUniqueColJoinExpr
-// if get table:  t1(a int primary key, b int, c int, d int, unique key(b,c));
-// uniqueCols is: []map[string]int { {'a'=1},  {'b'=2,'c'=3} }
-// we will get expr like: 'leftTag.a = rightTag.a or (leftTag.b = rightTag.b and leftTag.c = rightTag. c)
-func GenUniqueColJoinExpr(ctx context.Context, tableDef *TableDef, uniqueCols []map[string]int, leftTag int32, rightTag int32) (*Expr, error) {
-	var checkExpr *Expr
-	var err error
-
-	for i, uniqueColMap := range uniqueCols {
-		var condExpr *Expr
-		condIdx := int(0)
-		for _, colIdx := range uniqueColMap {
-			col := tableDef.Cols[colIdx]
-			leftExpr := &Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: leftTag,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			rightExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: rightTag,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{leftExpr, rightExpr})
-			if err != nil {
-				return nil, err
-			}
-			if condIdx == 0 {
-				condExpr = eqExpr
-			} else {
-				condExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{condExpr, eqExpr})
-				if err != nil {
-					return nil, err
-				}
-			}
-			condIdx++
-		}
-
-		if i == 0 {
-			checkExpr = condExpr
-		} else {
-			checkExpr, err = BindFuncExprImplByPlanExpr(ctx, "or", []*Expr{checkExpr, condExpr})
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return checkExpr, nil
-}
-
-// GenUniqueColCheckExpr   like GenUniqueColJoinExpr. but use for on duplicate key clause to check conflict
-// if get table:  t1(a int primary key, b int, c int, d int, unique key(b,c));
-// we get batch like [1,2,3,4, origin_a, origin_b, origin_c, origin_d, row_id ....]。
-// we get expr like:  []*Expr{ 1=origin_a ,  (2 = origin_b and 3 = origin_c) }
-func GenUniqueColCheckExpr(ctx context.Context, tableDef *TableDef, uniqueCols []map[string]int, colCount int) ([]*Expr, error) {
-	checkExpr := make([]*Expr, len(uniqueCols))
-
-	for i, uniqueColMap := range uniqueCols {
-		var condExpr *Expr
-		condIdx := int(0)
-		for _, colIdx := range uniqueColMap {
-			col := tableDef.Cols[colIdx]
-			// insert values
-			leftExpr := &Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			rightExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: int32(colIdx + colCount),
-					},
-				},
-			}
-			eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{leftExpr, rightExpr})
-			if err != nil {
-				return nil, err
-			}
-			if condIdx == 0 {
-				condExpr = eqExpr
-			} else {
-				condExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{condExpr, eqExpr})
-				if err != nil {
-					return nil, err
-				}
-			}
-			condIdx++
-		}
-		checkExpr[i] = condExpr
-	}
-
-	return checkExpr, nil
-}
 func onlyContainsTag(filter *Expr, tag int32) bool {
 	switch ex := filter.Expr.(type) {
 	case *plan.Expr_Col:
@@ -2780,7 +2649,9 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 		if !exists {
 			return false
 		}
-		if f.IsRealTimeRelated() {
+		// Rendering a stored ENUM column depends only on that column and its
+		// literal domain, including when the column comes from an outer group.
+		if f.IsRealTimeRelated() && enumDisplayColumn(expr) == nil {
 			return true
 		}
 
@@ -2984,6 +2855,19 @@ func getParamTypes(params []tree.Expr, ctx CompilerContext, isPrepareStmt bool) 
 		}
 	}
 	return paramTypes, nil
+}
+
+// ProjectHasMoCtrl identifies control calls checked by frontend authorization.
+func ProjectHasMoCtrl(node *plan.Node) bool {
+	if node == nil || node.NodeType != plan.Node_PROJECT {
+		return false
+	}
+	for _, expr := range node.ProjectList {
+		if expr != nil && HasMoCtrl(expr) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasMoCtrl checks whether the expression has mo_ctrl(..,..,..)
@@ -3652,12 +3536,4 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 	}
 	ts = t.UTC().UnixNano()
 	return ts, nil
-}
-
-func onlyHasHiddenPrimaryKey(tableDef *TableDef) bool {
-	if tableDef == nil {
-		return false
-	}
-	pk := tableDef.GetPkey()
-	return pk != nil && pk.GetPkeyColName() == catalog.FakePrimaryKeyColName
 }

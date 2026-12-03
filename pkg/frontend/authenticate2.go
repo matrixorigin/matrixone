@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
@@ -249,15 +250,8 @@ func hasMoCtrl(p *plan2.Plan) bool {
 		q := p.GetQuery()
 		if q.StmtType == plan.Query_INSERT || q.StmtType == plan.Query_SELECT {
 			for _, node := range q.Nodes {
-				if node != nil && node.NodeType == plan.Node_PROJECT {
-					//restrict :
-					//	select mo_ctrl ...
-					//	insert into ... select mo_ctrl ...
-					for _, proj := range node.ProjectList {
-						if plan2.HasMoCtrl(proj) {
-							return true
-						}
-					}
+				if plan2.ProjectHasMoCtrl(node) {
+					return true
 				}
 			}
 		}
@@ -335,7 +329,7 @@ func canWriteProtectedDatabase(ses *Session) bool {
 func normalizeProtectedDatabaseName(ses *Session, dbName string) string {
 	dbName = strings.TrimSpace(dbName)
 	if protectedDatabaseNamesAreLowerCased(ses) {
-		dbName = strings.ToLower(dbName)
+		dbName = sqlcompat.ToLower(dbName)
 	}
 	return dbName
 }
@@ -346,7 +340,7 @@ func resolveProtectedDatabaseRuntimeTarget(ses *Session, dbName string) string {
 		dbName = ses.GetDatabaseName()
 	}
 	if protectedDatabaseNamesAreLowerCased(ses) {
-		dbName = strings.ToLower(dbName)
+		dbName = sqlcompat.ToLower(dbName)
 	}
 	return dbName
 }

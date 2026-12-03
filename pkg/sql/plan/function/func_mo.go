@@ -18,12 +18,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
@@ -249,9 +250,9 @@ func isSubscribedTable(
 		}
 
 		// check passed, get acc, db, tbl info
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		ctx = defines.AttachAccountId(ctx, uint32(sysAccountID))
+		ctx, cancel := context.WithTimeout(proc.Ctx, time.Minute)
 		defer cancel()
+		ctx = defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
 
 		sql = fmt.Sprintf(`
 					select 
@@ -861,7 +862,7 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 
 				// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
 				for j := range tableColumns {
-					if strings.EqualFold(tableColumns[j].Name, columnStr) {
+					if sqlcompat.EqualFold(tableColumns[j].Name, columnStr) {
 						strval := getValueInStr(tValues[j][minMaxIdx])
 						if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
 							return err
@@ -1011,13 +1012,21 @@ type enumDomainParameter struct {
 }
 
 func (p *enumDomainParameter) init(ivecs []*vector.Vector, length int) error {
-	*p = enumDomainParameter{
-		payload:  vector.GenerateFunctionStrParameter(ivecs[0]),
-		constant: ivecs[0].IsConst(),
+	var encoding *vector.Vector
+	if len(ivecs) >= 3 {
+		encoding = ivecs[2]
 	}
-	if len(ivecs) == 3 {
-		p.encoding = vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
-		p.constant = p.constant && ivecs[2].IsConst()
+	return p.initVectors(ivecs[0], encoding, length)
+}
+
+func (p *enumDomainParameter) initVectors(payload, encoding *vector.Vector, length int) error {
+	*p = enumDomainParameter{
+		payload:  vector.GenerateFunctionStrParameter(payload),
+		constant: payload.IsConst(),
+	}
+	if encoding != nil {
+		p.encoding = vector.GenerateFunctionFixedTypeParameter[int64](encoding)
+		p.constant = p.constant && encoding.IsConst()
 	}
 	if p.constant && length > 0 {
 		var err error
@@ -1094,42 +1103,148 @@ func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[types.Enum](result)
-	var domain enumDomainParameter
-	if err := domain.init(ivecs, length); err != nil {
+// enumAssignmentTarget owns the target lookup for the batch. Old expression
+// shapes omit collation and continue to use legacy member matching.
+type enumAssignmentTarget struct {
+	domain     enumDomainParameter
+	identities vector.FunctionParameterWrapper[int64]
+	constant   bool
+	lookup     types.EnumLookup
+	null       bool
+}
+
+func (t *enumAssignmentTarget) init(args []*vector.Vector, rows int) error {
+	if err := t.domain.init(args, rows); err != nil {
 		return err
 	}
-	values := vector.GenerateFunctionStrParameter(ivecs[1])
-	var valueIndex *enumValueIndex
-	if domain.constant && !domain.null {
-		valueIndex = buildEnumValueIndexForBatch(domain.members, length)
+	t.constant = t.domain.constant
+	if len(args) >= 4 {
+		t.identities = vector.GenerateFunctionFixedTypeParameter[int64](args[3])
+		t.constant = t.constant && args[3].IsConst()
 	}
+	if t.constant && rows > 0 {
+		return t.decode(0, rows)
+	}
+	return nil
+}
+
+func (t *enumAssignmentTarget) decode(row uint64, rows int) error {
+	members, null, err := t.domain.get(row)
+	if err != nil {
+		return err
+	}
+	t.null = null
+	var id int64
+	if t.identities != nil {
+		id, null = t.identities.GetValue(row)
+		if null {
+			t.null = true
+			return nil
+		}
+		if id < 0 || id > int64(^uint32(0)) {
+			return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
+		}
+	}
+	t.lookup, err = types.NewEnumLookup(members, uint32(id), shouldIndexEnumDomain(members, rows))
+	return err
+}
+
+func (t *enumAssignmentTarget) at(row uint64) error {
+	if !t.constant {
+		return t.decode(row, 1)
+	}
+	return nil
+}
+
+func (t *enumAssignmentTarget) parse(label string, ignore bool) (types.Enum, error) {
+	ordinal, err := t.lookup.Parse(label)
+	if err != nil && ignore {
+		return 0, nil
+	}
+	return ordinal, err
+}
+
+func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	rs := vector.MustFunctionResult[types.Enum](result)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	paramKind := ivecs[1].GetPrepareParamKind()
+	ignore := statementIgnore(proc)
 	for i := uint64(0); i < uint64(length); i++ {
-		members, domainNull, err := domain.get(i)
+		if err := target.at(i); err != nil {
+			return err
+		}
+		value, null := values.GetStrValue(i)
+		null = null || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null {
+			var err error
+			input := functionUtil.QuickBytesToStr(value)
+			if paramKind != vector.PrepareParamNone {
+				number, parseErr := preparedEnumSetNumber(input, paramKind)
+				if parseErr != nil || number > types.MaxEnumLen {
+					err = moerr.NewOutOfRangeNoCtx("ENUM", input)
+				} else {
+					members, _, domainErr := target.domain.get(i)
+					if domainErr != nil {
+						return domainErr
+					}
+					ordinal, err = members.ParseValue(uint16(number))
+				}
+			} else {
+				ordinal, err = target.parse(input, ignore)
+			}
+			if err != nil && !ignore {
+				return err
+			}
+		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The typed overload takes target members, the source ordinal, target codec
+// and collation, then source members and codec. Only nonzero ordinals have a
+// source label. A corrupt source ordinal is a read error, even under IGNORE.
+func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	var source enumDomainParameter
+	if err := source.initVectors(ivecs[4], ivecs[5], length); err != nil {
+		return err
+	}
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
+	rs := vector.MustFunctionResult[types.Enum](result)
+	ignore := statementIgnore(proc)
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := target.at(i); err != nil {
+			return err
+		}
+		members, sourceNull, err := source.get(i)
 		if err != nil {
 			return err
-		} // A malformed definition is never IGNORE-coercible.
-		value, valueNull := values.GetStrValue(i)
-		if domainNull || valueNull {
-			if err := rs.Append(0, true); err != nil {
+		}
+		value, null := values.GetValue(i)
+		null = null || sourceNull || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null && value != 0 {
+			label, err := members.Value(value)
+			if err != nil {
 				return err
 			}
-			continue
-		}
-		var index types.Enum
-		if valueIndex != nil {
-			index, err = valueIndex.parse(functionUtil.QuickBytesToStr(value))
-		} else {
-			index, err = members.Parse(functionUtil.QuickBytesToStr(value))
-		}
-		if err != nil {
-			if !statementIgnore(proc) {
+			ordinal, err = target.parse(label, ignore)
+			if err != nil {
 				return err
 			}
-			index = 0
 		}
-		if err := rs.Append(index, false); err != nil {
+		if err := rs.Append(ordinal, null); err != nil {
 			return err
 		}
 	}
@@ -1148,7 +1263,7 @@ func EnumDisplayToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	}
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
 	var exact map[string]types.Enum
-	if domain.constant && !domain.null && length >= enumValueIndexMinRows && len(domain.members) >= enumValueIndexMinLabels {
+	if domain.constant && !domain.null && shouldIndexEnumDomain(domain.members, length) {
 		exact = make(map[string]types.Enum, len(domain.members))
 		for i, member := range domain.members {
 			if _, exists := exact[member]; !exists {
@@ -1197,75 +1312,8 @@ const (
 
 // Hash/fold setup does not amortize for short domains or small batches.
 // Count actual decoded labels; commas inside a label are not members.
-func buildEnumValueIndexForBatch(values types.EnumMembers, length int) *enumValueIndex {
-	if length < enumValueIndexMinRows || len(values) < enumValueIndexMinLabels {
-		return nil
-	}
-	return buildEnumMemberIndex(values)
-}
-
-// enumValueIndex makes every label lookup O(1) after Unicode case folding. The
-// exact map keeps the planner-generated display-to-index path allocation-free
-// per row, while foldedIndexes preserves ParseEnum's case-insensitive behavior.
-type enumValueIndex struct {
-	values        []string
-	exactIndexes  map[string]types.Enum
-	foldedIndexes map[string]types.Enum
-}
-
-func buildEnumMemberIndex(values types.EnumMembers) *enumValueIndex {
-	index := &enumValueIndex{
-		values:        values,
-		exactIndexes:  make(map[string]types.Enum, len(values)),
-		foldedIndexes: make(map[string]types.Enum, len(values)),
-	}
-	for i, value := range values {
-		foldKey := enumEqualFoldKey(value)
-		firstIndex, ok := index.foldedIndexes[foldKey]
-		if !ok {
-			firstIndex = types.Enum(i + 1)
-			index.foldedIndexes[foldKey] = firstIndex
-		}
-		index.exactIndexes[value] = firstIndex
-	}
-	return index
-}
-
-func (index *enumValueIndex) parse(value string) (types.Enum, error) {
-	if enumIndex := index.exactIndexes[value]; enumIndex != 0 {
-		return enumIndex, nil
-	}
-	if enumIndex := index.foldedIndexes[enumEqualFoldKey(value)]; enumIndex != 0 {
-		return enumIndex, nil
-	}
-
-	num, err := strconv.ParseUint(value, 0, 64)
-	if err == nil {
-		number := uint16(num)
-		if number == 0 || int(number) > len(index.values) {
-			return 0, moerr.NewInternalErrorNoCtxf(
-				"convert to MySQL enum failed: number %d overflow enum boundary [1, %d]",
-				number, len(index.values))
-		}
-		return types.Enum(number), nil
-	}
-
-	return 0, moerr.NewInternalErrorNoCtxf(
-		"convert to MySQL enum failed: item %s is not in enum %v", value, index.values)
-}
-
-func enumEqualFoldKey(value string) string {
-	var folded strings.Builder
-	for _, r := range value {
-		min := r
-		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-			if next < min {
-				min = next
-			}
-		}
-		folded.WriteRune(min)
-	}
-	return folded.String()
+func shouldIndexEnumDomain(members types.EnumMembers, rows int) bool {
+	return rows >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels
 }
 
 // CastIndexValueToIndex checks a numeric input against the actual member count.
@@ -1334,6 +1382,9 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setValues := vector.GenerateFunctionStrParameter(ivecs[1])
+	paramKind := ivecs[1].GetPrepareParamKind()
+	ignore := statementIgnore(proc)
+	parseNumeric := setNumericParser(ignore)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
@@ -1345,17 +1396,35 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 			continue
 		}
 
-		index, err := types.ParseSet(functionUtil.QuickBytesToStr(typeSet), functionUtil.QuickBytesToStr(setValue))
+		definition := functionUtil.QuickBytesToStr(typeSet)
+		input := functionUtil.QuickBytesToStr(setValue)
+		if paramKind != vector.PrepareParamNone {
+			bits, err := preparedEnumSetNumber(input, paramKind)
+			if err != nil {
+				if !ignore {
+					return moerr.NewOutOfRangeNoCtx("SET", input)
+				}
+				bits = 0
+			}
+			bits, err = parseNumeric(definition, bits)
+			if err != nil {
+				return err
+			}
+			if err := rs.Append(bits, false); err != nil {
+				return err
+			}
+			continue
+		}
+		index, err := types.ParseSet(definition, input)
 		if err != nil {
-			if !statementIgnore(proc) {
+			if !ignore {
 				return err
 			}
 			// INSERT IGNORE retains the valid SET members and drops invalid
 			// members, matching MySQL's partial-value adjustment.
 			index = 0
-			setDef := functionUtil.QuickBytesToStr(typeSet)
-			for _, member := range strings.Split(functionUtil.QuickBytesToStr(setValue), ",") {
-				memberBits, memberErr := types.ParseSet(setDef, member)
+			for _, member := range strings.Split(input, ",") {
+				memberBits, memberErr := types.ParseSet(definition, member)
 				if memberErr == nil {
 					index |= memberBits
 				}
@@ -1368,19 +1437,48 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	return nil
 }
 
+// ENUM and SET use the signed integer value of floating-point and decimal
+// assignments. Signed integers keep their bits so SET can mask them under IGNORE.
+func preparedEnumSetNumber(input string, kind vector.PrepareParamKind) (uint64, error) {
+	switch kind {
+	case vector.PrepareParamInteger:
+		number, _, err := preparedIntegerToBit(input, 64)
+		return number, err
+	case vector.PrepareParamBoolean:
+		number, _, err := preparedBooleanToBit(input)
+		return number, err
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32, vector.PrepareParamDecimal:
+		// MySQL's ENUM and SET assignment converts DECIMAL through DOUBLE
+		// before truncating, including rounding at the binary64 boundary.
+		number, err := parsePreparedFloat(input, kind)
+		if err != nil {
+			return 0, err
+		}
+		const signedLimit = 1 << 63
+		switch {
+		case math.IsNaN(number):
+			return 0, moerr.NewInvalidInputNoCtxf("invalid numeric ENUM or SET assignment %q", input)
+		case number >= signedLimit:
+			return math.MaxInt64, nil
+		case number <= -signedLimit:
+			return signedLimit, nil
+		default:
+			return uint64(int64(number)), nil
+		}
+	default:
+		return 0, moerr.NewInvalidInputNoCtx("unsupported numeric ENUM or SET parameter kind")
+	}
+}
+
 func statementIgnore(proc *process.Process) bool {
 	return proc != nil && proc.GetStmtProfile() != nil && proc.GetStmtProfile().GetStatementIgnore()
 }
 
-func setMemberBitmap(definition string) uint64 {
-	var bitmap uint64
-	for bit := uint(0); bit < 64; bit++ {
-		member := uint64(1) << bit
-		if _, err := types.ParseSetValue(definition, member); err == nil {
-			bitmap |= member
-		}
+func setNumericParser(ignore bool) func(string, uint64) (uint64, error) {
+	if ignore {
+		return types.MaskSetValue
 	}
-	return bitmap
+	return types.ParseSetValue
 }
 
 // set("a","b","c") -> CastSetIndexValueToIndex(3) -> 3
@@ -1388,6 +1486,7 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setIndexValues := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
+	parseNumeric := setNumericParser(statementIgnore(proc))
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
@@ -1399,13 +1498,9 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 			continue
 		}
 
-		index, err := types.ParseSetValue(functionUtil.QuickBytesToStr(typeSet), setIndexValue)
+		index, err := parseNumeric(functionUtil.QuickBytesToStr(typeSet), setIndexValue)
 		if err != nil {
-			if !statementIgnore(proc) {
-				return err
-			}
-			// Numeric SET input keeps only bits represented by declared members.
-			index = setIndexValue & setMemberBitmap(functionUtil.QuickBytesToStr(typeSet))
+			return err
 		}
 		if err = rs.Append(index, false); err != nil {
 			return err

@@ -37,12 +37,13 @@ type Update struct {
 	// From is the optional PostgreSQL-style FROM clause that introduces
 	// additional read-only join sources. It is nil for the classic
 	// single-table and multi-table (comma) UPDATE syntaxes.
-	From      *From
-	Where     *Where
-	OrderBy   OrderBy
-	Limit     *Limit
-	With      *With
-	Returning SelectExprs
+	From          *From
+	Where         *Where
+	OrderBy       OrderBy
+	Limit         *Limit
+	With          *With
+	Returning     SelectExprs
+	RewriteOption *RewriteOption
 }
 
 func (node *Update) Format(ctx *FmtCtx) {
@@ -261,12 +262,13 @@ type ExParamConst struct {
 // HivePartColType is a compact snapshot of a partition column's type info.
 // Defined in tree package to avoid importing pkg/pb/plan.
 type HivePartColType struct {
-	Id           int32
-	Width        int32
-	Scale        int32
-	Enumvalues   string
-	EnumEncoding uint32
-	NullAbility  bool
+	Id            int32
+	Width         int32
+	Scale         int32
+	Enumvalues    string
+	EnumEncoding  uint32
+	EnumCollation uint32
+	NullAbility   bool
 }
 
 type ExParam struct {

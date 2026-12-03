@@ -1082,7 +1082,7 @@ var orphanHandoffAfterClear func()
 func filterGCNamesLocked(
 	e *Engine, txn *Transaction, scope cloneGCScope, names []string,
 ) []string {
-	if !txn.isCloneTxn {
+	if e.cloneTxnCache == nil || txn.op == nil {
 		return names
 	}
 	return readutil.RemoveIf(names, func(name string) bool {
@@ -1090,13 +1090,13 @@ func filterGCNamesLocked(
 		if e.cloneTxnCache.IsSharedFile(txnID, name) {
 			return true
 		}
-		return scope == cloneGCIntermediate &&
+		return txn.isCloneTxn.Load() && scope == cloneGCIntermediate &&
 			e.cloneTxnCache.IsTxnLocalSharedFile(txnID, name)
 	})
 }
 
 func borrowsCommittedCloneShare(e *Engine, txn *Transaction, name string) bool {
-	if e == nil || !txn.isCloneTxn {
+	if e == nil || e.cloneTxnCache == nil || txn.op == nil {
 		return false
 	}
 	return e.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, name)
@@ -1123,9 +1123,6 @@ func (txn *Transaction) recordedWorkspaceNames(start, end int) []string {
 
 			for j := range vec.Length() {
 				ss := objectio.ObjectStats(vec.GetBytesAt(j))
-				if txn.writes[i].typ == DELETE {
-					txn.cn_flushed_s3_tombstone_object_stats_list.Delete(ss)
-				}
 				objsName = append(objsName, ss.ObjectName().String())
 			}
 		}
@@ -1168,6 +1165,7 @@ func gcFilesToOwner(txn *Transaction, scope cloneGCScope, names ...string) error
 	e.gcMu.Lock()
 	names = filterGCNamesLocked(e, txn, scope, names)
 	e.gcMu.Unlock()
+	names = txn.deferPinnedObjectGC(names)
 	if gcFilesAfterAdmit != nil {
 		gcFilesAfterAdmit()
 	}

@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -75,10 +76,11 @@ import (
 )
 
 type TenantInfo struct {
-	mu          sync.Mutex
-	Tenant      string
-	User        string
-	DefaultRole string
+	taskServiceUser bool // internal task-storage connection, assigned at registration
+	mu              sync.Mutex
+	Tenant          string
+	User            string
+	DefaultRole     string
 
 	TenantID      uint32
 	UserID        uint32
@@ -109,6 +111,7 @@ func (ti *TenantInfo) Copy() *TenantInfo {
 	ti.mu.Lock()
 	defer ti.mu.Unlock()
 	return &TenantInfo{
+		taskServiceUser:     ti.taskServiceUser,
 		Tenant:              ti.Tenant,
 		User:                ti.User,
 		DefaultRole:         ti.DefaultRole,
@@ -485,13 +488,24 @@ func setSpecialUser(userName string, user *initUser) {
 // SetSpecialUser saves the user for initialization
 // !!!NOTE: userName must not contain Colon ':'
 func SetSpecialUser(username string, password []byte) {
+	registerSpecialUser(username, password, false)
+}
+
+// SetTaskServiceUser identifies the SQL connection that maintains task catalogs,
+// including CDC cleanup performed in a separate transaction during account removal.
+func SetTaskServiceUser(username string, password []byte) {
+	registerSpecialUser(username, password, true)
+}
+
+func registerSpecialUser(username string, password []byte, taskService bool) {
 	acc := &TenantInfo{
-		Tenant:        sysAccountName,
-		User:          username,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        math.MaxUint32,
-		DefaultRoleID: moAdminRoleID,
+		taskServiceUser: taskService,
+		Tenant:          sysAccountName,
+		User:            username,
+		DefaultRole:     moAdminRoleName,
+		TenantID:        sysAccountID,
+		UserID:          math.MaxUint32,
+		DefaultRoleID:   moAdminRoleID,
 	}
 
 	user := &initUser{
@@ -2403,6 +2417,8 @@ type privilege struct {
 	needMatchedRole          bool
 	// databases that may be written by statement-level DDL or account/database operations
 	writeDatabaseTargets []string
+	// Index DDL can use the ownership grant for its new table in the user transaction.
+	transactionTableOwner *transactionTableOwner
 }
 
 func (p *privilege) objectType() objectType {
@@ -4166,7 +4182,7 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		// Publication fanout holds shared locks on these same immutable IDs.
 		// Exclude new grants before inspecting or deleting any subscriptions.
 		bh.ClearExecResultSet()
-		if rtnErr = bh.Exec(ctx, fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id = %d for update", accountId)); rtnErr != nil {
+		if rtnErr = bh.Exec(defines.WithExactCatalogRows(ctx), fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id = %d for update", accountId)); rtnErr != nil {
 			return rtnErr
 		}
 
@@ -4355,7 +4371,7 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			return rtnErr
 		}
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-		rtnErr = bh.Exec(ctx, sql)
+		rtnErr = bh.Exec(defines.WithExactCatalogRows(ctx), sql)
 		if rtnErr != nil {
 			return rtnErr
 		}
@@ -7059,8 +7075,14 @@ func (pota privilegeTipsArray) String() string {
 
 // extractPrivilegeTipsFromPlan extracts the privilege tips from the plan
 func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
+	tips, _ := extractPrivilegeTipsAndInsertTarget(p)
+	return tips
+}
+
+func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *plan.ObjectRef) {
 	// NOTE: the pts may be nil when the plan does operate any table.
 	var pts privilegeTipsArray
+	var insertTarget *plan.ObjectRef
 	appendPt := func(pt privilegeTips) {
 		pts = append(pts, pt)
 	}
@@ -7103,7 +7125,10 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 		}
 
 		for _, node := range q.Nodes {
-			if node.NodeType == plan.Node_TABLE_SCAN {
+			if node.NodeType == plan.Node_TABLE_SCAN ||
+				(node.NodeType == plan.Node_EXTERNAL_SCAN &&
+					node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
+					node.GetExternScan().GetType() == int32(plan.ExternType_EXTERNAL_TB)) {
 				if node.ObjRef != nil {
 					if node.TableDef != nil && node.TableDef.TableType == catalog.SystemClusterRel {
 						clusterTable = true
@@ -7137,7 +7162,7 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 					originViews := node.GetOriginViews()
 					directView := node.GetDirectView()
 					scanSnapshot := node.GetScanSnapshot()
-					if !isIndexTable(node.ObjRef.GetObjName()) {
+					if node.NodeType == plan.Node_EXTERNAL_SCAN || !isIndexTable(node.ObjRef.GetObjName()) {
 						appendPt(privilegeTips{
 							typ:                   scanTyp,
 							objType:               objectTypeTable,
@@ -7234,15 +7259,19 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 					}
 				}
 			} else if node.NodeType == plan.Node_INSERT {
-				if q.StmtType == plan.Query_MERGE &&
-					node.GetExtraOptions() == icebergapi.DMLMergePlanExtraOptions {
-					continue
-				}
 				var objRef *plan.ObjectRef
 				if node.InsertCtx != nil && node.InsertCtx.Ref != nil {
 					objRef = node.InsertCtx.Ref
 				} else if node.ObjRef != nil {
 					objRef = node.ObjRef
+				}
+				if insertTarget == nil && node.GetInsertCtx().GetAddAffectedRows() &&
+					objRef.GetSchemaName() != "" && objRef.GetObjName() != "" {
+					insertTarget = objRef
+				}
+				if q.StmtType == plan.Query_MERGE &&
+					node.GetExtraOptions() == icebergapi.DMLMergePlanExtraOptions {
+					continue
 				}
 				if objRef != nil {
 					dbName := objRef.GetSchemaName()
@@ -7253,11 +7282,12 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 					if tableName == "" && node.TableDef != nil && node.TableDef.Name != "" {
 						tableName = node.TableDef.Name
 					}
-					// do not check the privilege of the index table
+					// Skip internal index targets. External tables are independent catalog
+					// objects even when their names use the internal index prefix.
 					originViews := node.GetOriginViews()
 					directView := node.GetDirectView()
 					scanSnapshot := node.GetScanSnapshot()
-					if !isIndexTable(tableName) {
+					if (q.StmtType == plan.Query_INSERT && node.GetTableDef().GetTableType() == catalog.SystemExternalRel) || !isIndexTable(tableName) {
 						insertClusterTable := isClusterTable(dbName, tableName)
 						appendPt(privilegeTips{
 							typ:                   PrivilegeTypeInsert,
@@ -7294,6 +7324,13 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 					}
 				}
 			} else if node.NodeType == plan.Node_MULTI_UPDATE {
+				// The INSERT binder orders the statement target before its index updates.
+				if insertTarget == nil && q.StmtType == plan.Query_INSERT && len(node.UpdateCtxList) > 0 {
+					ref := node.UpdateCtxList[0].GetObjRef()
+					if ref.GetSchemaName() != "" && ref.GetObjName() != "" {
+						insertTarget = ref
+					}
+				}
 				for _, updateCtx := range node.UpdateCtxList {
 					if updateCtx == nil || updateCtx.ObjRef == nil || updateCtx.TableDef == nil {
 						continue
@@ -7398,7 +7435,7 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 		} else if p.GetDdl().GetCreateIndex() != nil {
 			createIndex := p.GetDdl().GetCreateIndex()
 			appendPt(privilegeTips{
-				typ:                   PrivilegeTypeDropTable,
+				typ:                   PrivilegeTypeIndex,
 				objType:               objectTypeTable,
 				databaseName:          createIndex.GetDatabase(),
 				tableName:             createIndex.GetTable(),
@@ -7407,7 +7444,7 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 		} else if p.GetDdl().GetDropIndex() != nil {
 			dropIndex := p.GetDdl().GetDropIndex()
 			appendPt(privilegeTips{
-				typ:                   PrivilegeTypeDropTable,
+				typ:                   PrivilegeTypeIndex,
 				objType:               objectTypeTable,
 				databaseName:          dropIndex.GetDatabase(),
 				tableName:             dropIndex.GetTable(),
@@ -7415,7 +7452,7 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 			})
 		}
 	}
-	return pts
+	return pts, insertTarget
 }
 
 func addReplaceDeletePrivilegeTips(arr privilegeTipsArray, p *plan2.Plan) privilegeTipsArray {
@@ -8068,6 +8105,12 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 									}
 									candidates, count := planPrivilegeCandidates(tempEntry, entry.compound.perObjectCovers)
 									for _, candidate := range candidates[:count] {
+										if owner := priv.transactionTableOwner; candidate == PrivilegeTypeTableOwnership &&
+											mi.privilegeTyp == PrivilegeTypeIndex && owner != nil &&
+											owner.roleID == checkRoleId && owner.database == mi.dbName && owner.table == mi.tableName {
+											yes = true
+											break
+										}
 										candidateEntry := tempEntry
 										candidateEntry.privilegeId = candidate
 										yes, err = verifyPrivilegeEntryInMultiPrivilegeLevels(ctx, bh, ses, cacheToUse, checkRoleId, candidateEntry, pls, useCache)
@@ -12012,7 +12055,7 @@ func doInterpretCall(
 	ses.Info(ctx, "Interpret procedure call length:"+strconv.Itoa(len(argList)))
 	i := 0
 	for _, v := range argList {
-		name := strings.ToLower(v.ArgName)
+		name := sqlcompat.ToLower(v.ArgName)
 		argType, err := plan2.GetTypeFromAst(ctx, v.Type)
 		if err != nil {
 			return nil, err

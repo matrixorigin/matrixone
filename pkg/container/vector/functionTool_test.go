@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -52,6 +51,27 @@ func TestFunctionResultAllocationSurvivesVectorTransfer(t *testing.T) {
 	transferred.Free(mp)
 	wrapper.Free()
 	require.Zero(t, account.Snapshot().Used)
+}
+
+func TestSetNullResultOmitsPreviousInlineValues(t *testing.T) {
+	const rows = 2
+	const previous = "previous row"
+	wrapper := NewFunctionResultWrapper(types.T_blob.ToType(), mpool.MustNewZero())
+	t.Cleanup(wrapper.Free)
+	result := MustFunctionResult[types.Varlena](wrapper)
+	require.NoError(t, result.PreExtendAndReset(rows))
+	for range rows {
+		require.NoError(t, result.AppendBytes([]byte(previous), false))
+	}
+
+	require.NoError(t, result.PreExtendAndReset(rows))
+	result.SetNullResult(rows)
+	out := result.GetResultVector()
+	require.Equal(t, rows, out.Length())
+	require.True(t, out.AllNull())
+	wire, err := out.MarshalBinary()
+	require.NoError(t, err)
+	require.NotContains(t, string(wire), previous)
 }
 
 func TestAppendByteJsonUsesStorageCompatibleTypeCodes(t *testing.T) {
@@ -259,7 +279,7 @@ func TestAppendByteJsonEncoded(t *testing.T) {
 
 	oldLength := result.vec.Length()
 	oldAreaLength := len(result.vec.area)
-	oldAreaData := uintptr(unsafe.Pointer(&result.vec.area[0]))
+	oldAreaData := &result.vec.area[0]
 	values := toSliceOfLengthNoTypeCheck[types.Varlena](result.vec, oldLength+1)
 	var sentinel types.Varlena
 	sentinel[0] = 1
@@ -275,7 +295,7 @@ func TestAppendByteJsonEncoded(t *testing.T) {
 	require.ErrorContains(t, err, "encode failed")
 	require.Equal(t, oldLength, result.vec.Length())
 	require.Equal(t, oldAreaLength, len(result.vec.area))
-	require.NotEqual(t, oldAreaData, uintptr(unsafe.Pointer(&result.vec.area[0])))
+	require.NotSame(t, oldAreaData, &result.vec.area[0])
 	require.Equal(t, sentinel, values[oldLength])
 	require.True(t, result.vec.nsp.Contains(uint64(oldLength)))
 

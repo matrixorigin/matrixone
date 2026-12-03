@@ -16,11 +16,11 @@ package tokenizer
 
 import (
 	"iter"
-	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 )
 
 const (
@@ -60,32 +60,33 @@ type simpleState struct {
 	done         bool
 }
 
-func isBreakerRune(rune rune) bool {
-	if rune < 128 {
-		if rune >= '0' && rune <= '9' {
+// IsNgramSeparator reports whether a rune breaks a document or query token.
+func IsNgramSeparator(r rune) bool {
+	if r < 128 {
+		if r >= '0' && r <= '9' {
 			return false
-		} else if rune >= 'A' && rune <= 'Z' {
+		} else if r >= 'A' && r <= 'Z' {
 			return false
-		} else if rune >= 'a' && rune <= 'z' {
+		} else if r >= 'a' && r <= 'z' {
 			return false
 		}
 		return true
 	}
-	return unicode.IsPunct(rune) || unicode.IsSpace(rune)
+	return unicode.IsPunct(r) || unicode.IsSpace(r)
 }
 
-// Assume we already tested isBreakerRune.  Test if rune is 1 or 2 byte UTF-8
-func isLatin(rune rune) bool {
-	return rune < 0x7FF
+// IsNgramLatin reports whether an ngram non-separator starts a Latin run.
+func IsNgramLatin(r rune) bool {
+	return r < 0x7FF
 }
 
 type handler func(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler
 
 func beginToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if isBreakerRune(rune) {
+	if IsNgramSeparator(rune) {
 		st.begin = pos
 		return breakerToken
-	} else if isLatin(rune) {
+	} else if IsNgramLatin(rune) {
 		st.begin = pos
 		return latinToken
 	} else {
@@ -95,14 +96,14 @@ func beginToken(st *simpleState, pos int, rune rune, yield func(Token, error) bo
 }
 
 func breakerToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if isBreakerRune(rune) {
+	if IsNgramSeparator(rune) {
 		return breakerToken
 	} else {
 		// if the breaker is not a single byte we increase token count.
 		if pos > st.begin+1 {
 			st.currTokenPos += 1
 		}
-		if isLatin(rune) {
+		if IsNgramLatin(rune) {
 			st.begin = pos
 			return latinToken
 		} else {
@@ -113,11 +114,11 @@ func breakerToken(st *simpleState, pos int, rune rune, yield func(Token, error) 
 }
 
 func latinToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if isBreakerRune(rune) {
+	if IsNgramSeparator(rune) {
 		outputLatin(st, pos, yield)
 		st.begin = pos
 		return breakerToken
-	} else if isLatin(rune) {
+	} else if IsNgramLatin(rune) {
 		// noop
 		return latinToken
 	} else {
@@ -128,11 +129,11 @@ func latinToken(st *simpleState, pos int, rune rune, yield func(Token, error) bo
 }
 
 func cjkToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool) handler {
-	if isBreakerRune(rune) {
+	if IsNgramSeparator(rune) {
 		outputCJK(st, pos, yield)
 		st.begin = pos
 		return breakerToken
-	} else if isLatin(rune) {
+	} else if IsNgramLatin(rune) {
 		outputCJK(st, pos, yield)
 		st.begin = pos
 		return latinToken
@@ -166,7 +167,7 @@ func outputLatin(st *simpleState, pos int, yield func(Token, error) bool) {
 	// Unicode lowercasing can increase UTF-8 byte length (for example,
 	// U+023A becomes U+2C65). Bound the normalized bytes as well as the
 	// source prefix, retaining only complete runes in the fixed token store.
-	bs = truncateUTF8([]byte(strings.ToLower(string(bs))), MAX_TOKEN_SIZE)
+	bs = truncateUTF8([]byte(sqlcompat.ToLower(string(bs))), MAX_TOKEN_SIZE)
 	token := Token{}
 	token.TokenBytes[0] = byte(len(bs))
 	copy(token.TokenBytes[1:], bs)

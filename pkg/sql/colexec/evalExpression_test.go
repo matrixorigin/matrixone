@@ -512,7 +512,7 @@ func TestVarExpressionExecutor(t *testing.T) {
 
 func TestVarExpressionExecutorPreservesProtocolMetadataOnReuse(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	value := "AB\x00\x00"
+	var value any = "AB\x00\x00"
 	isBin := true
 	prepareParamKind := vector.PrepareParamNone
 	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
@@ -535,29 +535,52 @@ func TestVarExpressionExecutorPreservesProtocolMetadataOnReuse(t *testing.T) {
 	vec, err := executor.Eval(proc, nil, nil)
 	require.NoError(t, err)
 	require.True(t, vec.GetIsBin())
+	require.Equal(t, 1, vec.Length())
 	require.Equal(t, vector.PrepareParamNone, vec.GetPrepareParamKind())
 	require.Equal(t, "AB\x00\x00", vec.GetStringAt(0))
 
+	input := batch.New(nil)
+	input.SetRowCount(DefaultBatchSize)
+	batches := []*batch.Batch{input}
 	value, isBin, prepareParamKind = "5.0", false, vector.PrepareParamFloat
-	vec, err = executor.Eval(proc, nil, nil)
+	vec, err = executor.Eval(proc, batches, nil)
 	require.NoError(t, err)
 	require.False(t, vec.GetIsBin())
 	require.Equal(t, vector.PrepareParamFloat, vec.GetPrepareParamKind())
-	require.Equal(t, "5.0", vec.GetStringAt(0))
+	require.True(t, vec.IsConst())
+	require.Equal(t, input.RowCount(), vec.Length())
+	require.Equal(t, "5.0", vec.GetStringAt(input.RowCount()-1))
+	capacity := vec.Capacity()
 
+	input.SetRowCount(2)
 	value, prepareParamKind = "text", vector.PrepareParamNone
-	vec, err = executor.Eval(proc, nil, nil)
+	vec, err = executor.Eval(proc, batches, nil)
 	require.NoError(t, err)
 	require.False(t, vec.GetIsBin())
 	require.Equal(t, vector.PrepareParamNone, vec.GetPrepareParamKind())
-	require.Equal(t, "text", vec.GetStringAt(0))
+	require.Equal(t, 2, vec.Length())
+	require.Equal(t, "text", vec.GetStringAt(1))
+	require.Equal(t, capacity, vec.Capacity(), "overwriting a scalar must not allocate a descriptor per previous row")
+
+	masked, err := executor.Eval(proc, batches, []bool{false, false})
+	require.NoError(t, err)
+	require.True(t, masked.IsConstNull())
+	require.Equal(t, 2, masked.Length())
 
 	value, isBin = "CD\x00\x00", true
-	vec, err = executor.Eval(proc, nil, nil)
+	vec, err = executor.Eval(proc, batches, nil)
 	require.NoError(t, err)
 	require.True(t, vec.GetIsBin())
 	require.Equal(t, vector.PrepareParamNone, vec.GetPrepareParamKind())
-	require.Equal(t, "CD\x00\x00", vec.GetStringAt(0))
+	require.Equal(t, 2, vec.Length())
+	require.Equal(t, "CD\x00\x00", vec.GetStringAt(1))
+
+	value = nil
+	input.SetRowCount(4)
+	vec, err = executor.Eval(proc, batches, nil)
+	require.NoError(t, err)
+	require.True(t, vec.IsConstNull())
+	require.Equal(t, 4, vec.Length())
 }
 
 func TestVarExpressionExecutorWithoutResolveVariableFunc(t *testing.T) {
@@ -1854,6 +1877,13 @@ func TestParamExpressionExecutorDoesNotCacheLookupFailure(t *testing.T) {
 			proc.SetPrepareParams(nil)
 			emptyParams.Free(proc.Mp())
 		}()
+
+		input := batch.New(nil)
+		input.SetRowCount(2)
+		result, err = executor.Eval(proc, []*batch.Batch{input}, []bool{false, false})
+		require.NoError(t, err)
+		require.True(t, result.IsConstNull())
+		require.Equal(t, 2, result.Length())
 
 		result, err = executor.Eval(proc, nil, nil)
 		require.Error(t, err)

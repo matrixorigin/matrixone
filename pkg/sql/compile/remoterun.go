@@ -86,6 +86,9 @@ import (
 
 // encodeScope generate a pipeline.Pipeline from Scope, encode pipeline, and returns.
 func encodeScope(s *Scope) ([]byte, error) {
+	if err := validateODKUScopeProtocol(s, make(map[*plan.Query]struct{}), nil); err != nil {
+		return nil, err
+	}
 	p, err := fillPipeline(s)
 	if err != nil {
 		return nil, err
@@ -148,6 +151,9 @@ func decodeScope(data []byte, proc *process.Process, isRemote bool, eng engine.E
 	p := &pipeline.Pipeline{}
 	err := p.Unmarshal(data)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateODKUPipelineProtocol(p); err != nil {
 		return nil, err
 	}
 	ctx := &scopeContext{
@@ -291,16 +297,7 @@ func generatePipeline(s *Scope, ctx *scopeContext, ctxId int32) (*pipeline.Pipel
 			IsConst:                s.DataSource.isConst,
 			RecvMsgList:            s.DataSource.RecvMsgList,
 		}
-		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
-			n.TableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
-			if len(s.DataSource.MembershipFilterBytes) > 0 {
-				p.DataSource.MembershipFilter = s.DataSource.MembershipFilterBytes
-			} else if bfVal := s.Proc.Ctx.Value(defines.IvfMembershipFilter{}); bfVal != nil {
-				if bf, ok := bfVal.([]byte); ok && len(bf) > 0 {
-					p.DataSource.MembershipFilter = bf
-				}
-			}
-		}
+		p.DataSource.MembershipFilter = s.DataSource.ivfEntriesHint(s.Proc, s.DataSource.node.GetTableDef()).MembershipFilterBytes
 		// Fulltext index table: attach FulltextMembershipFilter from context.
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -568,6 +565,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			ClusterByExpr:      t.ClusterByExpr,
 			ColOffset:          t.ColOffset,
 			RejectZeroTemporal: t.RejectZeroTemporal,
+			PreservedAutoCols:  t.PreservedAutoCols,
 		}
 	case *lockop.LockOp:
 		in.LockOp = &pipeline.LockOp{
@@ -849,8 +847,6 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupDeleteKeepColIdxList:       t.DedupDeleteKeepColIdxList,
 			LeftTypes:                       convertToPlanTypes(t.LeftTypes),
 			RightTypes:                      convertToPlanTypes(t.RightTypes),
-			UpdateColIdxList:                t.UpdateColIdxList,
-			UpdateColExprList:               t.UpdateColExprList,
 			OldColCapturePlaceholderIdxList: t.OldColCapturePlaceholderIdxList,
 			OldColCaptureProbeIdxList:       t.OldColCaptureProbeIdxList,
 		}
@@ -872,8 +868,6 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DelColIdx:              t.DelColIdx,
 			LeftTypes:              convertToPlanTypes(t.LeftTypes),
 			RightTypes:             convertToPlanTypes(t.RightTypes),
-			UpdateColIdxList:       t.UpdateColIdxList,
-			UpdateColExprList:      t.UpdateColExprList,
 		}
 		in.SpillMem = t.SpillThreshold
 	case *apply.Apply:
@@ -1025,6 +1019,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.ClusterByExpr = t.ClusterByExpr
 		arg.ColOffset = t.ColOffset
 		arg.RejectZeroTemporal = t.GetRejectZeroTemporal()
+		arg.PreservedAutoCols = t.GetPreservedAutoCols()
 		op = arg
 	case vm.LockOp:
 		t := opr.GetLockOp()
@@ -1032,6 +1027,9 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		for _, target := range t.Targets {
 			typ := plan2.MakeTypeByPlan2Type(target.PrimaryColTyp)
 			lockArg.AddLockTargetWithMode(target.GetTableId(), target.GetObjRef(), target.GetMode(), target.GetPrimaryColIdxInBat(), typ, target.PartitionColIdxInBat, target.GetRefreshTsIdxInBat(), target.GetLockRows(), target.GetLockTableAtTheEnd())
+			if target.RequireExactRows {
+				lockArg.RequireExactRows(target.TableId)
+			}
 		}
 		for _, target := range t.Targets {
 			if target.LockTable {
@@ -1353,8 +1351,6 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DelColIdx = t.DelColIdx
 		arg.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		arg.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
-		arg.UpdateColIdxList = t.UpdateColIdxList
-		arg.UpdateColExprList = t.UpdateColExprList
 		arg.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		arg.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
 		arg.SpillThreshold = opr.SpillMem
@@ -1374,8 +1370,6 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DedupColName = t.DedupColName
 		arg.DedupColTypes = t.DedupColTypes
 		arg.DelColIdx = t.DelColIdx
-		arg.UpdateColIdxList = t.UpdateColIdxList
-		arg.UpdateColExprList = t.UpdateColExprList
 		arg.SpillThreshold = opr.SpillMem
 		op = arg
 	case vm.Apply:

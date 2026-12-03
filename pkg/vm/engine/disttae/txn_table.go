@@ -37,12 +37,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -51,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -617,6 +620,19 @@ func (tbl *txnTable) CollectTombstones(
 	txnOffset int,
 	policy engine.TombstoneCollectPolicy,
 ) (engine.Tombstoner, error) {
+	var snapshot timestamp.Timestamp
+	if policy&engine.Policy_CollectCommittedTombstones != 0 {
+		snapshot = tbl.db.op.SnapshotTS()
+	}
+	return tbl.collectTombstonesAt(ctx, txnOffset, policy, snapshot)
+}
+
+func (tbl *txnTable) collectTombstonesAt(
+	ctx context.Context,
+	txnOffset int,
+	policy engine.TombstoneCollectPolicy,
+	snapshot timestamp.Timestamp,
+) (engine.Tombstoner, error) {
 	tombstone := readutil.NewEmptyTombstoneData()
 
 	//collect uncommitted tombstones
@@ -653,17 +669,14 @@ func (tbl *txnTable) CollectTombstones(
 			})
 
 		//collect uncommitted in-memory tombstones belongs to blocks persisted by CN writing S3
-		tbl.getTxn().deletedBlocks.getDeletedRowIDs(func(row types.Rowid) {
+		tbl.getTxn().deletedBlocks.getDeletedRowIDs(tbl.tableId, func(row types.Rowid) {
 			tombstone.AppendInMemory(row)
 		})
 
 		//collect uncommitted persisted tombstones.
-		if err := tbl.getTxn().getUncommittedS3Tombstone(
-			func(stats *objectio.ObjectStats) {
-				tombstone.AppendFiles(*stats)
-			}); err != nil {
-			return nil, err
-		}
+		tbl.getTxn().flushedTombstones.forEach(tbl.tableId, func(stats objectio.ObjectStats) {
+			tombstone.AppendFiles(stats)
+		})
 	}
 
 	//collect committed tombstones.
@@ -671,13 +684,13 @@ func (tbl *txnTable) CollectTombstones(
 	if policy&engine.Policy_CollectCommittedTombstones != 0 {
 
 		//collect committed in-memory tombstones from partition state.
-		state, err := tbl.getPartitionState(ctx)
+		state, err := tbl.getPartitionStateAt(ctx, snapshot)
 		if err != nil {
 			return nil, err
 		}
+		snapshotTS := types.TimestampToTS(snapshot)
 		{
-			ts := tbl.db.op.SnapshotTS()
-			iter := state.NewRowsIter(types.TimestampToTS(ts), nil, true)
+			iter := state.NewRowsIter(snapshotTS, nil, true)
 			for iter.Next() {
 				entry := iter.Entry()
 				//bid, o := entry.RowID.Decode()
@@ -688,8 +701,7 @@ func (tbl *txnTable) CollectTombstones(
 
 		//tombstone.SortInMemory()
 		//collect committed persisted tombstones from partition state.
-		snapshot := types.TimestampToTS(tbl.db.op.Txn().SnapshotTS)
-		err = state.CollectTombstoneObjects(snapshot,
+		err = state.CollectTombstoneObjects(snapshotTS,
 			func(stats *objectio.ObjectStats) {
 				tombstone.AppendFiles(*stats)
 			})
@@ -962,9 +974,10 @@ func (tbl *txnTable) EstimateCommittedTombstoneCount(ctx context.Context) (int, 
 
 func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesParam) (data engine.RelData, err error) {
 	needUncommited := rangesParam.Policy&engine.Policy_CollectUncommittedData != 0
+	snapshot := tbl.db.op.SnapshotTS()
 
 	var part *logtailreplay.PartitionState
-	if part, err = tbl.getPartitionState(ctx); err != nil {
+	if part, err = tbl.getPartitionStateAt(ctx, snapshot); err != nil {
 		return
 	}
 
@@ -988,7 +1001,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 	}
 
 	if err = ForeachSnapshotObjects(
-		tbl.db.op.SnapshotTS(),
+		snapshot,
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			//if need to shuffle objects
 			if plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
@@ -1009,6 +1022,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	sid := tbl.proc.Load().GetService()
 	start := time.Now()
 	seq := tbl.db.op.NextSequence()
+	snapshot := tbl.db.op.SnapshotTS()
 
 	var part *logtailreplay.PartitionState
 	var uncommittedObjects []objectio.ObjectStats
@@ -1108,7 +1122,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 
 	// get the table's snapshot
 	if rangesParam.Policy&engine.Policy_CollectCommittedPersistedData != 0 {
-		if part, err = tbl.getPartitionState(ctx); err != nil {
+		if part, err = tbl.getPartitionStateAt(ctx, snapshot); err != nil {
 			return
 		}
 	}
@@ -1116,6 +1130,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	if err = tbl.rangesOnePart(
 		ctx,
 		part,
+		snapshot,
 		tbl.GetTableDef(ctx),
 		rangesParam,
 		&blocks,
@@ -1126,7 +1141,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	}
 
 	if part == nil {
-		if part, err = tbl.getPartitionState(ctx); err != nil {
+		if part, err = tbl.getPartitionStateAt(ctx, snapshot); err != nil {
 			return
 		}
 	}
@@ -1163,6 +1178,7 @@ var slowPathCounter atomic.Int64
 func (tbl *txnTable) rangesOnePart(
 	ctx context.Context,
 	state *logtailreplay.PartitionState, // snapshot state of this transaction
+	snapshot timestamp.Timestamp,
 	tableDef *plan.TableDef,
 	rangesParam engine.RangesParam,
 	outBlocks *objectio.BlockInfoSlice, // output marshaled block list after filtering
@@ -1173,8 +1189,8 @@ func (tbl *txnTable) rangesOnePart(
 
 	if done, err = readutil.TryFastFilterBlocksWithZone(
 		ctx,
-		tbl.db.op.SnapshotTS(),
-		tbl.tableDef,
+		snapshot,
+		tableDef,
 		rangesParam,
 		state,
 		nil,
@@ -1243,8 +1259,11 @@ func (tbl *txnTable) rangesOnePart(
 	errCtx := errutil.ContextWithNoReport(ctx, true)
 
 	if err = ForeachSnapshotObjects(
-		tbl.db.op.SnapshotTS(),
+		snapshot,
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
+			if err2 = context.Cause(ctx); err2 != nil {
+				return
+			}
 			// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
 			if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
 				return
@@ -1311,7 +1330,9 @@ func (tbl *txnTable) rangesOnePart(
 
 				blk.SetFlagByObjStats(&obj.ObjectStats)
 
-				outBlocks.AppendBlockInfo(&blk)
+				if err2 = rangesParam.AppendBlockInfo(outBlocks, &blk); err2 != nil {
+					return false
+				}
 
 				return true
 
@@ -1465,21 +1486,22 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 		name2index := make(map[string]int32)
 		for _, def := range tbl.defs {
 			if attr, ok := def.(*engine.AttributeDef); ok {
-				name := strings.ToLower(attr.Attr.Name)
+				name := sqlcompat.ToLower(attr.Attr.Name)
 				name2index[name] = i
 				cols = append(cols, &plan.ColDef{
 					ColId:      attr.Attr.ID,
 					Name:       name,
 					OriginName: attr.Attr.Name,
 					Typ: plan.Type{
-						Id:           int32(attr.Attr.Type.Oid),
-						Width:        attr.Attr.Type.Width,
-						Scale:        attr.Attr.Type.Scale,
-						AutoIncr:     attr.Attr.AutoIncrement,
-						Table:        tbl.tableName,
-						NotNullable:  attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-						Enumvalues:   attr.Attr.EnumVlaues,
-						EnumEncoding: attr.Attr.Type.GetEnumEncoding(),
+						Id:            int32(attr.Attr.Type.Oid),
+						Width:         attr.Attr.Type.Width,
+						Scale:         attr.Attr.Type.Scale,
+						AutoIncr:      attr.Attr.AutoIncrement,
+						Table:         tbl.tableName,
+						NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
+						Enumvalues:    attr.Attr.EnumVlaues,
+						EnumEncoding:  attr.Attr.Type.GetEnumEncoding(),
+						EnumCollation: attr.Attr.Type.GetEnumCollation(),
 					},
 					Primary:      attr.Attr.Primary,
 					Default:      attr.Attr.Default,
@@ -1971,104 +1993,176 @@ func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {
 	tbl.typs = typs
 }
 
+// objectTombstones snapshots the logical table's files that may delete rows of
+// this object. The workspace index lock is released before reading any files.
+func (t *workspaceFlushedTombstones) objectTombstones(tableID uint64, objectID *objectio.ObjectId) []objectio.ObjectStats {
+	var tombstones []objectio.ObjectStats
+	t.forEach(tableID, func(stats objectio.ObjectStats) {
+		if stats.SortKeyZoneMap().RowidPrefixEq(objectID[:]) {
+			tombstones = append(tombstones, stats)
+		}
+	})
+	return tombstones
+}
+
+// mergeTombstoneOffsets applies persisted visibility to the old block ID before
+// its surviving rows receive new RowIDs. It leaves the input offsets untouched.
+func mergeTombstoneOffsets(
+	ctx context.Context,
+	fs fileservice.FileService,
+	snapshot *types.TS,
+	blockID *objectio.Blockid,
+	tombstones []objectio.ObjectStats,
+	deletes []int64,
+	scratch *[]int64,
+) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mask := objectio.GetReusableBitmap()
+	defer mask.Release()
+
+	next := func() (*objectio.ObjectStats, error) {
+		if len(tombstones) == 0 {
+			return nil, nil
+		}
+		stats := &tombstones[0]
+		tombstones = tombstones[1:]
+		return stats, nil
+	}
+	if err := ioutil.GetTombstonesByBlockId(ctx, snapshot, blockID, next, &mask, fs); err != nil {
+		return nil, err
+	}
+	if mask.IsEmpty() {
+		return deletes, nil
+	}
+	for _, offset := range deletes {
+		mask.Add(uint64(offset))
+	}
+	offsets := mask.ToI64Array(scratch)
+	if scratch != nil {
+		*scratch = offsets
+	}
+	return offsets, nil
+}
+
+// rewriteObjectByDeletion transfers its writer and metadata to the caller
+// after Sync. Uploads remain owned by the stream until workspace publication.
+// rewriteObjectByDeletion returns independent metadata and any objects that
+// must retain a cleanup owner until workspace publication.
 func (tbl *txnTable) rewriteObjectByDeletion(
 	ctx context.Context,
 	obj objectio.ObjectStats,
 	blockDeletes map[objectio.Blockid][]int64,
-) (bat *batch.Batch, fileName string, persisted []string, err error) {
-
+) (_ *batch.Batch, _ string, persisted []string, err error) {
 	proc := tbl.proc.Load()
-
-	var fs fileservice.FileService
-	if fs, err = colexec.GetSharedFSFromProc(proc); err != nil {
+	fs, err := colexec.GetSharedFSFromProc(proc)
+	if err != nil {
 		return nil, "", nil, err
 	}
 
-	s3Writer := colexec.NewCNS3DataWriter(
-		proc.Mp(), fs, tbl.tableDef, -1, false,
-		tbl.getTxn().SinkerCapacityOption(),
-	)
+	txn := tbl.getTxn()
+	var tombstones []objectio.ObjectStats
+	var snapshot types.TS
+	var offsetsScratch []int64
+	if txn.isCloneTxn.Load() {
+		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
+		if len(tombstones) != 0 {
+			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
+		}
+	}
 
+	writer := colexec.NewCNS3DataWriter(
+		proc.Mp(), fs, tbl.tableDef, -1, false, txn.SinkerCapacityOption(),
+	)
 	defer func() {
-		persisted = s3Writer.AbandonAndRetainableNames()
-		if closeErr := s3Writer.Close(); err == nil {
+		persisted = writer.AbandonAndRetainableNames()
+		if closeErr := writer.Close(); err == nil {
 			err = closeErr
 		}
 	}()
 
-	var stats []objectio.ObjectStats
-	var infoBat *batch.Batch
-	var rowsBat *batch.Batch
-
+	var rows *batch.Batch
 	defer func() {
-		if rowsBat != nil {
-			rowsBat.Clean(proc.Mp())
-		}
-		if infoBat != nil {
-			infoBat.Clean(proc.Mp())
+		if rows != nil {
+			rows.Clean(proc.Mp())
 		}
 	}()
 
-	objectio.ForeachBlkInObjStatsList(
-		true,
-		nil,
-		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
-			// The compaction journal compares the original deletion sequence at
-			// settlement. Sorting the journal's backing in place would make an
-			// unchanged, unsorted snapshot look like a concurrent mutation.
-			deletes := slices.Clone(blockDeletes[blk.BlockID])
-			slices.Sort(deletes)
-			if rowsBat == nil {
-				rowsBat = batch.NewWithSize(len(tbl.seqnums))
+	iter := objectio.NewStatsBlkIter(&obj, nil)
+	for iter.Next() {
+		blk := iter.Entry()
+		deletes := slices.Clone(blockDeletes[blk.BlockID])
+		if len(tombstones) != 0 {
+			deletes, err = mergeTombstoneOffsets(ctx, fs, &snapshot, &blk.BlockID, tombstones, deletes, &offsetsScratch)
+			if err != nil {
+				return nil, "", nil, err
 			}
-			rowsBat.CleanOnlyData()
-
-			if err = blockio.CopyBlockData(
-				tbl.getTxn().proc.Ctx,
-				blk.MetaLoc[:],
-				deletes,
-				tbl.seqnums,
-				tbl.typs,
-				rowsBat,
-				tbl.getTxn().engine.fs,
-				tbl.getTxn().proc.GetMPool(),
-			); err != nil {
-				return false
+		}
+		slices.Sort(deletes)
+		if rows == nil {
+			rows = batch.NewWithSize(len(tbl.seqnums))
+		}
+		rows.CleanOnlyData()
+		if err := blockio.CopyBlockData(ctx, blk.MetaLoc[:], deletes, tbl.seqnums, tbl.typs, rows, fs, proc.GetMPool()); err != nil {
+			return nil, "", nil, err
+		}
+		if rows.RowCount() > 0 {
+			if err := writer.Write(ctx, rows); err != nil {
+				return nil, "", nil, err
 			}
+		}
+	}
 
-			if rowsBat.RowCount() == 0 {
-				return true
-			}
-
-			if err = s3Writer.Write(ctx, rowsBat); err != nil {
-				return false
-			}
-
-			return true
-		},
-		obj,
-	)
-
+	stats, err := writer.Sync(ctx)
 	if err != nil {
-		return nil, fileName, persisted, err
+		return nil, "", nil, err
 	}
-
-	if stats, err = s3Writer.Sync(ctx); err != nil {
-		return nil, fileName, persisted, err
-	}
-
-	if infoBat, err = s3Writer.FillBlockInfoBat(); err != nil {
-		return nil, fileName, persisted, err
-	}
-
 	if len(stats) == 0 {
-		return nil, "", persisted, nil
+		return nil, "", nil, nil
 	}
+	meta, err := writer.FillBlockInfoBat()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	copied, err := meta.Dup(proc.Mp())
+	return copied, stats[0].ObjectLocation().String(), nil, err
+}
 
-	fileName = stats[0].ObjectLocation().String()
-	bat, err = infoBat.Dup(proc.Mp())
-
-	return bat, fileName, persisted, err
+// writeClonedTombstoneRows imports deletes of objects already registered by the
+// clone. Ordinary Delete would compact these objects as uncommitted CN writes,
+// although clone borrows the committed source objects without rewriting them.
+func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Batch) error {
+	txn := tbl.getTxn()
+	if !txn.isCloneTxn.Load() {
+		return moerr.NewInternalErrorNoCtx("clone row deletion requires a clone transaction")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	copy, err := txn.copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
+	if err != nil {
+		return err
+	}
+	release := func() {
+		copy.Clean(txn.proc.Mp())
+	}
+	rows := vector.MustFixedColWithTypeCheck[types.Rowid](copy.Vecs[0])
+	selected := make([]int64, 0, len(rows))
+	txn.Lock()
+	objects := txn.cnObjsSummary[tbl.tableId]
+	for i := range rows {
+		if _, exists := objects[*rows[i].BorrowObjectID()]; exists {
+			selected = append(selected, int64(i))
+		}
+	}
+	txn.Unlock()
+	copy.Shrink(selected, false)
+	if copy.IsEmpty() {
+		release()
+		return nil
+	}
+	return tbl.writeTnPartitionCopy(ctx, copy)
 }
 
 func (tbl *txnTable) Delete(
@@ -2111,10 +2205,8 @@ func (tbl *txnTable) Delete(
 
 	switch deletionTyp {
 	case catalog.Row_ID:
-		bat = tbl.getTxn().deleteBatch(bat, tbl.db.databaseId, tbl.tableId)
-		if bat.RowCount() == 0 {
-			return nil
-		}
+		// writeTnPartition prepares an owned delete batch and resolves metadata
+		// before the transaction publishes all delete representations together.
 		return tbl.writeTnPartition(ctx, bat)
 
 	case catalog.ObjectMeta_ObjectStats:
@@ -2188,10 +2280,66 @@ func (tbl *txnTable) SoftDeleteObject(ctx context.Context, objID *objectio.Objec
 }
 
 func (tbl *txnTable) writeTnPartition(ctx context.Context, bat *batch.Batch) error {
-	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
+	txn := tbl.getTxn()
+	e, err := txn.prepareWriteEntry(ctx, Entry{
+		typ: DELETE, accountId: tbl.accountId, databaseId: tbl.db.databaseId,
+		tableId: tbl.tableId, databaseName: tbl.db.databaseName, tableName: tbl.tableName,
+		bat: bat, tnStore: txn.tnStores[0], autoIncrEpoch: tbl.extraInfo.AutoIncrEpoch,
+		autoIncrEpochKnown: true,
+	})
 	if err != nil {
 		return err
 	}
+	txn.Lock()
+	defer txn.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	partition := txn.partitionDeletesLocked(bat, tbl.db.databaseId, tbl.tableId)
+	defer vector.PutSels(partition.remaining)
+	if len(partition.remaining) != 0 {
+		// Pure bounded vector work under the same mutex: no metadata lookup,
+		// internal SQL or I/O. All-workspace deletes allocate no TN batch.
+		owned := batch.NewWithSize(len(bat.Vecs))
+		owned.Attrs = append(owned.Attrs, bat.Attrs...)
+		published := false
+		defer func() {
+			if !published {
+				owned.Clean(txn.proc.Mp())
+			}
+		}()
+		for i, src := range bat.Vecs {
+			owned.Vecs[i], err = txn.newWorkspaceVectorForTable(*src.GetType(), tbl.db.databaseName)
+			if err != nil {
+				return err
+			}
+		}
+		if err = owned.Union(bat, partition.remaining, txn.proc.Mp()); err != nil {
+			return err
+		}
+		e.bat = owned
+		if err = txn.sortDeleteBatch(e); err != nil {
+			return err
+		}
+		if err = context.Cause(ctx); err != nil {
+			return err
+		}
+		txn.publishDeletePartitionLocked(tbl.tableId, partition)
+		txn.publishWriteEntryLocked(e)
+		published = true
+		return nil
+	}
+	// One publication point for raw selections, CN-object offsets and the
+	// remaining TN entry. A captured statement view sees all or none of it.
+	if err = context.Cause(ctx); err != nil {
+		return err
+	}
+	txn.publishDeletePartitionLocked(tbl.tableId, partition)
+	return nil
+}
+
+// writeTnPartitionCopy takes ownership of a batch already copied to this transaction.
+func (tbl *txnTable) writeTnPartitionCopy(ctx context.Context, ibat *batch.Batch) error {
 	if _, err := tbl.getTxn().writeBatchWithAutoIncrEpoch(ctx, DELETE, "", tbl.accountId, tbl.db.databaseId, tbl.tableId,
 		tbl.db.databaseName, tbl.tableName, ibat, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
 		ibat.Clean(tbl.getTxn().proc.Mp())
@@ -2225,11 +2373,12 @@ func (tbl *txnTable) GetDBID(ctx context.Context) uint64 {
 func buildRemoteDS(
 	ctx context.Context,
 	tbl *txnTable,
+	snapshot timestamp.Timestamp,
 	txnOffset int,
 	relData engine.RelData,
 ) (source engine.DataSource, err error) {
 
-	tombstones, err := tbl.CollectTombstones(ctx, txnOffset, engine.Policy_CollectAllTombstones)
+	tombstones, err := tbl.collectTombstonesAt(ctx, txnOffset, engine.Policy_CollectAllTombstones, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -2251,7 +2400,7 @@ func buildRemoteDS(
 	source = readutil.NewRemoteDataSource(
 		ctx,
 		tbl.getTxn().engine.fs,
-		tbl.db.op.SnapshotTS(),
+		snapshot,
 		newRelData,
 	)
 	return
@@ -2286,6 +2435,7 @@ func extractPStateFromRelData(
 	ctx context.Context,
 	tbl *txnTable,
 	relData engine.RelData,
+	snapshot timestamp.Timestamp,
 ) (*logtailreplay.PartitionState, error) {
 
 	var part any
@@ -2312,7 +2462,7 @@ func extractPStateFromRelData(
 			zap.String("txn", tbl.db.op.Txn().DebugString()),
 		)
 
-		pState, err := tbl.getPartitionState(ctx)
+		pState, err := tbl.getPartitionStateAt(ctx, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -2329,13 +2479,24 @@ func (tbl *txnTable) buildLocalDataSource(
 	relData engine.RelData,
 	policy engine.TombstoneApplyPolicy,
 	category engine.DataSourceType,
+) (engine.DataSource, error) {
+	return tbl.buildLocalDataSourceAt(ctx, tbl.db.op.SnapshotTS(), txnOffset, relData, policy, category)
+}
+
+func (tbl *txnTable) buildLocalDataSourceAt(
+	ctx context.Context,
+	snapshot timestamp.Timestamp,
+	txnOffset int,
+	relData engine.RelData,
+	policy engine.TombstoneApplyPolicy,
+	category engine.DataSourceType,
 ) (source engine.DataSource, err error) {
 
 	switch relData.GetType() {
 	case engine.RelDataObjList, engine.RelDataBlockList:
 		var pState *logtailreplay.PartitionState
 
-		pState, err = extractPStateFromRelData(ctx, tbl, relData)
+		pState, err = extractPStateFromRelData(ctx, tbl, relData, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -2356,11 +2517,12 @@ func (tbl *txnTable) buildLocalDataSource(
 			}
 		}
 		if skipReadMem && forceBuildRemoteDS {
-			source, err = buildRemoteDS(ctx, tbl, txnOffset, relData)
+			source, err = buildRemoteDS(ctx, tbl, snapshot, txnOffset, relData)
 		} else {
 			source, err = NewLocalDataSource(
 				ctx,
 				tbl,
+				types.TimestampToTS(snapshot),
 				txnOffset,
 				pState,
 				ranges,
@@ -2406,8 +2568,16 @@ func (tbl *txnTable) BuildReaders(
 
 	// relData maybe is nil, indicate that only read data from memory.
 	// When relData is non-nil but DataCnt()==0, caller explicitly requests no blocks (e.g. StarCount optimization: only relation.StarCount() is used, no scan).
+	if relData != nil && relData.DataCnt() == 0 {
+		// No blocks to read — return only EmptyReaders so no data flows.
+		for i := 0; i < num; i++ {
+			rds = append(rds, new(readutil.EmptyReader))
+		}
+		return rds, nil
+	}
+	snapshot := tbl.db.op.SnapshotTS()
 	if relData == nil {
-		part, err := tbl.getPartitionState(ctx)
+		part, err := tbl.getPartitionStateAt(ctx, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -2415,12 +2585,6 @@ func (tbl *txnTable) BuildReaders(
 		relData = readutil.NewBlockListRelationData(
 			1,
 			readutil.WithPartitionState(part))
-	} else if relData.DataCnt() == 0 {
-		// No blocks to read — return only EmptyReaders so no data flows.
-		for i := 0; i < num; i++ {
-			rds = append(rds, new(readutil.EmptyReader))
-		}
-		return rds, nil
 	}
 
 	blkCnt := relData.DataCnt()
@@ -2436,6 +2600,7 @@ func (tbl *txnTable) BuildReaders(
 	shards := relData.Split(newNum)
 
 	preparedHint, mainFilter, owned, err := prepareMembershipFilter(
+		ctx,
 		filterHint,
 		docfilter.AdmissionForService(proc.GetService()),
 	)
@@ -2452,8 +2617,9 @@ func (tbl *txnTable) BuildReaders(
 		preparedHint,
 		mainFilter,
 		func(i int) (engine.DataSource, error) {
-			return tbl.buildLocalDataSource(
+			return tbl.buildLocalDataSourceAt(
 				ctx,
+				snapshot,
 				txnOffset,
 				shards[i],
 				tombstonePolicy,
@@ -2467,7 +2633,7 @@ func (tbl *txnTable) BuildReaders(
 				tbl.getTxn().engine.packerPool,
 				tbl.getTxn().engine.fs,
 				def,
-				tbl.db.op.SnapshotTS(),
+				snapshot,
 				expr,
 				ds,
 				readutil.GetThresholdForReader(newNum),
@@ -2492,6 +2658,13 @@ func (tbl *txnTable) BuildShardingReaders(
 
 func (tbl *txnTable) getPartitionState(
 	ctx context.Context,
+) (ps *logtailreplay.PartitionState, err error) {
+	return tbl.getPartitionStateAt(ctx, tbl.db.op.SnapshotTS())
+}
+
+func (tbl *txnTable) getPartitionStateAt(
+	ctx context.Context,
+	snapshot timestamp.Timestamp,
 ) (ps *logtailreplay.PartitionState, err error) {
 	// defer func() {
 	// 	if tbl.tableId == catalog.MO_COLUMNS_ID {
@@ -2560,7 +2733,7 @@ func (tbl *txnTable) getPartitionState(
 			tbl.tableId,
 			ps,
 			pending,
-			tbl.db.op.SnapshotTS(),
+			snapshot,
 		)
 		if err != nil {
 			return nil, err
@@ -2598,7 +2771,7 @@ func (tbl *txnTable) getPartitionState(
 	ps, err = tbl.getTxn().engine.getOrCreateSnapPartBy(
 		ctx,
 		tbl,
-		types.TimestampToTS(tbl.db.op.Txn().SnapshotTS))
+		types.TimestampToTS(snapshot))
 
 	start, end = types.MaxTs(), types.MinTs()
 	if ps != nil {
@@ -3246,7 +3419,10 @@ func (tbl *txnTable) primaryKeysMayBeChanged(
 	var snap *logtailreplay.PartitionState
 	if requireSubscribed {
 		var ready bool
+		observation := resource.LockReadPKFromContext(ctx)
+		start := observation.Start()
 		snap, ready, err = tbl.getPartitionStateForPKCheck(ctx, to)
+		observation.Finish(ctx, resource.LockReadPKReadiness, start, err)
 		if err != nil {
 			return false, err
 		}

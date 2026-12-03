@@ -39,12 +39,12 @@ func LoadColumnsData(
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (dataMeta objectio.ObjectDataMeta, release func(), fromCache bool, err error) {
-	name := location.Name().UnsafeString()
 	var meta objectio.ObjectMeta
 	var vectors fileservice.IOVector
 	if meta, err = objectio.FastLoadObjectMeta(ctx, &location, false, fs); err != nil {
 		return
 	}
+	name := location.Name().UnsafeString()
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
 	if vectors, err = objectio.ReadOneBlock(
 		ctx,
@@ -114,11 +114,11 @@ func readColumnsData(
 		readTypes = append(readTypes, objectio.TSType)
 	}
 
-	name := location.Name().UnsafeString()
 	meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
 	if err != nil {
 		return ioVectors, false, err
 	}
+	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx,
@@ -509,12 +509,12 @@ func LoadColumnsData2(
 	needCopy bool,
 	vPool *containers.VectorPool,
 ) (vectors []containers.Vector, release func(), err error) {
-	name := location.Name()
 	var meta objectio.ObjectMeta
 	var ioVectors fileservice.IOVector
 	if meta, err = objectio.FastLoadObjectMeta(ctx, &location, false, fs); err != nil {
 		return
 	}
+	name := location.Name()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(), cols, typs, nil, fs, policy); err != nil {
 		return
@@ -660,4 +660,25 @@ func LoadOneBlockWithIndex(
 	bat, err := objectio.ReadOneBlockAllColumns(ctx, &data, key.Name().String(),
 		uint32(key.ID()), idxes, fileservice.SkipAllCache, fs)
 	return bat, sortKey, err
+}
+
+// LoadBlocks loads the given blocks from one object with a single FileService
+// read. Block IDs must have been grouped using their physical column ranges.
+func LoadBlocks(
+	ctx context.Context,
+	fs fileservice.FileService,
+	key objectio.Location,
+	blockIDs []uint16,
+	mp *mpool.MPool,
+) ([]*batch.Batch, error) {
+	meta, err := objectio.FastLoadObjectMeta(ctx, &key, false, fs)
+	if err != nil {
+		return nil, err
+	}
+	data := meta.MustGetMeta(objectio.SchemaData)
+	cols := make([]uint16, data.BlockHeader().ColumnCount())
+	for i := range cols {
+		cols[i] = uint16(i)
+	}
+	return objectio.ReadBlocksAllColumns(ctx, &data, key.Name().String(), blockIDs, cols, fileservice.SkipAllCache, fs, mp)
 }

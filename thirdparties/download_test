@@ -27,6 +27,7 @@ mock_curl() {
 	fi
 
 	output=
+	url=
 	retry_count=
 	retry_max_time=
 	retry_all_errors=0
@@ -51,6 +52,10 @@ mock_curl() {
 			--connect-timeout | --max-time | --max-filesize | --proto | --proto-redir)
 				shift 2
 				;;
+			https://*)
+				url=$1
+				shift
+				;;
 			*)
 				shift
 				;;
@@ -72,7 +77,11 @@ mock_curl() {
 	fi
 	count=$((count + 1))
 	printf '%s\n' "$count" > "$MO_DOWNLOAD_MOCK_STATE/count"
+	printf '%s\n' "$url" > "$MO_DOWNLOAD_MOCK_STATE/last-url"
 
+	if [ -n "${MO_DOWNLOAD_MOCK_PRIMARY_STATUS:-}" ] && [ "$url" = https://example.invalid/dependency ]; then
+		exit "$MO_DOWNLOAD_MOCK_PRIMARY_STATUS"
+	fi
 	case "$MO_DOWNLOAD_MOCK_MODE:$count" in
 		transport-once:1 | always-fail:*)
 			exit 56
@@ -118,6 +127,7 @@ else
 	expected_sha256=$(shasum -a 256 "$fixture" | awk '{print $1}')
 fi
 
+unset MO_DOWNLOAD_FALLBACK_URL MO_DOWNLOAD_MOCK_PRIMARY_STATUS MO_DOWNLOAD_PREBUILT_FILE
 export MO_DOWNLOAD_ATTEMPTS=3
 export MO_DOWNLOAD_CONNECT_TIMEOUT_SECONDS=1
 export MO_DOWNLOAD_MAX_TIME_SECONDS=1
@@ -140,6 +150,11 @@ assert_count() {
 		IFS= read -r actual < "$MO_DOWNLOAD_MOCK_STATE/count"
 	fi
 	[ "$actual" -eq "$expected" ] || fail "expected $expected curl calls, got $actual"
+}
+
+assert_last_url() {
+	IFS= read -r actual_url < "$MO_DOWNLOAD_MOCK_STATE/last-url"
+	[ "$actual_url" = "$1" ] || fail "expected last requested URL $1, got $actual_url"
 }
 
 assert_retry_contract() {
@@ -186,23 +201,81 @@ new_case() {
 }
 
 new_case cache-hit
-cp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result"
-chmod 0600 "$MO_DOWNLOAD_MOCK_STATE/result"
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
 MO_DOWNLOAD_MOCK_MODE=always-fail
 export MO_DOWNLOAD_MOCK_MODE
-"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
-assert_count 0
-cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "cache hit changed destination"
-assert_publicly_readable "$MO_DOWNLOAD_MOCK_STATE/result"
+for mode in 0600 0664 0646 4755; do
+	chmod "$mode" "$cached"
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
+	assert_count 0
+	cmp "$fixture" "$cached" || fail "cache hit changed destination"
+	assert_publicly_readable "$cached"
+done
 
-new_case cache-hit-without-curl
-cp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result"
+new_case cache-hit-without-chmod-or-curl
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
+cat > "$MO_DOWNLOAD_MOCK_STATE/chmod" <<'EOF'
+#!/bin/sh
+echo "unexpected chmod on a verified cache hit" >&2
+exit 1
+EOF
+chmod +x "$MO_DOWNLOAD_MOCK_STATE/chmod"
 MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl"
 export MO_DOWNLOAD_CURL_BIN
-"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+for mode in 0444 0644 0755; do
+	chmod "$mode" "$cached"
+	PATH="$MO_DOWNLOAD_MOCK_STATE:$PATH" \
+		"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
+	assert_count 0
+	cmp "$fixture" "$cached" || fail "curl-free cache hit changed destination"
+	[ "$(file_mode "$cached")" = "${mode#0}" ] || fail "cache hit changed mode $mode"
+done
+
+new_case cache-hit-reinstall
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
+chmod 0664 "$cached"
+ln "$cached" "$MO_DOWNLOAD_MOCK_STATE/original"
+cat > "$MO_DOWNLOAD_MOCK_STATE/chmod" <<'EOF'
+#!/bin/sh
+if [ "$2" = "$MO_DOWNLOAD_MOCK_STATE/result" ]; then
+	echo "chmod denied on the original cache entry" >&2
+	exit 1
+fi
+exec "$MO_DOWNLOAD_REAL_CHMOD" "$@"
+EOF
+chmod +x "$MO_DOWNLOAD_MOCK_STATE/chmod"
+MO_DOWNLOAD_REAL_CHMOD="$(command -v chmod)" PATH="$MO_DOWNLOAD_MOCK_STATE:$PATH" \
+	MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
 assert_count 0
-cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "curl-free cache hit changed destination"
+cmp "$fixture" "$cached" || fail "cache reinstall changed payload"
+assert_publicly_readable "$cached"
+[ "$(file_mode "$MO_DOWNLOAD_MOCK_STATE/original")" = 664 ] || fail "cache reinstall modified the original inode"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case prebuilt-hit
+ln -s "$fixture" "$MO_DOWNLOAD_MOCK_STATE/prebuilt"
+MO_DOWNLOAD_PREBUILT_FILE="$MO_DOWNLOAD_MOCK_STATE/prebuilt" MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+assert_count 0
+cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "prebuilt payload differed"
 assert_publicly_readable "$MO_DOWNLOAD_MOCK_STATE/result"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case prebuilt-invalid
+printf 'corrupt preloaded dependency\n' > "$MO_DOWNLOAD_MOCK_STATE/prebuilt"
+printf 'old destination\n' > "$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$MO_DOWNLOAD_MOCK_STATE/result" "$MO_DOWNLOAD_MOCK_STATE/original"
+if MO_DOWNLOAD_PREBUILT_FILE="$MO_DOWNLOAD_MOCK_STATE/prebuilt" MO_DOWNLOAD_CURL_BIN="$0" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
+	fail "corrupt prebuilt payload was accepted"
+fi
+assert_count 0
+cmp "$MO_DOWNLOAD_MOCK_STATE/original" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "invalid preload changed destination"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
 
 new_case cache-miss-without-curl
 MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl"
@@ -263,7 +336,8 @@ assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
 new_case checksum-failure
 MO_DOWNLOAD_MOCK_MODE=always-corrupt
 export MO_DOWNLOAD_MOCK_MODE
-if "$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
+if MO_DOWNLOAD_FALLBACK_URL=https://fallback.example.invalid/dependency \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
 	fail "checksum mismatch unexpectedly succeeded"
 fi
 assert_count 1
@@ -292,6 +366,46 @@ assert_publicly_readable "$MO_DOWNLOAD_MOCK_STATE/result"
 assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
 MO_DOWNLOAD_MOCK_RETRY_ALL_ERRORS=1
 export MO_DOWNLOAD_MOCK_RETRY_ALL_ERRORS
+
+primary_url=https://example.invalid/dependency
+fallback_url=https://fallback.example.invalid/dependency
+for primary_status in 22 28 56; do
+	new_case "fallback-after-curl-$primary_status"
+	MO_DOWNLOAD_MOCK_MODE=success MO_DOWNLOAD_MOCK_PRIMARY_STATUS=$primary_status MO_DOWNLOAD_FALLBACK_URL=$fallback_url \
+		"$download_script" "$primary_url" "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+	assert_count 2
+	assert_last_url "$fallback_url"
+	cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "fallback installed wrong content"
+	assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+done
+
+new_case legacy-http-fallback
+MO_DOWNLOAD_MOCK_MODE=success MO_DOWNLOAD_MOCK_PRIMARY_STATUS=22 MO_DOWNLOAD_MOCK_RETRY_ALL_ERRORS=0 MO_DOWNLOAD_FALLBACK_URL=$fallback_url \
+	"$download_script" "$primary_url" "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+assert_count "$((MO_DOWNLOAD_ATTEMPTS + 1))"
+assert_last_url "$fallback_url"
+assert_legacy_retry_contract
+cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "legacy fallback installed wrong content"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case fallback-checksum-failure
+printf 'previous invalid dependency\n' > "$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$MO_DOWNLOAD_MOCK_STATE/result" "$MO_DOWNLOAD_MOCK_STATE/original"
+if MO_DOWNLOAD_MOCK_MODE=always-corrupt MO_DOWNLOAD_MOCK_PRIMARY_STATUS=22 MO_DOWNLOAD_FALLBACK_URL=$fallback_url \
+	"$download_script" "$primary_url" "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
+	fail "fallback checksum mismatch unexpectedly succeeded"
+fi
+assert_count 2
+assert_last_url "$fallback_url"
+cmp "$MO_DOWNLOAD_MOCK_STATE/original" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "corrupt fallback replaced destination"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case insecure-fallback
+if MO_DOWNLOAD_MOCK_MODE=success MO_DOWNLOAD_FALLBACK_URL=http://fallback.example.invalid/dependency \
+	"$download_script" "$primary_url" "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
+	fail "insecure fallback URL unexpectedly succeeded"
+fi
+assert_count 0
 
 new_case exhausted-transport
 printf 'previous invalid dependency\n' > "$MO_DOWNLOAD_MOCK_STATE/result"

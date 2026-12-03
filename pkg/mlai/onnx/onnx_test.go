@@ -33,7 +33,7 @@ func mustModel(t *testing.T, name string) []byte {
 // skipIfNoRuntime skips a test when the onnxruntime shared library cannot be
 // loaded (e.g. CI without the downloaded lib), so the suite stays green there.
 func skipIfNoRuntime(t *testing.T) {
-	if err := Available(); err != nil {
+	if err := Available(t.Context()); err != nil {
 		t.Skipf("onnxruntime not available: %v", err)
 	}
 }

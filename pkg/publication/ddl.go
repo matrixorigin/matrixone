@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -1390,7 +1391,7 @@ func buildColumnMap(stmt *tree.CreateTable) map[string]*columnInfo {
 					info.comment = tree.String(a.CMT, dialect.MYSQL)
 				}
 			}
-			result[strings.ToLower(info.name)] = info
+			result[sqlcompat.ToLower(info.name)] = info
 			position++
 		}
 	}
@@ -1467,7 +1468,7 @@ func buildIndexMap(stmt *tree.CreateTable) map[string]*indexInfo {
 			}
 		}
 		if info != nil && info.name != "" {
-			result[strings.ToLower(info.name)] = info
+			result[sqlcompat.ToLower(info.name)] = info
 		}
 	}
 	return result
@@ -1497,7 +1498,7 @@ func buildForeignKeyMap(stmt *tree.CreateTable) map[string]*foreignKeyInfo {
 				info.onUpdate = fk.Refer.OnUpdate.ToString()
 			}
 			if info.name != "" {
-				result[strings.ToLower(info.name)] = info
+				result[sqlcompat.ToLower(info.name)] = info
 			}
 		}
 	}

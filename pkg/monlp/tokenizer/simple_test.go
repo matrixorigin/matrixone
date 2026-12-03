@@ -216,23 +216,23 @@ func TestCJK(t *testing.T) {
 
 func TestBreakerRunes(t *testing.T) {
 	for _, r := range " ,.!?;:()[]'{}<>\t\n\r-@#$%^&*_=+|\\\"`~" {
-		if !isBreakerRune(r) {
-			t.Errorf("Latin isBreakerRune(%c) = false, want true", r)
+		if !IsNgramSeparator(r) {
+			t.Errorf("Latin IsNgramSeparator(%c) = false, want true", r)
 		}
 	}
 	for _, r := range "，。《》！-+" {
-		if !isBreakerRune(r) {
-			t.Errorf("CJK isBreakerRune(%c) = false, want true", r)
+		if !IsNgramSeparator(r) {
+			t.Errorf("CJK IsNgramSeparator(%c) = false, want true", r)
 		}
 	}
 	for _, r := range "abcABC123" {
-		if isBreakerRune(r) {
-			t.Errorf("Latine isBreakerRune(%c) = true, want false", r)
+		if IsNgramSeparator(r) {
+			t.Errorf("Latine IsNgramSeparator(%c) = true, want false", r)
 		}
 	}
 	for _, r := range "相见时难别亦难" {
-		if isBreakerRune(r) {
-			t.Errorf("CJK isBreakerRune(%c) = true, want false", r)
+		if IsNgramSeparator(r) {
+			t.Errorf("CJK IsNgramSeparator(%c) = true, want false", r)
 		}
 	}
 }

@@ -112,7 +112,6 @@ type store struct {
 	moCluster           clusterservice.MOCluster
 	replicas            *sync.Map
 	stopper             *stopper.Stopper
-	shutdownC           chan struct{}
 
 	options struct {
 		logServiceClientFactory func(metadata.TNShard) (logservice.Client, error)
@@ -147,7 +146,6 @@ func NewService(
 	cfg *Config,
 	rt runtime.Runtime,
 	fileService fileservice.FileService,
-	shutdownC chan struct{},
 	opts ...Option) (Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -173,7 +171,6 @@ func NewService(
 		rt:                  rt,
 		fileService:         fileService,
 		metadataFileService: metadataFS,
-		shutdownC:           shutdownC,
 		addressMgr:          address.NewAddressManager(cfg.ServiceHost, cfg.PortBase),
 	}
 	for _, opt := range opts {
@@ -349,6 +346,15 @@ func (s *store) createReplicaLocked(shard metadata.TNShard) error {
 			default:
 				storage, err := s.createTxnStorage(r.createCtx, shard, s.server)
 				if err != nil {
+					if moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder) {
+						r.finishStart(err)
+						s.mu.Lock()
+						if s.replicas.CompareAndDelete(shard.ShardID, r) {
+							s.removeTNShardLocked(shard.ShardID)
+						}
+						s.mu.Unlock()
+						return
+					}
 					r.logger.Error("start DNShard failed",
 						zap.Error(err))
 					if err := waitCreateRetry(stopperCtx, r.createCtx); err != nil {

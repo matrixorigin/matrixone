@@ -40,6 +40,23 @@ func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 	require.Equal(t, uint32(0), got.GetLit().GetEnumVal())
 }
 
+func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
+	stored := &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{
+			RelPos: 2,
+			ColPos: 3,
+		}},
+	}
+	display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
+	require.NoError(t, err)
+
+	got, err := normalizeDeleteOldValueExpr(context.Background(), display, typ)
+	require.NoError(t, err)
+	require.Equal(t, stored, got)
+}
+
 func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 	ctx := context.Background()
 	enumType := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
@@ -101,7 +118,8 @@ func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 	require.True(t, mysqlSpecialOrderTypeReversible(set))
 	require.False(t, mysqlSpecialOrderTypeReversible(ambiguousSet))
 	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_varchar)}))
-	require.Equal(t, enumFoldKey("K"), enumFoldKey("K"))
+	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_enum), Enumvalues: "K,K"}))
+	require.True(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_enum), Enumvalues: "ɤ,Ɤ"}))
 	require.True(t, mysqlSpecialOrderTypesCompatible(enum, DeepCopyType(enum)))
 	require.False(t, mysqlSpecialOrderTypesCompatible(enum, set))
 	require.Error(t, newNonReversibleMySQLSpecialOrderError(context.Background()))

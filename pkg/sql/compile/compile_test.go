@@ -1779,3 +1779,15 @@ func TestCompileShuffleGroupKeepsNormalShuffleAcrossCNsAtDopOne(t *testing.T) {
 	require.IsType(t, &shuffle.Shuffle{},
 		result[0].PreScopes[0].RootOp.GetOperatorBase().GetChildren(0))
 }
+
+func TestScalarReaderLimitRequiresStorageQualification(t *testing.T) {
+	key := plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)
+	param := &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Expr: key}}, Limit: plan2.MakePlan2Uint64ConstExprWithType(3)}
+	rowFilter := plan2.MakePlan2BoolConstExprWithType(true)
+	source := &Source{IndexReaderParam: param, node: &plan.Node{FilterList: []*plan.Expr{rowFilter}}}
+	require.Nil(t, source.readerIndexParam())
+	source.FilterExpr = rowFilter
+	require.Same(t, param, source.readerIndexParam())
+	source.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{}}
+	require.Nil(t, source.readerIndexParam())
+}

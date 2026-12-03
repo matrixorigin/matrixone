@@ -173,8 +173,25 @@ func DeepCopyPreInsertUkCtx(ctx *plan.PreInsertUkCtx) *plan.PreInsertUkCtx {
 		PkType:   ctx.PkType,
 		UkType:   ctx.UkType,
 	}
+	if ctx.OdkuActions != nil {
+		newCtx.OdkuActions = proto.Clone(ctx.OdkuActions).(*plan.OdkuActionCtx)
+	}
 
 	return newCtx
+}
+
+func DeepCopyUpdateUniqueCtx(ctx *plan.UpdateUniqueCtx) *plan.UpdateUniqueCtx {
+	if ctx == nil {
+		return nil
+	}
+	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
+}
+
+func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {
+	if ctx == nil {
+		return nil
+	}
+	return &plan.UpdateCountCtx{Column: ctx.Column}
 }
 
 func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
@@ -195,6 +212,7 @@ func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
 		FilterColRelPos:      target.FilterColRelPos,
 		LockRows:             DeepCopyExpr(target.LockRows),
 		LockTableAtTheEnd:    target.LockTableAtTheEnd,
+		RequireExactRows:     target.RequireExactRows,
 		PartitionColIdxInBat: target.PartitionColIdxInBat,
 		HasPartitionCol:      target.HasPartitionCol,
 	}
@@ -206,8 +224,6 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 	}
 	newCtx := &plan.DedupJoinCtx{
 		OldColList:         slices.Clone(ctx.OldColList),
-		UpdateColIdxList:   slices.Clone(ctx.UpdateColIdxList),
-		UpdateColExprList:  DeepCopyExprList(ctx.UpdateColExprList),
 		OldColCaptureList:  slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast: ctx.DedupBuildKeepLast,
 	}
@@ -264,12 +280,13 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		SourceStep:             node.SourceStep,
 		PreInsertCtx:           DeepCopyPreInsertCtx(node.PreInsertCtx),
 		PreInsertUkCtx:         DeepCopyPreInsertUkCtx(node.PreInsertUkCtx),
+		UpdateUniqueCtx:        DeepCopyUpdateUniqueCtx(node.UpdateUniqueCtx),
+		UpdateCountCtx:         DeepCopyUpdateCountCtx(node.UpdateCountCtx),
 		LockTargets:            make([]*plan.LockTarget, len(node.LockTargets)),
 		AnalyzeInfo:            DeepCopyAnalyzeInfo(node.AnalyzeInfo),
 		IsEnd:                  node.IsEnd,
 		ExternScan:             deepCopyExternScan(node.ExternScan),
 		SampleFunc:             DeepCopySampleFuncSpec(node.SampleFunc),
-		OnUpdateExprs:          DeepCopyExprList(node.OnUpdateExprs),
 		DedupColName:           node.DedupColName,
 		DedupColTypes:          slices.Clone(node.DedupColTypes),
 		UpdateCtxList:          DeepCopyUpdateCtxList(node.UpdateCtxList),
@@ -357,6 +374,7 @@ func DeepCopyIndexReaderParam(oldParam *plan.IndexReaderParam) *plan.IndexReader
 		OrigFuncName:   oldParam.OrigFuncName,
 		PartitionCnCnt: oldParam.PartitionCnCnt,
 		PartitionCnIdx: oldParam.PartitionCnIdx,
+		SkipNaN:        oldParam.SkipNaN,
 	}
 
 	if oldParam.DistRange != nil {
@@ -387,14 +405,15 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 		return nil
 	}
 	return &plan.Type{
-		Id:           typ.Id,
-		NotNullable:  typ.NotNullable,
-		Width:        typ.Width,
-		Scale:        typ.Scale,
-		AutoIncr:     typ.AutoIncr,
-		Table:        typ.Table,
-		Enumvalues:   typ.Enumvalues,
-		EnumEncoding: typ.EnumEncoding,
+		Id:            typ.Id,
+		NotNullable:   typ.NotNullable,
+		Width:         typ.Width,
+		Scale:         typ.Scale,
+		AutoIncr:      typ.AutoIncr,
+		Table:         typ.Table,
+		Enumvalues:    typ.Enumvalues,
+		EnumEncoding:  typ.EnumEncoding,
+		EnumCollation: typ.EnumCollation,
 	}
 }
 

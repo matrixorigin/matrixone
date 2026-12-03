@@ -55,6 +55,7 @@ const (
 	PrepareParamFloat
 	PrepareParamDecimal
 	PrepareParamBoolean
+	PrepareParamFloat32
 )
 
 // Vector represent a column
@@ -840,6 +841,49 @@ func (v *Vector) GetArea() []byte {
 // descriptor changes logical materialization multiplicity.
 func (v *Vector) VarlenaAreaIsDisjoint() bool {
 	return v != nil && v.typ.IsVarlen() && !v.IsConst() && v.areaDisjoint
+}
+
+// CanCopyWholeVarlenaArea reports whether a full UnionBatch can copy the
+// complete physical area without inspecting individual descriptors.
+func (v *Vector) CanCopyWholeVarlenaArea() bool {
+	return v.VarlenaAreaIsDisjoint() && !v.cantFreeArea
+}
+
+// VarlenaPayloadSize returns the external bytes a selected non-NULL value
+// contributes when it is copied to a flat vector.
+func VarlenaPayloadSize(v *Vector, row int) int64 {
+	if v.IsNull(uint64(row)) {
+		return 0
+	}
+	value := GetFixedAtNoTypeCheck[types.Varlena](v, row)
+	if value.IsSmall() {
+		return 0
+	}
+	_, size := value.OffsetLen()
+	return int64(size)
+}
+
+// VarlenaPayloadExceeds reports whether any non-NULL value contributes more
+// external bytes than limit when copied to a flat vector.
+func VarlenaPayloadExceeds(v *Vector, limit int64) bool {
+	if v == nil || !v.typ.IsVarlen() || v.Length() == 0 || v.IsConstNull() {
+		return false
+	}
+	areaBytes := len(v.area)
+
+	if int64(areaBytes) <= limit {
+		return false
+	}
+	rows := v.Length()
+	if v.IsConst() {
+		rows = 1
+	}
+	for row := range rows {
+		if VarlenaPayloadSize(v, row) > limit {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *Vector) GetData() []byte {
@@ -3848,13 +3892,22 @@ func (v *Vector) unionBatch(w *Vector, offset int64, cnt int, flags []uint8, pay
 		return v.UnionBatch(preserved, 0, cnt, flags, mp)
 	}
 
-	if err := extendWithBitmaps(
-		v,
-		addCnt,
-		mp,
-		w.IsConstNull() || !w.nsp.EmptyByFlag(),
-		w.IsGrouping() || !w.gsp.EmptyByFlag(),
-	); err != nil {
+	needNulls := w.IsConstNull() || !w.nsp.EmptyByFlag()
+	needGrouping := w.IsGrouping() || !w.gsp.EmptyByFlag()
+	if v.allocationAccount != nil && !w.IsConst() && flags == nil &&
+		offset >= 0 && cnt > 0 && offset <= int64(w.length) && int64(cnt) <= int64(w.length)-offset {
+		// Only selected rows can require output bitmaps. A whole vector can
+		// still have stale bitmap bits past its length after SetLength.
+		start, end := uint64(offset), uint64(offset)+uint64(cnt)
+		whole := offset == 0 && cnt == w.length
+		if needNulls && (!whole || w.nsp.GetBitmap().Len() > int64(w.length)) {
+			needNulls = w.nsp.GetBitmap().CountRange(start, end) != 0
+		}
+		if needGrouping && (!whole || w.gsp.GetBitmap().Len() > int64(w.length)) {
+			needGrouping = w.gsp.GetBitmap().CountRange(start, end) != 0
+		}
+	}
+	if err := extendWithBitmaps(v, addCnt, mp, needNulls, needGrouping); err != nil {
 		return err
 	}
 
@@ -4579,7 +4632,7 @@ func (v *Vector) unionBatchContiguousVarlenRange(
 	// whole vector. SetLength and aliasing operations clear areaDisjoint; a
 	// borrowed Window is identified by cantFreeArea and must scan its descriptors
 	// because it retains the parent's complete area.
-	if offset == 0 && cnt == w.length && w.areaDisjoint && !w.cantFreeArea {
+	if offset == 0 && cnt == w.length && w.CanCopyWholeVarlenaArea() {
 		areaEnd = len(w.area)
 		hasArea = areaEnd > 0
 	} else {

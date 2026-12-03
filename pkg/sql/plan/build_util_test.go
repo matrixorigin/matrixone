@@ -68,6 +68,28 @@ func Test_replaceFuncId(t *testing.T) {
 	assert.NotNil(t, case1Expr)
 }
 
+func TestImplicitNullDefaultRetainsTypeParameters(t *testing.T) {
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_varchar), Width: 128},
+		{Id: int32(types.T_decimal64), Width: 10, Scale: 2},
+		{Id: int32(types.T_datetime), Scale: 6},
+		{Id: int32(types.T_enum), Enumvalues: "red,blue"},
+		{Id: int32(types.T_int64), AutoIncr: true, NotNullable: true},
+	} {
+		col := &plan.ColDef{Typ: typ, Default: &plan.Default{NullAbility: !typ.NotNullable}}
+		expr, err := getDefaultExpr(context.Background(), col)
+		require.NoError(t, err)
+		require.True(t, expr.GetLit().Isnull)
+		require.Equal(t, typ.Id, expr.Typ.Id)
+		require.Equal(t, typ.Width, expr.Typ.Width)
+		require.Equal(t, typ.Scale, expr.Typ.Scale)
+		require.Equal(t, typ.Enumvalues, expr.Typ.Enumvalues)
+		require.False(t, expr.Typ.NotNullable)
+		require.False(t, expr.Typ.AutoIncr)
+		require.Equal(t, typ, col.Typ)
+	}
+}
+
 // TestRewriteCountNotNullColToStarcount ensures plan-level rewrite sets both ObjName and Obj
 // so runtime uses countStarExec; regression test for count(not_null_col) performance fix.
 func TestRewriteCountNotNullColToStarcount(t *testing.T) {
@@ -726,18 +748,7 @@ func TestAssignmentCastProtocolGate(t *testing.T) {
 		require.Equal(t, test.want, assignmentCastFunctionName(target, test.ignore, proc))
 
 		source := makePlan2Int64ConstExprWithType(1)
-		targetType := &plan.Expr{
-			Typ:  target,
-			Expr: &plan.Expr_T{T: &plan.TargetType{}},
-		}
-		casted, err := forceCastExpr2WithProcess(
-			t.Context(),
-			source,
-			makeTypeByPlan2Type(target),
-			targetType,
-			test.ignore,
-			proc,
-		)
+		casted, err := forceAssignmentCastExprWithProcess(t.Context(), source, target, test.ignore, proc)
 		require.NoError(t, err)
 		require.Equal(t, test.want, casted.GetF().GetFunc().GetObjName())
 	}
@@ -800,4 +811,47 @@ func TestGetTypeFromAstEnumAndSetMemberBoundary(t *testing.T) {
 	got, err := getTypeFromAst(t.Context(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 	require.ErrorContains(t, err, "contains ','")
 	require.Zero(t, got.Id)
+}
+
+func TestExplicitUTF8MB4ColumnType(t *testing.T) {
+	charset := &tree.AttributeCharset{Charset: "UTF8MB4"}
+	binaryCollation := &tree.AttributeCollate{Collate: "utf8mb4_bin"}
+	for _, tc := range []struct {
+		name     string
+		oid      types.T
+		attrs    []tree.ColumnAttribute
+		accepted bool
+		marked   bool
+	}{
+		{name: "implicit", oid: types.T_text, accepted: true},
+		{name: "explicit text", oid: types.T_text, attrs: []tree.ColumnAttribute{charset, binaryCollation}, accepted: true, marked: true},
+		{name: "charset only", oid: types.T_varchar, attrs: []tree.ColumnAttribute{charset}, accepted: true, marked: true},
+		{name: "unsupported collation", oid: types.T_char, attrs: []tree.ColumnAttribute{charset, &tree.AttributeCollate{Collate: "utf8mb4_general_ci"}}},
+		{name: "numeric", oid: types.T_int32, attrs: []tree.ColumnAttribute{charset}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := plan.Type{Id: int32(tc.oid)}
+			require.Equal(t, tc.accepted, applyColumnCharset(&typ, tc.attrs))
+			require.Equal(t, tc.marked, hasExplicitUTF8MB4Bin(&typ))
+			if !tc.marked {
+				require.Zero(t, typ.Scale)
+			}
+		})
+	}
+}
+
+func TestColumnStorageScalesEqual(t *testing.T) {
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
+		legacy := plan.Type{Id: int32(oid)}
+		explicit := plan.Type{Id: int32(oid), Scale: types.UTF8MB4BinColumnScale}
+		require.True(t, ColumnStorageScalesEqual(&legacy, &explicit))
+		require.True(t, ColumnStorageScalesEqual(&explicit, &legacy))
+		unknown := plan.Type{Id: int32(oid), Scale: 2}
+		require.False(t, ColumnStorageScalesEqual(&legacy, &unknown))
+		require.False(t, ColumnStorageScalesEqual(&explicit, &unknown))
+	}
+	decimal := plan.Type{Id: int32(types.T_decimal64)}
+	scaledDecimal := plan.Type{Id: int32(types.T_decimal64), Scale: 1}
+	require.False(t, ColumnStorageScalesEqual(&decimal, &scaledDecimal))
+	require.False(t, ColumnStorageScalesEqual(&decimal, &plan.Type{Id: int32(types.T_varchar)}))
 }

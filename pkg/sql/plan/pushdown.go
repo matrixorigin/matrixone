@@ -42,6 +42,16 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	}
 
 	switch node.NodeType {
+	case plan.Node_PRE_INSERT_UK:
+		// Ordered actions consume every input row before producing the final
+		// image. A predicate on that image cannot filter attempted actions.
+		childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
+		if len(residual) > 0 {
+			childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)
+		}
+		node.Children[0] = childID
+		return originalNodeID, filters
+
 	case plan.Node_AGG:
 		// Legacy positional aggregates have no global binding tags. Keep filters
 		// above them because tag-based replacement cannot address their outputs.
@@ -163,16 +173,15 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[0] = childID
 
 	case plan.Node_FILTER:
-		// Admission consumes the final row image. Optimize its source without
-		// moving resource checks below joins/projections. IsEnd is reserved for
-		// assertions that discard their output, so it cannot mark this filter.
-		if len(node.FilterList) > 0 && node.FilterList[0].GetF() != nil && node.FilterList[0].GetF().Func.ObjName == "_check_async_datalink_source" {
+		// CHECK and Datalink admission consume the exact row image at this
+		// point. Keep filters on their own side of that boundary.
+		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
 			childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
 			if len(residual) > 0 {
 				childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)
 			}
 			node.Children[0] = childID
-			return originalNodeID, filters
+			return originalNodeID, append(cantPushdown, filters...)
 		}
 		// IsEnd filters are terminal assertions/action selectors. Moving their
 		// predicates below joins can change both assertion scope and marker layout.
@@ -535,6 +544,21 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[1] = childID
 
 	case plan.Node_PROJECT:
+		// Substituting a non-removable projection into a filter would evaluate
+		// it again, possibly producing a different value or repeating a side
+		// effect. Keep the filter above the materialization boundary.
+		if len(filters) > 0 {
+			for _, expr := range node.ProjectList {
+				if expr == nil || !exprCanRemoveProject(expr) {
+					childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
+					if len(residual) > 0 {
+						childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)
+					}
+					node.Children[0] = childID
+					return originalNodeID, filters
+				}
+			}
+		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_VALUE_SCAN || child.NodeType == plan.Node_EXTERNAL_SCAN) && child.RowsetData == nil {
 			cantPushdown = filters
@@ -807,8 +831,35 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
+	// The reader ranks before the table scan evaluates residual predicates.
+	// Keep the SQL sort/limit (and the real distance expression) if any
+	// qualifying row could be displaced by a row rejected after ranking.
+	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil {
+		return
+	}
+	filters := scanNode.FilterList
+	if args := orderFunc.GetF().Args; len(args) == 2 && len(filters) != 0 && len(scanNode.BindingTags) == 1 {
+		if part := args[0].GetCol(); part != nil {
+			// The vector reader skips NULL entries before ranking.
+			filters, _ = removeIvfCandidateImpliedNotNullFilter(filters, scanNode.BindingTags[0], part.ColPos)
+		}
+	}
+	if !ivfEntriesTopFiltersSupported(scanNode, filters) {
+		return
+	}
+	scanNode.FilterList = filters
+
+	boundedCandidate := builder.compCtx.GetProcess().Ctx.Value(defines.IvfCandidateSearch{}) != nil
+	if boundedCandidate {
+		// The caller verifies every returned row's version and list. Use
+		// composite-prefix conditions only to prune disjoint blocks. A
+		// residual row filter between per-block and global Top-K could hide
+		// nearer eligible rows. Other plan shapes keep regular SQL Top-K.
+		scanNode.FilterList = nil
+	}
 
 	scanNode.IndexReaderParam = &plan.IndexReaderParam{
+		SkipNaN: boundedCandidate,
 		OrderBy: []*plan.OrderBySpec{
 			{
 				Expr:      orderFunc,
@@ -841,6 +892,37 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	}
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
+}
+
+func ivfEntriesTopFiltersSupported(scan *plan.Node, filters []*plan.Expr) bool {
+	if len(scan.RuntimeFilterProbeList) != 0 {
+		return false
+	}
+	if len(filters) == 0 {
+		return true
+	}
+	// Normal centroid selection folds to a prefix probe on the physical
+	// composite key. Unlike an INCLUDE column, this is a reader PK filter.
+	if len(filters) != 1 || len(scan.BindingTags) != 1 {
+		return false
+	}
+	f := filters[0].GetF()
+	if len(f.GetArgs()) != 2 {
+		return false
+	}
+	col := f.Args[0].GetCol()
+	pk, ok := scan.TableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
+	if !ok || col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos != pk {
+		return false
+	}
+	switch f.GetFunc().GetObjName() {
+	case "prefix_eq":
+		return f.Args[1].GetLit() != nil && !f.Args[1].GetLit().Isnull
+	case "prefix_in":
+		return f.Args[1].GetVec() != nil
+	default:
+		return false
+	}
 }
 
 func applyIvfReaderParamToEntriesScan(scanNode *plan.Node, readerParam *plan.IndexReaderParam) {

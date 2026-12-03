@@ -17,6 +17,7 @@ package readutil
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"testing"
 
@@ -434,6 +435,38 @@ func TestReaderSetIndexParamDoesNotPreallocateDistHeap(t *testing.T) {
 	require.Zero(t, cap(r.orderByLimit.DistHeap))
 }
 
+// The worker receives a reader plan over the wire with its own local context.
+func TestEntriesReaderSkipsNaNOnlyForBoundedCandidates(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.T_array_float32.ToType())
+	defer vec.Free(mp)
+	for _, x := range []float32{float32(math.NaN()), 1} {
+		require.NoError(t, vector.AppendBytes(vec, types.ArrayToBytes([]float32{x}), false, mp))
+	}
+	probe := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{
+		VecVal: string(types.ArrayToBytes([]float32{0})),
+	}}}}
+	col := plan2.GetColExpr(plan.Type{Id: int32(types.T_array_float32)}, 0, 0)
+	distance := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: metric.DistFn_L2sqDistance}, Args: []*plan.Expr{col, probe},
+	}}}
+	for _, skipNaN := range []bool{false, true} {
+		r := &reader{}
+		r.SetIndexParam(&plan.IndexReaderParam{
+			OrderBy: []*plan.OrderBySpec{{Expr: distance}},
+			Limit:   plan2.MakePlan2Uint64ConstExprWithType(2), SkipNaN: skipNaN,
+		})
+		require.NotNil(t, r.orderByLimit)
+		rows, _, err := objectio.TopNVector(t.Context(), nil, vec, r.orderByLimit)
+		require.NoError(t, err)
+		if skipNaN {
+			require.Equal(t, []int64{1}, rows)
+		} else {
+			require.ElementsMatch(t, []int64{0, 1}, rows)
+		}
+	}
+}
+
 func TestReaderSetIndexParamSupportsOrderedLimit(t *testing.T) {
 	r := &reader{}
 	param := &plan.IndexReaderParam{
@@ -459,6 +492,15 @@ func TestReaderSetIndexParamSupportsOrderedLimit(t *testing.T) {
 	require.Equal(t, int32(1), r.orderByLimit.ColPos)
 	require.Equal(t, uint64(8), r.orderByLimit.Limit)
 	require.Nil(t, r.orderByLimit.NumVec)
+
+	r.filterState.expr = plan2.MakePlan2BoolConstExprWithType(true)
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "a declined storage predicate must see all rows")
+
+	r.filterState.expr = nil
+	r.filterState.hasBF = true
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "membership still requires exact qualification")
 }
 
 func TestReaderSetIndexParamIgnoresUnevaluatedLimit(t *testing.T) {

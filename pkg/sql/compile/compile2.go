@@ -41,6 +41,7 @@ import (
 	util2 "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -308,8 +309,15 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.closePipelineSpoolsAfterReadersStopped()
 			defer runC.endImportMemory()
 		}
+		// runOnce has joined the local scope tree. View lookups own and close
+		// their remote readers before returning; release pins before sealing
+		// their allocation account or entering statement rollback/retry.
+		var viewErr error
+		if runC != nil {
+			viewErr = runC.closeODKUPriorData()
+		}
 		if allocationAttempt == nil {
-			return nil
+			return viewErr
 		}
 		attempt := allocationAttempt
 		allocationAttempt = nil
@@ -317,7 +325,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.allocationAttempt = nil
 		}
 		_, finishErr := attempt.finish()
-		return finishErr
+		return joinAllocationLifecycleErrors(viewErr, finishErr)
 	}
 	finishCurrentAttempt := func(retried bool) {
 		if !attemptOpen {
@@ -597,6 +605,15 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseBase = 0
 	}
 	queryResult.AffectRows = runC.getAffectedRows()
+	if runC.odkuResult != nil {
+		queryResult.AffectRows, err = runC.odkuResult.result()
+		if err != nil {
+			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
+			err = abortSinkAttempt(err)
+			finishCurrentAttempt(false)
+			return nil, err
+		}
+	}
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&
 		(strings.Contains(c.sql, "{MO_TS =") ||
@@ -932,7 +949,9 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	var e error
 	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
 	runC.resultSink = c.resultSink
+	runC.clientFoundRows = c.clientFoundRows
 	runC.executionGeneration = c.executionGeneration
+	runC.resourceAttemptOwnerEligible = c.resourceAttemptOwnerEligible
 	c.copyAllocationAccountLifecycleTo(runC)
 	runC.SetQuerySchedulingIntent(c.querySchedulingIntent)
 	runC.SetSchedulingTraceRecorder(c.schedulingTrace)
@@ -966,6 +985,19 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	return runC, nil
 }
 
+func (c *Compile) lockReadQueryContext(ctx context.Context) context.Context {
+	var lockReadRoot *resource.Root
+	root := resource.RootFromContext(ctx)
+	if root.LockReadEnabled() && c.resourceAttemptOwnerEligible && !c.isInternal {
+		if stmt, ok := c.stmt.(*tree.Select); ok && stmt != nil {
+			if query := c.pn.GetQuery(); query != nil && query.StmtType == plan.Query_SELECT {
+				lockReadRoot = root
+			}
+		}
+	}
+	return resource.ContextWithLockReadRoot(ctx, lockReadRoot)
+}
+
 // InitPipelineContextToExecuteQuery initializes the context for each pipeline tree.
 //
 // the entire process must follow these rules:
@@ -973,7 +1005,7 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 // 2. if there's a data transfer between two pipelines, the lifecycle of the sender's context ends with the receiver's termination.
 func (c *Compile) InitPipelineContextToExecuteQuery() {
 	contextBase := c.proc.Base.GetContextBase()
-	contextBase.BuildQueryCtx(c.proc.GetTopContext())
+	contextBase.BuildQueryCtx(c.lockReadQueryContext(c.proc.GetTopContext()))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 	queryContext = c.installCurrentRolesExecutionCache(queryContext)
@@ -988,12 +1020,12 @@ func (c *Compile) InitPipelineContextToExecuteQuery() {
 	}
 }
 
-// InitPipelineContextToRetryQuery initializes the context for each pipeline tree.
-// the only place diff to InitPipelineContextToExecuteQuery is this function build query context from the last query.
+// InitPipelineContextToRetryQuery rebuilds the pipeline contexts from the
+// current query context, which Compile may have reset to the top context.
 func (c *Compile) InitPipelineContextToRetryQuery() {
 	lastQueryCtx, _ := process.GetQueryCtxFromProc(c.proc)
 	contextBase := c.proc.Base.GetContextBase()
-	contextBase.BuildQueryCtx(lastQueryCtx)
+	contextBase.BuildQueryCtx(c.lockReadQueryContext(lastQueryCtx))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 	queryContext = c.installCurrentRolesExecutionCache(queryContext)

@@ -62,7 +62,7 @@ const MaxModelBytes = 64 << 20
 // of a datalink). Input and output names are discovered from the model so the
 // SQL surface does not have to specify them.
 func NewSession(modelBytes []byte) (*Session, error) {
-	if err := Available(); err != nil {
+	if err := Available(context.Background()); err != nil {
 		return nil, err
 	}
 	if len(modelBytes) == 0 {

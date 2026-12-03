@@ -1374,6 +1374,70 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 	}
 }
 
+func TestHashBuildFloatNaNInOptionalFilter(t *testing.T) {
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		for _, tc := range []struct {
+			name   string
+			keys   []float64
+			wantIN bool
+		}{
+			{"NaN", []float64{math.NaN()}, false},
+			{"NaN in last run", []float64{42, math.NaN()}, false},
+			{"only finite keys", []float64{42, 13}, true},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", oid, tc.name), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				proc.SetMessageBoard(message.NewMessageBoard())
+				typ := oid.ToType()
+				spec := &plan.RuntimeFilterSpec{
+					Tag: 105, UpperLimit: 100, BuildExpr: newExpr(0, typ),
+					KeyEncoding: plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_FLOAT_ZERO_CLOSED_V1,
+					ProbeType:   runtimeFilterPlanType(typ),
+				}
+				arg := &HashBuild{Conditions: []*plan.Expr{newExpr(0, typ)}, RuntimeFilterSpec: spec}
+				generation := installTestProcessHashBuildBudget(t, arg, proc)
+				defer func() {
+					arg.ctr.hashmapBuilder.Free(proc)
+					proc.GetMessageBoard().Reset()
+					require.Zero(t, generation.Used())
+					proc.Free()
+					require.Zero(t, proc.Mp().CurrNB())
+				}()
+				makeRun := func(val float64) uniqueKeyBatch {
+					v := vector.NewVec(typ)
+					if oid == types.T_float32 {
+						require.NoError(t, vector.AppendFixed(v, float32(val), false, proc.Mp()))
+					} else {
+						require.NoError(t, vector.AppendFixed(v, val, false, proc.Mp()))
+					}
+					return uniqueKeyBatch{vecs: []*vector.Vector{v}}
+				}
+				hb := &arg.ctr.hashmapBuilder
+				hb.uniqueKeys.first = makeRun(tc.keys[0])
+				for _, key := range tc.keys[1:] {
+					hb.uniqueKeys.rest = append(hb.uniqueKeys.rest, makeRun(key))
+				}
+				hb.uniqueKeys.rows = len(tc.keys)
+				hb.InputBatchRowCount = hb.uniqueKeys.count()
+				require.NoError(t, arg.handleRuntimeFilter(proc))
+				receiver := message.NewMessageReceiver([]int32{spec.Tag}, message.AddrBroadCastOnCurrentCN(), proc.GetMessageBoard())
+				msgs, _, err := receiver.ReceiveMessage(false, proc.Ctx)
+				require.NoError(t, err)
+				require.Len(t, msgs, 1)
+				msg := msgs[0].(message.RuntimeFilterMessage)
+				require.Equal(t, tc.wantIN, arg.ctr.runtimeFilterIn)
+				if tc.wantIN {
+					require.Equal(t, int32(message.RuntimeFilter_IN), msg.Typ)
+					require.EqualValues(t, len(tc.keys), msg.Card)
+				} else {
+					require.Equal(t, int32(message.RuntimeFilter_PASS), msg.Typ)
+					require.Empty(t, msg.Data)
+				}
+			})
+		}
+	}
+}
+
 func TestHashBuildFloatRuntimeFilterAllocationFailureFallsBackToPass(t *testing.T) {
 	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
 	require.NoError(t, err)
@@ -3160,7 +3224,6 @@ func TestShuffleHashBuildDirectSpillUsesActualAllocation(t *testing.T) {
 		tc.proc,
 		tc.arg.Conditions,
 		rows,
-		false,
 	)
 	require.NoError(t, err)
 	require.Greater(t, estimated, limit,

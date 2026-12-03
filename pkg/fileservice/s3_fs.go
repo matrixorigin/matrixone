@@ -42,10 +42,12 @@ import (
 
 // S3FS is a FileService implementation backed by S3
 type S3FS struct {
-	name       string
-	storage    ObjectStorage
-	rawStorage ObjectStorage
-	keyPrefix  string
+	sqlReadMode     SQLReadMode
+	sqlReadProvider string
+	name            string
+	storage         ObjectStorage
+	rawStorage      ObjectStorage
+	keyPrefix       string
 
 	memCache    *MemCache
 	diskCache   *DiskCache
@@ -105,6 +107,7 @@ func NewS3FS(
 
 	args.NoDefaultCredentials = args.NoDefaultCredentials || noDefaultCredential || args.callerCredentialsOnly
 
+	backend := selectObjectStorageBackend(args)
 	fs := &S3FS{
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
@@ -114,8 +117,10 @@ func NewS3FS(
 		parallelMode:    args.ParallelMode,
 	}
 
+	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args, backend != objectStorageAWS)
+
 	var err error
-	switch selectObjectStorageBackend(args) {
+	switch backend {
 
 	case objectStorageHDFS:
 		// HDFS
@@ -153,10 +158,14 @@ func NewS3FS(
 		}
 
 	default:
-		// AWS SDK
-		fs.storage, err = NewAwsSDKv2(ctx, args, perfCounterSets)
+		storage, err := NewAwsSDKv2(ctx, args, perfCounterSets)
 		if err != nil {
 			return nil, err
+		}
+		fs.storage = storage
+		// Dynamic SQL services already resolved their provider at admission.
+		if !args.callerCredentialsOnly {
+			fs.sqlReadProvider = storage.sqlReadProvider()
 		}
 
 	}
@@ -185,6 +194,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 	}
@@ -469,11 +479,12 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 	}
 
 	// load to disk cache
-	if err := s.diskCache.SetFile(
+	if err := s.diskCache.setFile(
 		ctx, path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
-			return s.newReadCloser(ctx, filePath)
+			return s.newReadCloser(ctx, path.File)
 		},
+		s.asyncUpdate,
 	); err != nil {
 		return err
 	}
@@ -647,8 +658,10 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 			}
 		}
 		diskCacheStart := time.Now()
-		if err := s.diskCache.SetFile(ctx, vector.FilePath, openReader); err != nil {
-			return 0, err
+		if err := s.diskCache.setFile(ctx, vector.FilePath, openReader, s.asyncUpdate); err != nil {
+			// Object storage has already accepted the write. A failed cache replay
+			// cannot turn it into a failed upload.
+			logutil.Debug("skip disk cache after upload", zap.Error(err))
 		}
 		metric.FSWriteDurationDiskCacheSet.Observe(time.Since(diskCacheStart).Seconds())
 	}
@@ -660,7 +673,6 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	var decodeScope *decodedReadScope
 	var decodePrepared bool
 	var fillTicket *decodedFillTicket
-	var fillAttempted bool
 	finishFill := func() {
 		ticket := fillTicket
 		fillTicket = nil
@@ -675,6 +687,9 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	// A merge leader must not wake its waiters until caller-visible cache work
 	// has completed. Cache updates are deferred below, so register this defer
 	// first and let their later defers run before the merge is marked done.
+	// Async disk finalization is intentionally outside this generation: the
+	// foreground read only admits that bounded work, and subsequent disk-cache
+	// readers use their own bounded wait before falling back to object storage.
 	var finishMerge func()
 	defer func() {
 		if finishMerge != nil {
@@ -733,8 +748,9 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 
 	mayReadMemoryCache := vector.Policy&SkipMemoryCacheReads == 0
 	mayReadDiskCache := vector.Policy&SkipDiskCacheReads == 0
-	forceMinimalRangeRead := false
+	readMode := s3ReadDefault
 	forcePerEntryRangeRead := false
+	var openedFullFile bool
 read_memory_cache:
 	if s.memCache != nil {
 
@@ -763,61 +779,65 @@ read_memory_cache:
 	}
 
 read_disk_cache:
+	var beforeFullFileRead func(context.Context, *IOEntry, string) error
 	if !decodePrepared {
 		decodePrepared = true
+		var fillAttempted bool
 		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
 		if err != nil {
 			return err
 		}
-		if fillAttempted {
-			if fillTicket != nil && !fillTicket.leader {
-				if err = fillTicket.wait(ctx, sharedDecodeFillWait); err != nil {
-					finishFill()
-					return err
-				}
+		waitForDiskFill := func(ctx context.Context) error {
+			if err := fillTicket.wait(ctx, sharedDecodeFillWait); err != nil {
+				return err
 			}
-			if err = readCache(ctx, s.memCache, vector); err != nil {
+			if err := readCache(ctx, s.memCache, vector); err != nil {
+				return err
+			}
+			// Release a follower that still needs to read from another cache or storage.
+			if !vector.allDone() && fillTicket != nil && !fillTicket.leader {
 				finishFill()
+			}
+			return nil
+		}
+		if fillAttempted {
+			if err := waitForDiskFill(ctx); err != nil {
 				return err
 			}
 			if vector.allDone() {
 				return nil
 			}
-			if fillTicket != nil && !fillTicket.leader {
-				// This request did not receive an admitted disk-cache fill. Do
-				// not carry its notification participation into remote or S3 IO.
-				finishFill()
+		}
+		if decodeScope != nil && decodeScope.checkFullFileFill {
+			// The full-file update may publish during DiskCache's path wait.
+			// Give the selected range one chance to join before opening the
+			// file. Later disk passes keep their existing fallback behavior.
+			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
+				if entry != &vector.Entries[decodeScope.index] || !s.diskCache.cache.Contains(diskPath) {
+					return nil
+				}
+				ticket, attempted, err := decodeScope.acquireDiskFill(s.memCache)
+				if err != nil {
+					return err
+				}
+				fillTicket = ticket
+				if attempted {
+					return waitForDiskFill(ctx)
+				}
+				return nil
 			}
 		}
 	}
 	if s.diskCache != nil {
 
-		t0 := time.Now()
-		LogEvent(ctx, str_read_disk_cache_Caches_begin)
-		// Record which entries are not done before reading from disk cache
-		undoneBefore := make(map[int]bool)
-		for i, entry := range vector.Entries {
-			undoneBefore[i] = !entry.done
-		}
-		err := readCache(ctx, s.diskCache, vector)
-		LogEvent(ctx, str_read_disk_cache_Caches_end)
-		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
+		opened, err := s.readDiskCache(ctx, vector, readMode == s3ReadAfterSkippedFill, beforeFullFileRead)
+		openedFullFile = openedFullFile || opened
 		if err != nil {
 			finishFill()
 			return err
 		}
-		// Count bytes actually read from disk cache (entries that became done and from disk cache)
-		var actualDiskReadBytes int64
-		for i, entry := range vector.Entries {
-			if undoneBefore[i] && entry.done && entry.fromCache == s.diskCache {
-				actualDiskReadBytes += entry.Size
-			}
-		}
-		// Record disk read size
-		if actualDiskReadBytes > 0 {
-			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-				counter.FileService.DiskReadSize.Add(actualDiskReadBytes)
-			})
+		if readMode == s3ReadAfterSkippedFill && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if vector.allDone() {
 			return nil
@@ -835,6 +855,10 @@ read_disk_cache:
 			}
 		}
 
+		if readMode == s3ReadAfterSkippedFill {
+			goto read_s3
+		}
+
 		// try to cache IOEntry if not caching the full file
 		if vector.Policy.CacheIOEntry() {
 			defer func() {
@@ -843,7 +867,7 @@ read_disk_cache:
 				}
 				t0 := time.Now()
 				LogEvent(ctx, str_update_disk_cache_Caches_begin)
-				err = s.diskCache.Update(ctx, vector, s.asyncUpdate)
+				err = s.diskCache.updateAfterRead(ctx, vector, s.asyncUpdate)
 				LogEvent(ctx, str_update_disk_cache_Caches_end)
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			}()
@@ -866,7 +890,7 @@ read_disk_cache:
 		}
 	}
 
-	if forcePerEntryRangeRead || forceMinimalRangeRead {
+	if forcePerEntryRangeRead || readMode == s3ReadMinimal {
 		goto read_s3
 	}
 	if mayReadMemoryCache || mayReadDiskCache {
@@ -937,7 +961,7 @@ read_disk_cache:
 					forcePerEntryRangeRead = true
 					goto read_s3
 				}
-				forceMinimalRangeRead = true
+				readMode = s3ReadMinimal
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
 					LogEvent(ctx, str_ioMerger_Merge_begin)
 					rangeMergeStart := time.Now()
@@ -994,7 +1018,19 @@ read_s3:
 	if forcePerEntryRangeRead {
 		err = s.readEntriesIndividually(ctx, vector)
 	} else {
-		err = s.read(ctx, vector, forceMinimalRangeRead)
+		err = s.read(ctx, vector, readMode)
+		if err == errFullObjectFillSkipped {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			readMode = s3ReadAfterSkippedFill
+			// A full file already opened by this read may have failed a
+			// conversion or a read. Advance to storage instead of repeating it.
+			if openedFullFile {
+				goto read_s3
+			}
+			goto read_disk_cache
+		}
 	}
 	if err != nil {
 		return err
@@ -1010,10 +1046,52 @@ read_s3:
 	return nil
 }
 
+func (s *S3FS) readDiskCache(
+	ctx context.Context,
+	vector *IOVector,
+	fullFileOnly bool,
+	beforeFullFileRead func(context.Context, *IOEntry, string) error,
+) (openedFullFile bool, err error) {
+	// This hook is installed only for a deadline-bound, read-only stream.
+	// Its disk files are closed before the cache returns. Any subsequent
+	// remote cache or object request runs with its normal concurrency.
+	if len(vector.Entries) == 1 && vector.Entries[0].ReadCloserForRead != nil {
+		if release, ok := ctx.Value(sqlDiskCacheReadKey{}).(func()); ok {
+			if release == nil {
+				return false, nil
+			}
+			defer release()
+		}
+	}
+	diskBytes := func() (total int64) {
+		for _, entry := range vector.Entries {
+			if entry.done && entry.fromCache == s.diskCache {
+				total += entry.Size
+			}
+		}
+		return
+	}
+	before := diskBytes()
+	start := time.Now()
+	LogEvent(ctx, str_read_disk_cache_Caches_begin)
+	err = readCacheWith(ctx, s.diskCache, vector, func(cacheCtx context.Context, vector *IOVector) error {
+		opened, err := s.diskCache.read(cacheCtx, vector, fullFileOnly, beforeFullFileRead)
+		openedFullFile = opened
+		return err
+	})
+	LogEvent(ctx, str_read_disk_cache_Caches_end)
+	metric.FSReadDurationReadDiskCache.Observe(time.Since(start).Seconds())
+	if bytes := diskBytes() - before; bytes > 0 {
+		perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+			counter.FileService.DiskReadSize.Add(bytes)
+		})
+	}
+	return openedFullFile, err
+}
+
 func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) error {
-	// The full-object merge is still stalled after its bounded wait. Read exact
-	// entry ranges sequentially so this follower can progress without fetching
-	// the potentially much larger sparse envelope.
+	// Read exact entry ranges when a full-object cache fill cannot serve this
+	// request, without fetching the potentially much larger sparse envelope.
 	for i := range vector.Entries {
 		if vector.Entries[i].done {
 			continue
@@ -1027,7 +1105,7 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 			ExpireAt: vector.ExpireAt,
 			Policy:   vector.Policy,
 		}
-		if err := s.read(ctx, single, true); err != nil {
+		if err := s.read(ctx, single, s3ReadMinimal); err != nil {
 			return err
 		}
 		vector.Entries[i] = single.Entries[0]
@@ -1071,7 +1149,16 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	return nil
 }
 
-func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead bool) (err error) {
+type s3ReadMode uint8
+
+const (
+	s3ReadDefault s3ReadMode = iota
+	s3ReadMinimal
+	s3ReadAfterSkippedFill
+)
+const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
+
+func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err error) {
 	if vector.allDone() {
 		// all cache hit
 		return nil
@@ -1083,7 +1170,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	}
 
 	min, max, readFullObject := vector.readRange()
-	if readFullObject && forceMinimalRangeRead {
+	if readFullObject && mode != s3ReadDefault {
 		min, max = vector.readMinimalRange()
 		readFullObject = false
 	}
@@ -1125,6 +1212,40 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		if done {
 			return nil
 		}
+		return errFullObjectFillSkipped
+	}
+	if mode == s3ReadAfterSkippedFill {
+		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
+			const maxSerialRangeReads = 8
+			missing := 0
+			for _, e := range vector.Entries {
+				if !e.done {
+					missing++
+				}
+			}
+			if missing <= maxSerialRangeReads {
+				return s.readEntriesIndividually(ctx, vector)
+			}
+			// Bound round trips for a large sparse miss. Stream the envelope
+			// rather than retaining the gaps in memory or creating a cache file.
+			r, err := getReader(ctx, min, max)
+			if err != nil {
+				if isHTTPRangeNotSatisfiable(err) {
+					return moerr.NewUnexpectedEOFNoCtx(path.File)
+				}
+				return err
+			}
+			defer r.Close()
+			stream := newFullObjectDiskCacheReader(vector)
+			stream.reader, stream.offset = r, *min
+			if _, err := io.Copy(io.Discard, stream); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return stream.fillVector(ctx, s, path.File)
+		}
 	}
 
 	// a function to get data lazily
@@ -1151,6 +1272,11 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 
 		reader, err := getReader(ctx, min, max)
 		if err != nil {
+			// A valid range starting at or beyond EOF can return HTTP 416
+			// instead of an empty body. Use the same per-entry EOF checks below.
+			if !readFullObject && *min >= 0 && (max == nil || *min < *max) && isHTTPRangeNotSatisfiable(err) {
+				return nil, nil
+			}
 			return nil, err
 		}
 		defer reader.Close()
@@ -1327,12 +1453,13 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		!vector.Policy.Any(SkipDiskCacheWrites) {
 		t0 := time.Now()
 		LogEvent(ctx, str_disk_cache_setfile_begin)
-		err := s.diskCache.SetFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
+		err := s.diskCache.setFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(contentBytes)), nil
-		})
+		}, s.asyncUpdate)
 		LogEvent(ctx, str_disk_cache_setfile_end)
 		metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
-		if err != nil {
+		// All entries, including caller-owned writers, have received their data.
+		if err != nil && err != ctx.Err() {
 			return err
 		}
 	}
@@ -1430,27 +1557,26 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	file string,
 	getReader func(context.Context, *int64, *int64) (io.ReadCloser, error),
 ) (done bool, err error) {
-	stream := newFullObjectDiskCacheReader(vector)
+	var stream *fullObjectDiskCacheReader
 
 	t0 := time.Now()
 	LogEvent(ctx, str_disk_cache_setfile_begin)
-	err = s.diskCache.SetFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
+	err = s.diskCache.setFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 		reader, err := getReader(ctx, ptrTo[int64](0), nil)
 		if err != nil {
 			return nil, err
 		}
+		stream = newFullObjectDiskCacheReader(vector)
 		stream.reader = reader
-		stream.opened = true
 		return stream, nil
-	})
+	}, s.asyncUpdate)
 	LogEvent(ctx, str_disk_cache_setfile_end)
 	metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
 	if err != nil {
 		return true, err
 	}
-	if !stream.opened {
-		// The cache already has an index entry. Fall back to the regular read path,
-		// which can serve the request from cache without opening another S3 reader.
+	if stream == nil {
+		// SetFile skipped the fill. The caller still needs the missing ranges.
 		return false, nil
 	}
 	if stream.err != nil {
@@ -1470,7 +1596,6 @@ type fullObjectDiskCacheReader struct {
 	vector   *IOVector
 	captures []fullObjectEntryCapture
 	offset   int64
-	opened   bool
 	eof      bool
 	err      error
 }
@@ -1604,7 +1729,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			if s.diskCache == nil {
 				return nil
 			}
-			return s.diskCache.DeletePaths(ctx, filePaths)
+			return s.diskCache.deletePathsAfterStorage(ctx, filePaths)
 		}(),
 		func() error {
 			if s.remoteCache == nil {
@@ -1622,24 +1747,32 @@ func (*S3FS) ETLCompatible() {}
 var _ CachingFileService = new(S3FS)
 
 func (s *S3FS) Close(ctx context.Context) {
-	closeCaches := func() {
+	closeMemory := func() {
 		if s.memCache != nil {
 			s.memCache.Close(ctx)
 		}
-		if s.diskCache != nil {
-			s.diskCache.Close(ctx)
-		}
 	}
 	if s.decodedReads != nil {
-		s.decodedReads.close(closeCaches)
+		s.decodedReads.close(closeMemory)
 	} else {
-		closeCaches()
+		closeMemory()
+	}
+	// Only the memory cache is leased by shared decoders. Join the disk
+	// generation on every Close so a caller can retry with a live context.
+	if s.diskCache != nil {
+		s.diskCache.Close(ctx)
+	}
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
 	}
 }
 
 func (s *S3FS) FlushCache(ctx context.Context) {
 	if s.memCache != nil {
 		s.memCache.Flush(ctx)
+	}
+	if s.diskCache != nil {
+		s.diskCache.Flush(ctx)
 	}
 }
 

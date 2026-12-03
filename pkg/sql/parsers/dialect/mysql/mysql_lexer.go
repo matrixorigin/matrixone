@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -168,6 +169,23 @@ func ParseOneWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode s
 	return lexer.stmts[0], nil
 }
 
+type selectEffects uint8
+
+const (
+	hasLockingRead selectEffects = 1 << iota
+	hasExecutionEffectCall
+)
+
+type selectEffectAt struct {
+	end     int
+	effects selectEffects
+}
+
+type cteEffectBinding struct {
+	declaration *tree.CTE
+	previous    selectEffects
+}
+
 type Lexer struct {
 	scanner               *Scanner
 	stmts                 []tree.Statement
@@ -180,6 +198,9 @@ type Lexer struct {
 	parseFirst            bool
 	stopLexing            bool
 	statementEnd          int
+	effects               []selectEffectAt
+	cteEffects            map[string]selectEffects
+	cteBindings           []cteEffectBinding
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -220,6 +241,9 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.parseFirst = false
 	l.stopLexing = false
 	l.statementEnd = 0
+	l.effects = nil
+	l.cteEffects = nil
+	l.cteBindings = nil
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -304,7 +328,7 @@ func (l *Lexer) alterAccountConfigPhraseAhead() bool {
 
 func (l *Lexer) GetDbOrTblName(origin string) string {
 	if l.lower == 1 {
-		return strings.ToLower(origin)
+		return sqlcompat.ToLower(origin)
 	}
 	return origin
 }
@@ -326,7 +350,93 @@ func (l *Lexer) Error(err string) {
 	l.scanner.LastError = PositionedErr{Err: errMsg, Line: l.scanner.Line, Col: l.scanner.Col, Near: near, LenStr: lenStr}
 }
 
+// Called by the locking-clause reductions, including those inside subqueries.
+func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
+	l.recordSelectEffects(hasLockingRead)
+	return lockType
+}
+
+func (l *Lexer) selectFunctionName(origin string) *tree.CStr {
+	name := tree.NewCStr(origin, 1)
+	if tree.HasKnownBuiltinExecutionEffect(name.Compare()) {
+		l.recordSelectEffects(hasExecutionEffectCall)
+	}
+	return name
+}
+
+func (l *Lexer) tableFunctionName(name *tree.CStr) *tree.UnresolvedName {
+	if tree.HasKnownTableExecutionEffect(name.Origin()) {
+		l.recordSelectEffects(hasExecutionEffectCall)
+	}
+	return tree.NewUnresolvedName(name)
+}
+
+func (l *Lexer) recordSelectEffects(effects selectEffects) {
+	if effects != 0 {
+		l.effects = append(l.effects, selectEffectAt{end: l.scanner.Pos, effects: effects})
+	}
+}
+
+func (l *Lexer) finishCTE(decl *tree.CTE, bodyStart int) {
+	// Grammar actions observe increasing token positions. The effects after
+	// the opening parenthesis belong to this body until its alias is used.
+	var effects selectEffects
+	for len(l.effects) != 0 && l.effects[len(l.effects)-1].end > bodyStart {
+		last := len(l.effects) - 1
+		effects |= l.effects[last].effects
+		l.effects = l.effects[:last]
+	}
+	name := string(decl.Name.Alias)
+	previous := l.cteEffects[name]
+	if effects != previous {
+		l.cteBindings = append(l.cteBindings, cteEffectBinding{decl, previous})
+		l.setCTEEffects(name, effects)
+	}
+}
+
+// Each WITH reduction closes its own declarations in reverse order. A pure
+// inner CTE can also shadow an outer CTE that has effects.
+func (l *Lexer) closeWith(with *tree.With) *tree.With {
+	for i := len(with.CTEs) - 1; i >= 0 && len(l.cteBindings) > 0; i-- {
+		last := len(l.cteBindings) - 1
+		binding := l.cteBindings[last]
+		if binding.declaration == with.CTEs[i] {
+			l.setCTEEffects(string(binding.declaration.Name.Alias), binding.previous)
+			l.cteBindings = l.cteBindings[:last]
+		}
+	}
+	return with
+}
+
+func (l *Lexer) setCTEEffects(name string, effects selectEffects) {
+	if effects == 0 {
+		delete(l.cteEffects, name)
+		return
+	}
+	if l.cteEffects == nil {
+		l.cteEffects = make(map[string]selectEffects)
+	}
+	l.cteEffects[name] = effects
+}
+
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
+	if len(l.effects) != 0 {
+		query := stmt
+		if prepared, ok := query.(*tree.PrepareStmt); ok {
+			query = prepared.Stmt
+		}
+		if sel, ok := query.(*tree.Select); ok {
+			var effects selectEffects
+			for _, effect := range l.effects {
+				effects |= effect.effects
+			}
+			sel.HasLockingRead = effects&hasLockingRead != 0
+			sel.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		}
+	}
+	l.effects = nil
+	l.cteEffects = nil
+	l.cteBindings = nil
 	l.stmts = append(l.stmts, stmt)
 	if l.parseFirst && len(l.stmts) == 1 {
 		l.statementEnd = l.scanner.Pos

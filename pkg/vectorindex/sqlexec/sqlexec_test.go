@@ -23,9 +23,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -146,6 +149,61 @@ func TestProcessBackedSQLPropagatesCNLabels(t *testing.T) {
 	require.Equal(t, "tp", capturing.txnLabels[0]["role"])
 }
 
+type exactSearchExecutor struct {
+	MockSQLExecutor
+	exec func(context.Context, executor.Options) (executor.Result, error)
+}
+
+func (e *exactSearchExecutor) Exec(ctx context.Context, _ string, opts executor.Options) (executor.Result, error) {
+	return e.exec(ctx, opts)
+}
+
+func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	top := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	proc.ReplaceTopCtx(top)
+	proc.BuildPipelineContext(top)
+	defer proc.Cancel(nil)
+
+	sqlproc := NewSqlProcess(proc)
+	sqlproc.IvfMembershipFilter = []byte("old filter")
+	keys := []byte{0, 0x27, 0x5c, 0x80, 0xff}
+	called := false
+	exec := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+		called = true
+		require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
+		require.Nil(t, ctx.Value(defines.IvfMembershipFilter{}))
+		require.True(t, opts.DisableIncrStatement())
+
+		params, err := opts.StatementOption().Params(mp)
+		require.NoError(t, err)
+		defer params.Free(mp)
+		require.Equal(t, 1, params.Length())
+		require.Equal(t, keys, params.GetBytesAt(0))
+
+		proc.Cancel(context.Canceled)
+		require.NoError(t, top.Err())
+		return executor.Result{}, ctx.Err()
+	}}
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+	t.Cleanup(func() {
+		if hadPrevious {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+		}
+	})
+
+	_, err := RunIvfExactSearch(sqlproc, "select 1", keys)
+	require.True(t, called)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []byte("old filter"), sqlproc.IvfMembershipFilter)
+}
+
 func TestFinishTxnWithCleanupContextUsesFreshContext(t *testing.T) {
 	bodyErr := context.Canceled
 	var rollbackTenant any
@@ -202,6 +260,80 @@ func TestFinishTxnWithCleanupContextCommitsWithFreshContext(t *testing.T) {
 	require.Equal(t, uint32(42), commitTenant)
 }
 
+type txnStartTestEngine struct {
+	engine.Engine
+	applied timestamp.Timestamp
+	newErr  error
+	calls   int
+}
+
+func (e *txnStartTestEngine) LatestLogtailAppliedTime() timestamp.Timestamp { return e.applied }
+func (e *txnStartTestEngine) New(context.Context, client.TxnOperator) error {
+	e.calls++
+	return e.newErr
+}
+
+type txnStartTestClient struct {
+	client.TxnClient
+	latest timestamp.Timestamp
+	min    timestamp.Timestamp
+	op     client.TxnOperator
+	err    error
+}
+
+func (c *txnStartTestClient) GetLatestCommitTS() timestamp.Timestamp { return c.latest }
+func (c *txnStartTestClient) New(_ context.Context, min timestamp.Timestamp, _ ...client.TxnOption) (client.TxnOperator, error) {
+	c.min = min
+	return c.op, c.err
+}
+
+type txnStartTestOperator struct {
+	client.TxnOperator
+	rollbacks   int
+	rollbackErr error
+}
+
+func (op *txnStartTestOperator) Rollback(context.Context) error {
+	op.rollbacks++
+	return op.rollbackErr
+}
+
+func TestGetTxnUsesLatestCommitAndRollsBackSetupFailures(t *testing.T) {
+	t.Run("latest local commit is a snapshot lower bound", func(t *testing.T) {
+		latest := timestamp.Timestamp{PhysicalTime: 20, LogicalTime: 2}
+		op := &txnStartTestOperator{}
+		txnClient := &txnStartTestClient{latest: latest, op: op}
+		txnEngine := &txnStartTestEngine{applied: timestamp.Timestamp{PhysicalTime: 10}}
+		got, err := GetTxn(t.Context(), txnEngine, txnClient, "test")
+		require.NoError(t, err)
+		require.Same(t, op, got)
+		require.Equal(t, latest, txnClient.min)
+	})
+
+	t.Run("creation returns transaction and error", func(t *testing.T) {
+		createErr := errors.New("transaction creation failed")
+		op := &txnStartTestOperator{}
+		txnClient := &txnStartTestClient{op: op, err: createErr}
+		txnEngine := &txnStartTestEngine{}
+		got, err := GetTxn(t.Context(), txnEngine, txnClient, "test")
+		require.Nil(t, got)
+		require.ErrorIs(t, err, createErr)
+		require.Equal(t, 1, op.rollbacks)
+		require.Zero(t, txnEngine.calls)
+	})
+
+	t.Run("engine setup fails", func(t *testing.T) {
+		setupErr := errors.New("engine setup failed")
+		op := &txnStartTestOperator{}
+		txnClient := &txnStartTestClient{op: op}
+		txnEngine := &txnStartTestEngine{newErr: setupErr}
+		got, err := GetTxn(t.Context(), txnEngine, txnClient, "test")
+		require.Nil(t, got)
+		require.ErrorIs(t, err, setupErr)
+		require.Equal(t, 1, op.rollbacks)
+	})
+}
+
 // TestSqlProcessServiceAndAccount covers the GetService/GetAccountID accessors added for the
 // cache freshness check (captured at load to re-query in the background).
 func TestSqlProcessServiceAndAccount(t *testing.T) {
@@ -218,4 +350,59 @@ func TestSqlProcessServiceAndAccount(t *testing.T) {
 	acc, err := sp2.GetAccountID()
 	require.NoError(t, err)
 	require.Equal(t, uint32(42), acc)
+}
+
+func TestIvfEntriesSearchScopesMembershipToTheInnerStatement(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	parent := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	proc.ReplaceTopCtx(parent)
+	proc.BuildPipelineContext(parent)
+	defer proc.Cancel(nil)
+
+	keys := []byte{0, 0x27, 0x80, 0xff}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	calls := 0
+	var native bool
+	capture := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+		calls++
+		if native {
+			require.Equal(t, keys, ctx.Value(defines.IvfMembershipFilter{}))
+			require.Equal(t, true, ctx.Value(defines.IvfCandidateSearch{}))
+			require.Nil(t, ctx.Value(defines.IvfExactSearch{}))
+			require.False(t, opts.StatementOption().HasParams())
+		} else {
+			require.Empty(t, ctx.Value(defines.IvfMembershipFilter{}))
+			require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
+			require.Nil(t, ctx.Value(defines.IvfCandidateSearch{}))
+			params, err := opts.StatementOption().Params(mp)
+			require.NoError(t, err)
+			defer params.Free(mp)
+			require.Equal(t, keys, params.GetBytesAt(0))
+		}
+		return executor.Result{}, nil
+	}}
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, capture)
+	t.Cleanup(func() {
+		if hadPrevious {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, capture)
+		}
+	})
+
+	for _, caller := range []*SqlProcess{NewSqlProcess(proc), NewSqlProcessWithContext(NewSqlContext(parent, proc.GetService(), nil, 7, nil))} {
+		caller.IvfMembershipFilter = []byte("outer")
+		native = false
+		_, err := RunIvfScalarSearch(caller, "SELECT ?", string(keys))
+		require.NoError(t, err)
+		native = true
+		_, err = RunIvfCandidateSearch(caller, "SELECT 1", keys)
+		require.NoError(t, err)
+		require.Nil(t, caller.GetContext().Value(defines.IvfCandidateSearch{}))
+		require.Equal(t, []byte("outer"), caller.IvfMembershipFilter)
+	}
+	require.Equal(t, 4, calls)
 }

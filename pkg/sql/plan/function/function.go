@@ -17,11 +17,13 @@ package function
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -106,6 +108,22 @@ func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsRowLocalDataBuiltin recognizes built-ins whose overloads only transform
+// their arguments. Foldability alone does not prove the absence of side effects.
+func IsRowLocalDataBuiltin(name string) bool {
+	name = strings.ToLower(name)
+	id, ok := getFunctionIdByNameWithoutErr(name)
+	if !ok {
+		return false
+	}
+	switch id {
+	case ABS, CEIL, FLOOR, ROUND, LENGTH, LOWER, UPPER:
+		return !GetFunctionIsVolatileOrRealTimeRelatedByName(name)
+	default:
+		return false
+	}
 }
 
 func GetFunctionIsWinOrderFunById(overloadID int64) bool {
@@ -411,6 +429,24 @@ func IsUserLevelLockFunctionID(fid int32) bool {
 	default:
 		return false
 	}
+}
+
+var executionEffectIDs = func() [FUNCTION_END_NUMBER]bool {
+	var effects [FUNCTION_END_NUMBER]bool
+	for name, id := range functionIdRegister {
+		if tree.HasKnownBuiltinExecutionEffect(name) {
+			effects[id] = true
+		}
+	}
+	// Arbitrary external UDF code is known only after resolution.
+	effects[PYTHON_UDF] = true
+	return effects
+}()
+
+// HasExecutionSideEffects reports builtins that can change state outside
+// ordinary read-only SELECT evaluation.
+func HasExecutionSideEffects(fid int32) bool {
+	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
 }
 
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {

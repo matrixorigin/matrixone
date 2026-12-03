@@ -16,12 +16,15 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -238,6 +241,7 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -248,7 +252,8 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -314,6 +319,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -324,7 +330,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -397,6 +404,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -407,7 +415,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -480,6 +489,7 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -490,7 +500,8 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -563,6 +574,7 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -573,7 +585,8 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -725,6 +738,7 @@ func TestPrepareIvfIndexContext_AdaptiveNprobe(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -2066,4 +2080,179 @@ func TestColRefsWithin_NestedFunction(t *testing.T) {
 	}
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
+}
+
+func TestCoveredIvfL2Domain(t *testing.T) {
+	const tag, vec = 11, 1
+	probe := "[0,0]"
+	testCase := func() *ivfIndexContext {
+		bound := makeDistFnFilter("<=", "l2_distance", tag, vec, probe, f32Lit(2.5))
+		scalar := makeStringEqFilterExpr(tag, 0, "wiki")
+		distance := bound.GetF().Args[0].GetF()
+		return &ivfIndexContext{
+			vecCtx: &vectorSortContext{
+				scanNode: &plan.Node{
+					BindingTags: []int32{tag},
+					FilterList:  []*plan.Expr{bound, scalar},
+					TableDef: &plan.TableDef{
+						Cols:    []*plan.ColDef{{Name: "file_id"}, {Name: "embedding"}},
+						Indexes: []*plan.IndexDef{{TableExist: true, Parts: []string{"file_id"}}},
+					},
+				},
+				sortNode:   &plan.Node{OrderBy: []*plan.OrderBySpec{{}}},
+				rankOption: &plan.RankOption{Mode: "pre"},
+				distFnExpr: distance,
+			},
+			vecLitArg:    distance.Args[1],
+			origFuncName: metric.DistFn_L2Distance,
+			partPos:      vec, partType: plan.Type{Id: int32(types.T_array_float32)},
+			pkType: plan.Type{Id: int32(types.T_int64)},
+			params: `{"quantization":"float32"}`,
+		}
+	}
+	applies := func(ivf *ivfIndexContext, async bool) bool {
+		scan := ivf.vecCtx.scanNode
+		var b *QueryBuilder
+		rest, bounds := b.getDistRangeFromFilters(append([]*plan.Expr(nil), scan.FilterList...), ivf.partPos, ivf.origFuncName, ivf.vecLitArg)
+		return coveredIvfL2Domain(ivf, rest, bounds, async)
+	}
+	require.Equal(t, !gpumode.GpuMode, applies(testCase(), false))
+	require.False(t, applies(testCase(), true))
+	for _, tc := range []struct {
+		name   string
+		change func(*ivfIndexContext)
+	}{
+		{"lossy entries", func(i *ivfIndexContext) { i.params = `{"quantization":"int8"}` }},
+		{"runtime probe", func(i *ivfIndexContext) { i.vecCtx.vecArgExpr = &plan.Expr{} }},
+		{"membership subquery", func(i *ivfIndexContext) { i.vecCtx.hasMembership = true }},
+		{"explicit scan snapshot", func(i *ivfIndexContext) {
+			i.vecCtx.scanNode.ScanSnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+		}},
+		{"noninteger PK", func(i *ivfIndexContext) { i.pkType.Id = int32(types.T_varchar) }},
+		{"second sort key", func(i *ivfIndexContext) {
+			i.vecCtx.sortNode.OrderBy = append(i.vecCtx.sortNode.OrderBy, &plan.OrderBySpec{})
+		}},
+		{"uncovered scalar", func(i *ivfIndexContext) { i.vecCtx.scanNode.TableDef.Indexes[0].Parts[0] = "other" }},
+		{"lower bound", func(i *ivfIndexContext) { i.vecCtx.scanNode.FilterList[0].GetF().Func.ObjName = ">=" }},
+		{"another relation", func(i *ivfIndexContext) {
+			i.vecCtx.scanNode.FilterList[0].GetF().Args[0].GetF().Args[0].GetCol().RelPos++
+		}},
+		{"another probe", func(i *ivfIndexContext) {
+			i.vecLitArg = makeDistFnFilter("<", "l2_distance", tag, vec, "[1,0]", f32Lit(1)).GetF().Args[0].GetF().Args[1]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ivf := testCase()
+			tc.change(ivf)
+			require.False(t, applies(ivf, false))
+		})
+	}
+}
+
+func TestCoveredIvfScalar(t *testing.T) {
+	scan := &plan.Node{
+		ObjRef: &plan.ObjectRef{SchemaName: "db"},
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{
+			{Name: "g"},
+		}},
+	}
+	for _, tc := range []struct {
+		name    string
+		column  types.T
+		literal *plan.Expr
+		want    string
+		applies bool
+	}{
+		{"int", types.T_int32, makePlan2Int32ConstExprWithType(-7), "-7", true},
+		{"max unsigned", types.T_uint64, makePlan2Uint64ConstExprWithType(^uint64(0)), "18446744073709551615", true},
+		{"text bytes", types.T_char, makePlan2StringConstExprWithType("a\x00'\\b"), "a\x00'\\b", true},
+		{"oversized scalar", types.T_varchar, makePlan2StringConstExprWithType(strings.Repeat("x", types.MaxStringSize+1)), "", false},
+		{"binary literal", types.T_varchar, makePlan2StringConstExprWithType("a", true), "", false},
+		{"invalid UTF-8", types.T_varchar, makePlan2StringConstExprWithType("\xff"), "", false},
+		{"different integer type", types.T_int32, makePlan2Uint64ConstExprWithType(^uint64(0)), "", false},
+		{"floating point", types.T_float32, makePlan2Float32ConstExprWithType(2.5), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan.TableDef.Cols[0].Typ.Id = int32(tc.column)
+			eq := makeStringEqFilterExpr(1, 0, "")
+			eq.GetF().Args[1] = tc.literal
+			scalar := coveredIvfScalar(scan, eq)
+			if !tc.applies {
+				require.Nil(t, scalar)
+				return
+			}
+			require.NotNil(t, scalar)
+			require.Equal(t, "g", scalar.Column)
+			require.Equal(t, int32(tc.column), scalar.Type)
+			require.Equal(t, tc.want, scalar.Value)
+		})
+	}
+
+	eq := makeStringEqFilterExpr(1, 0, "wiki")
+	scan.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)
+	eq.GetF().Args[1].GetLit().Src = &plan.Expr{}
+	require.Nil(t, coveredIvfScalar(scan, eq))
+	eq.GetF().Args[1].GetLit().Src = nil
+	scan.ObjRef.SubscriptionName = "subscriber"
+	require.Nil(t, coveredIvfScalar(scan, eq))
+}
+
+func TestWorthIvfL2Backfill(t *testing.T) {
+	// Estimates are for keys from a selected secondary-index join, before L2.
+	for _, tc := range []struct {
+		name        string
+		total, keys float64
+		dimensions  int32
+		want        bool
+	}{
+		{"small backfill", 65536, 512, 64, false},
+		{"large backfill", 65536, 16000, 64, true},
+		{"small table", 120, 1, 768, false},
+		{"wide block with a skewed equality", 10000000, 1, 768, true},
+		{"unknown cardinality", 0, 0, 768, false},
+		{"inconsistent cardinality", 100, 101, 768, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := &plan.Stats{TableCnt: tc.total, Outcnt: tc.keys}
+			require.Equal(t, tc.want, worthIvfL2Backfill(stats, tc.dimensions, types.T_int64))
+		})
+	}
+}
+
+func TestCoveredIvfL2ProducerRetainsExactScalar(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
+	bigint := plan.Type{Id: int32(types.T_int64)}
+	text := plan.Type{Id: int32(types.T_varchar), Width: 32}
+	def := &plan.IndexDef{IndexTableName: "ig", Parts: []string{"g", "id"}}
+	source := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, NodeId: 0, BindingTags: []int32{3},
+		TableDef: &plan.TableDef{
+			Cols:          []*plan.ColDef{{Name: "id", Typ: bigint}, {Name: "g", Typ: text}},
+			Name2ColIndex: map[string]int32{"id": 0, "g": 1},
+			Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+			Indexes:       []*plan.IndexDef{def},
+		},
+	}
+	index := &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, NodeId: 1, BindingTags: []int32{4},
+		TableDef:      &plan.TableDef{Cols: []*plan.ColDef{{Name: catalog.IndexTableIndexColName, Typ: text}, {Name: catalog.IndexTablePrimaryColName, Typ: bigint}}},
+		IndexScanInfo: plan.IndexScanInfo{IsIndexScan: true, IndexTableName: "ig"},
+		Stats:         &plan.Stats{TableCnt: 65536, Outcnt: 1000},
+	}
+	join := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INDEX, Children: []int32{0, 1}}
+	builder.qry.Nodes = []*plan.Node{source, index, join}
+	ivf := &ivfIndexContext{vecCtx: &vectorSortContext{scanNode: &plan.Node{BindingTags: []int32{2}}}, partType: plan.Type{Id: int32(types.T_array_float32), Width: 768}, pkType: bigint}
+	predicate := makeStringEqFilterExpr(2, 1, "a")
+
+	require.EqualValues(t, -1, builder.coveredIvfL2Producer(0, source, predicate, ivf))
+	def.IndexAlgoParams = `{"prefix_lengths":"g:1"}`
+	require.EqualValues(t, -1, builder.coveredIvfL2Producer(2, source, predicate, ivf))
+	require.Empty(t, index.FilterList)
+	def.IndexAlgoParams = ""
+	require.EqualValues(t, 1, builder.coveredIvfL2Producer(2, source, predicate, ivf))
+	require.Len(t, index.FilterList, 1)
+	recheck := index.FilterList[0].GetF()
+	require.Equal(t, "=", recheck.Func.ObjName)
+	require.Equal(t, "serial_extract", wrappedSerialFuncName(t, recheck.Args[0]))
+	require.EqualValues(t, 2, predicate.GetF().Args[0].GetCol().RelPos)
 }

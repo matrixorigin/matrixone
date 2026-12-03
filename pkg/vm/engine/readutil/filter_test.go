@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -308,6 +309,89 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, selected)
 	})
+}
+
+func TestCompileTemporalFilterExprUsesCompositeClusterZoneMap(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	clusterKey := util.BuildCompositeClusterByColumnName([]string{"v", "suffix"})
+	column := MakeColExprForTest(0, types.T_datetime, "v")
+	column.Typ.Scale = 6
+	table := &plan.TableDef{
+		ClusterBy:     &plan.ClusterByDef{Name: clusterKey},
+		Name2ColIndex: map[string]int32{"v": 0},
+		Cols:          []*plan.ColDef{{Name: "v", Typ: column.Typ}},
+	}
+	compile := func(zone *time.Location, cutoff string) FastFilterOp {
+		t.Helper()
+		bound, err := types.ParseTimestamp(zone, cutoff, 0)
+		require.NoError(t, err)
+		cutoffExpr := plan2.MakePlan2TimestampConstExprWithType(int64(bound))
+		cutoffExpr.Typ.Scale = 0
+		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, ">=", []*plan.Expr{column, cutoffExpr})
+		require.NoError(t, err)
+		foldExpressionForTest(t, proc, expr)
+		fast, _, _, _, _, compiled, _ := compileFilterExpr(expr, table, nil, zone)
+		require.True(t, compiled)
+		return fast
+	}
+	makeStats := func(values ...string) *objectio.ObjectStats {
+		t.Helper()
+		zm := index.NewZM(types.T_varchar, 0)
+		packer := types.NewPacker()
+		defer packer.Close()
+		for _, value := range values {
+			dt, err := types.ParseDatetime(value, 6)
+			require.NoError(t, err)
+			packer.Reset()
+			packer.EncodeDatetime(dt)
+			packer.EncodeInt32(1)
+			index.UpdateZM(zm, packer.GetBuf())
+		}
+		stats := objectio.NewObjectStats()
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(stats, zm))
+		return stats
+	}
+
+	zone := time.FixedZone("UTC+08", 8*3600)
+	fast := compile(zone, "2026-08-10 12:00:01")
+	require.NotNil(t, fast)
+	for _, tc := range []struct {
+		name string
+		rows []string
+		keep bool
+	}{
+		{"below cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:00.499999"}, false},
+		{"rounds to cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:00.500000"}, true},
+		{"missing zone map", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keep, err := fast(makeStats(tc.rows...))
+			require.NoError(t, err)
+			require.Equal(t, tc.keep, keep)
+		})
+	}
+
+	t.Run("partial datetime prefix", func(t *testing.T) {
+		stats := makeStats("2026-08-10 11:00:00")
+		zm := index.NewZM(types.T_varchar, 0)
+		index.UpdateZM(zm, stats.SortKeyZoneMap().GetMinBuf()[:2])
+		require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(stats, zm))
+		keep, err := fast(stats)
+		require.NoError(t, err)
+		require.True(t, keep)
+	})
+
+	newYork, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	fast = compile(newYork, "2024-11-03 03:00:00")
+	require.NotNil(t, fast)
+	keep, err := fast(makeStats("2024-11-03 01:00:00", "2024-11-03 02:00:00"))
+	require.NoError(t, err)
+	require.True(t, keep, "a range crossing a DST fold cannot prove exclusion")
+
+	table.ClusterBy.Name = util.BuildCompositeClusterByColumnName([]string{"suffix", "v"})
+	require.Nil(t, compile(zone, "2026-08-10 12:00:01"), "the suffix cannot use the sort-key prefix")
 }
 
 func TestConstructBasePKFilterRejectsMixedTemporalEncoding(t *testing.T) {
@@ -1377,6 +1461,82 @@ func TestConstructBasePKFilterWithOr(t *testing.T) {
 		needFreeVecs[i].Free(m)
 	}
 	require.Zero(t, m.CurrNB())
+}
+
+// A valid stored float block can contain NaNs between finite values: the
+// storage comparator does not establish a total NaN order. Numeric binary
+// search is therefore unsafe even when the block carries the sorted flag.
+func TestFloatCandidateSearchKeepsFiniteRowsAcrossNaN(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		t.Run(oid.String(), func(t *testing.T) {
+			input, probe := vector.NewVec(oid.ToType()), vector.NewVec(oid.ToType())
+			defer input.Free(mp)
+			defer probe.Free(mp)
+			var bound []byte
+			if oid == types.T_float32 {
+				require.NoError(t, vector.AppendFixedList(input, []float32{1, float32(math.NaN()), 2}, nil, mp))
+				require.NoError(t, vector.AppendFixed(probe, float32(1), false, mp))
+				value := float32(1)
+				bound = types.EncodeFloat32(&value)
+			} else {
+				require.NoError(t, vector.AppendFixedList(input, []float64{1, math.NaN(), 2}, nil, mp))
+				require.NoError(t, vector.AppendFixed(probe, float64(1), false, mp))
+				value := float64(1)
+				bound = types.EncodeFloat64(&value)
+			}
+			for _, op := range []int{function.IN, function.BETWEEN} {
+				filter, err := ConstructBlockPKFilter(false, BasePKFilter{Valid: true, Op: op, Oid: oid, Vec: probe, LB: bound, UB: bound}, nil)
+				require.NoError(t, err)
+				require.True(t, filter.Valid)
+				require.Equal(t, []int64{0}, filter.SortedSearchFunc(containers.Vectors{*input}))
+				require.Equal(t, []int64{0}, filter.UnSortedSearchFunc(containers.Vectors{*input}))
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestFloatCandidateRangesDoNotAssumeBlockOrder(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	table := &plan.TableDef{Name: "floats", Name2ColIndex: map[string]int32{"v": 0}, Pkey: &plan.PrimaryKeyDef{PkeyColName: "v"},
+		Cols: []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(types.T_float64)}, Seqnum: 0, ClusterBy: true}}}
+	col := func() *plan.Expr { return NewColumnExpr(0, table.Cols[0].Typ, "v") }
+	value := float64(1)
+	bound := func() *plan.Expr {
+		return &plan.Expr{Typ: table.Cols[0].Typ, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: types.EncodeFloat64(&value)}}}
+	}
+	probe := vector.NewVec(types.T_float64.ToType())
+	defer probe.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(probe, value, false, proc.Mp()))
+	encoded, err := probe.MarshalBinary()
+	require.NoError(t, err)
+	in := plan2.MakeInExpr(proc.Ctx, col(), 1, encoded, false)
+	for _, op := range []string{"in", ">=", "<="} {
+		expr := in
+		if op != "in" {
+			expr, err = plan2.BindFuncExprImplByPlanExpr(proc.Ctx, op, []*plan.Expr{col(), bound()})
+			require.NoError(t, err)
+		}
+		_, _, _, filter, seek, ok, _ := CompileFilterExpr(expr, table, nil)
+		require.True(t, ok)
+		require.NotNil(t, filter)
+		require.Nil(t, seek)
+		for _, v := range []float64{10, math.NaN(), 1} {
+			metadata := objectio.BuildMetaData(1, 1)
+			block := metadata.GetBlockMeta(0)
+			zm := index.NewZM(types.T_float64, 0)
+			index.UpdateZM(zm, types.EncodeFloat64(&v))
+			block.MustGetColumn(0).SetZoneMap(zm)
+			stop, hit, err := filter(0, block, nil)
+			require.NoError(t, err)
+			require.False(t, stop, "op=%s value=%v", op, v)
+			if v == 1 || math.IsNaN(v) {
+				require.True(t, hit, "op=%s value=%v", op, v)
+			}
+		}
+	}
 }
 
 func TestConstructBlockPKFilter(t *testing.T) {

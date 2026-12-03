@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
@@ -118,7 +119,7 @@ func constructCreateTableSQLWithFormat(
 				return "", nil, err
 			}
 			for _, column := range mongoEnvelope.Columns {
-				mongoColumns[strings.ToLower(column.Name)] = column
+				mongoColumns[sqlcompat.ToLower(column.Name)] = column
 			}
 		}
 	}
@@ -193,9 +194,13 @@ func constructCreateTableSQLWithFormat(
 			}
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
 		} else {
-			typeStr = strings.ToLower(typeStr)
+			// The legacy DUMP fingerprint also lowercases SET member labels.
+			typeStr = sqlcompat.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
+		if !legacySchemaHash {
+			buf.WriteString(ColumnCharsetClause(&col.Typ))
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
@@ -260,7 +265,7 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(formatDDLComment(col.Comment, noBackslashEscapes))
 			}
 		}
-		if mapping, ok := mongoColumns[strings.ToLower(col.Name)]; ok {
+		if mapping, ok := mongoColumns[sqlcompat.ToLower(col.Name)]; ok {
 			buf.WriteString(" MONGODB_PATH '")
 			buf.WriteString(formatStrInSingleQuotes(mapping.Path))
 			buf.WriteString("' MONGODB_CONVERT '")
@@ -1151,6 +1156,19 @@ func skipBlockComment(s string, start int) int {
 		}
 	}
 	return len(s) - 1
+}
+
+// ColumnCharsetClause returns the explicit charset clause with its leading space.
+func ColumnCharsetClause(typ *plan.Type) string {
+	if typ.Id == int32(types.T_enum) {
+		if name := types.EnumCollationName(typ.EnumCollation); name != "" {
+			return " CHARACTER SET utf8mb4 COLLATE " + name
+		}
+	}
+	if hasExplicitUTF8MB4Bin(typ) {
+		return " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+	}
+	return ""
 }
 
 // FormatColType Get the formatted description of the column type.

@@ -15,7 +15,6 @@
 package disttae
 
 import (
-	"bytes"
 	"context"
 	"math"
 	"math/rand"
@@ -32,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -154,7 +154,7 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	t.Run("statement rollback removes create and tuple together", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)
 		txn.isCCPRTxn = true
-		txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
+		txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 		txn.tableCache = new(sync.Map)
 		txn.tableOps = newTableOps()
 		txn.batchSelectList = make(map[*batch.Batch][]int64)
@@ -171,6 +171,52 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 		reqs, err := genWriteReqs(context.Background(), txn)
 		require.NoError(t, err)
 		require.Nil(t, reqs)
+	})
+}
+
+func TestGenWriteReqsRequiresReportedTNShardForWrites(t *testing.T) {
+	t.Run("DML", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		defer cleanTxnWritesForTest(txn)
+		txn.haveDDL.Store(false)
+		bat := newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{1})
+		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, catalogCreateTNStoreForTest())
+		require.NoError(t, err)
+
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Len(t, reqs, 1)
+		require.Len(t, decodePrecommitWriteCmdForTest(t, reqs[0]).EntryList, 1)
+
+		txn.writes[0].tnStore.Shards = nil
+		reqs, err = genWriteReqs(context.Background(), txn)
+		require.Nil(t, reqs)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable), "%v", err)
+		require.ErrorContains(t, err, "TN tn-test has no reported shard")
+
+		txn.writes[0].bat.SetRowCount(0)
+		reqs, err = genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Empty(t, reqs)
+	})
+
+	t.Run("DDL", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		defer cleanTxnWritesForTest(txn)
+		addActiveDatabaseCreateForTest(txn, 7, "db", 42, 1)
+		appendCreateDatabaseTupleForTest(t, txn, 7, "db", 42, 7, "db", false)
+		txn.writes[0].tnStore.Shards = nil
+
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.Nil(t, reqs)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable), "%v", err)
+	})
+
+	t.Run("no writes", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Empty(t, reqs)
 	})
 }
 
@@ -459,43 +505,41 @@ func TestWorkspaceFlushKeySeparatesAutoIncrEpochs(t *testing.T) {
 	require.Len(t, batches, 2)
 }
 
-func Test_GetUncommittedS3Tombstone(t *testing.T) {
-	var statsList []objectio.ObjectStats
-	for i := 0; i < 3; i++ {
-		row := types.RandomRowid()
-		stats := objectio.NewObjectStatsWithObjectID(row.BorrowObjectID(), false, false, true)
-		objectio.SetObjectStatsRowCnt(stats, uint32(10+i*10))
-		statsList = append(statsList, *stats)
+func TestWorkspaceFlushedTombstoneOwnership(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rowID := types.RandomRowid()
+	stats := objectio.NewObjectStatsWithObjectID(rowID.BorrowObjectID(), false, false, true)
+	bat := batch.NewWithSize(1)
+	bat.Attrs = []string{catalog.ObjectMeta_ObjectStats}
+	bat.Vecs[0] = vector.NewVec(types.T_blob.ToType())
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendBytes(bat.Vecs[0], stats[:], false, mp))
+	bat.SetRowCount(1)
+
+	var txn Transaction
+	a := Entry{typ: DELETE, tableId: 1, fileName: "tombstone", bat: bat}
+	b := Entry{typ: DELETE, tableId: 2, fileName: "tombstone", bat: bat}
+	duplicate := a
+	txn.accountWorkspaceEntryLocked(&a)
+	txn.accountWorkspaceEntryLocked(&duplicate)
+	txn.accountWorkspaceEntryLocked(&b)
+	collect := func(tableID uint64) []objectio.ObjectStats {
+		var result []objectio.ObjectStats
+		txn.flushedTombstones.forEach(tableID, func(stats objectio.ObjectStats) {
+			result = append(result, stats)
+		})
+		return result
 	}
-
-	txn := &Transaction{
-		cn_flushed_s3_tombstone_object_stats_list: new(sync.Map),
-	}
-
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[0], nil)
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[1], nil)
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[2], nil)
-
-	objectSlice := objectio.ObjectStatsSlice{}
-
-	require.NoError(t, txn.getUncommittedS3Tombstone(func(stats *objectio.ObjectStats) {
-		objectSlice.Append(stats[:])
-	}))
-	require.Equal(t, len(statsList), objectSlice.Len())
-
-	txn.cn_flushed_s3_tombstone_object_stats_list.Range(func(key, value any) bool {
-		ss := key.(objectio.ObjectStats)
-		found := false
-		for i := range objectSlice.Len() {
-			if bytes.Equal(ss[:], objectSlice.Get(i)[:]) {
-				found = true
-				break
-			}
-		}
-
-		require.True(t, found)
-		return true
-	})
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(1))
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(2))
+	require.Empty(t, collect(3))
+	txn.unaccountWorkspaceEntryLocked(&duplicate)
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(1))
+	txn.unaccountWorkspaceEntryLocked(&a)
+	require.Empty(t, collect(1))
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(2))
+	txn.unaccountWorkspaceEntryLocked(&b)
+	require.Empty(t, collect(2))
 }
 
 func Test_BatchAllocNewRowIds(t *testing.T) {
@@ -925,6 +969,71 @@ func TestTxnTableDeleteHonorsCanceledContext(t *testing.T) {
 	require.Empty(t, txn.writes)
 }
 
+func TestTxnTableDeletePublishesWorkspaceAndTNDeletesTogether(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		mixed, rejectEpoch bool
+	}{
+		{name: "raw workspace only"},
+		{name: "raw CN-object and committed rows", mixed: true},
+		{name: "epoch rejection preserves every delete representation", mixed: true, rejectEpoch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			colexec.NewServer("")
+			txn, tbl := newDumpInsertTxnForTest(t)
+			txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+			tbl.extraInfo = &api.SchemaExtra{}
+			defer cleanTxnWritesForTest(txn)
+			raw := newInsertBatchWithRowIDForTest(t, txn.proc, []int64{10, 11})
+			txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: raw})
+			input := newDeleteBatchForTest(t, txn.proc, []int64{10})
+			defer input.Clean(txn.proc.Mp())
+			rawID := vector.GetFixedAtNoTypeCheck[types.Rowid](raw.Vecs[0], 0)
+			vector.SetFixedAtNoTypeCheck(input.Vecs[0], 0, rawID)
+			cnID, committedID := types.RandomRowid(), types.RandomRowid()
+			if tc.mixed {
+				srv := colexec.MustGetServer("")
+				srv.PutCnSegment(txn.op.Txn().ID, 42, cnID.BorrowSegmentID(), colexec.TxnWorkspaceUnCommitType)
+				defer srv.DeleteTxnSegmentIds(txn.op.Txn().ID)
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], cnID, false, txn.proc.Mp()))
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], committedID, false, txn.proc.Mp()))
+				require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(20), false, txn.proc.Mp()))
+				require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(30), false, txn.proc.Mp()))
+				input.SetRowCount(3)
+			}
+			if tc.rejectEpoch {
+				tbl.extraInfo.AutoIncrEpoch = 1
+				// Preserve the original operator/workspace but remove the guarded
+				// commit capability; preparation must fail before any selection.
+				txn.op = &unsupportedAutoIncrEpochTxnOperator{TxnOperator: txn.op}
+			}
+			err := tbl.Delete(context.Background(), input, "")
+			if tc.rejectEpoch {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
+				require.Empty(t, txn.batchSelectList)
+				require.Zero(t, txn.deletedBlocks.size())
+				require.Len(t, txn.writes, 1)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []int64{0}, txn.batchSelectList[raw])
+				if tc.mixed {
+					require.Equal(t, []int64{int64(cnID.GetRowOffset())}, txn.deletedBlocks.offsets[tbl.tableId][cnID.CloneBlockID()])
+					require.Len(t, txn.writes, 2)
+					require.Equal(t, []types.Rowid{committedID}, vector.MustFixedColNoTypeCheck[types.Rowid](txn.writes[1].bat.Vecs[0]))
+					require.Equal(t, []int64{30}, vector.MustFixedColNoTypeCheck[int64](txn.writes[1].bat.Vecs[1]))
+				} else {
+					require.Len(t, txn.writes, 1)
+				}
+			}
+			// The caller's borrowed input is unchanged, and all retained bytes
+			// still belong to the normal workspace accounting owner.
+			require.Equal(t, rawID, vector.GetFixedAtNoTypeCheck[types.Rowid](input.Vecs[0], 0))
+			require.Equal(t, 2, raw.RowCount())
+			require.NoError(t, txn.checkWorkspaceAccountingLocked())
+		})
+	}
+}
+
 func TestResolvePKCheckPosForWriteEarlyExit(t *testing.T) {
 	txn := &Transaction{}
 
@@ -1031,7 +1140,7 @@ func TestMergeTxnWorkspaceDeduplicatesDeleteSelections(t *testing.T) {
 	bat := newInsertBatchWithRowIDForTest(t, proc, []int64{10, 20, 30, 40})
 	txn := &Transaction{
 		proc:            proc,
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
 	txn.appendWorkspaceEntryLocked(Entry{
@@ -1067,7 +1176,7 @@ func TestIssue25589RollbackLastStatementRestoresWorkspaceAccounting(t *testing.T
 		tableOps:        newTableOps(),
 		databaseOps:     newDbOps(),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 		isCCPRTxn:       true,
 	}
 
@@ -1099,7 +1208,7 @@ func TestIssue25589MergeTxnWorkspaceRestoresAccountingForTablesInVain(t *testing
 		proc:            proc,
 		tablesInVain:    map[uint64]int{42: 1},
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
 	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat})
 
@@ -1118,7 +1227,7 @@ func TestIssue25589MergeTxnWorkspaceRestoresAccountingAfterShrink(t *testing.T) 
 		proc:            proc,
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: map[*batch.Batch][]int64{bat: {1, 3}},
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
 	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat})
 
@@ -1138,7 +1247,7 @@ func TestIssue25589MergeTxnWorkspacePreservesAccountingWhenCombiningBatches(t *t
 		proc:            proc,
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 
@@ -1171,16 +1280,7 @@ func TestIssue25589MergeTxnWorkspacePreservesAccountingWhenCombiningBatches(t *t
 
 func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 	colexec.NewServer("")
-	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
-	require.NotNil(t, tbl)
-	tbl.tableDef.Cols[0].Typ = pbplan.Type{Id: int32(types.T_int64)}
-	txn.tnStores = []DNStore{{}}
-	txn.batchSelectList = make(map[*batch.Batch][]int64)
-	txn.tablesInVain = make(map[uint64]int)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
+	txn, _ := newDumpInsertTxnForTest(t)
 	txn.appendWorkspaceEntryLocked(Entry{
 		typ:          INSERT,
 		accountId:    1,
@@ -1195,7 +1295,7 @@ func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 	require.NoError(t, err)
 	var pkCount int
 	txn.Lock()
-	err = txn.dumpInsertBatchLocked(context.Background(), fs, 0, &pkCount)
+	err = txn.dumpInsertBatchLocked(context.Background(), fs, 0, &pkCount, false)
 	txn.Unlock()
 	require.NoError(t, err)
 	require.Equal(t, 3, pkCount)
@@ -1205,6 +1305,94 @@ func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 
 	for i := range txn.writes {
 		txn.releaseWorkspaceEntryBatchLocked(i)
+	}
+}
+
+func TestDumpInsertAppliesWorkspaceDeletes(t *testing.T) {
+	colexec.NewServer("")
+	for _, tc := range []struct {
+		name    string
+		deleted []int64
+		want    []int64
+	}{
+		{name: "some rows", deleted: []int64{2, 0, 2}, want: []int64{2, 4}},
+		{name: "all rows", deleted: []int64{0, 1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txn, tbl := newDumpInsertTxnForTest(t)
+			t.Cleanup(func() {
+				for i := range txn.writes {
+					txn.releaseWorkspaceEntryBatchLocked(i)
+				}
+			})
+			tbl.tableDef.Cols = append(tbl.tableDef.Cols, &pbplan.ColDef{
+				Name: "payload", Seqnum: 1, Typ: pbplan.Type{Id: int32(types.T_varchar), Width: 256},
+			})
+
+			prefix := newInsertBatchWithRowIDForTest(t, txn.proc, []int64{10, 11})
+			selected := newInsertBatchWithRowIDForTest(t, txn.proc, []int64{1, 2, 3, 4})
+			payloads := [][][]byte{
+				{[]byte("prefix"), nil},
+				{[]byte("deleted-first"), nil, []byte("deleted-third"), []byte("survivor")},
+			}
+			for i, bat := range []*batch.Batch{prefix, selected} {
+				payload := vector.NewVec(types.T_varchar.ToType())
+				bat.Vecs = append(bat.Vecs, payload)
+				bat.Attrs = append(bat.Attrs, "payload")
+				for _, value := range payloads[i] {
+					require.NoError(t, vector.AppendBytes(payload, value, value == nil, txn.proc.Mp()))
+				}
+				txn.appendWorkspaceEntryLocked(Entry{
+					typ: INSERT, accountId: 1, databaseId: 7, tableId: 42,
+					databaseName: "db", tableName: "tbl", bat: bat,
+				})
+			}
+			txn.addBatchSelectionsLocked(prefix, []int64{1})
+			txn.addBatchSelectionsLocked(selected, tc.deleted)
+
+			fs, err := colexec.GetSharedFSFromProc(txn.proc)
+			require.NoError(t, err)
+			var pkCount int
+			txn.Lock()
+			err = txn.dumpInsertBatchLocked(context.Background(), fs, 1, &pkCount, false)
+			txn.Unlock()
+			require.NoError(t, err)
+			require.Equal(t, 4, pkCount)
+			require.Same(t, prefix, txn.writes[0].bat)
+			require.Equal(t, []int64{1}, txn.batchSelectList[prefix])
+			require.Equal(t, 2, txn.approximateInMemInsertCnt)
+			require.NoError(t, txn.checkWorkspaceAccountingLocked())
+
+			if len(tc.want) == 0 {
+				require.Len(t, txn.writes, 2)
+				require.Nil(t, txn.writes[1].bat)
+				require.NotContains(t, txn.batchSelectList, selected)
+				return
+			}
+			require.Len(t, txn.writes, 2)
+			stats := objectio.ObjectStats(txn.writes[1].bat.Vecs[1].GetBytesAt(0))
+			name := stats.ObjectName()
+			reader, err := ioutil.NewFileReaderNoCache(fs, name.String())
+			require.NoError(t, err)
+			bats, release, err := reader.LoadAllColumns(context.Background(), []uint16{0, 1}, txn.proc.Mp())
+			require.NoError(t, err)
+			defer release()
+			var got []int64
+			var gotPayload []string
+			for _, bat := range bats {
+				got = append(got, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+				for i := range bat.RowCount() {
+					if bat.Vecs[1].IsNull(uint64(i)) {
+						gotPayload = append(gotPayload, "<null>")
+					} else {
+						gotPayload = append(gotPayload, string(bat.Vecs[1].GetBytesAt(i)))
+					}
+				}
+			}
+			require.Equal(t, tc.want, got)
+			require.Equal(t, []string{"<null>", "survivor"}, gotPayload)
+			require.NotContains(t, txn.batchSelectList, selected)
+		})
 	}
 }
 
@@ -1331,7 +1519,7 @@ func newTxnOperatorForTestWithWorkspace(
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	op := mock_frontend.NewMockTxnOperator(ctrl)
-	op.EXPECT().Txn().Return(txnpb.TxnMeta{ID: []byte("txn-test")}).AnyTimes()
+	op.EXPECT().Txn().Return(txnpb.TxnMeta{ID: []byte("txn-test-0000001")}).AnyTimes()
 	op.EXPECT().NextSequence().Return(uint64(1)).AnyTimes()
 	op.EXPECT().Status().Return(txnpb.TxnStatus_Active).AnyTimes()
 	op.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
@@ -1350,6 +1538,15 @@ func newTransactionWithActivePKTableForTest(
 		tableOps:    newTableOps(),
 		databaseOps: newDbOps(),
 	}
+	fs, err := colexec.GetSharedFSFromProc(proc)
+	require.NoError(t, err)
+	registry := colexec.NewLocalInsertObjectRegistry(t.Context(), fs, 500_000)
+	txn.engine.localInsertObjects = registry
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, registry.Close(ctx))
+	})
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
 	txn.op = op
 
@@ -1378,6 +1575,21 @@ func newTransactionWithActivePKTableForTest(
 		},
 	)
 	return txn
+}
+
+func newDumpInsertTxnForTest(t *testing.T) (*Transaction, *txnTable) {
+	t.Helper()
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	require.NotNil(t, tbl)
+	tbl.tableDef.Cols[0].Typ = pbplan.Type{Id: int32(types.T_int64)}
+	txn.tnStores = []DNStore{{}}
+	txn.batchSelectList = make(map[*batch.Batch][]int64)
+	txn.tablesInVain = make(map[uint64]int)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
+	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
+	return txn, tbl
 }
 
 // TestCheckPKDupSkipsNulls verifies that checkPKDup correctly skips NULL
@@ -2351,7 +2563,7 @@ func TestIssue25557_LockedDumpInsertBatchReentrantGetTableDoesNotDeadlock(t *tes
 		defer txn.Unlock()
 		var pkCount int
 		errCh <- txn.dumpInsertBatchLocked(
-			context.Background(), fs, 0, &pkCount)
+			context.Background(), fs, 0, &pkCount, false)
 	}()
 
 	select {

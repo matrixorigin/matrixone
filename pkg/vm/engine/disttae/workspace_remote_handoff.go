@@ -98,7 +98,7 @@ func (txn *Transaction) releaseRemoteCoordinatorRecordsLocked() error {
 // no existing owner or queued cleanup. All other failures remain unknown.
 // The caller already reserved one coordinator receipt slot for each ID.
 func (txn *Transaction) retainRejectedRemoteRecordsLocked(ids []ioutil.RemoteWorkspaceHandoffID, target remoteWorkspaceRecordTarget) int {
-	if txn.isCCPRTxn || txn.isCloneTxn {
+	if txn.isCCPRTxn || txn.isCloneTxn.Load() {
 		return 0 // shared source ownership cannot be disproved here
 	}
 	q := &txn.engine.unpublishedPending
@@ -433,7 +433,7 @@ func (txn *Transaction) bindRemoteWorkspaceHandoffReservationLocked(id ioutil.Re
 	if _, ok := q.publishedShares[id.ObjectName]; ok {
 		return moerr.NewInvalidStateNoCtx("object is already shared by a published owner")
 	}
-	if txn.isCloneTxn && txn.engine.cloneTxnCache != nil &&
+	if txn.isCloneTxn.Load() && txn.engine.cloneTxnCache != nil &&
 		(txn.engine.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, id.ObjectName) ||
 			txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txn.op.Txn().ID, id.ObjectName)) {
 		return moerr.NewInvalidStateNoCtx("remote producer cannot own a shared source object")

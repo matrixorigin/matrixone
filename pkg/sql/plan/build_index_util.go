@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -57,7 +58,7 @@ func checkDuplicateConstraint(namesMap map[string]bool, name string, foreign boo
 	if name == "" {
 		return nil
 	}
-	nameLower := strings.ToLower(name)
+	nameLower := sqlcompat.ToLower(name)
 	if namesMap[nameLower] {
 		if foreign {
 			return moerr.NewInvalidInputf(ctx, "Duplicate foreign key constraint name '%s'", name)
@@ -155,11 +156,12 @@ func indexTableKeyTypeForSinglePart(col *ColDef, keyPart *tree.KeyPart) Type {
 	// either fails (nil-pointer panic) or compares values in incompatible
 	// representations.
 	return Type{
-		Id:           col.Typ.Id,
-		Width:        col.Typ.Width,
-		Scale:        col.Typ.Scale,
-		Enumvalues:   col.Typ.Enumvalues,
-		EnumEncoding: col.Typ.EnumEncoding,
+		Id:            col.Typ.Id,
+		Width:         col.Typ.Width,
+		Scale:         col.Typ.Scale,
+		Enumvalues:    col.Typ.Enumvalues,
+		EnumEncoding:  col.Typ.EnumEncoding,
+		EnumCollation: col.Typ.EnumCollation,
 	}
 }
 
@@ -203,6 +205,13 @@ func checkIndexColumnSupportability(ctx context.Context, col *ColDef, keyPart *t
 	}
 
 	colName := keyPart.ColName.ColNameOrigin()
+
+	// Older ENUM/SET prefix indexes may contain label- or ordinal-based keys.
+	// Until their semantics are unified, do not create more such indexes.
+	if (indexKind == "secondary" || indexKind == "unique") && keyPart.Length > 0 &&
+		(col.Typ.Id == int32(types.T_enum) || isSetPlanType(&col.Typ)) {
+		return moerr.NewNotSupportedf(ctx, "index prefix on ENUM or SET column '%s'", colName)
+	}
 
 	switch col.Typ.Id {
 	case int32(types.T_blob):

@@ -85,7 +85,11 @@ func TestReallocRetiresMetadataBeforeCachePublication(t *testing.T) {
 }
 
 func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
-	const child = "MO_TEST_REALLOC_PHYSICAL_FAILURE"
+	const (
+		child                     = "MO_TEST_REALLOC_PHYSICAL_FAILURE"
+		physicalFailureTargetSize = 512 << 20
+		physicalFailureHeadroom   = 256 << 20
+	)
 	if os.Getenv(child) != "1" {
 		// A process-local address-space limit injects real OS allocation failure
 		// without a production hot-path hook or affecting other package tests.
@@ -131,11 +135,14 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			// below the first GiB boundary, where it logs the new high watermark.
 			const replacementSize = 768 << 20
 			restricted := limit
-			restricted.Cur = pages*uint64(os.Getpagesize()) + 512<<20
+			restricted.Cur = pages*uint64(os.Getpagesize()) + physicalFailureHeadroom
 			require.NoError(t, unix.Setrlimit(unix.RLIMIT_AS, &restricted))
-			next, resizeErr := mp.ReallocZero(old, replacementSize, true)
+			// Stay below MPoolStats' 1 GiB high-watermark logging boundary. The
+			// RLIMIT_AS leaves 256 MiB for runtime work, below the requested
+			// mapping size, without triggering the logger.
+			next, resizeErr := mp.ReallocZero(old, physicalFailureTargetSize, true)
 			if resizeErr == nil {
-				old = next // Cleanup must follow ownership if the injection fails.
+				old = next
 			}
 			// Restore before assertions or other test work can allocate memory.
 			restoreErr := unix.Setrlimit(unix.RLIMIT_AS, &limit)

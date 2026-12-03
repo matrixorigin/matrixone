@@ -45,15 +45,7 @@ func (b *HavingBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*p
 
 	if !b.insideAgg {
 		if colPos, ok := b.ctx.groupByAst[astStr]; ok {
-			return &plan.Expr{
-				Typ: b.ctx.groups[colPos].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: b.ctx.groupTag,
-						ColPos: colPos,
-					},
-				},
-			}, nil
+			return b.groupedColumnRef(colPos, 0)
 		}
 	}
 
@@ -136,8 +128,11 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 		}, nil
 	} else {
 		if expr, err := b.baseBindColRef(astExpr, depth, isRoot); err == nil {
-			if corr, ok := expr.Expr.(*plan.Expr_Corr); ok &&
-				(b.corrColRefTargetsCurrentGroup(corr.Corr) || b.corrColRefTargetsGroup(corr.Corr)) {
+			corr := expr.GetCorr()
+			if raw := enumDisplayColumn(expr); raw != nil {
+				corr = raw.GetCorr()
+			}
+			if b.corrColRefTargetsCurrentGroup(corr) || b.corrColRefTargetsGroup(corr) {
 				return expr, nil
 			}
 		}

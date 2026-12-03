@@ -259,10 +259,24 @@ type IsMoLogger struct{}
 
 type IgnoreForeignKey struct{}
 
-type AlterCopyOpt struct{}
+// InternalInsertOptionsKey carries the execution purpose and dedup options of
+// an internal INSERT. It is scoped to a single internal SQL statement.
+type InternalInsertOptionsKey struct{}
 
 // Determine if now is a bg sql.
 type BgKey struct{}
+
+type authorizationViewBindingKey struct{}
+
+// WithAuthorizationViewBinding marks name binding that never executes or costs a query.
+func WithAuthorizationViewBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authorizationViewBindingKey{}, true)
+}
+
+func IsAuthorizationViewBinding(ctx context.Context) bool {
+	value, _ := ctx.Value(authorizationViewBindingKey{}).(bool)
+	return value
+}
 
 // Sp variable scope
 type VarScopeKey struct{}
@@ -287,6 +301,16 @@ type FulltextMembershipFilter struct{}
 // IvfReaderParam carries DistRange for ivf entries scan in internal SQL executor.
 // This key is set on context when invoking internal SQL from ivf_search.
 type IvfReaderParam struct{}
+
+// IvfExactSearch marks an internal entries query with a residual membership
+// predicate. The planner must keep Top-K above that predicate.
+type IvfExactSearch struct{}
+
+// IvfCandidateSearch marks a private entries Top-K whose candidates are
+// checked against their version, lists, exact key set and source L2 bound.
+type IvfCandidateSearch struct{}
+
+const IvfExactPkInName = "_ivf_exact_pk_in"
 
 // RemoteRunContext marks a pipeline executing through remote-run RPC.
 type RemoteRunContext struct{}

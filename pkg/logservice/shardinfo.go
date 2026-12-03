@@ -21,11 +21,9 @@ import (
 	"time"
 
 	"github.com/lni/dragonboat/v4"
-	"go.uber.org/zap"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 )
@@ -124,7 +122,7 @@ func getShardInfoWithContext(
 var queryShardInfoRawFn = queryShardInfoRaw
 
 // getShardMembership returns the live membership of the given shard as the
-// queried peer sees it. Unlike GetShardInfo it does NOT require an elected
+// queried peer sees it, mapping replica IDs to store UUIDs. Unlike GetShardInfo it does NOT require an elected
 // leader: as long as the peer's gossip registry knows the shard, ok=true is
 // returned with whatever members the peer has on file. This is the form the
 // zombie self-check needs, because the scenario that produces zombies is
@@ -134,16 +132,16 @@ func getShardMembership(
 	sid string,
 	address string,
 	shardID uint64,
-) (map[uint64]string, bool, error) {
+) (map[uint64]string, uint64, bool, error) {
 	si, ok, err := queryShardInfoRawFn(ctx, sid, address, shardID, true, false)
 	if err != nil || !ok {
-		return nil, false, err
+		return nil, 0, false, err
 	}
 	members := make(map[uint64]string, len(si.Replicas))
 	for replicaID, info := range si.Replicas {
-		members[replicaID] = info.ServiceAddress
+		members[replicaID] = info.UUID
 	}
-	return members, true, nil
+	return members, si.Epoch, true, nil
 }
 
 // queryShardInfoRaw issues the GET_SHARD_INFO RPC and returns the raw response
@@ -176,11 +174,7 @@ func queryShardInfoRaw(
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, err
 	}
-	defer func() {
-		if err := cc.Close(); err != nil {
-			logutil.Error("failed to close client", zap.Error(err))
-		}
-	}()
+	defer closeStartupRPCClient(ctx, cc)
 	ctx, span := trace.Debug(ctx, "GetShardInfo")
 	defer span.End()
 	req := pb.Request{
@@ -194,7 +188,9 @@ func queryShardInfoRaw(
 	rpcReq := &RPCRequest{
 		Request: req,
 	}
-	future, err := cc.Send(ctx, address, rpcReq)
+	// The discovery request owns its data, so cancellation can return while
+	// the backend finishes writing it.
+	future, err := cc.Send(morpc.WithRequestRelease(ctx, releaseRPCRequest), address, rpcReq)
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, moerr.AttachCause(ctx, err)
 	}

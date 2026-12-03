@@ -181,7 +181,9 @@ func (insert *Insert) Prepare(proc *process.Process) error {
 
 		// If the target is not partition table, you only need to operate the main table
 		var sinkerOpts []ioutil.SinkerOption
-		if opt := colexec.WorkspaceSinkerCapacityOption(proc); opt != nil {
+		if owner := insert.InsertCtx.LocalObjects; owner != nil {
+			sinkerOpts = append(sinkerOpts, ioutil.WithObjectReservation(owner.Reserve))
+		} else if opt := colexec.WorkspaceSinkerCapacityOption(proc); opt != nil {
 			sinkerOpts = append(sinkerOpts, opt)
 		}
 		pipelineFlush := false

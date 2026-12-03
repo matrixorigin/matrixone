@@ -42,6 +42,26 @@ func (c *fixedProcessCompilerContext) GetProcess() *process.Process {
 	return c.proc
 }
 
+func TestDMLRowFilterKeepsFinalImage(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_UPDATE, NewMockCompilerContext(true), false, false)
+	tag := builder.genNewBindTag()
+	builder.qry.Nodes = []*plan.Node{{
+		NodeType:    plan.Node_TABLE_SCAN,
+		BindingTags: []int32{tag},
+		Stats:       &plan.Stats{Outcnt: 100},
+	}}
+	check := GetColExpr(Type{Id: int32(types.T_bool)}, tag, 0)
+	id := builder.appendDMLRowFilter(nil, 0, []*plan.Expr{check}, nil)
+	parent := makePlan2BoolConstExprWithType(false)
+
+	require.Equal(t, float64(100), builder.qry.Nodes[id].Stats.Outcnt)
+	root, residual := builder.pushdownFilters(id, []*plan.Expr{parent}, false)
+	require.Equal(t, id, root)
+	require.Equal(t, []*plan.Expr{check}, builder.qry.Nodes[id].FilterList)
+	require.Equal(t, []*plan.Expr{parent}, residual)
+	require.Empty(t, builder.qry.Nodes[0].FilterList)
+}
+
 func setupLeftJoinBase(t *testing.T) (*MockCompilerContext, *QueryBuilder, *plan.Expr, *plan.Expr, *plan.Expr) {
 	t.Helper()
 
@@ -773,6 +793,36 @@ func TestFunctionScanDoesNotDropMixedTagFilter(t *testing.T) {
 	require.Empty(t, builder.qry.Nodes[1].FilterList)
 }
 
+func TestPushdownKeepsVolatileProjectBoundary(t *testing.T) {
+	for _, volatile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("volatile=%t", volatile), func(t *testing.T) {
+			ctx := NewMockCompilerContext(true)
+			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+			scanTag, projectTag := builder.GenNewBindTag(), builder.GenNewBindTag()
+			expr := GetColExpr(Type{Id: int32(types.T_int64)}, scanTag, 0)
+			if volatile {
+				var err error
+				expr, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "uuid", nil)
+				require.NoError(t, err)
+			}
+			filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{GetColExpr(expr.Typ, projectTag, 0)})
+			require.NoError(t, err)
+			builder.qry.Nodes = []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{scanTag}},
+				{NodeType: plan.Node_PROJECT, BindingTags: []int32{projectTag}, Children: []int32{0}, ProjectList: []*plan.Expr{expr}},
+			}
+			_, remaining := builder.pushdownFilters(1, []*plan.Expr{filter}, false)
+			if volatile {
+				require.Equal(t, []*plan.Expr{filter}, remaining)
+				require.Empty(t, builder.qry.Nodes[0].FilterList)
+			} else {
+				require.Empty(t, remaining)
+				require.Len(t, builder.qry.Nodes[0].FilterList, 1)
+			}
+		})
+	}
+}
+
 func makeVectorTopPushdownBuilder(limit uint64) (*QueryBuilder, *plan.Node, *plan.Node) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 	scanTag := builder.GenNewBindTag()
@@ -847,8 +897,41 @@ func TestPushdownVectorIndexTopToTableScanKeepsSupportedLimit(t *testing.T) {
 	builder.pushdownVectorIndexTopToTableScan(2)
 
 	require.NotNil(t, scanNode.IndexReaderParam)
+	require.False(t, scanNode.IndexReaderParam.SkipNaN)
 	require.Equal(t, uint64(8), scanNode.IndexReaderParam.Limit.GetLit().GetU64Val())
 	require.NotNil(t, projNode.ProjectList[0].GetCol())
+}
+
+func TestVectorEntriesTopRequiresQualifiedRows(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		filters  []string
+		wantPush bool
+	}{
+		{"unfiltered", nil, true},
+		{"centroid prefix", []string{"prefix"}, true},
+		{"included column only", []string{"business"}, false},
+		{"centroid and included column", []string{"prefix", "business"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, scan, project := makeVectorTopPushdownBuilder(2)
+			scan.TableDef.Name2ColIndex = map[string]int32{catalog.CPrimaryKeyColName: 0}
+			for _, filter := range tc.filters {
+				op, pos := "prefix_eq", int32(0)
+				if filter == "business" {
+					op, pos = "=", 2
+				}
+				typ := Type{Id: int32(types.T_varchar)}
+				col := GetColExpr(typ, scan.BindingTags[0], pos)
+				expr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{col, makePlan2StringConstExprWithType("key")})
+				require.NoError(t, err)
+				scan.FilterList = append(scan.FilterList, expr)
+			}
+			builder.pushdownVectorIndexTopToTableScan(2)
+			require.Equal(t, tc.wantPush, scan.GetIndexReaderParam().GetLimit() != nil)
+			require.Equal(t, tc.wantPush, project.ProjectList[0].GetCol() != nil)
+		})
+	}
 }
 
 func TestPushdownVectorIndexTopToTableScanPropagatesExactPkIvfReaderParam(t *testing.T) {
@@ -919,4 +1002,37 @@ func TestPushdownTopThroughLeftJoinSkipsOverflowingCandidateLimit(t *testing.T) 
 	require.NotPanics(t, func() { builder.pushdownTopThroughLeftJoin(3) })
 	require.Equal(t, []int32{0, 1}, join.Children)
 	require.Len(t, builder.qry.Nodes, 4)
+}
+
+func TestIvfCandidateTopKeepsOnlyConservativeBlockPruning(t *testing.T) {
+	for _, tc := range []struct {
+		function   string
+		column     string
+		wantNative bool
+	}{
+		{"prefix_in", catalog.CPrimaryKeyColName, true},
+		{"prefix_eq", catalog.CPrimaryKeyColName, true},
+		{"prefix_in", "other", false},
+		{"=", catalog.CPrimaryKeyColName, false},
+	} {
+		builder, scan, _ := makeVectorTopPushdownBuilder(101)
+		proc := testutil.NewProcess(t)
+		proc.Ctx = context.WithValue(proc.Ctx, defines.IvfCandidateSearch{}, true)
+		builder.compCtx = &fixedProcessCompilerContext{MockCompilerContext: NewMockCompilerContext(true), proc: proc}
+		scan.TableDef.Cols = []*plan.ColDef{{Name: tc.column}}
+		scan.TableDef.Name2ColIndex = map[string]int32{tc.column: 0}
+		needle := makePlan2StringConstExprWithType("key")
+		if tc.function == "prefix_in" {
+			needle = &plan.Expr{Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1}}}
+		}
+		prefix := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: tc.function},
+			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scan.BindingTags[0]}}}, needle}}}}
+		scan.FilterList = []*plan.Expr{prefix}
+		scan.BlockFilterList = []*plan.Expr{prefix}
+		builder.pushdownVectorIndexTopToTableScan(2)
+		require.Equal(t, tc.wantNative, scan.IndexReaderParam != nil)
+		require.Equal(t, tc.wantNative, scan.IndexReaderParam.GetSkipNaN())
+		require.Equal(t, tc.wantNative, len(scan.FilterList) == 0)
+		require.Equal(t, []*plan.Expr{prefix}, scan.BlockFilterList)
+	}
 }

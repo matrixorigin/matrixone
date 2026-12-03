@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/objectkey"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1395,10 +1396,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				colRefCnt[[2]int32{col.RelPos, col.ColPos}]++
 			}
 
-			for _, expr := range node.DedupJoinCtx.UpdateColExprList {
-				increaseRefCnt(expr, 1, colRefCnt)
-			}
-
 			// OldColCaptureList: build_placeholder points to the build-side
 			// (right child) NULL column whose slot will receive the captured
 			// probe value; probe_source points to the probe-side (left child)
@@ -1464,15 +1461,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			for i, col := range node.DedupJoinCtx.OldColList {
 				colRefCnt[[2]int32{col.RelPos, col.ColPos}]--
 				err := builder.remapSingleColRef(&node.DedupJoinCtx.OldColList[i], internalMap, &remapInfo)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-			for idx, expr := range node.DedupJoinCtx.UpdateColExprList {
-				increaseRefCnt(expr, -1, colRefCnt)
-				remapInfo.srcExprIdx = idx
-				err := builder.remapColRefForExpr(expr, internalMap, &remapInfo)
 				if err != nil {
 					return nil, err
 				}
@@ -2509,6 +2497,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
+		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+			// Discard the binding-time projection before adding the remapped columns.
+			node.ProjectList = node.ProjectList[:0]
+		}
 		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
 		for i, globalRef := range childRemapping.localToGlobal {
 			if colRefCnt[globalRef] == 0 {
@@ -2553,7 +2545,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		var newProjList []*plan.Expr
 		if _, preserve := builder.preserveScanProjection[nodeID]; preserve {
 			for i := range node.ProjectList {
-				colRefCnt[[2]int32{tag, int32(i)}] = 1
+				// Pin the scan slot without discarding references from
+				// validation filters and their consumers.
+				ref := [2]int32{tag, int32(i)}
+				colRefCnt[ref] = max(1, colRefCnt[ref])
 			}
 		}
 
@@ -2617,9 +2612,27 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
+		deleteKeySource := step == builder.irregularMaintDeleteStep && nodeID == builder.qry.Steps[step]
+		if deleteKeySource {
+			colRefCnt[builder.irregularMaintDeletePkRef]++
+		}
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
 			return nil, err
+		}
+		if deleteKeySource {
+			colRefCnt[builder.irregularMaintDeletePkRef]--
+			pos, ok := childRemapping.globalToLocal[builder.irregularMaintDeletePkRef]
+			if !ok || pos[0] != 0 || pos[1] < 0 || int(pos[1]) >= len(childNode.ProjectList) {
+				return nil, moerr.NewInternalError(builder.GetContext(), "irregular index delete key is missing from materialized image")
+			}
+			typ := childNode.ProjectList[pos[1]].Typ
+			want := builder.irregularMaintDeletePkTyp
+			if typ.Id != want.Id || typ.Width != want.Width || typ.Scale != want.Scale {
+				return nil, moerr.NewInternalError(builder.GetContext(), "irregular index delete key type changed during remapping")
+			}
+			builder.irregularMaintDeletePkPos = pos[1]
+			builder.irregularMaintDeletePkTyp = typ
 		}
 		var newProjList []*plan.Expr
 		for i, expr := range node.ProjectList {
@@ -2772,9 +2785,17 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 	case plan.Node_LOCK_OP:
 		preNode := builder.qry.Nodes[node.Children[0]]
 		_, preserveProjection := builder.preserveLockProjection[nodeID]
-		if preserveProjection && len(preNode.BindingTags) > 0 {
-			for i := range preNode.ProjectList {
-				colRefCnt[[2]int32{preNode.BindingTags[0], int32(i)}]++
+		if preserveProjection {
+			// FILTER passes through its child's binding. Preserve the full row
+			// through the validation boundary just as for a direct PROJECT.
+			projectionNode := preNode
+			for projectionNode.NodeType == plan.Node_FILTER && len(projectionNode.Children) == 1 {
+				projectionNode = builder.qry.Nodes[projectionNode.Children[0]]
+			}
+			if len(projectionNode.BindingTags) > 0 {
+				for i := range projectionNode.ProjectList {
+					colRefCnt[[2]int32{projectionNode.BindingTags[0], int32(i)}]++
+				}
 			}
 		}
 
@@ -3048,6 +3069,28 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			})
 		}
 
+	case plan.Node_PRE_INSERT_UK:
+		actions := node.PreInsertUkCtx.GetOdkuActions()
+		if actions == nil {
+			return nil, moerr.NewNotSupported(builder.GetContext(), "ODKU requires the ordered action operator")
+		}
+		exprs := append(append([]*plan.Expr{}, node.ProjectList...), odkuSourceExpressions(actions)...)
+		for _, expr := range exprs {
+			increaseRefCnt(expr, 1, colRefCnt)
+		}
+		childMap, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
+		if err != nil {
+			return nil, err
+		}
+		for _, expr := range exprs {
+			increaseRefCnt(expr, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(expr, childMap.globalToLocal, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		for i := range node.ProjectList {
+			remapping.addColRef([2]int32{node.BindingTags[0], int32(i)})
+		}
 	case plan.Node_PRE_INSERT:
 		if _, preserve := builder.preservePreInsertProjection[nodeID]; preserve {
 			for _, expr := range builder.qry.Nodes[node.Children[0]].ProjectList {
@@ -3300,7 +3343,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			builder.countColRefs(rootID, colRefCnt)
 		}
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyForceIndexHints(rootID, nil, colRefCnt, idxColMap)
+		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
 		if err == nil {
 			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
 		}
@@ -3375,9 +3418,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.qry.Steps[i] = builder.removeUnnecessaryProjections(rootID)
 	}
 
-	// Expose the SINK column remap so irregular-index maintenance sub-plans built
-	// after createQuery can translate pre-prune positions into the materialized
-	// sink's post-prune layout.
+	// Keep the SINK metadata remap for ordinary logical SINK_SCAN consumers.
+	// Irregular maintenance separately resolved the physical child key above.
 	builder.sinkColRef = sinkColRef
 	for nodeID := range builder.positionalSinkScans {
 		node := builder.qry.Nodes[nodeID]
@@ -3404,6 +3446,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	//	builder.remapSinkScanColRefs(builder.qry.Steps[i], int32(i), sinkColRef)
 	//}
 	builder.hintQueryType()
+	if err := builder.finalizeZeroScalarAuthorizationSources(); err != nil {
+		return nil, err
+	}
 	return builder.qry, nil
 }
 
@@ -4055,7 +4100,7 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 	subCtx := NewBindContext(builder, cteRef.declarationCtx)
 	subCtx.cteName = table
 	subCtx.snapshot = cteRef.snapshot
-	if targets := ctx.numericTableProjectionTypes[strings.ToLower(table)]; len(targets) > 0 {
+	if targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]; len(targets) > 0 {
 		subCtx.numericProjectionTypes = targets
 	}
 	subCtx.recordCteInBinding(table,
@@ -4234,7 +4279,7 @@ func (builder *QueryBuilder) bindRecursiveCte(
 		return 0, moerr.NewNotSupported(builder.GetContext(), "SELECT ... FOR UPDATE on a recursive CTE")
 	}
 	//1. bind initial statement
-	targets := ctx.numericTableProjectionTypes[strings.ToLower(table)]
+	targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]
 	initCtx := NewBindContext(builder, cteRef.declarationCtx)
 	initCtx.cteName = table
 	if len(targets) > 0 {
@@ -5046,14 +5091,14 @@ func storeNumericProjectionSourceTargets(
 			ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
 			sources[i].alias, sources[i].targets, mergeCompatibleNumericTargets,
 		) {
-			changed = append(changed, strings.ToLower(sources[i].alias))
+			changed = append(changed, sqlcompat.ToLower(sources[i].alias))
 		}
 		if sources[i].sourceName != "" && sources[i].sourceSchema == "" {
 			if storeNumericTableProjectionTargetsWithMerge(
 				ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
 				sources[i].sourceName, sources[i].targets, mergeCompatibleNumericTargets,
 			) {
-				changed = append(changed, strings.ToLower(sources[i].sourceName))
+				changed = append(changed, sqlcompat.ToLower(sources[i].sourceName))
 			}
 		}
 	}
@@ -5398,7 +5443,7 @@ func numericProjectionUsingColumns(
 	if cond, ok := join.Cond.(*tree.UsingJoinCond); ok {
 		columns := make([]string, len(cond.Cols))
 		for i, col := range cond.Cols {
-			columns[i] = strings.ToLower(string(col))
+			columns[i] = sqlcompat.ToLower(string(col))
 		}
 		return columns, true
 	}
@@ -5466,7 +5511,7 @@ func storeNumericTableProjectionTargetsWithMerge(
 	targets []Type,
 	mergeCompatibleNumericTargets bool,
 ) bool {
-	key := strings.ToLower(table)
+	key := sqlcompat.ToLower(table)
 	existing, ok := targetsByTable[key]
 	if !ok {
 		targetsByTable[key] = append([]Type(nil), targets...)
@@ -5569,7 +5614,7 @@ func numericPhysicalTableOutputNames(builder *QueryBuilder, source numericProjec
 	}
 	names := make([]string, len(cols))
 	for i, col := range cols {
-		names[i] = strings.ToLower(col.Name)
+		names[i] = sqlcompat.ToLower(col.Name)
 	}
 	return names
 }
@@ -5637,7 +5682,7 @@ func resolveNumericProjectionSourceOutputs(
 		}
 		sources[i].outputNames = make([]string, len(sources[i].aliasCols))
 		for pos := range sources[i].aliasCols {
-			sources[i].outputNames[pos] = strings.ToLower(string(sources[i].aliasCols[pos]))
+			sources[i].outputNames[pos] = sqlcompat.ToLower(string(sources[i].aliasCols[pos]))
 		}
 	}
 }
@@ -5699,7 +5744,7 @@ func numericProjectionStatementOutputNames(
 		names := make([]string, 0, len(clause.Exprs))
 		for _, expr := range clause.Exprs {
 			if expr.As != nil && !expr.As.Empty() {
-				names = append(names, strings.ToLower(expr.As.Origin()))
+				names = append(names, sqlcompat.ToLower(expr.As.Origin()))
 				continue
 			}
 			switch item := expr.Expr.(type) {
@@ -5723,7 +5768,7 @@ func numericProjectionStatementOutputNames(
 					}
 					names = append(names, sources[sourceIdx].outputNames...)
 				} else {
-					names = append(names, strings.ToLower(item.ColName()))
+					names = append(names, sqlcompat.ToLower(item.ColName()))
 				}
 			default:
 				names = append(names, "")
@@ -5744,14 +5789,14 @@ func numericProjectionCteSource(
 	var cte *tree.CTE
 	if stmt.With != nil {
 		for _, candidate := range stmt.With.CTEs {
-			if strings.EqualFold(string(candidate.Name.Alias), table) {
+			if sqlcompat.EqualFold(string(candidate.Name.Alias), table) {
 				cte = candidate
 				break
 			}
 		}
 	}
 	if cte == nil && ctx != nil {
-		cte = ctx.numericCteByName[strings.ToLower(table)]
+		cte = ctx.numericCteByName[sqlcompat.ToLower(table)]
 	}
 	if cte == nil && ctx != nil {
 		if ref := ctx.findCTE(table); ref != nil {
@@ -5783,7 +5828,7 @@ func registerNumericCteDefinitions(stmt *tree.Select, ctx *BindContext) {
 		definitions[name] = cte
 	}
 	for _, cte := range stmt.With.CTEs {
-		definitions[strings.ToLower(string(cte.Name.Alias))] = cte
+		definitions[sqlcompat.ToLower(string(cte.Name.Alias))] = cte
 	}
 	ctx.numericCteByName = definitions
 }
@@ -5840,7 +5885,7 @@ func uniqueNumericStarSource(sources []numericProjectionSourceInfo, qualifier st
 		if !sources[i].outputKnown {
 			continue
 		}
-		if qualifier != "" && !strings.EqualFold(qualifier, sources[i].alias) {
+		if qualifier != "" && !sqlcompat.EqualFold(qualifier, sources[i].alias) {
 			continue
 		}
 		if matched >= 0 {
@@ -5870,11 +5915,11 @@ func seedNumericColumnTarget(sources []numericProjectionSourceInfo, name *tree.U
 	}
 	matchedSource, matchedPos := -1, -1
 	for i := range sources {
-		if qualifier := name.TblName(); qualifier != "" && !strings.EqualFold(qualifier, sources[i].alias) {
+		if qualifier := name.TblName(); qualifier != "" && !sqlcompat.EqualFold(qualifier, sources[i].alias) {
 			continue
 		}
 		for pos, outputName := range sources[i].outputNames {
-			if !strings.EqualFold(outputName, name.ColName()) {
+			if !sqlcompat.EqualFold(outputName, name.ColName()) {
 				continue
 			}
 			if matchedSource >= 0 {
@@ -6046,14 +6091,14 @@ func newRollupWindowRewriteState(selectExprs tree.SelectExprs) *rollupWindowRewr
 	for _, selectExpr := range selectExprs {
 		if selectExpr.As != nil && !selectExpr.As.Empty() {
 			alias := selectExpr.As.Origin()
-			key := strings.ToLower(alias)
+			key := sqlcompat.ToLower(alias)
 			state.usedAliases[key] = struct{}{}
 			if _, exists := state.outputAliases[key]; !exists {
 				state.outputAliases[key] = alias
 			}
 		}
 		if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
-			state.usedAliases[strings.ToLower(colName)] = struct{}{}
+			state.usedAliases[sqlcompat.ToLower(colName)] = struct{}{}
 		}
 	}
 	return state
@@ -6075,7 +6120,7 @@ func (state *rollupWindowRewriteState) newInternalAlias() string {
 	for {
 		alias := fmt.Sprintf("%s%d", rollupWindowInternalAliasPrefix, state.nextAlias)
 		state.nextAlias++
-		key := strings.ToLower(alias)
+		key := sqlcompat.ToLower(alias)
 		if _, exists := state.usedAliases[key]; exists {
 			continue
 		}
@@ -6112,7 +6157,7 @@ func (state *rollupWindowRewriteState) addExprAlias(expr tree.Expr, alias string
 func (state *rollupWindowRewriteState) lookupExprAlias(expr tree.Expr) (string, bool) {
 	if state.activeNameAliases != nil {
 		if unresolvedName, ok := expr.(*tree.UnresolvedName); ok && !unresolvedName.Star && unresolvedName.NumParts == 1 {
-			if alias, exists := state.activeNameAliases[strings.ToLower(unresolvedName.ColNameOrigin())]; exists {
+			if alias, exists := state.activeNameAliases[sqlcompat.ToLower(unresolvedName.ColNameOrigin())]; exists {
 				return alias, true
 			}
 		}
@@ -6688,6 +6733,13 @@ func (builder *QueryBuilder) bindSelectClause(
 	// build FROM clause
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
+	}
+	if sourceID := clause.InternalIndexBackfillSourceID; sourceID != 0 {
+		if len(ctx.bindings) != 1 || ctx.bindings[0] == nil || ctx.bindings[0].tableID != sourceID {
+			err = moerr.NewInternalError(builder.GetContext(), "index backfill source does not match its table binding")
+			return
+		}
+		ctx.bindings[0].indexBackfillRaw = true
 	}
 
 	ctx.binder = NewWhereBinder(builder, ctx)
@@ -8643,6 +8695,12 @@ func bindProjectionList(
 	projectionBinder *ProjectionBinder,
 	selectList tree.SelectExprs) error {
 	ctx.binder = projectionBinder
+	bindExpr := func(ast tree.Expr, pos int) (*plan.Expr, error) {
+		if ctx.repeatedUpdateAssignments != nil {
+			return ctx.repeatedUpdateAssignments.bindProjection(ctx, projectionBinder, ast, pos)
+		}
+		return bindProjectionExprWithNumericTarget(ctx, projectionBinder, ast, pos)
+	}
 
 	sampleRangeLeft, sampleRangeRight := ctx.sampleFunc.start, ctx.sampleFunc.start+ctx.sampleFunc.offset
 	if ctx.sampleFunc.hasSampleFunc {
@@ -8653,7 +8711,7 @@ func bindProjectionList(
 		}
 
 		for i := range selectList[:sampleRangeLeft] {
-			expr, err := bindProjectionExprWithNumericTarget(ctx, projectionBinder, selectList[i].Expr, i)
+			expr, err := bindExpr(selectList[i].Expr, i)
 			if err != nil {
 				return err
 			}
@@ -8664,17 +8722,18 @@ func bindProjectionList(
 
 	for i := range selectList[sampleRangeRight:] {
 		projectIdx := sampleRangeRight + i
-		expr, err := bindProjectionExprWithNumericTarget(
-			ctx,
-			projectionBinder,
-			selectList[projectIdx].Expr,
-			projectIdx,
-		)
+		expr, err := bindExpr(selectList[projectIdx].Expr, projectIdx)
 		if err != nil {
 			return err
 		}
 
 		ctx.projects = append(ctx.projects, expr)
+	}
+	if assignments := ctx.repeatedUpdateAssignments; assignments != nil {
+		if len(ctx.projects) != assignments.width {
+			return moerr.NewInternalErrorNoCtx("invalid repeated UPDATE projection width")
+		}
+		ctx.projects = append(ctx.projects, assignments.source.project.ProjectList[assignments.width:]...)
 	}
 	return nil
 }
@@ -8699,6 +8758,21 @@ func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
 	stepPos := len(builder.qry.Steps)
 	builder.qry.Steps = append(builder.qry.Steps, nodeID)
 	return int32(stepPos)
+}
+
+// appendDMLRowFilter keeps validation on the row image that the write consumes.
+func (builder *QueryBuilder) appendDMLRowFilter(bindCtx *BindContext, input int32, filters, projection []*plan.Expr) int32 {
+	if builder.dmlRowFilters == nil {
+		builder.dmlRowFilters = make(map[int32]struct{})
+	}
+	// Register the next node before appendNode calculates its statistics.
+	builder.dmlRowFilters[int32(len(builder.qry.Nodes))] = struct{}{}
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_FILTER,
+		Children:    []int32{input},
+		FilterList:  filters,
+		ProjectList: projection,
+	}, bindCtx)
 }
 
 func (builder *QueryBuilder) appendNode(node *plan.Node, ctx *BindContext) int32 {
@@ -8909,6 +8983,10 @@ func (builder *QueryBuilder) bindView(
 		return 0, nil
 	}
 	viewCtx := NewBindContext(builder, nil)
+	viewCtx.remapOption = mandatoryRewrites(ctx.remapOption)
+	if viewCtx.remapOption != nil && (IsSnapshotValid(snapshot) || obj.PubInfo != nil) {
+		return 0, moerr.NewNotSupported(builder.GetContext(), "historical or published view cannot enforce active role rules")
+	}
 	viewCtx.snapshot = snapshot
 	viewCtx.lower = ctx.lower
 
@@ -9296,7 +9374,29 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				schema = builder.compCtx.DefaultDatabase()
 			}
 			key := schema + "." + table
+			roleKey, exact, ambiguous := roleRuleTarget(ctx.remapOption, schema, table)
+			if ambiguous {
+				return 0, moerr.NewInvalidInput(builder.GetContext(), "role rule target has an ambiguous case spelling")
+			}
+			if exact {
+				key = roleKey
+			}
 			if chain, ok := ctx.remapOption.Rewrites[key]; ok && len(chain) > 0 {
+				// Replacement SQL has its own table references. An explicit
+				// qualifier on the replaced reference cannot be inherited safely.
+				if len(ctx.remapOption.RoleRules) != 0 && (tbl.AtTsExpr != nil || tbl.IcebergRef != nil) {
+					return 0, moerr.NewInvalidInput(builder.GetContext(), "table history qualifiers are not supported with active role-rule rewrites")
+				}
+				if targetID := ctx.remapOption.ProvenFoldedRoleTargets[roleKey]; exact && targetID != 0 {
+					ref, def, err := builder.compCtx.Resolve(schema, table, ctx.snapshot)
+					if err != nil {
+						return 0, err
+					}
+					if ref == nil || def == nil || def.IsTemporary || ref.PubInfo != nil ||
+						ref.SchemaName != schema || ref.ObjName != table || uint64(ref.Obj) != targetID {
+						return 0, moerr.NewInvalidInput(builder.GetContext(), "role rule target identity is unverified")
+					}
+				}
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
 				// layer's body resolves to the next inner layer (the chain minus
@@ -9304,31 +9404,45 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				// the base table. Peeling one layer per nested reference also
 				// guarantees termination.
 				//
-				// Inside a layer's body, only this table's remaining chain stays
-				// active; every other table's rewrite is disabled (matching the
-				// long-standing behavior where rewrites do not apply within a
-				// rewrite body). Sibling tables in the original query still get
-				// rewritten because ctx.remapOption is restored below before the
-				// caller builds them.
+				// Optional layers keep mandatory rules for their other table
+				// references. A trusted role rule resolves its own body against
+				// base relations, which also terminates nested policy binding.
 				top := chain[len(chain)-1]
-				m := ctx.remapOption
-				if len(chain) == 1 {
-					ctx.remapOption = nil
-				} else {
-					ctx.remapOption = &tree.RewriteOption{
-						Rewrites: map[string][]*tree.Rewrite{key: chain[:len(chain)-1]},
+				option := ctx.remapOption
+				ctx.remapOption = nil
+				if len(chain) > 1 || len(option.RoleRules[key]) == 0 {
+					next := maps.Clone(option.RoleRules)
+					if len(chain) > 1 {
+						if next == nil {
+							next = make(map[string][]*tree.Rewrite, 1)
+						}
+						next[key] = chain[:len(chain)-1]
+					}
+					if len(next) > 0 {
+						ctx.remapOption = &tree.RewriteOption{
+							Rewrites:                    next,
+							RoleRules:                   option.RoleRules,
+							RoleRuleLowerCaseTableNames: option.RoleRuleLowerCaseTableNames,
+							ProvenFoldedRoleTargets:     option.ProvenFoldedRoleTargets,
+						}
 					}
 				}
 				nodeID, err = builder.buildTable(top.Stmt, ctx, tableInput)
+				ctx.remapOption = option
 				if err != nil {
 					return
 				}
 				// Do not bind here to avoid double-binding. Instead, set the
 				// subquery context name so the outer AliasedTableExpr binds once.
 				if int(nodeID) < len(builder.ctxByNode) && builder.ctxByNode[nodeID] != nil {
-					builder.ctxByNode[nodeID].cteName = key
+					bindingName := key
+					if exact {
+						// The role key identifies the physical relation. Column
+						// qualifiers use the ordinary unqualified binding name.
+						bindingName = tree.NewCStr(table, option.RoleRuleLowerCaseTableNames).Compare()
+					}
+					builder.ctxByNode[nodeID].cteName = bindingName
 				}
-				ctx.remapOption = m
 				return
 			}
 		}
@@ -9672,7 +9786,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if derivedSelect != nil && tbl.As.Alias == "" {
 			return 0, moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
-		targets := ctx.numericTableProjectionTypes[strings.ToLower(string(tbl.As.Alias))]
+		targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(string(tbl.As.Alias))]
 		if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
 			subCtx.numericProjectionTypes = targets
@@ -9929,7 +10043,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				cols[i] = col.Name
 			}
 			originCols[i] = cols[i]
-			cols[i] = strings.ToLower(cols[i])
+			cols[i] = sqlcompat.ToLower(cols[i])
 			// The synthetic __mo_query column of a foreign scan is hidden from
 			// star expansion (identified by its reserved ColId, so a real
 			// __mo_query column in a pre-existing schema stays visible).
@@ -9982,7 +10096,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				cols[i] = col
 			}
 			originCols[i] = cols[i]
-			cols[i] = strings.ToLower(cols[i])
+			cols[i] = sqlcompat.ToLower(cols[i])
 			types[i] = &projects[i].Typ
 			colIsHidden[i] = false
 			defaultVals[i] = ""
@@ -10300,7 +10414,7 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildFullTextIndexTokenize(tbl, ctx, exprs, nil, inputNodeID)
 		case "stage_list":
 			nodeId, err = builder.buildStageList(tbl, ctx, exprs, nil)
-		case "moplugin_table":
+		case tree.MOPluginTableName:
 			nodeId, err = builder.buildPluginExec(tbl, ctx, exprs, nil)
 		case "parse_jsonl_data":
 			nodeId, err = builder.buildParseJsonlData(tbl, ctx, exprs, nil)
@@ -10308,7 +10422,7 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildParseJsonlFile(tbl, ctx, exprs, nil)
 		case "esql_tvf":
 			nodeId, err = builder.buildEsqlTvf(tbl, ctx, exprs, nil)
-		case "sql_tvf":
+		case tree.SQLTVFName:
 			nodeId, err = builder.buildSqlTvf(tbl, ctx, exprs, nil)
 		case "table_stats":
 			nodeId = builder.buildTableStats(tbl, ctx, exprs, nil)
@@ -10729,6 +10843,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 			pkPos, pkTyp := getPkPos(tableDef, false)
 			if pkPos >= 0 {
 				lockTarget := &plan.LockTarget{
+					RequireExactRows:   builder.requiresExactAccountRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName()),
 					TableId:            tableDef.TblId,
 					PrimaryColIdxInBat: int32(pkPos),
 					PrimaryColRelPos:   node.BindingTags[0],

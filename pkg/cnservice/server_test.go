@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
@@ -115,6 +116,23 @@ func (s *closeRecordingTraceService) Close() {
 func (s closeOnlyRPCServer) RegisterRequestHandler(
 	func(context.Context, morpc.RPCMessage, uint64, morpc.ClientSession) error,
 ) {
+}
+
+type statementObjectCloseEngine struct {
+	engine.Engine
+	closeObjects func() error
+}
+
+func (e statementObjectCloseEngine) CloseStatementObjects() error { return e.closeObjects() }
+
+func TestCloseStatementObjectsForwardsFailureAndAllowsOtherEngines(t *testing.T) {
+	s := &service{}
+	require.NoError(t, s.closeStatementObjects())
+	s.storeEngine = &struct{ engine.Engine }{}
+	require.NoError(t, s.closeStatementObjects())
+	cleanupErr := errors.New("statement object shutdown failed")
+	s.storeEngine = statementObjectCloseEngine{closeObjects: func() error { return cleanupErr }}
+	require.ErrorIs(t, s.closeStatementObjects(), cleanupErr)
 }
 
 func TestCloseCNServiceStepsAttemptsAllAndAggregatesErrors(t *testing.T) {
@@ -501,6 +519,8 @@ func TestServiceStartBootstrapFailureCanBeRolledBack(t *testing.T) {
 			defer ctrl.Finish()
 			ls := mock_lock.NewMockLockService(ctrl)
 			ls.EXPECT().Close().Return(nil).Times(2)
+			txn := mock_frontend.NewMockTxnClient(ctrl)
+			txn.EXPECT().Close().Return(nil)
 			cfg := &Config{UUID: t.Name()}
 			cfg.Txn.Trace.BufferSize = 1
 			s := &service{
@@ -512,6 +532,7 @@ func TestServiceStartBootstrapFailureCanBeRolledBack(t *testing.T) {
 				cancelMoServerFunc: func() {},
 				server:             closeOnlyRPCServer{},
 				lockService:        ls,
+				_txnClient:         txn,
 			}
 			s.options.traceDataPath = t.TempDir()
 
@@ -640,6 +661,7 @@ func TestServiceCloseWaitsForTraceProducers(t *testing.T) {
 
 			startFinalEvent := make(chan struct{})
 			finalEventSubmitted := make(chan struct{})
+			objectCloseCalls := 0
 			s := &service{
 				cfg:                &Config{UUID: t.Name()},
 				logger:             zap.NewNop(),
@@ -651,6 +673,20 @@ func TestServiceCloseWaitsForTraceProducers(t *testing.T) {
 					close(startFinalEvent)
 				}},
 				lockService: ls,
+				storeEngine: statementObjectCloseEngine{closeObjects: func() error {
+					select {
+					case <-finalEventSubmitted:
+					default:
+						t.Error("object cleanup ran before pipeline handlers joined")
+					}
+					select {
+					case <-recordingTrace.closed:
+						t.Error("object cleanup ran after dependent service teardown")
+					default:
+					}
+					objectCloseCalls++
+					return nil
+				}},
 			}
 
 			s.pipelines.wg.Add(1)
@@ -673,6 +709,8 @@ func TestServiceCloseWaitsForTraceProducers(t *testing.T) {
 			}()
 
 			require.NoError(t, s.Close())
+			require.NoError(t, s.Close())
+			require.Equal(t, 1, objectCloseCalls)
 			select {
 			case <-finalEventSubmitted:
 			default:

@@ -17,11 +17,11 @@ package plan
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -99,21 +99,14 @@ func updateRenameColumnInTableDef(
 
 	// check new name duplicate
 	if FindColumn(tableDef.Cols, newColName) != nil &&
-		!strings.EqualFold(newColName, oldColName) {
+		!sqlcompat.EqualFold(newColName, oldColName) {
 		return nil, moerr.NewErrDupFieldName(ctx.GetContext(), newColNameOrigin)
 	}
 
 	// update index key
-	indexAffected := false
-	for _, indexInfo := range tableDef.Indexes {
-		for j, partCol := range indexInfo.Parts {
-			partCol = catalog.ResolveAlias(partCol)
-			if partCol == oldColName {
-				indexInfo.Parts[j] = newColName
-				indexAffected = true
-				break
-			}
-		}
+	indexAffected, updatedIndexes, err := renameIndexColumnParts(tableDef, oldColName, newColName)
+	if err != nil {
+		return nil, err
 	}
 
 	indexFmt := "update `mo_catalog`.`mo_indexes` set column_name = '%s' " +
@@ -133,18 +126,30 @@ func updateRenameColumnInTableDef(
 		return nil, err
 	}
 	sqls = append(sqls, pluginAlterSQLs...)
+	updatedNames := make(map[string]bool, len(updatedIndexes))
+	for _, index := range updatedIndexes {
+		if updatedNames[index.IndexName] {
+			continue
+		}
+		updatedNames[index.IndexName] = true
+		sqls = append(sqls, fmt.Sprintf(
+			"update `mo_catalog`.`mo_indexes` set algo_params = %s where table_id = %d and name = %s ; ",
+			sqlquote.String(index.IndexAlgoParams), tableDef.TblId, sqlquote.String(index.IndexName)))
+	}
 
 	// update primary key
 	primaryKeyDef := tableDef.Pkey
 	primaryKeyAffected := false
-	for j, partCol := range primaryKeyDef.Names {
-		if partCol == oldColName {
-			primaryKeyDef.Names[j] = newColName
-			if len(primaryKeyDef.Names) == 1 {
-				primaryKeyAffected = true
-				primaryKeyDef.PkeyColName = newColName
+	if primaryKeyDef != nil {
+		for j, partCol := range primaryKeyDef.Names {
+			if partCol == oldColName {
+				primaryKeyDef.Names[j] = newColName
+				if len(primaryKeyDef.Names) == 1 {
+					primaryKeyAffected = true
+					primaryKeyDef.PkeyColName = newColName
+				}
+				break
 			}
-			break
 		}
 	}
 
@@ -162,7 +167,7 @@ func updateRenameColumnInTableDef(
 
 	// update column name itself
 	for i, col := range tableDef.Cols {
-		if strings.EqualFold(col.Name, oldColName) {
+		if sqlcompat.EqualFold(col.Name, oldColName) {
 			colDef := DeepCopyColDef(col)
 			colDef.Name = newColName
 			colDef.OriginName = newColNameOrigin
@@ -192,12 +197,8 @@ func addRenameContextToAlterCtx(
 		return nil
 	}
 
-	// map the new column name to the old column as its data source
-	delete(alterCtx.alterColMap, oldColName)
-	alterCtx.alterColMap[newColName] = selectExpr{
-		sexprType: exprColumnName,
-		sexprStr:  oldColName,
-	}
+	// Preserve the column's existing data source under its new name.
+	alterCtx.renameColumnSource(oldColName, newColName)
 
 	if tmpCol, ok := alterCtx.changColDefMap[oldCol.ColId]; ok {
 		tmpCol.Name = newColName
@@ -214,14 +215,13 @@ func addRenameContextToAlterCtx(
 	return nil
 }
 
-// AlterColumn ALTER ... SET DEFAULT or ALTER ... DROP DEFAULT specify a new default value for a column or remove the old default value, respectively.
+// alterColumn ALTER ... SET DEFAULT or ALTER ... DROP DEFAULT specify a new default value for a column or remove the old default value, respectively.
 // If the old default is removed and the column can be NULL, the new default is NULL. If the column cannot be NULL, MySQL assigns a default value
-func AlterColumn(
+func alterColumn(
 	ctx CompilerContext,
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableAlterColumnClause,
-	alterCtx *AlterTableContext,
-) (bool, error) {
+) error {
 
 	tableDef := alterPlan.CopyTableDef
 
@@ -231,11 +231,11 @@ func AlterColumn(
 	// Check whether original column has existed.
 	originalCol := FindColumn(tableDef.Cols, originalColName)
 	if originalCol == nil || originalCol.Hidden {
-		return false, moerr.NewBadFieldError(ctx.GetContext(), spec.ColumnName.ColNameOrigin(), alterPlan.TableDef.Name)
+		return moerr.NewBadFieldError(ctx.GetContext(), spec.ColumnName.ColNameOrigin(), alterPlan.TableDef.Name)
 	}
 
 	for i, col := range tableDef.Cols {
-		if strings.EqualFold(col.Name, originalCol.Name) {
+		if sqlcompat.EqualFold(col.Name, originalCol.Name) {
 			colDef := DeepCopyColDef(col)
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
 				tmpColumnDef := tree.NewColumnTableDef(spec.ColumnName, nil, []tree.ColumnAttribute{spec.DefaultExpr})
@@ -244,7 +244,7 @@ func AlterColumn(
 				}()
 				defaultValue, err := buildDefaultExpr(tmpColumnDef, colDef.Typ, ctx.GetProcess())
 				if err != nil {
-					return false, err
+					return err
 				}
 				defaultValue.NullAbility = colDef.Default.NullAbility
 				colDef.Default = defaultValue
@@ -256,7 +256,7 @@ func AlterColumn(
 			break
 		}
 	}
-	return originalCol.Primary, nil
+	return nil
 }
 
 // OrderByColumn Currently, Mo only performs semantic checks on alter table order by

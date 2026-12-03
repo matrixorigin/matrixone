@@ -162,7 +162,7 @@ func (c *mockClientConn) GetCapability() uint32              { return frontend.D
 func (c *mockClientConn) RawConn() net.Conn                  { return c.conn }
 func (c *mockClientConn) GetTenant() Tenant                  { return c.tenant }
 func (c *mockClientConn) SendErrToClient(err error)          {}
-func (c *mockClientConn) BuildConnWithServer(_ context.Context, _ string) (ServerConn, error) {
+func (c *mockClientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (ServerConn, error) {
 	var err error
 	li := &c.clientInfo.labelInfo
 	c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)
@@ -170,7 +170,12 @@ func (c *mockClientConn) BuildConnWithServer(_ context.Context, _ string) (Serve
 	if err != nil {
 		return nil, err
 	}
-	cn, err := c.router.Route(context.TODO(), "", c.clientInfo, nil)
+	var cn *CNServer
+	if tr, ok := c.router.(transferRouter); ok && prevAddr != "" {
+		cn, err = tr.RouteForTransfer(ctx, "", c.clientInfo, func(addr string) bool { return addr == prevAddr })
+	} else {
+		cn, err = c.router.Route(ctx, "", c.clientInfo, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +353,7 @@ func testStartClient(t *testing.T, tp *testProxyHandler, ci clientInfo, cn *CNSe
 			_, _ = client.Read(b)
 		}
 	}(tp.ctx)
-	tu := newTunnel(tp.ctx, tp.logger, tp.counterSet)
+	tu := newTunnel(tp.ctx, tp.logger, tp.counterSet, withRebalancer(tp.re))
 	sc, _, err := tp.ru.Connect(cn, testPacket, tu)
 	require.NoError(t, err)
 	cc := newMockClientConn(clientProxy, "t1", ci, tp.ru, tu)
@@ -2510,9 +2515,16 @@ func Test_connectToBackend_UsesRouteSelectedOnlyForFirstLogin(t *testing.T) {
 	require.Greater(t, router.routeCalls, 0, "first login must route through Route")
 	require.Equal(t, 0, router.routeForTransferCalls)
 
-	// Migration / transfer: must use plain Connect and NOT mutate breaker
-	// state via ConnectRouteSelected.
+	// Migration / transfer must export the source first and use plain Connect.
+	source := &migrationUserLockQueryClient{userLevelLockReleaseSupported: true}
+	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
+		clusterservice.WithServices([]metadata.CNService{
+			{ServiceID: "source", SQLAddress: "127.0.0.1:7000", QueryAddress: "query"},
+		}, nil))
+	defer cluster.Close()
+	cConn.queryClient, cConn.moCluster = source, cluster
 	sConn, err = cConn.connectToBackend("127.0.0.1:7000")
+	require.Equal(t, 1, source.sourceCalls)
 	require.Error(t, err)
 	require.Nil(t, sConn)
 	require.GreaterOrEqual(t, router.connectRouteSelectedCalls, 1)

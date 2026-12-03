@@ -804,6 +804,7 @@ type processHelper struct {
 	//analysisNodeList []int32
 	StmtId                   uuid.UUID
 	statementRuntimeIgnore   bool
+	maxExecutionTimeActive   bool
 	prepareParams            pipeline.PrepareParamInfo
 	affectedRows             int64
 	remoteFragmentCounts     map[string]uint32
@@ -960,6 +961,9 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 
 	// required deadline.
 	runningCtx := defines.AttachAccountId(receiver.messageCtx, pHelper.accountId)
+	if pHelper.maxExecutionTimeActive {
+		runningCtx = process.WithStatementTimeout(runningCtx, process.StatementTimeoutExecution)
+	}
 	proc := process.NewTopProcess(
 		runningCtx,
 		mp,
@@ -1223,6 +1227,7 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 		txnClient:               cli,
 		affectedRows:            procInfo.AffectedRows,
 		statementRuntimeIgnore:  procInfo.StatementRuntimeIgnore,
+		maxExecutionTimeActive:  procInfo.MaxExecutionTimeActive,
 		remoteFragmentCounts:    maps.Clone(procInfo.RemoteFragmentCounts),
 		workspaceHandoffVersion: procInfo.WorkspaceHandoffVersion,
 		workspaceHandoffAttempt: procInfo.WorkspaceHandoffAttempt,

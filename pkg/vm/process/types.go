@@ -57,7 +57,7 @@ var (
 )
 
 // EmptySqlModeSentinel is used to distinguish an explicitly-empty (non-strict)
-// sql_mode from an unset field during serialization. When resolveSqlMode
+// sql_mode from an unset field during serialization. When ResolveSQLMode
 // successfully resolves sql_mode="" it stores this sentinel so the remote CN
 // can tell "explicitly non-strict" apart from "never captured".
 const EmptySqlModeSentinel = "\x00MO_EMPTY_SQL_MODE\x00"

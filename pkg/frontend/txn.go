@@ -402,9 +402,10 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	if execCtx.resper != nil {
 		connectionID = execCtx.resper.GetU32(CONNID)
 	}
-	if execCtx.ses.GetTenantInfo() != nil {
-		accountID = execCtx.ses.GetTenantInfo().TenantID
-		userName = execCtx.ses.GetTenantInfo().User
+	tenant := execCtx.ses.GetTenantInfo()
+	if tenant != nil {
+		accountID = tenant.TenantID
+		userName = tenant.User
 	}
 	sessionInfo := execCtx.ses.GetDebugString()
 	opts = append(opts,
@@ -417,9 +418,35 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		txnclient.WithBeginAutoCommit(execCtx.txnOpt.byBegin, execCtx.txnOpt.autoCommit),
 		txnclient.WithFootPrints(&th.footPrints))
 
+	// Account removal and restore revisit catalog metadata across statements.
+	// The task service can share those locks during its own CDC cleanup.
+	back, _ := execCtx.ses.(*backSession)
+	if (back != nil && (back.catalogMaintenance || back.GetRestore())) || (tenant != nil && tenant.taskServiceUser) {
+		opts = append(opts, txnclient.WithCatalogMaintenance())
+	}
+
 	if execCtx.ses.GetFromRealUser() {
 		opts = append(opts,
 			txnclient.WithUserTxn())
+	}
+
+	// The task service uses a dedicated connection pool for transactions that
+	// publish metadata under a lease guard. RC may advance its snapshot again
+	// at commit and hide a concurrent optimistic lease change from TN's conflict
+	// check; the versioned session capability keeps that validation snapshot
+	// fixed. Ordinary frontend and background sessions retain their defaults.
+	if ses, ok := execCtx.ses.(*Session); ok {
+		value, getErr := ses.GetSessionSysVar(defines.TaskLeaseSnapshotSysVar)
+		if getErr != nil {
+			return getErr
+		}
+		fixed, convertErr := valueIsBoolTrue(value)
+		if convertErr != nil {
+			return convertErr
+		}
+		if fixed {
+			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+		}
 	}
 
 	if execCtx.ses.IsBackgroundSession() ||
@@ -462,7 +489,19 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		opts = append(opts, txnclient.WithReadOnlySnapshot(backSes.readSnapshot))
 	}
 
-	tempCtx, tempCancel := context.WithTimeoutCause(th.txnCtx, pu.SV.CreateTxnOpTimeout.Duration, moerr.CauseCreateTxnOpUnsafe)
+	// TxnClient.New uses this context for admission and snapshot acquisition.
+	// The workspace and terminal operations still use the long-lived txnCtx.
+	admissionCtx := th.txnCtx
+	limit := execCtx.selectExecutionLimit
+	if limit != nil {
+		admissionCtx = execCtx.reqCtx
+		if limit.timesBeforeBinding() {
+			var cancel context.CancelFunc
+			admissionCtx, cancel = context.WithDeadlineCause(admissionCtx, limit.deadline, limit.timeoutErr)
+			defer cancel()
+		}
+	}
+	tempCtx, tempCancel := context.WithTimeoutCause(admissionCtx, pu.SV.CreateTxnOpTimeout.Duration, moerr.CauseCreateTxnOpUnsafe)
 	defer tempCancel()
 
 	txnClient := pu.TxnClient
@@ -474,7 +513,11 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		return err2
 	})
 	if err != nil || hasRecovered {
-		return moerr.AttachCause(tempCtx, err)
+		err = moerr.AttachCause(tempCtx, err)
+		if limit.timesBeforeBinding() {
+			return limit.deadlineError(admissionCtx, err)
+		}
+		return err
 	}
 	if th.txnOp == nil {
 		return moerr.NewInternalError(execCtx.reqCtx, "NewTxnOperator: txnClient new a null txn")

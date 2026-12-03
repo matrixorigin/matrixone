@@ -278,11 +278,18 @@ type ViewData struct {
 type QueryBuilder struct {
 	qry     *plan.Query
 	compCtx CompilerContext
+	// A duplicate-update clause with no possible conflict is bound only for
+	// validation. Its parameters still belong to the prepared statement.
+	odkuValidationParams map[int32]*plan.Expr
+
+	// A write admitted by its row-local shape cannot fall back to a UDF.
+	roleRuleRowLocalWrite bool
 
 	ctxByNode                        []*BindContext
 	nameByColRef                     map[[2]int32]string
 	protectedScans                   map[int32]int
 	projectSpecialGuards             map[int32]*specialIndexGuard
+	indexOwnerProbes                 map[int32]indexOwnerProbe
 	vectorCandidateAuto              *vectorCandidateAutoSummary
 	mysqlSpecialStorageByDisplayNode map[[2]int32]int32
 	indexHintsByScan                 map[int32]*indexHintSet
@@ -293,13 +300,27 @@ type QueryBuilder struct {
 	preserveInsertProjection         map[int32]struct{}
 	preserveScanProjection           map[int32]struct{}
 	positionalSinkScans              map[int32]struct{}
+	dmlRowFilters                    map[int32]struct{}
+	repeatedUpdateStats              map[int32]repeatedUpdateStatsHint
+	equalityRowBounds                map[*plan.Expr]float64
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
 
-	nextBindTag      int32
-	nextMsgTag       int32
-	nextSQLUdfCallID uint64
+	nextBindTag                 int32
+	nextMsgTag                  int32
+	nextSQLUdfCallID            uint64
+	udfResolutionCount          uint64
+	udfExpansionDepth           uint32
+	zeroScalarRewriteGeneration uint64
+	// Tracks source retention even when the carrier is already present.
+	zeroScalarRetentionGeneration uint64
+	hasZeroScalarSourceCandidate  bool
+	zeroScalarPrivilegeScans      []*plan.Node
+	zeroScalarPrivilegeSources    map[int32]struct{}
+	zeroScalarRequiredLiveSources map[int32]zeroScalarLiveRequirement
+	zeroScalarRootCtx             *BindContext
+	zeroScalarScanIDs             []int32
 
 	// SQL_CALC_FOUND_ROWS 不允许新增会提前截断原关系的候选改写。
 	sqlCalcFoundRows      bool
@@ -338,15 +359,15 @@ type QueryBuilder struct {
 	// form), mirroring how regular insert maintenance is built.
 	//
 	// For ON DUPLICATE KEY UPDATE the conflicting rows must also drop their old
-	// index entries: irregularMaintDeleteStep holds the old-row image (keyed by
-	// the immutable PK) from which delete sub-plans are built. It is -1 (unset)
+	// index entries: irregularMaintDeleteStep holds the original PK separately
+	// from the final image. It is -1 (unset)
 	// for plain INSERT/LOAD where no old rows exist.
 	irregularMaintSourceStep int32
 	irregularMaintDeleteStep int32
-	// irregularMaintDeletePkPos / Typ identify, inside the materialized maintenance
-	// step, the base-table PK column the stale index entries are keyed by. For ODKU
-	// this is the (immutable) final PK; for REPLACE it is the matched old row's PK,
-	// which can differ from the new PK when the conflict is on a non-PK unique key.
+	// The tagged original-PK reference survives pruning until the source SINK
+	// resolves it to its child's physical output position. SINK's own projection
+	// is metadata; the compiler dispatches the child batch unchanged.
+	irregularMaintDeletePkRef [2]int32
 	irregularMaintDeletePkPos int32
 	irregularMaintDeletePkTyp plan.Type
 	irregularMaintIndexes     []*plan.IndexDef
@@ -364,18 +385,20 @@ type QueryBuilder struct {
 	returningTableName  string
 	returningAlias      string
 	returningColPos     map[string]int32
-	// sinkColRef records, per materialized step, the post-pruning column remap
-	// produced by createQuery's final remapAllColRefs pass: {step, originalColPos}
-	// -> newColPos. The irregular-index maintenance sub-plans are appended after
-	// createQuery and read the (already column-pruned) materialized sink directly,
-	// so positions recorded pre-prune (e.g. the REPLACE old-PK key) must be remapped
-	// through this map before use.
+	// sinkColRef maps logical SINK output positions to compact SINK metadata.
+	// It does not describe the physical child batch emitted by compileSink;
+	// late irregular-index readers use irregularMaintDeletePkCol for that.
 	sinkColRef map[[2]int32]int
 
 	// cteRefs contains only non-recursive CTEs that were actually bound. It is
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+}
+
+type indexOwnerProbe struct {
+	keyCol   int32
+	ownerCol int32
 }
 
 type OptimizerHints struct {
@@ -456,6 +479,13 @@ type aliasItem struct {
 
 type BindContext struct {
 	binder Binder
+	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
+	// role. Correlated binders reach it through the ordinary parent binder.
+	repeatedUpdateRole *repeatedUpdateRole
+	// repeatedUpdateAssignments is present only on the match query for a
+	// repeated-target UPDATE. Its assignment slots are evaluated later, once
+	// each target role has selected a complete joined row.
+	repeatedUpdateAssignments *repeatedUpdateAssignments
 
 	// mysqlSpecialOrderTypes records the storage type behind a visible ENUM/SET
 	// display value.  It is planner-local semantic provenance: only a pure
@@ -501,6 +531,9 @@ type BindContext struct {
 	windows    []*plan.Expr
 	times      []*plan.Expr
 
+	// Positions of bare ENUM group keys whose labels are rendered on read.
+	enumOrdinalGroups map[int32]bool
+
 	groupByAst      map[string]int32
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
@@ -541,6 +574,14 @@ type BindContext struct {
 	// names for its $n parameters; resolving those markers from a child query
 	// block turns the argument's column references into correlated references.
 	sqlUdfArgs map[string]*plan.Expr
+	// zeroScalarRootSourceSafe is set only after the original AST and the
+	// complete binding pass prove the narrow LIMIT 0 source has no hidden
+	// dependency or UDF expansion.
+	zeroScalarRootSourceSafe bool
+	zeroScalarRootNodeID     int32
+	// zeroScalarRewriteInPlan records that this query block contains a correlated LIMIT 0 rewrite.
+	// A SQL UDF may discard a bound argument and thereby make the rewritten source unreachable.
+	zeroScalarRewriteInPlan bool
 
 	// for join tables
 	bindingTree *BindingTreeNode
@@ -725,6 +766,8 @@ type Binding struct {
 	db      string
 	table   string
 	tableID uint64
+	// Index backfill expressions consume the physical values of this binding.
+	indexBackfillRaw bool
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)

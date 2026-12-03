@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 )
 
@@ -29,8 +28,8 @@ import (
 // record is installed.
 type workspaceCompactionUndo struct {
 	entries    []workspaceCompactionOldEntry
-	summaries  map[types.Objectid]workspaceCompactionOldSummary
-	deleted    map[types.Blockid][]int64
+	summaries  map[cnObjectKey]workspaceCompactionOldSummary
+	deleted    map[deletedBlockKey][]int64
 	oldObjects []objectio.ObjectStats
 	newNames   []string
 	restored   bool
@@ -54,13 +53,17 @@ func (txn *Transaction) retireCompactionDeletionsLocked(undo *workspaceCompactio
 	txn.deletedBlocks.Lock()
 	defer txn.deletedBlocks.Unlock()
 	for id, captured := range undo.deleted {
-		current := txn.deletedBlocks.offsets[id]
+		current := txn.deletedBlocks.offsets[id.tableID][id.blockID]
 		if !slices.Equal(current, captured) {
 			return moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
 		}
 	}
 	for id := range undo.deleted {
-		delete(txn.deletedBlocks.offsets, id)
+		blocks := txn.deletedBlocks.offsets[id.tableID]
+		delete(blocks, id.blockID)
+		if len(blocks) == 0 {
+			delete(txn.deletedBlocks.offsets, id.tableID)
+		}
 	}
 	return nil
 }
@@ -87,9 +90,9 @@ func (txn *Transaction) restoreCompactionLocked() error {
 		}
 		for id, old := range u.summaries {
 			if old.present {
-				txn.cnObjsSummary[id] = old.value
+				txn.cnObjsSummary[id.tableID][id.objectID] = old.value
 			} else {
-				delete(txn.cnObjsSummary, id)
+				delete(txn.cnObjsSummary[id.tableID], id.objectID)
 			}
 		}
 		u.restored = true
@@ -141,7 +144,7 @@ func (txn *Transaction) retireCompactionBatchesLocked() error {
 				name := stats.ObjectName().String()
 				if !txn.hasLiveObjectStatsRefLocked(name, nil) {
 					obsolete = append(obsolete, stats)
-					if txn.isCloneTxn && txn.engine.cloneTxnCache != nil &&
+					if txn.isCloneTxn.Load() && txn.engine.cloneTxnCache != nil &&
 						txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txn.op.Txn().ID, name) {
 						removedProtections = append(removedProtections, name)
 					}
@@ -170,7 +173,7 @@ func (txn *Transaction) releaseRetiredCompactionBuffersLocked(u *workspaceCompac
 		}
 		if bat != nil {
 			delete(txn.batchSelectList, bat)
-			bat.Clean(txn.proc.Mp())
+			txn.releaseWorkspaceBatchLocked(bat)
 		}
 	}
 }

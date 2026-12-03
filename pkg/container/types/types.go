@@ -179,6 +179,9 @@ func (t *Type) MarshalToSizedBuffer(data []byte) (int, error) {
 		if err := ValidateEnumEncoding(t.GetEnumEncoding()); err != nil {
 			return 0, err
 		}
+		if err := ValidateEnumCollation(t.GetEnumCollation()); err != nil {
+			return 0, err
+		}
 	}
 	binary.BigEndian.PutUint16(data[0:], uint16(t.Oid))
 	binary.BigEndian.PutUint16(data[2:], uint16(t.Charset))
@@ -213,6 +216,9 @@ func (t *Type) Unmarshal(data []byte) error {
 	}
 	if T(binary.BigEndian.Uint16(data[0:])) == T_enum {
 		if err := ValidateEnumEncoding(uint32(binary.BigEndian.Uint16(data[6:]))); err != nil {
+			return err
+		}
+		if err := ValidateEnumCollation(uint32(binary.BigEndian.Uint16(data[2:]))); err != nil {
 			return err
 		}
 	}
@@ -497,6 +503,18 @@ func New(oid T, width, scale int32) Type {
 	typ.Scale = scale
 	typ.Charset = CharsetType(oid)
 	return typ
+}
+
+// UTF8MB4BinColumnScale records an explicit utf8mb4_bin declaration.
+const UTF8MB4BinColumnScale = 1
+
+// TextStorageScale omits the charset selector when comparing text storage.
+// Explicit utf8mb4_bin and implicit UTF-8 text share the same representation.
+func TextStorageScale(oid T, scale int32) int32 {
+	if scale == UTF8MB4BinColumnScale && (oid == T_char || oid == T_varchar || oid == T_text) {
+		return 0
+	}
+	return scale
 }
 
 func CharsetType(oid T) uint8 {

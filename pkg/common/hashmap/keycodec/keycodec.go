@@ -151,6 +151,11 @@ func NewFloat32Codec(scale int32) Float32Codec {
 // values are normalized exactly as scalar comparisons normalize them, and
 // signed zero uses the single all-zero representation.
 func (c Float32Codec) CanonicalBits(value float32) uint32 {
+	// Scaling quiets signaling NaNs. Preserve their stored identity before
+	// doing any arithmetic so a distinct quiet key cannot match them.
+	if bits := math.Float32bits(value); bits&0x7fffffff > 0x7f800000 {
+		return bits
+	}
 	return CanonicalFloat32Bits(c.normalizer.Normalize(value))
 }
 

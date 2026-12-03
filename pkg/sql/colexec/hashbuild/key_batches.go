@@ -283,7 +283,11 @@ func (hb *HashmapBuilder) appendUniqueKeys(proc *process.Process, start, count i
 			}
 		}
 	}
-	return hb.appendUniqueKeysWithin(proc, start, count, sels, mpool.MaxAllocationSize())
+	maxBytes := mpool.MaxAllocationSize()
+	if hb.membershipKeyChunks {
+		maxBytes = min(maxBytes, keycodec.MembershipKeyChunkBytes)
+	}
+	return hb.appendUniqueKeysWithin(proc, start, count, sels, maxBytes)
 }
 
 func (hb *HashmapBuilder) appendUniqueKeysWithin(proc *process.Process, start, count int, sels []int64, maxBytes int64) (err error) {

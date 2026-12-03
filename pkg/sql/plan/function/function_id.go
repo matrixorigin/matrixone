@@ -14,6 +14,8 @@
 
 package function
 
+import "github.com/matrixorigin/matrixone/pkg/defines"
+
 const (
 	Distinct     = 0x8000000000000000
 	DistinctMask = 0x7FFFFFFFFFFFFFFF
@@ -819,17 +821,28 @@ const (
 	// Recover a canonical ordinal from an ENUM's displayed bytes.
 	ENUM_DISPLAY_TO_INDEX = 568
 
+	// FIRST_ROW is an internal aggregate used to select one complete match.
+	FIRST_ROW = 637
+
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE = 599
 
-	FUNCTION_END_NUMBER = 600
+	IVF_EXACT_PK_IN = 638
+
+	// Persisted SQL identities shared by 4.2-dev and main (#33558).
+	COMPRESS_V2   = 639
+	UNCOMPRESS_V2 = 640
+
+	FUNCTION_END_NUMBER = 641
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
+	"_first_row":                   FIRST_ROW,
+	defines.IvfExactPkInName:       IVF_EXACT_PK_IN,
 	// operators
 	"=":            EQUAL,
 	"<=>":          NULL_SAFE_EQUAL,
@@ -996,6 +1009,8 @@ var functionIdRegister = map[string]int32{
 	"addtime":                        ADDTIME,
 	"compress":                       COMPRESS,
 	"uncompress":                     UNCOMPRESS,
+	"compress_v2":                    COMPRESS_V2,
+	"uncompress_v2":                  UNCOMPRESS_V2,
 	"uncompressed_length":            UNCOMPRESSED_LENGTH,
 	"random_bytes":                   RANDOM_BYTES,
 	"validate_password_strength":     VALIDATE_PASSWORD_STRENGTH,

@@ -61,9 +61,8 @@ func TestBackportWorkspaceCompactionLateRecordRefusal(t *testing.T) {
 	txn.tnStores = []DNStore{{}}
 	txn.tableCache = new(sync.Map)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.tablesInVain = make(map[uint64]int)
 	tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	tbl.tableDef = &pbplan.TableDef{Cols: []*pbplan.ColDef{
@@ -97,9 +96,9 @@ func TestBackportWorkspaceCompactionLateRecordRefusal(t *testing.T) {
 	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, accountId: 1, databaseId: 7, tableId: 42, databaseName: "db", tableName: "tbl", fileName: originals[0].ObjectName().String(), bat: metadata})
 	for i := range originals {
 		stats := &originals[i]
-		txn.registerCNObjects(*stats.ObjectName().ObjectId(), 1, metadata, "db", "tbl", 0, false)
+		txn.registerCNObjects(*stats.ObjectName().ObjectId(), 1, 42, metadata, "db", "tbl", 0, false)
 		info := objectio.DecodeBlockInfo(metadata.Vecs[0].GetBytesAt(i))
-		txn.deletedBlocks.addDeletedBlocks(&info.BlockID, []int64{0})
+		txn.deletedBlocks.addDeletedBlocks(42, &info.BlockID, []int64{0})
 	}
 	require.NoError(t, txn.registerUnpublishedObjectRecordLocked(INSERT, metadata))
 	registry, err := mpool.NewAllocationAccountRegistry(1, 1024)
@@ -137,7 +136,7 @@ func TestBackportWorkspaceCompactionLateRecordRefusal(t *testing.T) {
 	require.Len(t, txn.writes, 1)
 	require.Same(t, metadata, txn.writes[0].bat)
 	require.Equal(t, 2, txn.deletedBlocks.size())
-	require.Len(t, txn.cnObjsSummary, 2)
+	require.Len(t, txn.cnObjsSummary[42], 2)
 	require.Zero(t, account.Snapshot().Used)
 	require.Len(t, txn.pendingObjectCleanupNames(), 2)
 	require.Len(t, txn.recordedUnpublishedObjects.names, 2)
@@ -187,9 +186,8 @@ func TestBackportWorkspaceDumpDeleteResolveRollback(t *testing.T) {
 			txn.tableCache = new(sync.Map)
 			txn.batchSelectList = make(map[*batch.Batch][]int64)
 			txn.tablesInVain = make(map[uint64]int)
-			txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-			txn.cnObjsSummary = make(map[types.Objectid]Summary)
-			txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+			txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+			txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 			txn.tnStores = []DNStore{{}}
 			txn.engine.config.insertEntryMaxCount = 1
 			fs, err := colexec.GetSharedFSFromProc(txn.proc)
@@ -306,9 +304,8 @@ func TestBackportWorkspaceDumpPreservesCapturedPrefixAndRollbackRegion(t *testin
 			txn.tableCache = new(sync.Map)
 			txn.tablesInVain = make(map[uint64]int)
 			txn.batchSelectList = make(map[*batch.Batch][]int64)
-			txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-			txn.cnObjsSummary = make(map[types.Objectid]Summary)
-			txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+			txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+			txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 			txn.tnStores = []DNStore{{}}
 			fs, err := colexec.GetSharedFSFromProc(txn.proc)
 			require.NoError(t, err)
@@ -350,13 +347,13 @@ func TestBackportWorkspaceDumpPreservesCapturedPrefixAndRollbackRegion(t *testin
 					defer rows.Clean(txn.proc.Mp())
 					require.NoError(t, blockio.CopyBlockData(ctx, info.MetaLoc[:], nil, []uint16{0}, []types.Type{types.T_int64.ToType()}, rows, fs, txn.proc.Mp()))
 					values = append(values, vector.MustFixedColNoTypeCheck[int64](rows.Vecs[0])...)
-					require.Same(t, e.bat, txn.cnObjsSummary[*info.BlockID.Object()].objBat)
+					require.Same(t, e.bat, txn.cnObjsSummary[42][*info.BlockID.Object()].objBat)
 				})
 				return values
 			}
 			txn.Lock()
 			var rows int
-			err = txn.dumpInsertBatchLocked(ctx, fs, 0, &rows)
+			err = txn.dumpInsertBatchLocked(ctx, fs, 0, &rows, false)
 			txn.Unlock()
 			require.NoError(t, err)
 			require.Equal(t, 2, rows)
@@ -451,9 +448,8 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 	txn.tnStores = []DNStore{{}}
 	txn.tableCache = new(sync.Map)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.tablesInVain = make(map[uint64]int)
 	tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	tbl.tableDef = &pbplan.TableDef{Cols: []*pbplan.ColDef{
@@ -503,7 +499,7 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 			batchIndex, rowIndex = i, 0
 		}
 		bat := metadataBatches[batchIndex]
-		txn.registerCNObjects(*stats.ObjectName().ObjectId(), 1, bat, "db", "tbl", 0, false)
+		txn.registerCNObjects(*stats.ObjectName().ObjectId(), 1, 42, bat, "db", "tbl", 0, false)
 		info := objectio.DecodeBlockInfo(bat.Vecs[0].GetBytesAt(rowIndex))
 		if !onlyFirstDirty || i == 0 {
 			offsets := []int64{0}
@@ -513,7 +509,7 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 					offsets = []int64{1, 0}
 				}
 			}
-			txn.deletedBlocks.addDeletedBlocks(&info.BlockID, offsets)
+			txn.deletedBlocks.addDeletedBlocks(42, &info.BlockID, offsets)
 		}
 	}
 	for _, bat := range metadataBatches {
@@ -678,14 +674,14 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 			return
 		}
 		for _, stats := range collectObjectStatsFromEntry(e) {
-			require.Same(t, e.bat, txn.cnObjsSummary[*stats.ObjectName().ObjectId()].objBat)
+			require.Same(t, e.bat, txn.cnObjsSummary[42][*stats.ObjectName().ObjectId()].objBat)
 		}
 		for i := 0; i < e.bat.Vecs[0].Length(); i++ {
 			info := objectio.DecodeBlockInfo(e.bat.Vecs[0].GetBytesAt(i))
 			data := batch.NewWithSize(1)
 			require.NoError(t, blockio.CopyBlockData(ctx, info.MetaLoc[:], nil, []uint16{0}, []types.Type{types.T_int64.ToType()}, data, fs, txn.proc.Mp()))
 			txn.deletedBlocks.RLock()
-			deleted := slices.Clone(txn.deletedBlocks.offsets[info.BlockID])
+			deleted := slices.Clone(txn.deletedBlocks.offsets[42][info.BlockID])
 			txn.deletedBlocks.RUnlock()
 			for row, value := range vector.MustFixedColNoTypeCheck[int64](data.Vecs[0]) {
 				if maintenanceFailure && slices.Contains(deleted, int64(row)) {

@@ -7,7 +7,7 @@ CREATE TABLE test_vector_edge_cases (
     id INT PRIMARY KEY,
     name VARCHAR(100),
     score FLOAT,
-    embedding vecf32(16)
+    embedding vecf32(16) NOT NULL
 );
 
 -- Create IVFFlat index

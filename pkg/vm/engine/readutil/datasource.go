@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -312,13 +313,13 @@ func (rs *RemoteDataSource) orderBlocks(ctx context.Context, cols []string, colT
 		return nil
 	}
 	orderExpr := rs.orderBy[0].Expr
-	name := strings.ToLower(orderExpr.GetCol().Name)
+	name := sqlcompat.ToLower(orderExpr.GetCol().Name)
 	// ColPos is relative to the compiled projection, not the storage schema.
 	// Match the schema's lower-case normalization, not broader Unicode folding.
-	col := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+	col := slices.IndexFunc(cols, func(candidate string) bool { return sqlcompat.ToLower(candidate) == name })
 	if col < 0 {
 		name = name[strings.LastIndex(name, ".")+1:]
-		col = slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+		col = slices.IndexFunc(cols, func(candidate string) bool { return sqlcompat.ToLower(candidate) == name })
 	}
 	if col < 0 || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
 		rs.orderBy = nil

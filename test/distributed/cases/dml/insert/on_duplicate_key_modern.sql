@@ -1,7 +1,7 @@
 -- Test: INSERT ON DUPLICATE KEY UPDATE on tables that previously fell back
 -- to the legacy operator path. Covers tables without an explicit primary key
 -- (fake PK + unique key) and tables with foreign keys, all handled by the
--- modern dedup-join + multi-update path.
+-- ordered action owner and multi-update writer.
 
 -- ============================================================
 -- Part 1: fake primary key + single-column unique key
@@ -132,8 +132,8 @@ select * from t_odku_realpk order by id;
 insert into t_odku_realpk values (5, NULL, NULL, 5) on duplicate key update val = val + 1;
 select * from t_odku_realpk order by id;
 
--- In-batch protection: two brand-new rows sharing a new unique-key value still
--- error deterministically (avoids a duplicated unique-index entry).
+-- A later row in the same batch can update the row inserted by an earlier row
+-- when both share a unique-key value.
 insert into t_odku_realpk values (20, 77, 701, 5), (21, 77, 702, 5) on duplicate key update val = val + 1;
 select * from t_odku_realpk order by id;
 
@@ -178,6 +178,21 @@ select id from t_odku_ft2 where match(body) against('foo') order by id;
 insert into t_odku_ft2 values (3, 'gamma delta') on duplicate key update body = 'nope';
 select id from t_odku_ft2 where match(body) against('gamma') order by id;
 drop table if exists t_odku_ft2;
+
+-- The async index leaves a single consumer of the resolved row image.
+-- Update only val on existing rows and insert a new row in the same statement.
+drop table if exists t_odku_ft_async;
+create table t_odku_ft_async(
+  id bigint primary key,
+  body text,
+  val bigint,
+  fulltext ftidx(body) async
+);
+insert into t_odku_ft_async values (1, 'old first', 100), (2, 'old second', 200), (3, 'untouched', 300);
+insert into t_odku_ft_async values (2, 'new second', 22), (4, 'new fourth', 44), (1, 'new first', 11)
+  on duplicate key update val = val + values(val);
+select id, body, val from t_odku_ft_async order by id;
+drop table if exists t_odku_ft_async;
 
 -- ============================================================
 -- Part 7: table carrying an irregular (ivfflat vector) index
@@ -376,6 +391,8 @@ drop table if exists t_odku_sec_uk;
 -- primary key exists only on the stored row and must survive the FK lock barrier.
 drop table if exists t_odku_fk_uk_child;
 drop table if exists t_odku_fk_uk_parent;
+
+
 create table t_odku_fk_uk_parent(pid int primary key);
 create table t_odku_fk_uk_child(
   id bigint auto_increment primary key,
@@ -392,3 +409,15 @@ insert into t_odku_fk_uk_child(pid, attr_id, val) values (1, 5, 'new')
 select id, pid, attr_id, val from t_odku_fk_uk_child order by id;
 drop table if exists t_odku_fk_uk_child;
 drop table if exists t_odku_fk_uk_parent;
+
+-- Physical floating PK identities must stay distinct when UNIQUE conflicts
+-- select two original rows. Point probes also verify both index payloads.
+drop table if exists t_odku_float_identity;
+create table t_odku_float_identity(id double primary key, u int unique, v int);
+insert into t_odku_float_identity values(cast('-0' as double),10,100),(cast('0' as double),20,200);
+select u, v from t_odku_float_identity order by u;
+insert into t_odku_float_identity values(2,20,1),(3,10,1) on duplicate key update v=v+values(v);
+select u, v from t_odku_float_identity order by u;
+select u, v from t_odku_float_identity force index(u) where u=10;
+select u, v from t_odku_float_identity force index(u) where u=20;
+drop table t_odku_float_identity;

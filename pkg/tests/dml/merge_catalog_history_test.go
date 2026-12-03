@@ -16,7 +16,6 @@ package dml
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -27,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
@@ -35,19 +33,10 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 3*time.Minute)
 		defer cancel()
-		db := openRetestSQLDB(t, c)
-		defer db.Close()
+		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
+		db, _ := openBranchTestDatabase(t, c)
 		db.SetMaxOpenConns(1)
 		execSQLDB(t, ctx, db, "set role moadmin")
-
-		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
-		dbName := testutils.GetDatabaseName(t)
-		execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
-		execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
-		defer func() {
-			execSQLDB(t, ctx, db, "use mo_catalog")
-			execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-		}()
 
 		execSQLDB(t, ctx, db, "create table customers (id int primary key, name varchar(32))")
 		execSQLDB(t, ctx, db, "insert into customers values (1,'汉德'),(2,'two'),(3,'three'),(4,'four'),(5,'five'),(6,'six')")
@@ -83,7 +72,7 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		t.Logf("six-row customer rename with checkpoint catalog: %s", time.Since(start))
 		want := [][]string{{"1", "汉得"}, {"2", "two"}, {"3", "three"}, {"4", "four"}, {"5", "five"}, {"6", "six"}}
 		require.Equal(t, want, queryStringRows(t, ctx, db, "select id,name from customers order by id"))
-		// Repeating the merge must preserve every row and the already applied name.
+		// Repeating the merge must preserve every row and the applied data.
 		execSQLDB(t, ctx, db, "data branch merge preview into customers when conflict skip")
 		require.Equal(t, want, queryStringRows(t, ctx, db, "select id,name from customers order by id"))
 
@@ -91,6 +80,9 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		execSQLDB(t, ctx, db, "data branch create table edits from customers")
 		execSQLDB(t, ctx, db, "update edits set name='branch' where id=2")
 		execSQLDB(t, ctx, db, "update customers set name='main' where id=2")
+		// An ALTER replaces the catalog row for the same table. The main
+		// change before that rewrite must remain in the conflict window.
+		execSQLDB(t, ctx, db, "alter table customers comment 'changed after the fork'")
 		execSQLDB(t, ctx, db, "delete from edits where id=3")
 		execSQLDB(t, ctx, db, "insert into edits values (7,'seven')")
 		execSQLDB(t, ctx, db, "data branch merge edits into customers when conflict skip")

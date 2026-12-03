@@ -35,3 +35,18 @@ func TestProcessInfoAffectedRowsRoundTrip(t *testing.T) {
 		require.Equal(t, v, out.GetAffectedRows(), "GetAffectedRows=%d", v)
 	}
 }
+
+func TestProcessInfoTimeoutAndWorkspaceHandoffWireTags(t *testing.T) {
+	encoded := []byte{
+		0x70, 0x01, // Field 14: max_execution_time_active.
+		0x88, 0x01, 0x02, // Field 17: workspace_handoff_version.
+		0x7a, 0x01, 0x03, // Field 15: workspace_handoff_fragment.
+		0x80, 0x01, 0x04, // Field 16: workspace_handoff_attempt.
+	}
+	var info ProcessInfo
+	require.NoError(t, info.Unmarshal(encoded))
+	require.True(t, info.MaxExecutionTimeActive)
+	require.EqualValues(t, 2, info.WorkspaceHandoffVersion)
+	require.Equal(t, []byte{3}, info.WorkspaceHandoffFragment)
+	require.EqualValues(t, 4, info.WorkspaceHandoffAttempt)
+}

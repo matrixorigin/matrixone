@@ -54,8 +54,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -985,7 +985,7 @@ func Empty(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pr
 
 func JsonQuote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	single := func(str string) ([]byte, error) {
-		bj, err := types.ParseStringToByteJson(strconv.Quote(str))
+		bj, err := types.ParseStringToByteJson(sqlcompat.QuoteGoString(str))
 		if err != nil {
 			return nil, err
 		}
@@ -4275,55 +4275,14 @@ func Soundex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	}, selectList)
 }
 
-func readFromParsedPath(ctx context.Context, rawPath string, path fileservice.Path, fs fileservice.FileService, offset, size int64) (io.ReadCloser, error) {
-	ownsService := path.Service == "" || len(path.ServiceArguments) > 0
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(ctx, fs, rawPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && ownsService {
-			fs.Close(ctx)
-		}
-		return nil, err
-	}
-	var r io.ReadCloser
-	vec := fileservice.IOVector{
-		FilePath: readPath,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            offset, //0 - default
-				Size:              size,   //-1 - default
-				ReadCloserForRead: &r,
-			},
-		},
-	}
-	err = fs.Read(ctx, &vec)
-	if err != nil {
-		if ownsService {
-			fs.Close(ctx)
-		}
-		return nil, err
-	}
-	if ownsService {
-		return fileservice.NewReadCloserWithOwnedFileService(ctx, r, fs), nil
-	}
-	return r, nil
+func readLoadFileContents(filePath string, proc *process.Process) ([]byte, error) {
+	return readLoadFileBlob(datalink.Datalink{MoPath: filePath, Size: -1}, proc)
 }
 
-func readLoadFileContents(filePath string, proc *process.Process) ([]byte, error) {
-	path, err := fileservice.ParsePath(filePath)
+func readLoadFileBlob(dl datalink.Datalink, proc *process.Process) ([]byte, error) {
+	contents, err := dl.ReadUpTo(proc, int64(types.MaxBlobLen)+1)
 	if err != nil {
 		return nil, err
-	}
-	r, err := readFromParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), filePath, path, proc.GetFileService(), 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	contents, readErr := io.ReadAll(io.LimitReader(r, int64(types.MaxBlobLen)+1))
-	closeErr := r.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
 	}
 	if len(contents) > types.MaxBlobLen {
 		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
@@ -4410,22 +4369,7 @@ func readLoadFileDatalinkContents(filePath string, proc *process.Process) ([]byt
 	if size > int64(types.MaxBlobLen) {
 		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
 	}
-	r, err := dl.NewReadCloser(proc)
-	if err != nil {
-		return nil, err
-	}
-	contents, readErr := io.ReadAll(io.LimitReader(r, int64(types.MaxBlobLen)+1))
-	closeErr := r.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(contents) > types.MaxBlobLen {
-		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
-	}
-	return contents, nil
+	return readLoadFileBlob(dl, proc)
 }
 
 // LoadFileDatalink reads a file from the file service and returns the content as a blob.
@@ -6073,72 +6017,6 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 	return nil
 }
 
-// Compress: COMPRESS(string) - Compresses a string using zlib compression
-// MySQL format: 4-byte length (little-endian) + compressed data
-func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Compress using zlib (flate)
-		var buf bytes.Buffer
-		writer, err := flate.NewWriter(&buf, flate.DefaultCompression)
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		_, err = writer.Write(data)
-		if err != nil {
-			writer.Close()
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		err = writer.Close()
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		compressed := buf.Bytes()
-
-		// MySQL format: 4-byte length (little-endian) + compressed data
-		originalLen := uint32(len(data))
-		result := make([]byte, 4+len(compressed))
-		binary.LittleEndian.PutUint32(result[0:4], originalLen)
-		copy(result[4:], compressed)
-
-		if err := rs.AppendBytes(result, false); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()
 // Reads 4-byte length, then decompresses the rest
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -7574,7 +7452,7 @@ func validateUserLevelLockName(name string) (string, error) {
 			maxUserLevelLockNameLength,
 		)
 	}
-	return strings.ToLower(name), nil
+	return sqlcompat.ToLower(name), nil
 }
 
 func userLevelLockTxnID(owner string, connID uint64, name string) []byte {
@@ -9546,24 +9424,6 @@ func CheckAsyncDatalinkSource(ivecs []*vector.Vector, result vector.FunctionResu
 			}
 		}
 		if err := rs.Append(true, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// appendRepeatedBytesResultWithSelection keeps a constant file read singular
-// while preserving the output cardinality and selection mask.
-func appendRepeatedBytesResultWithSelection(rs *vector.FunctionResult[types.Varlena], value []byte, length int, selection *FunctionSelectList) error {
-	if selection.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
-		return nil
-	}
-	if length == 0 {
-		return nil
-	}
-	for row := uint64(0); row < uint64(length); row++ {
-		if err := rs.AppendBytes(value, selection.Contains(row)); err != nil {
 			return err
 		}
 	}

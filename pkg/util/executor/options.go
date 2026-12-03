@@ -15,13 +15,16 @@
 package executor
 
 import (
+	"context"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -171,13 +174,37 @@ func (opts StatementOption) WithAccountID(accountID uint32) StatementOption {
 	return opts
 }
 
-func (opts StatementOption) WithAlterCopyOpt(opt *plan.AlterCopyOpt) StatementOption {
-	opts.alterCopyOpt = opt
+func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterCopyOpt, sourceAutoCols map[int32]string) StatementOption {
+	if opt == nil {
+		opts.internalInsertOptions = nil
+	} else {
+		opts.internalInsertOptions = &InternalInsertOptions{
+			Purpose: InternalInsertCopy, Database: database, Dedup: opt,
+			PreservedAutoCols: slices.Sorted(maps.Values(sourceAutoCols)),
+		}
+	}
 	return opts
 }
 
-func (opts StatementOption) AlterCopyDedupOpt() *plan.AlterCopyOpt {
-	return opts.alterCopyOpt
+func (opts StatementOption) WithIndexBackfillOpt(database string, opt *plan.AlterCopyOpt) StatementOption {
+	if opt == nil {
+		opts.internalInsertOptions = nil
+	} else {
+		opts.internalInsertOptions = &InternalInsertOptions{Purpose: InternalInsertIndexBackfill, Database: database, Dedup: opt}
+	}
+	return opts
+}
+
+func (opts StatementOption) InternalInsertOptions() *InternalInsertOptions {
+	return opts.internalInsertOptions
+}
+
+func InternalInsertFromContext(ctx context.Context) *InternalInsertOptions {
+	if ctx == nil {
+		return nil
+	}
+	opts, _ := ctx.Value(defines.InternalInsertOptionsKey{}).(*InternalInsertOptions)
+	return opts
 }
 
 func (opts StatementOption) AccountID() uint32 {
@@ -498,6 +525,17 @@ func (opts StatementOption) InheritedEnums() map[string]plan.Type {
 
 func (opts StatementOption) WithInheritedEnums(domains map[string]plan.Type) StatementOption {
 	opts.inheritedEnums = domains
+	return opts
+}
+
+// IndexBackfillSourceID identifies the source of an internally generated
+// index backfill or duplicate check. Zero leaves ordinary SQL binding intact.
+func (opts StatementOption) IndexBackfillSourceID() uint64 {
+	return opts.indexBackfillSourceID
+}
+
+func (opts StatementOption) WithIndexBackfillSourceID(tableID uint64) StatementOption {
+	opts.indexBackfillSourceID = tableID
 	return opts
 }
 

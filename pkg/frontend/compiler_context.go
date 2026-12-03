@@ -30,10 +30,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -547,7 +549,7 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 	// In order to be compatible with various GUI clients and BI tools, lower case db and table name if it's a mysql system table
 	if slices.Contains(mysql.CaseInsensitiveDbs, strings.ToLower(dbName)) {
 		dbName = strings.ToLower(dbName)
-		tableName = strings.ToLower(tableName)
+		tableName = sqlcompat.ToLower(tableName)
 	}
 
 	dbName, sub, err := tcc.ensureDatabaseIsNotEmpty(dbName, true, snapshot)
@@ -917,7 +919,7 @@ func resolveStoredProcedureVariable(ctx context.Context, varName string) (interf
 	if !ok {
 		return nil, false
 	}
-	name := strings.ToLower(varName)
+	name := sqlcompat.ToLower(varName)
 	for i := len(*tmpScope) - 1; i >= 0; i-- {
 		if val, ok := (*tmpScope)[i][name]; ok {
 			return val, true
@@ -1195,4 +1197,41 @@ func (tcc *TxnCompilerContext) ResolveSnapshotWithSnapshotName(snapshotName stri
 
 func (tcc *TxnCompilerContext) CheckTimeStampValid(ts int64) (bool, error) {
 	return checkTimeStampValid(tcc.GetContext(), tcc.GetSession(), ts)
+}
+
+// SamplePointIndexMatches is optional for compiler contexts that own a local
+// transaction and its file service. The plan may discard the observation.
+func (tcc *TxnCompilerContext) SamplePointIndexMatches(db, table uint64, rows int, candidates [][]engine.IndexPointKey) (engine.IndexPointSample, bool) {
+	proc := tcc.GetProcess()
+	if proc == nil || proc.Base == nil || proc.Mp() == nil {
+		return engine.IndexPointSample{}, false
+	}
+	th := tcc.GetTxnHandler()
+	storage := th.GetStorage()
+	if wrapped, ok := storage.(*engine.EntireEngine); ok {
+		storage = wrapped.Engine
+	}
+	observer, ok := storage.(interface {
+		SamplePointIndexMatches(context.Context, TxnOperator, uint64, uint64, int, [][]engine.IndexPointKey, *mpool.MPool) (engine.IndexPointSample, bool)
+	})
+	if !ok {
+		return engine.IndexPointSample{}, false
+	}
+	return observer.SamplePointIndexMatches(tcc.GetContext(), th.GetTxn(), db, table, rows, candidates, proc.Mp())
+}
+
+// BoundEqualityRows only uses metadata already present on the planning CN.
+func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *plan.ColDef, filter *plan.Expr) (candidates, total uint64) {
+	th := tcc.GetTxnHandler()
+	storage := th.GetStorage()
+	if wrapped, ok := storage.(*engine.EntireEngine); ok {
+		storage = wrapped.Engine
+	}
+	observer, ok := storage.(interface {
+		BoundEqualityRows(context.Context, TxnOperator, *process.Process, *plan.TableDef, *plan.ColDef, *plan.Expr) (candidates, total uint64)
+	})
+	if !ok {
+		return 0, 0
+	}
+	return observer.BoundEqualityRows(tcc.GetContext(), th.GetTxn(), tcc.GetProcess(), table, column, filter)
 }

@@ -1,0 +1,2 @@
+# Keep upstream fixture whitespace intact.
+regexp/testdata/repetition.dat -whitespace
