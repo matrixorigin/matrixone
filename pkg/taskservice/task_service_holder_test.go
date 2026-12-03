@@ -969,6 +969,7 @@ func Test_refreshAddCdcTask(t *testing.T) {
 	dt := newCdcInfo(t)
 
 	mock.ExpectBegin()
+	expectCDCSchemaEvolutionGrant(mock)
 	newInsertDaemonTaskExpect(t, mock)
 
 	callback := func(context.Context, SqlExecutor) (int, error) {
