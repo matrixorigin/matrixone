@@ -2057,20 +2057,42 @@ func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
 		require.NoError(t, storage.Close())
 	})
 
-	t.Run("missing admission row rolls back before callback", func(t *testing.T) {
-		storage, mock := newMockStorage(t)
-		mock.ExpectBegin()
-		expectCDCSchemaEvolutionLock(mock).WillReturnRows(sqlmock.NewRows([]string{"rel_id"})).RowsWillBeClosed()
-		mock.ExpectRollback()
-		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
-			t.Error("called task writer before acquiring the admission lock")
-			return 1, nil
+	queryErr := errors.New("admission query failed")
+	rowErr := errors.New("admission row read failed")
+	for _, tc := range []struct {
+		name string
+		rows *sqlmock.Rows
+		err  error
+	}{
+		{name: "admission query error", err: queryErr},
+		{name: "admission row read error", rows: sqlmock.NewRows([]string{"rel_id"}).AddRow(1).RowError(0, rowErr), err: rowErr},
+		{name: "missing admission row", rows: sqlmock.NewRows([]string{"rel_id"})},
+	} {
+		t.Run(tc.name+" rolls back before callback", func(t *testing.T) {
+			storage, mock := newMockStorage(t)
+			mock.ExpectBegin()
+			query := expectCDCSchemaEvolutionLock(mock)
+			if tc.rows == nil {
+				query.WillReturnError(tc.err)
+			} else {
+				query.WillReturnRows(tc.rows).RowsWillBeClosed()
+			}
+			mock.ExpectRollback()
+			n, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
+				t.Error("called task writer before acquiring the admission lock")
+				return 1, nil
+			})
+			require.Zero(t, n)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			} else {
+				require.ErrorContains(t, err, "schema evolution admission row is missing")
+			}
+			mock.ExpectClose()
+			require.NoError(t, storage.Close())
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
-		require.ErrorContains(t, err, "schema evolution admission row is missing")
-		mock.ExpectClose()
-		require.NoError(t, storage.Close())
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
+	}
 
 	t.Run("callback rollback join error", func(t *testing.T) {
 		storage, mock := newMockStorage(t)

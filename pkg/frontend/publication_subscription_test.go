@@ -75,6 +75,52 @@ func TestLockPublicationTargetAccounts(t *testing.T) {
 	require.ErrorIs(t, lockPublicationTargetAccounts(ctx, bh, targets, false), fail)
 }
 
+func TestLockPublicationSchemaEvolutionFailure(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 7)
+	lockErr := errors.New("admission lock failed")
+	for _, tc := range []struct {
+		name    string
+		execErr error
+		results []interface{}
+		wantErr string
+	}{
+		{name: "lock error", execErr: lockErr, wantErr: lockErr.Error()},
+		{name: "invalid result", results: []interface{}{nil}, wantErr: "it is not the type of result set"},
+		{name: "missing row", results: []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, nil)},
+			wantErr: "schema evolution admission row is missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
+			calls := []*gomock.Call{
+				bh.EXPECT().ClearExecResultSet(),
+				bh.EXPECT().Exec(gomock.Any(), catalog.SchemaEvolutionAdmissionSQL).
+					DoAndReturn(func(ctx context.Context, _ string) error {
+						accountID, err := defines.GetAccountId(ctx)
+						require.NoError(t, err)
+						require.Equal(t, uint32(catalog.System_Account), accountID)
+						return tc.execErr
+					}),
+			}
+			if tc.execErr == nil {
+				calls = append(calls, bh.EXPECT().GetExecResultSet().Return(tc.results))
+			}
+			gomock.InOrder(append(calls, bh.EXPECT().ClearExecResultSet())...)
+
+			err := lockPublicationSchemaEvolution(ctx, publicationSQLMock{bh})
+			require.ErrorContains(t, err, tc.wantErr)
+			if tc.execErr != nil {
+				require.ErrorIs(t, err, tc.execErr)
+			}
+		})
+	}
+
+	t.Run("executor does not support lock hook", func(t *testing.T) {
+		bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
+		require.ErrorContains(t, lockPublicationSchemaEvolution(ctx, bh),
+			"publication admission requires a native background executor")
+	})
+}
+
 func TestIsUserDatabaseType(t *testing.T) {
 	for _, version := range []int64{defines.MORPCVersion74, defines.MORPCVersion75} {
 		require.True(t, isUserDatabaseType("", version))
