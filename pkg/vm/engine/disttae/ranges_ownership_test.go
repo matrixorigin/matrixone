@@ -63,7 +63,7 @@ func TestRangesOnePartSlowUncommittedOwnership(t *testing.T) {
 	defer proc.Free()
 	node := &plan.Node{Stats: plan2.DefaultStats()}
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
-	owner := int32(plan2.SimpleCharHashToRange(uncommitted.ObjectName().ObjectId()[:], 2))
+	owner := int32(engine.SimpleCharHashToRange(uncommitted.ObjectName().ObjectId()[:], 2))
 	localCN := 1 - owner
 	// An unevaluated fold must retain candidate blocks for residual evaluation,
 	// and deliberately uses rangesOnePart's metadata fallback.
@@ -75,7 +75,7 @@ func TestRangesOnePartSlowUncommittedOwnership(t *testing.T) {
 		var workspace []objectio.ObjectStats
 		if cn == localCN {
 			workspace = []objectio.ObjectStats{uncommitted}
-			require.True(t, plan2.ShouldSkipObjByShuffle(rsp, &uncommitted))
+			require.True(t, engine.ShouldSkipObjByShuffle(rsp, &uncommitted))
 		}
 		var blocks objectio.BlockInfoSlice
 		fast, err := readutil.TryFastFilterBlocks(ctx, snapshot, tbl.tableDef, param, state, nil, workspace, &blocks, nil, nil)
@@ -87,7 +87,7 @@ func TestRangesOnePartSlowUncommittedOwnership(t *testing.T) {
 		if cn == localCN {
 			want = append(want, uncommitted.ConstructBlockInfo(0).BlockID)
 		}
-		if !plan2.ShouldSkipObjByShuffle(rsp, &committed) {
+		if !engine.ShouldSkipObjByShuffle(rsp, &committed) {
 			want = append(want, committed.ConstructBlockInfo(0).BlockID)
 		}
 		var got []types.Blockid

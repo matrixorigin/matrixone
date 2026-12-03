@@ -74,7 +74,7 @@ func TestVectorScanPlacementKeepsObjectOwnersAcrossIngress(t *testing.T) {
 					rsp := &engine.RangesShuffleParam{Node: scope.DataSource.node,
 						CNCNT: scope.NodeInfo.CNCNT, CNIDX: scope.NodeInfo.CNIDX,
 						IsLocalCN: scope.ipAddrMatch(c.addr), ShuffleByObjectID: true}
-					if !plan2.ShouldSkipObjByShuffle(rsp, stats) {
+					if !engine.ShouldSkipObjByShuffle(rsp, stats) {
 						require.Empty(t, owner, "object must have exactly one owner")
 						owner = scope.NodeInfo.Id
 					}

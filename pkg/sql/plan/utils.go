@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"encoding/csv"
@@ -35,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -43,12 +41,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
-	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
-	"go.uber.org/zap"
 )
 
 func hasCorrCol(expr *plan.Expr) bool {
@@ -1837,44 +1833,6 @@ func exprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 	return true
 }
 
-func GetSortOrderByName(tableDef *plan.TableDef, colName string) int {
-	if tableDef.ClusterBy != nil {
-		return util.GetClusterByColumnOrder(tableDef.ClusterBy.Name, colName)
-	}
-
-	if tableDef.Pkey == nil {
-		// view has no pk
-		logutil.Warn("GetSortOrderByName table has no PK",
-			zap.String("dbName", tableDef.DbName),
-			zap.String("tableName", tableDef.Name),
-			zap.String("relKind", tableDef.TableType))
-		return -1
-	}
-
-	if catalog.IsFakePkName(tableDef.Pkey.PkeyColName) {
-		return -1
-	}
-
-	if colName == tableDef.Pkey.PkeyColName {
-		return 0
-	}
-	pkNames := tableDef.Pkey.Names
-	for i := range pkNames {
-		if pkNames[i] == colName {
-			return i
-		}
-	}
-	return -1
-}
-
-func GetSortOrder(tableDef *plan.TableDef, colPos int32) int {
-	colName := tableDef.Cols[colPos].Name
-	return GetSortOrderByName(tableDef, colName)
-}
-
-// ConstantTranspose canonicalizes native comparison direction without moving
-// arithmetic across an equality. Inverse arithmetic does not preserve floating
-// rounding or checked integer/decimal overflow.
 func ConstantTranspose(expr *plan.Expr, proc *process.Process) (*plan.Expr, error) {
 	return normalizeNativeRangeDirection(expr, proc)
 }
@@ -3448,90 +3406,6 @@ func PkColByTableDef(tblDef *plan.TableDef) *plan.ColDef {
 	return pkCol
 }
 
-type FormatOption struct {
-	ExpandVec       bool
-	ExpandVecMaxLen int
-
-	// <=0 means no limit
-	MaxDepth int
-}
-
-func FormatExprs(exprs []*plan.Expr, option FormatOption) string {
-	return FormatExprsInConsole(exprs, option)
-}
-
-func FormatExpr(expr *plan.Expr, option FormatOption) string {
-	return FormatExprInConsole(expr, option)
-}
-
-func FormatExprsInConsole(exprs []*plan.Expr, option FormatOption) string {
-	var w bytes.Buffer
-	for _, expr := range exprs {
-		w.WriteString(FormatExpr(expr, option))
-		w.WriteByte('\n')
-	}
-	return w.String()
-}
-
-func FormatExprInConsole(expr *plan.Expr, option FormatOption) string {
-	var w bytes.Buffer
-	doFormatExprInConsole(expr, &w, 0, option)
-	return w.String()
-}
-
-func doFormatExprInConsole(expr *plan.Expr, out *bytes.Buffer, depth int, option FormatOption) {
-	out.WriteByte('\n')
-	prefix := strings.Repeat("\t", depth)
-	if depth >= option.MaxDepth && option.MaxDepth > 0 {
-		out.WriteString(fmt.Sprintf("%s...", prefix))
-		return
-	}
-	switch t := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		out.WriteString(fmt.Sprintf("%sExpr_Col(%s.%d)", prefix, t.Col.Name, t.Col.ColPos))
-	case *plan.Expr_Lit:
-		out.WriteString(fmt.Sprintf("%sExpr_C(%s)", prefix, t.Lit.String()))
-	case *plan.Expr_F:
-		out.WriteString(fmt.Sprintf("%sExpr_F(\n%s\tFunc[\"%s\"](nargs=%d)", prefix, prefix, t.F.Func.ObjName, len(t.F.Args)))
-		for _, arg := range t.F.Args {
-			doFormatExprInConsole(arg, out, depth+1, option)
-		}
-		out.WriteString(fmt.Sprintf("\n%s)", prefix))
-	case *plan.Expr_P:
-		out.WriteString(fmt.Sprintf("%sExpr_P(%d)", prefix, t.P.Pos))
-	case *plan.Expr_T:
-		out.WriteString(fmt.Sprintf("%sExpr_T(%s)", prefix, t.T.String()))
-	case *plan.Expr_Vec:
-		if option.ExpandVec {
-			expandVecMaxLen := option.ExpandVecMaxLen
-			if expandVecMaxLen <= 0 {
-				expandVecMaxLen = 1
-			}
-			var (
-				vecStr string
-				vec    vector.Vector
-			)
-			if err := vec.UnmarshalBinary(t.Vec.Data); err != nil {
-				vecStr = fmt.Sprintf("error: %s", err.Error())
-			} else {
-				vecStr = vector.MoVectorToString(&vec, expandVecMaxLen)
-			}
-			out.WriteString(fmt.Sprintf("%sExpr_Vec(%s)", prefix, vecStr))
-		} else {
-			out.WriteString(fmt.Sprintf("%sExpr_Vec(len=%d)", prefix, t.Vec.Len))
-		}
-	case *plan.Expr_Fold:
-		out.WriteString(fmt.Sprintf("%sExpr_Fold(id=%d)", prefix, t.Fold.Id))
-	case *plan.Expr_List:
-		out.WriteString(fmt.Sprintf("%sExpr_List(len=%d)", prefix, len(t.List.List)))
-		for _, arg := range t.List.List {
-			doFormatExprInConsole(arg, out, depth+1, option)
-		}
-	default:
-		out.WriteString(fmt.Sprintf("%sExpr_Unknown(%s)", prefix, expr.String()))
-	}
-}
-
 // viewDatabaseExistenceChecker lets View regeneration distinguish an absent
 // source database from a failed catalog lookup. The general CompilerContext
 // boolean probe is retained for callers that cannot propagate errors.
@@ -4123,49 +3997,6 @@ func MakeSerialExtractExpr(ctx context.Context, fromExpr *Expr, origType Type, s
 			},
 		},
 	})
-}
-
-func MakeInExpr(ctx context.Context, left *Expr, length int32, data []byte, matchPrefix bool) *Expr {
-	rightArg := &plan.Expr{
-		Typ: left.Typ,
-		Expr: &plan.Expr_Vec{
-			Vec: &plan.LiteralVec{
-				Len:  length,
-				Data: data,
-			},
-		},
-	}
-
-	funcID := function.InFunctionEncodedID
-	funcName := function.InFunctionName
-	if matchPrefix {
-		funcID = function.PrefixInFunctionEncodedID
-		funcName = function.PrefixInFunctionName
-	}
-	args := []types.Type{makeTypeByPlan2Expr(left), makeTypeByPlan2Expr(rightArg)}
-	fGet, err := function.GetFunctionByName(ctx, funcName, args)
-	if err == nil {
-		funcID = fGet.GetEncodedOverloadID()
-	}
-	inExpr := &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: left.Typ.NotNullable,
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     funcID,
-					ObjName: funcName,
-				},
-				Args: []*plan.Expr{
-					left,
-					rightArg,
-				},
-			},
-		},
-	}
-	return inExpr
 }
 
 // FillValuesOfParamsInPlan replaces the params by their values

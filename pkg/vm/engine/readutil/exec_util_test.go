@@ -46,7 +46,7 @@ func TestFilterObjectsUncommittedOwnership(t *testing.T) {
 
 	for _, cnCount := range []int32{1, 2, 3} {
 		t.Run(fmt.Sprintf("cn-count=%d", cnCount), func(t *testing.T) {
-			owner := int32(plan2.SimpleCharHashToRange(uncommitted.ObjectName().ObjectId()[:], uint64(cnCount)))
+			owner := int32(engine.SimpleCharHashToRange(uncommitted.ObjectName().ObjectId()[:], uint64(cnCount)))
 			localCN := (owner + 1) % cnCount
 			seen := make(map[types.Blockid]int)
 			for cn := int32(0); cn < cnCount; cn++ {
@@ -55,7 +55,7 @@ func TestFilterObjectsUncommittedOwnership(t *testing.T) {
 				if cn == localCN {
 					workspace = []objectio.ObjectStats{uncommitted}
 					if cnCount > 1 {
-						require.True(t, plan2.ShouldSkipObjByShuffle(rsp, &uncommitted), "must exercise a different object's bucket")
+						require.True(t, engine.ShouldSkipObjByShuffle(rsp, &uncommitted), "must exercise a different object's bucket")
 					}
 				}
 				nextCalled := false
@@ -74,7 +74,7 @@ func TestFilterObjectsUncommittedOwnership(t *testing.T) {
 				require.NoError(t, err)
 				var want []types.Blockid
 				for i, obj := range []objectio.ObjectStats{uncommitted, extra, committed} {
-					if (i == 0 && cn != localCN) || (i != 0 && plan2.ShouldSkipObjByShuffle(rsp, &obj)) {
+					if (i == 0 && cn != localCN) || (i != 0 && engine.ShouldSkipObjByShuffle(rsp, &obj)) {
 						continue
 					}
 					for blk := uint16(0); blk < 2; blk++ {
@@ -100,9 +100,9 @@ func TestFilterObjectsUncommittedOwnership(t *testing.T) {
 func TestFilterObjectsUncommittedStillFiltered(t *testing.T) {
 	obj := filterTestObject(t, 11)
 	node := &plan.Node{Stats: plan2.DefaultStats()}
-	owner := int32(plan2.SimpleCharHashToRange(obj.ObjectName().ObjectId()[:], 2))
+	owner := int32(engine.SimpleCharHashToRange(obj.ObjectName().ObjectId()[:], 2))
 	rsp := &engine.RangesShuffleParam{Node: node, CNCNT: 2, CNIDX: 1 - owner, IsLocalCN: true}
-	require.True(t, plan2.ShouldSkipObjByShuffle(rsp, &obj))
+	require.True(t, engine.ShouldSkipObjByShuffle(rsp, &obj))
 	wantErr := errors.New("filter failed")
 	for _, tc := range []struct {
 		name string

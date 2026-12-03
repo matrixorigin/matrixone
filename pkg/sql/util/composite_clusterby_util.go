@@ -22,8 +22,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"go.uber.org/zap"
 )
 
 func JudgeIsCompositeClusterByColumn(s string) bool {
@@ -121,3 +124,42 @@ func FillCompositeKeyBatch(bat *batch.Batch, attrs []string, ckeyName string, ke
 	bat.Vecs = append(bat.Vecs, vec)
 	return nil
 }
+
+func GetSortOrderByName(tableDef *plan.TableDef, colName string) int {
+	if tableDef.ClusterBy != nil {
+		return GetClusterByColumnOrder(tableDef.ClusterBy.Name, colName)
+	}
+
+	if tableDef.Pkey == nil {
+		// view has no pk
+		logutil.Warn("GetSortOrderByName table has no PK",
+			zap.String("dbName", tableDef.DbName),
+			zap.String("tableName", tableDef.Name),
+			zap.String("relKind", tableDef.TableType))
+		return -1
+	}
+
+	if catalog.IsFakePkName(tableDef.Pkey.PkeyColName) {
+		return -1
+	}
+
+	if colName == tableDef.Pkey.PkeyColName {
+		return 0
+	}
+	pkNames := tableDef.Pkey.Names
+	for i := range pkNames {
+		if pkNames[i] == colName {
+			return i
+		}
+	}
+	return -1
+}
+
+func GetSortOrder(tableDef *plan.TableDef, colPos int32) int {
+	colName := tableDef.Cols[colPos].Name
+	return GetSortOrderByName(tableDef, colName)
+}
+
+// ConstantTranspose canonicalizes native comparison direction without moving
+// arithmetic across an equality. Inverse arithmetic does not preserve floating
+// rounding or checked integer/decimal overflow.

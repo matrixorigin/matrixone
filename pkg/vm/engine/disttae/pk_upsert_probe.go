@@ -28,7 +28,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -98,7 +101,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 			return err
 		}
 		col := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), def.Pkey.PkeyColName)
-		expr := plan2.MakeInExpr(ctx, col, int32(keys.Length()), data, false)
+		expr := sqlutil.MakeInExpr(ctx, col, int32(keys.Length()), data, false)
 		base, err := readutil.ConstructBasePKFilter(expr, def, mp)
 		if err != nil {
 			return err

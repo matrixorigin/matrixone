@@ -18,7 +18,6 @@ import (
 	"context"
 	"time"
 
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -141,7 +140,7 @@ func FilterObjects(
 	}
 	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
 		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-		if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
+		if isCommitted && engine.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
 			return
 		}
 		var ok bool

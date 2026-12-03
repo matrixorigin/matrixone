@@ -59,6 +59,27 @@ function inventory(text) {
   return records;
 }
 
+function assertStoragePlannerBoundary(records) {
+  const module = 'github.com/matrixorigin/matrixone';
+  const planner = `${module}/pkg/sql/plan`;
+  const queue = [`${module}/pkg/vm/engine/readutil`, `${module}/pkg/vm/engine/disttae/cache`];
+  const parent = new Map(queue.map(id => [id, null]));
+  const imports = new Map(records.map(record => [record.id, record.imports]));
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i];
+    if (id === planner) {
+      const chain = [];
+      for (let next = id; next; next = parent.get(next)) chain.unshift(next.slice(module.length + 1));
+      throw new Error(`storage imports the SQL planner: ${chain.join(' -> ')}`);
+    }
+    for (const dep of imports.get(id) || []) {
+      if (!imports.has(dep) || parent.has(dep)) continue;
+      parent.set(dep, id);
+      queue.push(dep);
+    }
+  }
+}
+
 // The optools Go tests exercise these shell scripts. The SCA Make recipes
 // and analyzers do not source them. Keep other build/CI scripts on full SCA.
 const raceRunnerScripts = new Set([
@@ -182,6 +203,7 @@ function plan({ cwd = process.cwd(), env = process.env, run = execFileSync } = {
     env: { ...env, GOWORK: 'off' }, stdio: ['ignore', 'pipe', 'inherit'],
   });
   const records = inventory(text);
+  assertStoragePlannerBoundary(records);
   const report = reason => console.error(`SCA full-scan reason: ${reason}`);
   const local = env.SCA_LOCAL_BASE;
   let files = null;
@@ -227,4 +249,4 @@ if (require.main === module) {
     process.exitCode = 1;
   }
 }
-module.exports = { goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };
+module.exports = { assertStoragePlannerBoundary, goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };

@@ -27,6 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -37,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -1675,7 +1678,7 @@ func TestRuntimeFilterStaleProbeContractFailsOpen(t *testing.T) {
 
 	rawPayload, err := oracleBatch.Vecs[1].MarshalBinary()
 	require.NoError(t, err)
-	inExpr := plan2.MakeInExpr(tc.proc.Ctx, newExpr(0, probeType), 1, rawPayload, false)
+	inExpr := sqlutil.MakeInExpr(tc.proc.Ctx, newExpr(0, probeType), 1, rawPayload, false)
 	inResult, freeIn, err := colexec.GetReadonlyResultFromExpression(
 		tc.proc, inExpr, []*batch.Batch{oracleBatch})
 	require.NoError(t, err)
@@ -1807,7 +1810,7 @@ func TestDirectRuntimeFilterUsesDeclaredHashSlot(t *testing.T) {
 	index.UpdateZM(zm, types.EncodeInt32(&lo))
 	index.UpdateZM(zm, types.EncodeInt32(&hi))
 	meta.MustGetColumn(0).SetZoneMap(zm)
-	inExpr := plan2.MakeInExpr(
+	inExpr := sqlutil.MakeInExpr(
 		tc.proc.Ctx, newExpr(0, typ), runtimeFilter.Card, runtimeFilter.Data, false)
 	auxIDCount := plan2.AssignAuxIdForExpr(inExpr, 0)
 	require.False(t, colexec.EvaluateFilterByZoneMap(

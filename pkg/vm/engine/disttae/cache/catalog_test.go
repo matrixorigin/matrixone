@@ -41,9 +41,14 @@ func TestCompositePrimaryKeyDoesNotReferenceProjectedColumn(t *testing.T) {
 	wire, err := constraint.MarshalBinary()
 	require.NoError(t, err)
 	projection, defs := getTableDef(&TableItem{Constraint: wire}, buildCanonicalDefs(&TableItem{Constraint: wire}, []engine.TableDef{
-		&engine.AttributeDef{Attr: engine.Attribute{Name: catalog.CPrimaryKeyColName}},
+		&engine.AttributeDef{Attr: engine.Attribute{
+			Name:    catalog.CPrimaryKeyColName,
+			Default: &plan.Default{OriginString: "original"},
+		}},
 	}))
 	require.NotNil(t, projection.Pkey.CompPkeyCol)
+	projection.Pkey.CompPkeyCol.Default.OriginString = "changed"
+	require.Equal(t, "original", projection.Cols[0].Default.OriginString)
 	for _, def := range defs {
 		if c, ok := def.(*engine.ConstraintDef); ok {
 			pk := c.Cts[0].(*engine.PrimaryKeyDef).Pkey
