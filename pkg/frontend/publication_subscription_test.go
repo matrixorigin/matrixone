@@ -222,6 +222,9 @@ func Test_doCreatePublication(t *testing.T) {
 		// publication view scope stability re-read
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedPublicationRelations(ctrl))
+		bh.EXPECT().GetExecResultSet().Return([]interface{}{
+			newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}}),
+		})
 		// insert into mo_pubs
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		// getSubInfosFromPub
@@ -854,6 +857,9 @@ func Test_doAlterPublication(t *testing.T) {
 		// publication view scope stability re-read
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedAlterPublicationRelations(ctrl))
+		bh.EXPECT().GetExecResultSet().Return([]interface{}{
+			newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}}),
+		})
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))

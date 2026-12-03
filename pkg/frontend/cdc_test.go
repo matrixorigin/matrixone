@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -628,7 +629,7 @@ func Test_handleCreateCdc(t *testing.T) {
 	mock.ExpectQuery("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0").
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 	mock.ExpectQuery(regexp.QuoteMeta(catalog.SchemaEvolutionAdmissionSQL + " for share")).
-		WillReturnRows(sqlmock.NewRows([]string{"rel_id"}).AddRow(1))
+		WillReturnRows(sqlmock.NewRows([]string{"rel_id"}).AddRow(1)).RowsWillBeClosed()
 	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
 	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -712,6 +713,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err = execInFrontend(tt.args.ses, tt.args.execCtx)
 			tt.wantErr(t, err, fmt.Sprintf("handleCreateCdc(%v, %v, %v)", tt.args.ses, tt.args.execCtx, tt.args.create))
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 
