@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 const (
@@ -727,7 +728,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		if probeCol == nil {
 			return
 		}
-		sortOrder := GetSortOrder(tableDef, probeCol.ColPos)
+		sortOrder := sqlutil.GetSortOrder(tableDef, probeCol.ColPos)
 		componentFilter := false
 		pointAdmission := false
 		// LOCAL_COLOCATED gives up multi-CN scan bandwidth.  In phase 1 only

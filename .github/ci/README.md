@@ -22,6 +22,15 @@ analyzers already include. Removing a whole package or reaching half the graph
 selects `./...`. Native, dependency, build, generator, fixture, and analyzer
 configuration changes also retain the full scan.
 
+The selector also checks production imports from the storage reader, catalog
+cache and row shuffle operator. Reaching `pkg/sql/plan` from any of them fails
+SCA and prints the import chain.
+
+Edits to the race runner and its shell helpers select their Go test package,
+`./optools`. Changes to top-level `optools/*_test.go` also select that package.
+Adding, deleting or changing the file type of a runner script retains full
+analysis. These rules affect analyzer arguments only.
+
 Both pinned analyzers receive the identical selection. Graph verification or an
 analyzer failure fails the target. An empty inventory/selection cannot pass.
 `err-check` still runs over the complete source tree. Platform flags, concurrency

@@ -75,7 +75,7 @@ func TestDependentPreparedMigrationProtocol(t *testing.T) {
 
 func TestDependentPreparedMigrationRejectsTargetBeforeStateChange(t *testing.T) {
 	ses, prepared, _, _ := newPreparedExecuteEnv(t, 111)
-	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, TenantID: sysAccountID, UserID: rootID})
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: rootName, DefaultRole: moAdminRoleName, TenantID: sysAccountID, UserID: rootID})
 	defer ses.Close()
 	rt := moruntime.ServiceRuntime(ses.GetService())
 	previous, present := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -89,7 +89,7 @@ func TestDependentPreparedMigrationRejectsTargetBeforeStateChange(t *testing.T) 
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion118)
 	ses.SetLastFoundRows(23)
 	ses.SetLastInsertID(7)
-	err := Migrate(context.Background(), ses, &query.MigrateConnToRequest{Principal: &query.MigrateSessionPrincipal{},
+	err := Migrate(context.Background(), ses, &query.MigrateConnToRequest{Principal: &query.MigrateSessionPrincipal{PrimaryRoleName: moAdminRoleName},
 		LastInsertIDExported: true, LastInsertID: 99, FoundRows: 42,
 		PrepareStmts: []*query.PrepareStmt{{Name: "p", SQL: "select 1", RequiredProtocolVersion: defines.MORPCVersion119}},
 	})

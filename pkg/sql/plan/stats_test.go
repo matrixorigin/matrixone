@@ -309,24 +309,22 @@ func TestStatsForTableDefUsesVersionAwareCompilerContext(t *testing.T) {
 func TestCalcBlockSelectivityUsingShuffleRangeBareColumn(t *testing.T) {
 	t.Run("bare column uses the generic overlap estimate", func(t *testing.T) {
 		expr := &planpb.Expr{
-			Selectivity: 0.5,
 			Expr: &planpb.Expr_Col{
 				Col: &planpb.ColRef{Name: "enabled"},
 			},
 		}
 
-		require.Equal(t, 1.0, calcBlockSelectivityUsingShuffleRange(nil, "enabled", expr))
+		require.Equal(t, 1.0, calcBlockSelectivityUsingShuffleRange(nil, "enabled", expr, 0.5))
 	})
 
 	t.Run("special function keeps its direct estimate", func(t *testing.T) {
 		expr := &planpb.Expr{
-			Selectivity: 0.25,
 			Expr: &planpb.Expr_F{
 				F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "prefix_eq"}},
 			},
 		}
 
-		require.Equal(t, 0.25, calcBlockSelectivityUsingShuffleRange(nil, "enabled", expr))
+		require.Equal(t, 0.25, calcBlockSelectivityUsingShuffleRange(nil, "enabled", expr, 0.25))
 	})
 }
 
@@ -4375,18 +4373,6 @@ func TestStatsInfoCacheCompletion(t *testing.T) {
 		{&pb.StatsInfo{TableName: "t", TableCnt: math.NaN()}, false},
 	} {
 		require.Equal(t, tc.want, StatsInfoUsableForCache(tc.stats))
-	}
-}
-
-func TestEstimatedRowsInt64(t *testing.T) {
-	for _, tc := range []struct {
-		rows float64
-		want int64
-	}{
-		{0, 0}, {5.75, 5}, {-1, 0}, {math.NaN(), 0},
-		{float64(^uint64(0)), math.MaxInt64}, {math.Inf(1), math.MaxInt64},
-	} {
-		require.Equal(t, tc.want, EstimatedRowsInt64(tc.rows))
 	}
 }
 

@@ -23,15 +23,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -671,7 +672,7 @@ func TestShuffleDrainsBufferedRowsAfterChildExecStop(t *testing.T) {
 
 	valueForBucket := func(target uint64) int64 {
 		for value := int64(0); ; value++ {
-			if plan2.SimpleInt64HashToRange(uint64(value), 2) == target {
+			if routing.SimpleInt64HashToRange(uint64(value), 2) == target {
 				return value
 			}
 		}
@@ -888,7 +889,7 @@ func TestBucketSelectionsDefersAndBackfills(t *testing.T) {
 			var valuesForBucket [2]int64
 			for bucket := range valuesForBucket {
 				for value := int64(0); ; value++ {
-					if plan2.SimpleInt64HashToRange(uint64(value), 2) == uint64(bucket) {
+					if routing.SimpleInt64HashToRange(uint64(value), 2) == uint64(bucket) {
 						valuesForBucket[bucket] = value
 						break
 					}
@@ -908,7 +909,7 @@ func TestBucketSelectionsDefersAndBackfills(t *testing.T) {
 
 func TestEvalAndShuffleSingleBucketExpressionRoutesForeignBucketThroughPool(t *testing.T) {
 	const value = int64(42)
-	targetBucket := int32(plan2.SimpleInt64HashToRange(uint64(value), 2))
+	targetBucket := int32(routing.SimpleInt64HashToRange(uint64(value), 2))
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	defer proc.Free()
@@ -1031,8 +1032,8 @@ func TestEqualStringKeysKeepOneOwnerAcrossCoordinatorAndRemoteProcesses(t *testi
 	var key []byte
 	for i := 0; i < 1024; i++ {
 		candidate := []byte(fmt.Sprintf("shared-prefix/%08d/shared-suffix", i))
-		if plan2.StableCharHashToRange(candidate, 16) !=
-			plan2.SimpleCharHashToRange(candidate, 16) {
+		if routing.StableCharHashToRange(candidate, 16) !=
+			routing.SimpleCharHashToRange(candidate, 16) {
 			key = candidate
 			break
 		}
@@ -1046,8 +1047,8 @@ func TestEqualStringKeysKeepOneOwnerAcrossCoordinatorAndRemoteProcesses(t *testi
 	coordinatorOwner := stringHashToRange(coordinatorShuffle, key, 16)
 	remoteOwner := stringHashToRange(remoteShuffle, key, 16)
 	require.Equal(t, coordinatorOwner, remoteOwner)
-	require.Equal(t, plan2.StableCharHashToRange(key, 16), coordinatorOwner)
-	require.NotEqual(t, plan2.SimpleCharHashToRange(key, 16), coordinatorOwner)
+	require.Equal(t, routing.StableCharHashToRange(key, 16), coordinatorOwner)
+	require.NotEqual(t, routing.SimpleCharHashToRange(key, 16), coordinatorOwner)
 }
 
 func TestAppendStringHashSelsCompleteKeysAndNulls(t *testing.T) {
@@ -1080,7 +1081,7 @@ func TestAppendStringHashSelsCompleteKeysAndNulls(t *testing.T) {
 	for row, value := range values {
 		expectedBucket := uint64(0)
 		if row != 2 {
-			expectedBucket = plan2.StableCharHashToRange(value, bucketNum)
+			expectedBucket = routing.StableCharHashToRange(value, bucketNum)
 		}
 		require.Contains(t, sels[expectedBucket], int64(row))
 	}
@@ -1203,7 +1204,7 @@ func TestShuffleSharedPoolFixedBucketWorkersPreserveRows(t *testing.T) {
 		candidate := int64(i * rowsPerWorker * 4)
 		for row := range values {
 			target := uint64(row % int(bucketNum))
-			for plan2.SimpleInt64HashToRange(uint64(candidate), uint64(bucketNum)) != target {
+			for routing.SimpleInt64HashToRange(uint64(candidate), uint64(bucketNum)) != target {
 				candidate++
 			}
 			values[row] = candidate
@@ -1296,7 +1297,7 @@ func TestNestedFixedBucketShufflesMakeProgressUnderBackpressure(t *testing.T) {
 
 	valueForBucket := func(target uint64) int64 {
 		for value := int64(0); ; value++ {
-			if plan2.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) == target {
+			if routing.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) == target {
 				return value
 			}
 		}
@@ -1403,7 +1404,7 @@ func TestFixedBucketShuffleDirectHandoffPreservesBatchOwnership(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	input := batch.NewWithSize(1)
 	value := int64(0)
-	for plan2.SimpleInt64HashToRange(uint64(value), 2) != 0 {
+	for routing.SimpleInt64HashToRange(uint64(value), 2) != 0 {
 		value++
 	}
 	var err error
@@ -1453,7 +1454,7 @@ func TestFixedBucketShuffleEarlyConsumerCloseDoesNotBlockOtherBuckets(t *testing
 	args := make([]*Shuffle, bucketNum)
 	sources := make([]*colexec.MockOperator, bucketNum)
 	value := int64(0)
-	for plan2.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) != 1 {
+	for routing.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) != 1 {
 		value++
 	}
 	for i := range args {
@@ -1523,7 +1524,7 @@ func TestFixedBucketShuffleStopsProducersWhenEveryConsumerCloses(t *testing.T) {
 	children := make([]*handoffThenBlockingShuffleChild, 2)
 	for i := range args {
 		value := int64(0)
-		for plan2.SimpleInt64HashToRange(uint64(value), 2) != uint64(i) {
+		for routing.SimpleInt64HashToRange(uint64(value), 2) != uint64(i) {
 			value++
 		}
 		input := batch.NewWithSize(1)

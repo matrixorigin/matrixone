@@ -270,10 +270,13 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 - `pre`, `post` and the default mode search one round of `nprobe` lists. `post` with a filter on
   an INCLUDE column builds `ADAPTIVE_TOP [post, force]` where a non-empty `post` page wins, so an
   empty page runs the exact sort.
-- `auto`: the `post` branch probes `ceil(nprobe × sqrt(1 / selectivity))` lists, at least `nprobe`
-  and at most `n_lists`, from the scan's estimated filter selectivity. `nprobe` is the `nprobe`
-  option when set, else `probe_limit`: `'mode=auto', 'nprobe=4'` at selectivity 0.25 probes 8
-  lists. Without a selectivity estimate or the list count, the branch probes `nprobe` lists.
+- `auto`: the `post` and `pre` index branches each use one round with the same probe budget.
+  The budget is `ceil(nprobe × sqrt(1 / selectivity))`, clamped to `[nprobe, n_lists]`, using
+  the scan's estimated filter selectivity. The base is the `nprobe` option when set, or
+  `probe_limit` otherwise. At selectivity 0.25, `'mode=auto', 'nprobe=4'` gives both branches
+  a budget of 8 lists if the index has at least 8 lists. Without a selectivity estimate or
+  list count, both use the base budget. The all-list exception above still applies to
+  membership sets of at most 100 keys.
 - `iterative`: `ivfflat.IterativeSearch` (`pkg/vectorindex/ivfflat/iterative.go`) runs in the
   reader (`plan_reader.go`). Each further round continues the cursor with twice the previous
   round's lists (at most 4096 per round) until the reader holds the candidate budget (at most

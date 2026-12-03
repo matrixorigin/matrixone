@@ -1570,7 +1570,7 @@ install-static-check-tools:
 	  echo 'Prebuilt golangci-lint unavailable; installing the pinned version from source' >&2; \
 	fi; \
 	GOBIN="$(GOPATH)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261115233300-147a3f213653
+	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261202092038-8b961f73bdc2
 	@GOBIN="$(GOPATH)/bin" go install github.com/apache/skywalking-eyes/cmd/license-eye@v0.4.0
 
 FRONTEND_MOCKGEN = $(CGO_OPTS) CGO_LDFLAGS="-L$(THIRDPARTIES_INSTALL_DIR)/lib -L$(CGO_DIR) -Wl,-rpath,$(CGO_DIR) -Wl,-rpath,$(THIRDPARTIES_INSTALL_DIR)/lib" GOWORK=off $(GOPATH)/bin/mockgen -build_flags="$(GO_MODULE_MODE)"
@@ -1593,9 +1593,22 @@ generate-frontend-mocks: cgo
 .PHONY: static-check static-check-analysis static-check-golangci
 GOLANGCI_LINT_CONCURRENCY ?=
 GOLANGCI_LINT_CONCURRENCY_FLAG := $(if $(strip $(GOLANGCI_LINT_CONCURRENCY)),--concurrency $(strip $(GOLANGCI_LINT_CONCURRENCY)))
+STATIC_CHECK_ENV = $(CGO_OPTS)
+STATIC_CHECK_GO_CONCURRENCY := $(strip $(GOLANGCI_LINT_CONCURRENCY))
+ifneq ($(filter-out 0,$(strip $(GOLANGCI_LINT_CONCURRENCY))),)
+ifeq ($(GITHUB_ACTIONS),true)
+# Bound package builds independently of golangci-lint analysis workers.
+STATIC_CHECK_GO_CONCURRENCY := 2
+# molint and its compiler children inherit this per-process soft target.
+STATIC_CHECK_MOLINT_ENV := GOMEMLIMIT=2GiB
+# The analyzers read Go export data. CI can omit DWARF from MatrixOne archives.
+STATIC_CHECK_CI_GCFLAGS := -gcflags=github.com/matrixorigin/matrixone/...=-dwarf=false
+endif
+STATIC_CHECK_ENV += GOFLAGS="$(strip $(STATIC_CHECK_CI_GCFLAGS) $$(go env GOFLAGS) -p=$(STATIC_CHECK_GO_CONCURRENCY))"
+endif
 STATIC_CHECK_PACKAGES ?= ./...
-STATIC_CHECK_MOLINT = $(CGO_OPTS) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
-STATIC_CHECK_GOLANGCI = $(CGO_OPTS) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
+STATIC_CHECK_MOLINT = $(STATIC_CHECK_MOLINT_ENV) $(STATIC_CHECK_ENV) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
+STATIC_CHECK_GOLANGCI = $(STATIC_CHECK_ENV) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
 static-check: override STATIC_CHECK_PACKAGES = ./...
 static-check: config err-check
 	$(STATIC_CHECK_MOLINT)
@@ -1609,7 +1622,7 @@ static-check: config err-check
 static-check-analysis: err-check
 	@set -e; packages='./...'; \
 	if [ "$${GITHUB_ACTIONS:-}" = true ] && command -v node >/dev/null 2>&1; then \
-		packages=$$($(CGO_OPTS) node .github/ci/static-analysis.cjs); \
+		packages=$$($(STATIC_CHECK_ENV) node .github/ci/static-analysis.cjs); \
 	else \
 		if [ "$${GITHUB_ACTIONS:-}" = true ]; then \
 			echo "SCA selection: full graph (Node unavailable on PATH in CI)" >&2; \
@@ -1631,46 +1644,40 @@ static-check-selected:
 STATIC_CHECK_BASE ?= $(shell git rev-parse --verify -q upstream/main >/dev/null && echo upstream/main || echo origin/main)
 .PHONY: static-check-changed
 static-check-changed: err-check
-	@set -e; packages=$$(SCA_LOCAL_BASE='$(STATIC_CHECK_BASE)' $(CGO_OPTS) node .github/ci/static-analysis.cjs); \
+	@set -e; packages=$$(SCA_LOCAL_BASE='$(STATIC_CHECK_BASE)' $(STATIC_CHECK_ENV) node .github/ci/static-analysis.cjs); \
 	$(MAKE) --no-print-directory static-check-selected STATIC_CHECK_PACKAGES="$$packages"
 
 # Trusted cache producers only need to populate golangci-lint's analysis
 # cache. This is not a reduced validation gate; PR and local SCA continue to
 # use static-check-analysis or static-check above.
 static-check-golangci: override STATIC_CHECK_PACKAGES = ./...
+# The standalone cache producer builds the whole graph from an empty Go cache.
+static-check-golangci: STATIC_CHECK_GO_CONCURRENCY = $(strip $(GOLANGCI_LINT_CONCURRENCY))
 static-check-golangci:
 	$(STATIC_CHECK_GOLANGCI)
 
-fmtErrs := $(shell grep -onr 'fmt.Errorf' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+fmtErrs = $(shell grep -onr 'fmt.Errorf' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-errNews := $(shell grep -onr 'errors.New' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+errNews = $(shell grep -onr 'errors.New' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-withTimeout := $(shell grep -onr 'context\.WithTimeout[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+withTimeout = $(shell grep -onr 'context\.WithTimeout[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-withDeadline := $(shell grep -onr 'context\.WithDeadline[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+withDeadline = $(shell grep -onr 'context\.WithDeadline[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
 
+
+# Expand each scan only when err-check runs, not for every Make invocation.
+# Passing the results to a function also evaluates each scan just once.
+define report-err-check
+$(if $(strip $(1)$(2)),\
+  $(if $(strip $(1)),$(warning 'fmt.Errorf()' is found.)$(warning One of 'fmt.Errorf()' is called at: $(firstword $(1))))\
+  $(if $(strip $(2)),$(warning 'errors.New()' is found.)$(warning One of 'errors.New()' is called at: $(firstword $(2))))\
+  $(if $(strip $(3)),$(warning 'context.WithTimeout' is found.)$(warning One of 'context.WithTimeout' is called at: $(firstword $(3))))\
+  $(if $(strip $(4)),$(warning 'context.WithDeadline' is found.)$(warning One of 'context.WithDeadline' is called at: $(firstword $(4))))\
+  $(error Use moerr instead.),\
+  $(info Does not find 'fmt.Errorf()', 'errors.New()','context.WithTimeout' and 'context.WithDeadline'))
+endef
 
 .PHONY: err-check
 err-check:
-ifneq ("$(strip $(fmtErrs))$(strip $(errNews))", "")
- ifneq ("$(strip $(fmtErrs))", "")
-		$(warning 'fmt.Errorf()' is found.)
-		$(warning One of 'fmt.Errorf()' is called at: $(firstword $(fmtErrs)))
- endif
- ifneq ("$(strip $(errNews))", "")
-		$(warning 'errors.New()' is found.)
-		$(warning One of 'errors.New()' is called at: $(firstword $(errNews)))
- endif
- ifneq ("$(strip $(withTimeout))", "")
-		$(warning 'context.WithTimeout' is found.)
-		$(warning One of 'context.WithTimeout' is called at: $(firstword $(withTimeout)))
- endif
- ifneq ("$(strip $(withDeadline))", "")
-		$(warning 'context.WithDeadline' is found.)
-		$(warning One of 'context.WithDeadline' is called at: $(firstword $(withDeadline)))
- endif
-	$(error Use moerr instead.)
-else
-	$(info Does not find 'fmt.Errorf()', 'errors.New()','context.WithTimeout' and 'context.WithDeadline')
-endif
+	$(call report-err-check,$(fmtErrs),$(errNews),$(withTimeout),$(withDeadline))

@@ -3535,6 +3535,9 @@ func newAlterCopyGateConcurrencyFixture(
 		},
 	}
 	originMock := mock_frontend.NewMockRelation(ctrl)
+	originMock.EXPECT().GetTableIdentity().DoAndReturn(func() defines.TableIdentity {
+		return defines.TableIdentity{LogicalID: sourceID()}
+	}).AnyTimes()
 	originMock.EXPECT().GetTableID(gomock.Any()).DoAndReturn(
 		func(context.Context) uint64 { return sourceID() },
 	).AnyTimes()
@@ -3561,8 +3564,8 @@ func newAlterCopyGateConcurrencyFixture(
 	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
-	copyRel.EXPECT().TableRenameInTxn(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, [][]byte) error {
+	copyRel.EXPECT().RenameAsReplacement(gomock.Any(), originRel).DoAndReturn(
+		func(context.Context, engine.Relation) error {
 			if renameRecorder, ok := exec.(interface{ markSourceRenamed() }); ok {
 				renameRecorder.markSourceRenamed()
 			}
@@ -4354,12 +4357,11 @@ func TestAlterCopyChecksCommittedChangesDespiteTransactionLocalWrites(t *testing
 
 func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 	opts := alterCopyCreateOptions(&plan2.AlterTable{
-		TableDef: &plan2.TableDef{LogicalId: 7, TableType: "rel"},
-	})
+		TableDef: &plan2.TableDef{TableType: "rel"},
+	}, defines.TableIdentity{})
 	require.True(t, opts.DisableLock())
 	require.True(t, opts.IgnoreForeignKey())
 	require.True(t, opts.SkipIndexTaskRegistration())
-	require.Equal(t, uint64(7), opts.KeepLogicalId())
 	kind, hasKind := opts.KeepRelKind()
 	require.True(t, hasKind)
 	require.Equal(t, "rel", kind)
@@ -4688,6 +4690,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 
 			originRel := mock_frontend.NewMockRelation(ctrl)
 			originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+			originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 			originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 			originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 			liveTableDef := plan.DeepCopyTableDef(tableDef, true)
@@ -5008,6 +5011,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	originRel := mock_frontend.NewMockRelation(ctrl)
 	originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+	originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 	originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 	originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 	originRel.EXPECT().CopyTableDef(gomock.Any()).

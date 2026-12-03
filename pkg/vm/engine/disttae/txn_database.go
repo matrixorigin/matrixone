@@ -413,14 +413,14 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	logicalId := tableId
 	replaceLogicalIdIndex := false
 	logicalIdFromCtx := ctx.Value(defines.LogicalIdKey{})
-	// A base-table recreate puts its old logical ID in the statement context. The
-	// same context is also used to create its hidden index tables, which must keep
-	// their own logical IDs instead of inheriting the base table's logical ID.
+	// Hidden indexes own independent logical IDs even if their CREATE
+	// context carries a logical ID from the base table.
 	if logicalIdFromCtx != nil && !strings.HasPrefix(name, catalog.IndexTableNamePrefix) {
 		logicalId = logicalIdFromCtx.(uint64)
 		replaceLogicalIdIndex = true
 	}
-	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, nil)
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: getDDLOwnerRoleId(ctx)}
+	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, ownership)
 }
 
 type tableCatalogOwnership struct {
@@ -438,18 +438,20 @@ func (db *txnDatabase) createWithID(
 	defs []engine.TableDef,
 	useAlterNote bool,
 	extra *api.SchemaExtra,
-	preservedOwnership *tableCatalogOwnership,
+	ownership tableCatalogOwnership,
 ) error {
 	if db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("create table in snapshot transaction")
 	}
-	accountId, userId, _, err := getAccessInfo(ctx)
+	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
 	}
-	roleId := getDDLOwnerRoleId(ctx)
 	txn := db.getTxn()
-	m := txn.proc.Mp()
+	m, err := txn.workspaceAllocation()
+	if err != nil {
+		return err
+	}
 
 	// 1. inspect and **modify** defs, and construct columns
 	cols, err := catalog.GenColumnsFromDefs(accountId, name, db.databaseName, tableId, db.databaseId, defs)
@@ -466,6 +468,7 @@ func (db *txnDatabase) createWithID(
 		tbl.tableId = tableId
 		tbl.logicalId = logicalId
 		tbl.accountId = accountId
+		tbl.owner = ownership.owner
 		tbl.extraInfo = extra
 		if tbl.extraInfo == nil {
 			tbl.extraInfo = &api.SchemaExtra{}
@@ -548,8 +551,14 @@ func (db *txnDatabase) createWithID(
 	var packer *types.Packer
 	put := db.getEng().packerPool.Get(&packer)
 	defer put.Put()
-	var compositePk []byte // Declared here to be accessible in both block 3 and block 5
-	{                      // 3. Write create table batch, update tbl.rowiod
+	var compositePk []byte // The logical-ID index keeps its own stable key.
+	var tableBatch *batch.Batch
+	defer func() {
+		if tableBatch != nil {
+			tableBatch.Clean(m)
+		}
+	}()
+	{ // 3. Write create table batch, update tbl.rowiod
 
 		db := tbl.db
 		if features.IsPartition(tbl.extraInfo.FeatureFlag) {
@@ -557,8 +566,9 @@ func (db *txnDatabase) createWithID(
 		}
 		arg := catalog.Table{
 			AccountId:     accountId,
-			UserId:        userId,
-			RoleId:        roleId,
+			UserId:        ownership.creator,
+			RoleId:        ownership.owner,
+			CreatedTime:   ownership.createdTime,
 			DatabaseId:    db.databaseId,
 			DatabaseName:  db.databaseName,
 			TableName:     tbl.tableName,
@@ -574,30 +584,15 @@ func (db *txnDatabase) createWithID(
 			ExtraInfo:     api.MustMarshalTblExtra(tbl.extraInfo),
 			LogicalId:     logicalId,
 		}
-		if preservedOwnership != nil {
-			arg.UserId = preservedOwnership.creator
-			arg.RoleId = preservedOwnership.owner
-			arg.CreatedTime = preservedOwnership.createdTime
-		}
 		bat, err := catalog.GenCreateTableTuple(arg, m, packer)
 		if err != nil {
 			return err
 		}
-		// WriteBatch copies the rows into the workspace; the batch stays ours.
-		defer bat.Clean(m)
-
-		// Clone: the key is used after bat is freed.
+		// The generated tuple is already charged to the workspace.
+		// The logical-ID index still needs its own stable key bytes.
 		compositePk = bytes.Clone(bat.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0))
 
-		note := noteForCreate(tbl.tableId, tbl.tableName)
-		if useAlterNote {
-			note = noteForAlterIns(tbl.tableId, tbl.tableName)
-		}
-		_, err = txn.WriteBatch(INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES, bat, catalog.MoTablesSchema, txn.tnStores[0])
-		if err != nil {
-			return err
-		}
+		tableBatch = bat
 	}
 
 	{ // 4. Write create column batch
@@ -607,15 +602,15 @@ func (db *txnDatabase) createWithID(
 		if err != nil {
 			return err
 		}
-		defer bat.Clean(m)
 		note := noteForCreate(tbl.tableId, tbl.tableName)
 		if useAlterNote {
 			note = noteForAlterIns(tbl.tableId, tbl.tableName)
 		}
-		_, err = txn.WriteBatch(
-			INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-			catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, catalog.MoColumnsSchema, txn.tnStores[0])
-		if err != nil {
+		// The group consumes both batches, including on error. No other
+		// table's rows may split this pair in TN's CREATE protocol.
+		ownedTable := tableBatch
+		tableBatch = nil
+		if err = txn.adoptCatalogCreate(note, ownedTable, bat); err != nil {
 			return err
 		}
 	}
@@ -766,7 +761,10 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	replaceLogicalIdIndex bool,
 ) error {
 	txn := db.getTxn()
-	m := txn.proc.Mp()
+	m, err := txn.workspaceAllocation()
+	if err != nil {
+		return err
+	}
 
 	// A metadata recreation preserves the logical ID, so replace the index row
 	// that deleteTable(forAlter=true) deliberately kept.
@@ -781,14 +779,8 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	if err != nil {
 		return err
 	}
-	// WriteBatch copies the rows into the workspace; the batch stays ours.
-	defer bat.Clean(m)
-
 	note := fmt.Sprintf("sync logical_id index insert %d", logicalId)
-	_, err = txn.WriteBatch(
-		INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexInsertAttrs, txn.tnStores[0])
-	return err
+	return txn.adoptCatalogInsert(note, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexInsertAttrs)
 }
 
 // syncLogicalIdIndexDelete synchronizes the logical_id index table for DELETE operations
