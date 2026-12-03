@@ -22,6 +22,7 @@ import (
 
 type lookupProbeState struct {
 	eligible, prefer bool
+	unverified       int
 	parent           *HashJoin // borrowed for one synchronous vm.ChildrenCall, never owns a map
 	col              int
 }
@@ -73,6 +74,7 @@ func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
 	}
 	if start == 0 {
 		j.siblingLookup.prefer = false
+		j.siblingLookup.unverified = 0
 	} else if !j.siblingLookup.prefer {
 		return nil, nil, false
 	}
@@ -84,15 +86,31 @@ func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	if start == 0 {
+	parentHits := 0
+	for _, hit := range outer[:n] {
+		if hit != 0 {
+			parentHits++
+		}
+	}
+	if start != 0 && parentHits >= n-parentHits {
+		// At most N-P rows can avoid a parent verification; the P parent
+		// hits alone already cost that much. No child selectivity can win.
+		j.siblingLookup.prefer = false
+		return nil, nil, false
+	}
+	j.siblingLookup.unverified += parentHits
+	if start == 0 || j.siblingLookup.unverified >= hashmap.UnitLimit {
+		// A reordered chunk can waste at most P probes (child hits include
+		// all joint hits). After one chunk's worth of possible overhead,
+		// measure both orders again, even if the parent hit rate is stable.
+		j.siblingLookup.unverified = 0
 		original, valid, ok := hashmap.FindInt32Subset(c.itr, inner, start, n, nil)
 		if !ok {
 			return nil, nil, false
 		}
-		parentHits, childHits, both := 0, 0, 0
+		childHits, both := 0, 0
 		for k := range n {
 			if outer[k] != 0 {
-				parentHits++
 				if original[k] != 0 {
 					both++
 				}
@@ -106,6 +124,7 @@ func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
 		// n + parentHits + both. Require a measured reduction, not just a
 		// smaller parent hit rate.
 		if parentHits+both >= childHits {
+			j.siblingLookup.prefer = false
 			return original, valid, true
 		}
 		j.siblingLookup.prefer = true
