@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"math"
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
@@ -101,7 +102,7 @@ type BoolQuery struct {
 }
 
 // SearchBoolean evaluates a boolean query and returns up to k hits, score desc
-// (ties by ascending doc ord). A doc matches when every MUST clause is present,
+// (equal scores are order-unspecified). A doc matches when every MUST clause is present,
 // no MUST-NOT clause is present, and — with no MUST — at least one SHOULD clause
 // is present. Score sums the MUST + SHOULD contributions, then applies ~ ADJUST
 // penalties to the matched docs.
@@ -109,7 +110,8 @@ type BoolQuery struct {
 // A pure disjunction of single terms (bare/>/< SHOULD terms, no MUST/MUST-NOT/~,
 // no phrase/prefix/group) is routed to the WAND top-k (searchWAND), which
 // early-terminates via term max-impact bounds and returns the identical ranking
-// as the full scan. Everything else uses the full evaluator.
+// as the full scan. Pure term conjunctions and single required exact phrases
+// also have bounded top-k paths.
 func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
 	// A query with no clauses at all returns nothing. A ~-only query (adjust, no MUST/
 	// SHOULD) still returns its matching rows ranked low — classic/MySQL "~ rates lower
@@ -120,11 +122,8 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	}
 	// A single required phrase emits each matching ordinal once. With no other
 	// clauses to combine, feed those scores directly into the filtered top-k.
-	if len(q.must) == 1 && len(q.should) == 0 && len(q.mustNot) == 0 && len(q.adjust) == 0 {
-		c := q.must[0]
-		if c.kind == clausePhrase && exactPhraseSlots(c.phrase) {
-			return s.searchRequiredPhrase(c, algo, k, allow, gs), nil
-		}
+	if c, ok := requiredExactPhrase(q); ok {
+		return s.searchRequiredPhrase(c, algo, k, allow, gs), nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
 		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
@@ -135,7 +134,26 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	return s.searchBooleanFull(q, algo, k, allow, gs)
 }
 
+func requiredExactPhrase(q BoolQuery) (clause, bool) {
+	if len(q.must) != 1 || len(q.should) != 0 || len(q.mustNot) != 0 || len(q.adjust) != 0 {
+		return clause{}, false
+	}
+	c := q.must[0]
+	return c, c.kind == clausePhrase && exactPhraseSlots(c.phrase)
+}
+
+// A positive finite weight preserves the ordering of the unscaled factors.
+func (c clause) canDeferPhraseIDF() bool {
+	return c.weight > 0 && c.weight <= math.MaxFloat32
+}
+
 func (s *Segment) searchRequiredPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+	if gs == nil && c.canDeferPhraseIDF() {
+		top := exactPhraseTopK{k: min(k, int(s.N)), algo: algo, avg: s.avgDocLenOrMean()}
+		top.collect(s, 0, c.phrase, nil, allow)
+		return top.results([]*Segment{s}, s.N, c.weight)
+	}
+
 	var localDF int
 	if gs == nil {
 		s.visitExactPhrase(c.phrase, func(int64, int) { localDF++ })

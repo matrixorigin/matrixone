@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"container/heap"
 	"math"
 	"math/bits"
 	"slices"
@@ -604,6 +605,75 @@ func (s *Segment) visitExactPhrase(slots []phraseSlot, visit func(int64, int)) {
 		}
 		rc.idx++
 	}
+}
+
+type exactPhraseCandidate struct {
+	docLoc
+	rawFactor float64
+}
+
+type exactPhraseHeap []exactPhraseCandidate
+
+func (h exactPhraseHeap) Len() int           { return len(h) }
+func (h exactPhraseHeap) Less(i, j int) bool { return h[i].rawFactor < h[j].rawFactor }
+func (h exactPhraseHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *exactPhraseHeap) Push(item any)     { *h = append(*h, item.(exactPhraseCandidate)) }
+func (h *exactPhraseHeap) Pop() any {
+	last := len(*h) - 1
+	item := (*h)[last]
+	*h = (*h)[:last]
+	return item
+}
+
+// exactPhraseTopK counts live phrase matches and lazily retains up to k candidates.
+// The common IDF and positive clause weight can only preserve or collapse the
+// raw factor order. If IDF is zero, all retained scores tie at zero.
+type exactPhraseTopK struct {
+	k    int
+	algo ScoreAlgo
+	avg  float64
+	df   int
+	hits exactPhraseHeap
+}
+
+func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership) {
+	seg.visitExactPhrase(slots, func(ord int64, tf int) {
+		if isLive != nil && !isLive(ord) {
+			return
+		}
+		t.df++ // WHERE membership does not change the corpus statistics.
+		if !allowed(allow, ord) {
+			return
+		}
+		factor := float64(tf)
+		if t.algo == BM25 {
+			factor = bm25Factor(factor, seg.docLen[ord], t.avg)
+		}
+		item := exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor}
+		if len(t.hits) < t.k {
+			heap.Push(&t.hits, item)
+		} else if factor > t.hits[0].rawFactor {
+			t.hits[0] = item
+			heap.Fix(&t.hits, 0)
+		}
+	})
+}
+
+func (t *exactPhraseTopK) results(segments []*Segment, n int64, weight float32) []Result {
+	if len(t.hits) == 0 {
+		return nil
+	}
+	idf2 := idfSquared(n, t.df)
+	results := make([]Result, len(t.hits))
+	for i := len(results) - 1; i >= 0; i-- {
+		hit := heap.Pop(&t.hits).(exactPhraseCandidate)
+		seg := segments[hit.si]
+		// Match evalBoolean: multiply by IDF in float64, then narrow and apply
+		// the clause weight before adding to the initially zero score.
+		score := 0 + weight*float32(idf2*hit.rawFactor)
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score, Include: seg.decodeInclude(hit.ord)}
+	}
+	return results
 }
 
 // idfSquared is MatrixOne's squared inverse document frequency: (log10(N/df))².

@@ -705,6 +705,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
+	if c, ok := requiredExactPhrase(q); ok && c.canDeferPhraseIDF() {
+		return idx.searchRequiredPhrase(c, algo, k, filter), nil
+	}
 	gs := idx.newGlobalStats()
 	// Ranked bag-of-words high-df cutoff (fulltext2_search_df_cutoff, carried on the query):
 	// drop pure-disjunction SHOULD terms whose global df reaches the cutoff before the WAND
@@ -785,6 +788,18 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		results = append(results, r)
 	}
 	return topKResults(results, k), nil
+}
+
+func (idx *Index) searchRequiredPhrase(c clause, algo ScoreAlgo, k int, filter *prefilter) []Result {
+	top := exactPhraseTopK{k: min(k, int(idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
+	// Keep phrase traversal serial and share one bounded heap across all segments.
+	// resolve made exactly one ordinal live per PK, so no result dedup is needed.
+	for si, seg := range idx.segments {
+		top.collect(seg, si, c.phrase, func(ord int64) bool {
+			return idx.isLive(si, ord)
+		}, mkAllow(seg, filter))
+	}
+	return top.results(idx.segments, idx.globalN, c.weight)
 }
 
 // streamBoolean emits every LIVE, WHERE-admitted boolean match (pk, score) through sink

@@ -23,11 +23,84 @@ package fulltext2
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
+
+func loadedBooleanPhraseCorpus(t testing.TB, nseg, docsPerSegment int) *Index {
+	t.Helper()
+	tokenize, err := CdcTokenizer(ParserDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := [][]WordPos{
+		tokenize("alpha gap beta"),
+		tokenize("other"),
+		tokenize("alpha beta"),
+		tokenize("alpha beta alpha beta alpha beta"),
+	}
+	selective := tokenize("alpha gap beta rare match")
+	segments := make([]*Segment, 0, nseg)
+	for si := range nseg {
+		b := NewBuilder("phrase-bench", int32(types.T_int64), WithIncludeTypes([]int32{int32(types.T_varchar)}))
+		for i := range docsPerSegment {
+			words := texts[i%len(texts)]
+			if i%256 == 0 {
+				words = selective
+			}
+			b.SetDoc(int64(si*docsPerSegment+i), words, []any{[]byte("covering payload")})
+		}
+		seg, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		blob, err := seg.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Deserialize(seg.Id, bytes.NewReader(blob))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = loaded.dict.Close() })
+		segments = append(segments, loaded)
+	}
+	idx := NewIndex(segments, nil)
+	idx.threadsSearch = 1
+	return idx
+}
+
+// BenchmarkLoadedBooleanPhraseTopK compares both query modes on the same
+// loaded corpus. Run it at the base revision to measure the old Boolean route.
+func BenchmarkLoadedBooleanPhraseTopK(b *testing.B) {
+	idx := loadedBooleanPhraseCorpus(b, 8, 4096)
+	for _, tc := range []struct {
+		name, phrase string
+	}{
+		{"selective", "rare match"},
+		{"broad", "alpha beta"},
+		{"one_slot", "alpha"},
+	} {
+		for _, boolean := range []bool{true, false} {
+			mode, pattern := "NL", []byte(tc.phrase)
+			if boolean {
+				mode, pattern = "MUST", []byte(fmt.Sprintf("+%q", tc.phrase))
+			}
+			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					res, err := idx.SearchQuery(pattern, boolean, ParserDefault, BM25, 10, nil)
+					if err != nil || len(res) != 10 {
+						b.Fatalf("expected 10 hits, got %d, error %v", len(res), err)
+					}
+				}
+			})
+		}
+	}
+}
 
 // benchPhraseIndex builds a LOADED (serialize→deserialize, so the phrase cursor takes
 // the posRaw/fillBlockPositions decode path, not the build-side flat view) single-segment
