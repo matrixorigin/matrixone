@@ -537,13 +537,46 @@ func LockRows(
 	group uint32,
 	exactRows bool,
 ) error {
+	return lockRowsWithContext(proc.Ctx, eng, proc, rel, tableID, bat, idx, pkType,
+		lockMode, sharding, group, exactRows, true)
+}
+
+// LockRowsForSnapshotRefreshWithContext acquires exact row locks for a caller
+// that will refresh its workspace snapshot before reading the locked keys.
+func LockRowsForSnapshotRefreshWithContext(
+	ctx context.Context,
+	eng engine.Engine,
+	proc *process.Process,
+	rel engine.Relation,
+	bat *batch.Batch,
+	pkType types.Type,
+	group uint32,
+) error {
+	return lockRowsWithContext(ctx, eng, proc, rel, rel.GetTableID(ctx), bat, 0, pkType,
+		lock.LockMode_Exclusive, lock.Sharding_None, group, true, false)
+}
+
+func lockRowsWithContext(
+	ctx context.Context,
+	eng engine.Engine,
+	proc *process.Process,
+	rel engine.Relation,
+	tableID uint64,
+	bat *batch.Batch,
+	idx int32,
+	pkType types.Type,
+	lockMode lock.LockMode,
+	sharding lock.Sharding,
+	group uint32,
+	exactRows, retryOnRefresh bool,
+) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
 		return nil
 	}
 
 	if faultInjected, _ := objectio.LogCNNeedRetryErrorInjected(
-		rel.GetTableDef(proc.Ctx).DbName, rel.GetTableName(),
+		rel.GetTableDef(ctx).DbName, rel.GetTableName(),
 	); faultInjected {
 		return retryWithDefChangedError
 	}
@@ -551,7 +584,7 @@ func LockRows(
 	parker := types.NewPacker()
 	defer parker.Close()
 
-	stats := statistic.StatsInfoFromContext(proc.Ctx)
+	stats := statistic.StatsInfoFromContext(ctx)
 	analyzer := process.NewTempAnalyzer()
 	defer func() {
 		waitLockTime := analyzer.GetOpStats().GetMetricByKey(process.OpWaitLockTime)
@@ -567,7 +600,7 @@ func LockRows(
 	}()
 
 	opts := DefaultLockOptions(parker).
-		withLockRead(resource.LockReadRootFromContext(proc.Ctx), nil).
+		withLockRead(resource.LockReadRootFromContext(ctx), nil).
 		WithLockTable(false, false).
 		WithLockSharding(sharding).
 		WithLockMode(lockMode).
@@ -575,7 +608,7 @@ func LockRows(
 		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
 	opts.requireExactRows = exactRows
 	_, defChanged, refreshTS, err := doLock(
-		proc.Ctx,
+		ctx,
 		eng,
 		analyzer,
 		rel,
@@ -591,10 +624,12 @@ func LockRows(
 	}
 	// If the returned timestamp is not empty, we should return a retry error,
 	if !refreshTS.IsEmpty() {
-		if !defChanged {
+		if defChanged {
+			return retryWithDefChangedError
+		}
+		if retryOnRefresh {
 			return retryError
 		}
-		return retryWithDefChangedError
 	}
 	return nil
 }

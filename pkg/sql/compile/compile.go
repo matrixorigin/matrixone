@@ -367,6 +367,7 @@ func (c *Compile) clear() {
 	c.keepAutoIncrement = 0
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
+	c.skipIndexTaskRegistration = false
 	c.icebergScanPlanner = nil
 
 	c.freeFilterExprExecutors()

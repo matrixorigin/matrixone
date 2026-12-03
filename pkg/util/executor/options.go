@@ -574,3 +574,14 @@ func (opts StatementOption) WithDisableLock() StatementOption {
 func (opts StatementOption) DisableLock() bool {
 	return opts.disableLock
 }
+
+// WithSkipIndexTaskRegistration suppresses background tasks for the private
+// ALTER COPY replica. The tasks are created on the published replacement.
+func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
+	opts.skipIndexTaskRegistration = true
+	return opts
+}
+
+func (opts StatementOption) SkipIndexTaskRegistration() bool {
+	return opts.skipIndexTaskRegistration
+}

@@ -1988,23 +1988,20 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 			return err
 		}
 
-		// create iscp jobs for index async update
-		ct, err := GetConstraintDef(c.proc.Ctx, newRelation)
-		if err != nil {
-			return err
-		}
-		for _, constraint := range ct.Cts {
-			if idxdef, ok := constraint.(*engine.IndexDef); ok && len(idxdef.Indexes) > 0 {
-				tableID := newRelation.GetTableID(c.proc.Ctx)
-				err = CreateAllIndexCdcTasks(c, idxdef.Indexes, dbName, tblName, tableID, false, qry.GetTableDef())
-				if err != nil {
-					return err
-				}
-
-				// register index update for IVFFLAT
-				err = CreateAllIndexUpdateTasks(c, idxdef.Indexes, dbName, tblName, tableID)
-				if err != nil {
-					return err
+		if !c.skipIndexTaskRegistration {
+			ct, err := GetConstraintDef(c.proc.Ctx, newRelation)
+			if err != nil {
+				return err
+			}
+			for _, constraint := range ct.Cts {
+				if idxdef, ok := constraint.(*engine.IndexDef); ok && len(idxdef.Indexes) > 0 {
+					tableID := newRelation.GetTableID(c.proc.Ctx)
+					if err = CreateAllIndexCdcTasks(c, idxdef.Indexes, dbName, tblName, tableID, false, qry.GetTableDef()); err != nil {
+						return err
+					}
+					if err = CreateAllIndexUpdateTasks(c, idxdef.Indexes, dbName, tblName, tableID); err != nil {
+						return err
+					}
 				}
 			}
 		}

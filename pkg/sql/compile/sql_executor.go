@@ -550,6 +550,7 @@ func (exec *txnExecutor) Exec(
 	c.ignorePublish = statementOption.IgnorePublish()
 	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
 	c.disableLock = statementOption.DisableLock()
+	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()
 
 	defer c.Release()
 
