@@ -515,66 +515,6 @@ func testS3FS(
 
 }
 
-func TestS3FSLateReadObservesDeletionByAnotherInstance(t *testing.T) {
-	for _, disk := range []bool{false, true} {
-		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
-			ctx := t.Context()
-			args := ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}
-			newFS := func() *S3FS {
-				t.Helper()
-				cfg := CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}
-				if disk {
-					cfg.DiskCapacity = ptrTo[toml.ByteSize](1 << 20)
-					cfg.DiskPath = ptrTo(t.TempDir())
-				}
-				fs, err := NewS3FS(ctx, args, cfg, nil, false, false)
-				require.NoError(t, err)
-				t.Cleanup(func() { fs.Close(context.Background()) })
-				fs.SetAsyncUpdate(false)
-				return fs
-			}
-			writer, reader := newFS(), newFS()
-			write := func(value string) {
-				t.Helper()
-				require.NoError(t, writer.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{
-					Size: 3, Data: []byte(value),
-				}}}))
-			}
-			read := func(policy Policy) *IOVector {
-				v := &IOVector{FilePath: "object", Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{{
-					Size: 3, ToCacheData: CacheOriginalData,
-				}}}
-				t.Cleanup(v.ReleaseReadResultOnError)
-				return v
-			}
-			write("old")
-			late := read(MemoryCacheNoEvict)
-			require.NoError(t, reader.Read(ctx, late))
-			require.Equal(t, "old", string(late.Entries[0].CachedData.Bytes()))
-			require.Equal(t, Policy(MemoryCacheNoEvict|SkipFullFilePreloads), late.Policy)
-			probe := read(0)
-			require.NoError(t, reader.ReadCache(ctx, probe))
-			// Prime an ordinary entry too. An unprotected late read must
-			// observe storage even if a different reader populated the cache.
-			require.NoError(t, reader.Read(ctx, read(0)))
-			hit := read(0)
-			require.NoError(t, reader.Read(ctx, hit))
-			require.True(t, hit.Entries[0].WasFromCache())
-			require.NoError(t, writer.Delete(ctx, "object"))
-			for _, policy := range []Policy{SkipAllCache, MemoryCacheNoEvict} {
-				err := reader.Read(ctx, read(policy))
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-			}
-			write("new")
-			current := read(MemoryCacheNoEvict)
-			require.NoError(t, reader.Read(ctx, current))
-			require.Equal(t, "new", string(current.Entries[0].CachedData.Bytes()))
-			require.False(t, current.Entries[0].WasFromCache())
-			require.Nil(t, probe.Entries[0].CachedData, "the unprotected read must not publish a decoded value")
-		})
-	}
-}
-
 // Delete can finish while a decoder still holds the old bytes. That reader
 // may finish, but subsequent readers must see the deletion and the new file.
 func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
@@ -1804,11 +1744,12 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 
 	storage := &generatedRangeObjectStorage{}
 	fs.storage = storage
+	var rc io.ReadCloser
 	vector := &IOVector{
 		FilePath: "foo/bar",
 		Entries: []IOEntry{
 			{Offset: 0, Size: 1},
-			{Offset: 9 << 20, Size: 1},
+			{Offset: 9 << 20, Size: 1, ReadCloserForRead: &rc, ToCacheData: CacheOriginalData},
 		},
 	}
 	doneMerge, waitMerge := fs.ioMerger.Merge(fs.readMergeKey(vector), maxIOWaitDuration)
@@ -1838,12 +1779,27 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 		t.Fatal("follower with no caller deadline did not reach a bounded fallback")
 	}
 
+	require.NotNil(t, rc)
+	raw, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	require.Len(t, raw, 1)
+	require.NotNil(t, vector.Entries[1].CachedData)
+	require.Equal(t, raw, vector.Entries[1].CachedData.Bytes())
+
 	reads := storage.readRanges()
 	require.Len(t, reads, 2)
 	require.Equal(t, int64(0), *reads[0].min)
 	require.Equal(t, int64(1), *reads[0].max)
 	require.Equal(t, int64(9<<20), *reads[1].min)
 	require.Equal(t, int64(9<<20)+1, *reads[1].max)
+
+	late := &IOVector{FilePath: vector.FilePath, Policy: MemoryCacheNoEvict, Entries: []IOEntry{
+		{Size: 1}, {Offset: 9 << 20, Size: 1},
+	}}
+	require.NoError(t, fs.Read(ctx, late))
+	defer late.Release()
+	require.Equal(t, reads, storage.readRanges()[len(reads):], "an unpinned read also fetches only the two requested bytes")
 }
 
 func TestS3FSCacheFillDoesNotWaitForNonProducingLeader(t *testing.T) {

@@ -569,7 +569,7 @@ func (d *DiskCache) read(
 		if diskPath == fullPath {
 			readOffset = entry.Offset
 		}
-		if err := entry.ReadFromOSFile(ctx, file, d.cacheDataAllocator); err != nil {
+		if err := entry.readFrom(ctx, file, d.cacheDataAllocator); err != nil {
 			return err, nil
 		}
 		fadviseDontNeed(file, readOffset, readSize)
@@ -590,6 +590,9 @@ func (d *DiskCache) read(
 			return openedFullFile, prepareErr
 		}
 		if err != nil {
+			if _, ok := err.(*readDestinationError); ok {
+				return openedFullFile, err
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return openedFullFile, ctxErr
 			}

@@ -19,30 +19,34 @@ import (
 	"context"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
+func (i *IOEntry) wantsRawOutput() bool {
+	return i.Data != nil || i.WriterForRead != nil || i.ReadCloserForRead != nil
+}
+
 // An exact peer lookup already carries the writer's representation.
 func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
 	e := &i.Entries[index]
+	// A value-cache hit completes only the converted output of a file read.
+	if !cacheOnly && (e.ToCacheData.Decode == nil || e.wantsRawOutput()) {
+		return fscache.CacheKey{}, false
+	}
 	format := e.ToCacheData.Format
 	if i.peerCacheKeys != nil {
 		format = i.peerCacheKeys[index].CacheKey.Representation
 		if format == "" {
 			return fscache.CacheKey{}, false
 		}
-	} else if e.ToCacheData.Decode == nil {
-		if !cacheOnly {
-			// FileService.Read must fill the caller's byte or stream destination.
-			return fscache.CacheKey{}, false
-		}
-		if format == "" {
-			format = rawCacheFormat
-		}
+	} else if format == "" && e.ToCacheData.Decode == nil {
+		format = rawCacheFormat
 	}
 	return fscache.CacheKey{Path: path, Offset: e.Offset, Sz: e.Size, Representation: format},
 		cacheableFormat(format)
@@ -52,34 +56,159 @@ func cacheableFormat(format string) bool {
 	return format != "" && len(format) <= maxDecodeCodecBytes
 }
 
-func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {
+func (i *IOEntry) setCachedData(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
+	if i.ToCacheData.Decode == nil || len(data) == 0 {
+		return nil
+	}
 	LogEvent(ctx, str_set_cache_data_begin)
 	t0 := time.Now()
 	defer func() {
 		LogEvent(ctx, str_set_cache_data_end)
 		metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
 	}()
-	if i.ToCacheData.Decode == nil {
-		return nil
-	}
-	if len(i.Data) == 0 {
-		return nil
-	}
+	return i.decode(ctx, bytes.NewReader(data), data, allocator)
+}
+
+func (i *IOEntry) decode(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) error {
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData.Decode(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	value, err := i.ToCacheData.Decode(ctx, r, data, i.allocatorForDecode(allocator))
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err
 	}
-	if cacheData == nil {
+	if value == nil {
 		panic("ToCacheData returns nil cache data")
 	}
-	i.CachedData = cacheData
+	i.CachedData = value
 	return nil
 }
 
+// Decode before touching the caller's destination. A bad cached representation
+// can then fall back to storage without writing the same prefix twice.
+func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
+	if err := i.setCachedData(ctx, data, allocator); err != nil {
+		return err
+	}
+	if w := i.WriterForRead; w != nil {
+		LogEvent(ctx, str_WriterForRead_Write_begin)
+		n, err := w.Write(data)
+		LogEvent(ctx, str_WriterForRead_Write_end)
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			if i.CachedData != nil {
+				i.CachedData.Release()
+				i.CachedData = nil
+			}
+			return &readDestinationError{err}
+		}
+	}
+	if i.ReadCloserForRead != nil {
+		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
+	}
+	return nil
+}
+
+// Cache backends may retry source or conversion failures. A caller's writer
+// may have consumed bytes even when it returns an error.
+type readDestinationError struct{ error }
+
+func (e *readDestinationError) Unwrap() error { return e.error }
+
+func unwrapReadDestinationError(err error) error {
+	if dst, ok := err.(*readDestinationError); ok {
+		return dst.error
+	}
+	return err
+}
+
+// Stream into the writer. A converter consumes the same bytes as they are
+// delivered, including when the requested range extends to EOF.
+func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) error {
+	if i.ToCacheData.Decode != nil {
+		r = io.TeeReader(r, i.WriterForRead)
+		if i.Size < 0 {
+			return i.decode(ctx, r, nil, allocator)
+		}
+		limited := &io.LimitedReader{R: r, N: i.Size}
+		if err := i.decode(ctx, limited, nil, allocator); err != nil {
+			return err
+		}
+		if limited.N != 0 {
+			i.CachedData.Release()
+			i.CachedData = nil
+			return moerr.NewUnexpectedEOFNoCtx(path)
+		}
+		return nil
+	}
+	var buf []byte
+	put := ioBufferPool.Get(&buf)
+	defer put.Put()
+	n, err := io.CopyBuffer(i.WriterForRead, r, buf)
+	if err == nil && i.Size >= 0 && n != i.Size {
+		return moerr.NewUnexpectedEOFNoCtx(path)
+	}
+	return err
+}
+
+// Only a caller requesting both a stream and a conversion needs a capture.
+type capturedRead struct {
+	source io.Reader
+	mu     sync.Mutex
+	buf    *bytes.Buffer
+	err    error
+}
+
+func (r *capturedRead) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.buf == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.source.Read(p)
+	r.buf.Write(p[:n])
+	r.err = err
+	return n, err
+}
+
+func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, allocator CacheDataAllocator) {
+	if i.ToCacheData.Decode == nil || i.CachedData != nil {
+		*i.ReadCloserForRead = source
+		return
+	}
+	capture := &capturedRead{source: source, buf: new(bytes.Buffer)}
+	*i.ReadCloserForRead = &readCloser{
+		r: capture,
+		closeFunc: sync.OnceValue(func() error {
+			// Close first so that a blocked source read can return.
+			closeErr := source.Close()
+			capture.mu.Lock()
+			data, readErr := capture.buf.Bytes(), capture.err
+			capture.buf = nil
+			capture.mu.Unlock()
+			if closeErr != nil {
+				return closeErr
+			}
+			if readErr != nil && readErr != io.EOF {
+				return readErr
+			}
+			if i.Size < 0 && readErr != io.EOF || i.Size >= 0 && int64(len(data)) != i.Size {
+				if readErr == io.EOF {
+					return io.ErrUnexpectedEOF
+				}
+				return nil // Caller closed before consuming the extent.
+			}
+			return i.decode(ctx, bytes.NewReader(data), data, allocator)
+		}),
+	}
+}
+
 func (i *IOEntry) ReadFromOSFile(ctx context.Context, file *os.File, allocator CacheDataAllocator) (err error) {
-	return i.readFrom(ctx, file, allocator)
+	return unwrapReadDestinationError(i.readFrom(ctx, file, allocator))
 }
 
 // readFrom fills i with the next i.Size bytes of from.
@@ -87,6 +216,7 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 	LogEvent(ctx, str_ReadFromOSFile_begin)
 	defer LogEvent(ctx, str_ReadFromOSFile_end)
 
+	keepRaw := i.Data != nil
 	finally, err := i.prepareData(ctx)
 	if err != nil {
 		return err
@@ -104,27 +234,12 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 		return io.ErrUnexpectedEOF
 	}
 
-	if i.WriterForRead != nil {
-		LogEvent(ctx, str_WriterForRead_Write_begin)
-		_, err := i.WriterForRead.Write(i.Data)
-		LogEvent(ctx, str_WriterForRead_Write_end)
-		if err != nil {
-			return err
-		}
-	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(i.Data))
-	}
-	if err := i.setCachedData(ctx, allocator); err != nil {
+	if err := i.deliverReadBytes(ctx, i.Data, allocator); err != nil {
 		return err
 	}
 
-	// Release the IO buffer early when CachedData holds the decompressed/copied result.
-	// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
-	// diskCache.Update (which skips entries with fromCache == diskCache) and
-	// ReadCloserForRead (which we guard above). Releasing early avoids holding
-	// both compressed and decompressed data simultaneously under high concurrency.
-	if i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
+	// Keep the backing bytes while a caller owns the raw output or its reader.
+	if !keepRaw && i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
 		i.releaseData()
 		i.releaseData = nil
 		i.Data = nil
@@ -166,10 +281,12 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 		if err != nil {
 			return nil, err
 		}
-		i.Data = slice
+		callerData := i.Data
 		if i.releaseData != nil {
 			i.releaseData()
+			callerData = nil // The previous backing allocation is no longer valid.
 		}
+		i.Data = slice
 		i.releaseData = func() {
 			dec.Deallocate()
 		}
@@ -179,7 +296,7 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 				return
 			}
 			released = true
-			i.Data = nil
+			i.Data = callerData
 			i.releaseData = nil
 			if i.ReadCloserForRead != nil {
 				*i.ReadCloserForRead = nil

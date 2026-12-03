@@ -244,22 +244,7 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 		}
 		data := fsEntry.Data[entry.Offset : entry.Offset+entry.Size]
 
-		setData := true
-
-		if w := vector.Entries[i].WriterForRead; w != nil {
-			setData = false
-			_, err := w.Write(data)
-			if err != nil {
-				return err
-			}
-		}
-
-		if ptr := vector.Entries[i].ReadCloserForRead; ptr != nil {
-			setData = false
-			*ptr = io.NopCloser(bytes.NewReader(data))
-		}
-
-		if setData {
+		if entry.WriterForRead == nil && entry.ReadCloserForRead == nil {
 			if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
 				entry.Data = data
 				if entry.Size < 0 {
@@ -270,8 +255,8 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 			}
 		}
 
-		if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-			return err
+		if err := entry.deliverReadBytes(ctx, data, DefaultCacheDataAllocator()); err != nil {
+			return unwrapReadDestinationError(err)
 		}
 
 		vector.Entries[i] = entry

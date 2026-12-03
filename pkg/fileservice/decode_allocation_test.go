@@ -82,7 +82,7 @@ func TestLocalFSNoEvictScanRetainsFittingPrefix(t *testing.T) {
 			func() {
 				// The estimate deliberately exceeds capacity. Actual allocation size
 				// governs admission, including on the very first touch.
-				v := &IOVector{FilePath: path, Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, CachedDataSize: 1 << 20, ToCacheData: CacheOriginalData}}}
+				v := &IOVector{FilePath: path, Policy: MemoryCacheNoEvict | PinnedObjectLifetime, Entries: []IOEntry{{Size: 3, CachedDataSize: 1 << 20, ToCacheData: CacheOriginalData}}}
 				defer v.Release()
 				require.NoError(t, fs.Read(ctx, v))
 				require.Equal(t, "abc", string(v.Entries[0].CachedData.Bytes()))

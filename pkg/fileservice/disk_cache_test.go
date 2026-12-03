@@ -271,11 +271,14 @@ func TestIOEntryReadErrorClearsAllocatedDataOwner(t *testing.T) {
 	require.NoError(t, err)
 	defer file.Close()
 
-	entry := IOEntry{Size: 3}
-	err = entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator())
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Nil(t, entry.Data)
-	require.Nil(t, entry.releaseData)
+	for _, data := range [][]byte{nil, {0}} {
+		_, err := file.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+		entry := IOEntry{Size: 3, Data: data}
+		require.ErrorIs(t, entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator()), io.ErrUnexpectedEOF)
+		require.Equal(t, data, entry.Data, "a cache miss must preserve the caller's raw destination for fallback")
+		require.Nil(t, entry.releaseData)
+	}
 }
 
 func TestIOEntryAllocatedDataErrorCleanupIsIdempotent(t *testing.T) {

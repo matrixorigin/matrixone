@@ -69,7 +69,7 @@ func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
 			winner := IOVector{FilePath: path, Entries: []IOEntry{{Size: 3, Data: []byte("win")}}}
 			publish := sync.OnceFunc(func() {
 				require.NoError(t, fs.Write(ctx, winner))
-				require.Equal(t, "win", string(read(MemoryCacheNoEvict).Entries[0].CachedData.Bytes()))
+				require.Equal(t, "win", string(read(0).Entries[0].CachedData.Bytes()))
 			})
 			src := strings.NewReader("bad")
 			loser := readerFunc(func(p []byte) (int, error) {
@@ -83,7 +83,7 @@ func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
 			require.ErrorIs(t, stream.Close(), err)
 			_, err = io.WriteString(stream, "late")
 			require.Error(t, err)
-			direct, cached := read(SkipAllCache), read(MemoryCacheNoEvict)
+			direct, cached := read(SkipAllCache), read(0)
 			require.Equal(t, "win", string(direct.Entries[0].CachedData.Bytes()))
 			require.Equal(t, direct.Entries[0].CachedData.Bytes(), cached.Entries[0].CachedData.Bytes())
 			if kind == "local" {
@@ -124,7 +124,7 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 			}))
 			read := func(policy Policy) *IOVector {
 				t.Helper()
-				v := &IOVector{FilePath: path, Policy: policy | MemoryCacheNoEvict, Entries: []IOEntry{{
+				v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
 					Size: 3, ToCacheData: CacheOriginalData,
 				}}}
 				t.Cleanup(v.ReleaseReadResultOnError)

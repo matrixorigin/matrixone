@@ -15,18 +15,17 @@
 package fileservice
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"io"
 	"iter"
+	"math"
 	"os"
 	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -183,160 +182,69 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 		return err
 	}
 
-	for i, entry := range vector.Entries {
+	for i := range vector.Entries {
+		entry := &vector.Entries[i]
 		if entry.Size == 0 {
 			return moerr.NewEmptyRangeNoCtx(path.File)
 		}
-
 		if entry.done {
 			continue
 		}
-
-		if entry.WriterForRead != nil {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			if entry.Offset > 0 {
-				if _, err := f.Seek(int64(entry.Offset), io.SeekStart); err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if entry.ToCacheData.Decode != nil {
-				r = io.TeeReader(r, entry.WriterForRead)
-				counter := new(atomic.Int64)
-				cr := &countingReader{
-					R: r,
-					C: counter,
-				}
-				cacheData, err := entry.ToCacheData.Decode(ctx, cr, nil, DefaultCacheDataAllocator())
-				if err != nil {
-					return err
-				}
-				if cacheData == nil {
-					panic("ToCacheData returns nil cache data")
-				}
-				vector.Entries[i].CachedData = cacheData
-				if entry.Size > 0 && counter.Load() != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-
-			} else {
-				var buf []byte
-				put := ioBufferPool.Get(&buf)
-				defer put.Put()
-				n, err := io.CopyBuffer(entry.WriterForRead, r, buf)
-				if err != nil {
-					return err
-				}
-				if entry.Size > 0 && n != int64(entry.Size) {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-			}
-
-		} else if entry.ReadCloserForRead != nil {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			if entry.Offset > 0 {
-				if _, err := f.Seek(int64(entry.Offset), io.SeekStart); err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-			if entry.ToCacheData.Decode == nil {
-				*entry.ReadCloserForRead = &readCloser{
-					r:         r,
-					closeFunc: f.Close,
-				}
-			} else {
-				buf := new(bytes.Buffer)
-				*entry.ReadCloserForRead = &readCloser{
-					r: io.TeeReader(r, buf),
-					closeFunc: func() error {
-						defer f.Close()
-						cacheData, err := entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), DefaultCacheDataAllocator())
-						if err != nil {
-							return err
-						}
-						if cacheData != nil {
-							panic("ToCacheData returns nil cache data")
-						}
-						vector.Entries[i].CachedData = cacheData
-						return nil
-					},
-				}
-			}
-
-		} else {
-			f, err := os.Open(nativePath)
-			if os.IsNotExist(err) {
-				return moerr.NewFileNotFoundNoCtx(path.File)
-			}
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-
-			if entry.Offset > 0 {
-				_, err = f.Seek(int64(entry.Offset), io.SeekStart)
-				if err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if entry.Size < 0 {
-				data, err := io.ReadAll(r)
-				if err != nil {
-					return err
-				}
-				entry.Data = data
-				entry.Size = int64(len(data))
-
-			} else {
-				if int64(len(entry.Data)) < entry.Size {
-					entry.Data = make([]byte, entry.Size)
-				}
-				n, err := io.ReadFull(r, entry.Data)
-				if err != nil {
-					return err
-				}
-				if int64(n) != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-			}
-
-			if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-				return err
-			}
-
-			vector.Entries[i] = entry
+		if err := readLocalETLEntry(ctx, path.File, nativePath, entry); err != nil {
+			return err
 		}
-
 	}
-
 	return nil
+}
 
+// A synchronous read closes its descriptor here. A returned reader takes
+// ownership of the same open file, including when the caller also used a writer.
+func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry) (err error) {
+	f, err := os.Open(nativePath)
+	if os.IsNotExist(err) {
+		return moerr.NewFileNotFoundNoCtx(path)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil || e.ReadCloserForRead == nil {
+			_ = f.Close()
+		}
+	}()
+
+	size := e.Size
+	if size < 0 {
+		size = math.MaxInt64
+	}
+	readRange := func() *io.SectionReader { return io.NewSectionReader(f, max(e.Offset, 0), size) }
+	a := DefaultCacheDataAllocator()
+	if e.WriterForRead != nil {
+		if err := e.readToWriter(ctx, readRange(), a, path); err != nil || e.ReadCloserForRead == nil {
+			return err
+		}
+	}
+	if e.ReadCloserForRead != nil {
+		e.setReadCloser(ctx, &readCloser{r: readRange(), closeFunc: f.Close}, a)
+		return nil
+	}
+	if e.Size < 0 {
+		data, err := io.ReadAll(readRange())
+		if err != nil {
+			return err
+		}
+		e.Data, e.Size = data, int64(len(data))
+	} else {
+		if cap(e.Data) < int(e.Size) {
+			e.Data = make([]byte, e.Size)
+		} else {
+			e.Data = e.Data[:e.Size]
+		}
+		if _, err := io.ReadFull(readRange(), e.Data); err != nil {
+			return err
+		}
+	}
+	return e.setCachedData(ctx, e.Data, a)
 }
 
 func (l *LocalETLFS) ReadCache(ctx context.Context, vector *IOVector) error {

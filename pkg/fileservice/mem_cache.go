@@ -498,7 +498,7 @@ func (m *MemCache) releaseReservedBytes(bytes int64) {
 }
 
 func (m *MemCache) Read(ctx context.Context, vector *IOVector) error {
-	vector.prepareDecodeAllocation(m)
+	vector.prepareDecodeAllocation(m, vector.Policy)
 	return m.readValues(ctx, vector, true)
 }
 

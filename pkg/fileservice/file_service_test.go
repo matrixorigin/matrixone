@@ -37,8 +37,177 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func newReadContractFS(t *testing.T, backend, root string, disk bool) FileService {
+	t.Helper()
+	cfg := Config{
+		Name: "shared", Backend: backend, DataDir: root,
+		S3:    ObjectStorageArguments{Endpoint: "disk", Bucket: root},
+		Cache: CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)},
+	}
+	if disk {
+		cfg.Cache.DiskCapacity = ptrTo[toml.ByteSize](1 << 20)
+		cfg.Cache.DiskPath = ptrTo(t.TempDir())
+		cfg.Cache.enableDiskCacheForLocalFS = true
+	}
+	fs, err := NewFileService(t.Context(), cfg, nil)
+	require.NoError(t, err)
+	if cached, ok := fs.(CachingFileService); ok {
+		cached.SetAsyncUpdate(false)
+	}
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	return fs
+}
+
+func TestFileServiceLateReadObservesDeletionByAnotherInstance(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		disk    bool
+	}{{"DISK", false}, {"DISK-V2", true}, {"S3", false}, {"S3", true}} {
+		t.Run(fmt.Sprintf("%s/disk-cache=%t", tc.backend, tc.disk), func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			writer, reader := newReadContractFS(t, tc.backend, root, tc.disk), newReadContractFS(t, tc.backend, root, tc.disk)
+			write := func(value string) {
+				t.Helper()
+				require.NoError(t, writer.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{
+					Size: 3, Data: []byte(value),
+				}}}))
+			}
+			read := func(policy Policy) *IOVector {
+				v := &IOVector{FilePath: "object", Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{{
+					Size: 3, ToCacheData: CacheOriginalData,
+				}}}
+				t.Cleanup(v.Release)
+				return v
+			}
+			write("old")
+			late := read(MemoryCacheNoEvict)
+			require.NoError(t, reader.Read(ctx, late))
+			require.Equal(t, "old", string(late.Entries[0].CachedData.Bytes()))
+			require.Equal(t, Policy(MemoryCacheNoEvict|SkipFullFilePreloads), late.Policy)
+			probe := read(0)
+			require.NoError(t, reader.ReadCache(ctx, probe))
+			require.Nil(t, probe.Entries[0].CachedData)
+			// Prime an ordinary entry too. An unprotected late read must
+			// observe storage even if a different reader populated the cache.
+			require.NoError(t, reader.Read(ctx, read(0)))
+			hit := read(0)
+			require.NoError(t, reader.Read(ctx, hit))
+			require.True(t, hit.Entries[0].WasFromCache())
+			require.NoError(t, writer.Delete(ctx, "object"))
+			for _, policy := range []Policy{SkipAllCache, MemoryCacheNoEvict} {
+				err := reader.Read(ctx, read(policy))
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+			}
+			write("new")
+			extra := new(publicationVectorCache)
+			current := read(MemoryCacheNoEvict)
+			current.Caches = []IOVectorCache{extra}
+			require.NoError(t, reader.Read(ctx, current))
+			require.Equal(t, "new", string(current.Entries[0].CachedData.Bytes()))
+			require.False(t, current.Entries[0].WasFromCache())
+			require.Zero(t, extra.reads.Load())
+			require.Zero(t, extra.updates.Load())
+		})
+	}
+}
+
+// A named decoder returns different bytes from the raw extent. Prime it first,
+// then check each caller destination whether the bytes come from disk or storage.
+func TestFileServiceReadDestinations(t *testing.T) {
+	decode := CacheDataConstructor{Format: "test/uppercase", Decode: func(ctx context.Context, r io.Reader, _ []byte, a CacheDataAllocator) (fscache.Data, error) {
+		b, err := io.ReadAll(r)
+		if err != nil {
+			return nil, err
+		}
+		return a.CopyToCacheData(ctx, bytes.ToUpper(b)), nil
+	}}
+	const raw = "payload"
+	for _, backend := range []string{"DISK", "S3", "DISK-ETL", "MEM"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			fs := newReadContractFS(t, backend, t.TempDir(), backend == "DISK" || backend == "S3")
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "obj", Entries: []IOEntry{{Size: int64(len(raw)), Data: []byte(raw)}}}))
+			read := func(policy Policy, entry IOEntry) (*IOVector, error) {
+				entry.Size, entry.ToCacheData = int64(len(raw)), decode
+				v := &IOVector{FilePath: "obj", Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{entry}}
+				err := fs.Read(ctx, v)
+				if err != nil {
+					v.ReleaseReadResultOnError()
+				} else {
+					t.Cleanup(v.Release)
+				}
+				return v, err
+			}
+			_, err := read(0, IOEntry{})
+			require.NoError(t, err)
+			for _, policy := range []Policy{0, SkipDiskCache} {
+				t.Run(fmt.Sprintf("policy-%d", policy), func(t *testing.T) {
+					buf := make([]byte, len(raw))
+					v, err := read(policy, IOEntry{Data: buf})
+					require.NoError(t, err)
+					require.Equal(t, raw, string(buf))
+					require.NotNil(t, v.Entries[0].CachedData)
+					require.Equal(t, "PAYLOAD", string(v.Entries[0].CachedData.Bytes()))
+
+					v, err = read(policy, IOEntry{Data: make([]byte, 0, 1)})
+					require.NoError(t, err)
+					require.Equal(t, raw, string(v.Entries[0].Data))
+
+					var dst bytes.Buffer
+					v, err = read(policy, IOEntry{WriterForRead: &dst})
+					require.NoError(t, err)
+					require.Equal(t, raw, dst.String())
+					require.NotNil(t, v.Entries[0].CachedData)
+					require.Equal(t, "PAYLOAD", string(v.Entries[0].CachedData.Bytes()))
+
+					var rc io.ReadCloser
+					v, err = read(policy, IOEntry{ReadCloserForRead: &rc})
+					require.NoError(t, err)
+					require.NotNil(t, rc)
+					b, err := io.ReadAll(rc)
+					require.NoError(t, err)
+					require.NoError(t, rc.Close())
+					require.Equal(t, raw, string(b))
+					require.NotNil(t, v.Entries[0].CachedData)
+					require.Equal(t, "PAYLOAD", string(v.Entries[0].CachedData.Bytes()))
+				})
+			}
+			t.Run("partial writer failure", func(t *testing.T) {
+				for _, policy := range []Policy{0, SkipDiskCache} {
+					w := &replayPartialErrorWriter{err: context.DeadlineExceeded}
+					_, err := read(policy, IOEntry{WriterForRead: struct{ io.Writer }{w}})
+					require.Equal(t, w.err, err)
+					require.Equal(t, "pay", w.String(), "a sink that accepted bytes must not be retried")
+				}
+			})
+			t.Run("multiple entries and destinations", func(t *testing.T) {
+				var dst bytes.Buffer
+				var rc io.ReadCloser
+				v := &IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+					{Size: 1},
+					{Offset: 1, Size: 2, WriterForRead: &dst, ReadCloserForRead: &rc, ToCacheData: decode},
+				}}
+				require.NoError(t, fs.Read(ctx, v))
+				defer v.Release()
+				require.Equal(t, "p", string(v.Entries[0].Data))
+				require.Equal(t, "ay", dst.String())
+				require.NotNil(t, rc)
+				b, err := io.ReadAll(rc)
+				require.NoError(t, err)
+				require.NoError(t, rc.Close())
+				require.Equal(t, "ay", string(b))
+				require.NotNil(t, v.Entries[1].CachedData)
+				require.Equal(t, "AY", string(v.Entries[1].CachedData.Bytes()))
+			})
+		})
+	}
+}
 
 func testFileService(
 	t *testing.T,

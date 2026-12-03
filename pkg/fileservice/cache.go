@@ -234,7 +234,9 @@ func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, r
 
 	err := read(ctx, vector)
 	if err != nil {
-
+		if dst, ok := err.(*readDestinationError); ok {
+			return dst.error
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			LogEvent(ctx, str_read_cache_exceed_deadline)
 			err = moerr.AttachCause(ctx, err)

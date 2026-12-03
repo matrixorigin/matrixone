@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -457,10 +456,14 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}
 	var source *cacheRead
 	defer func() { source.release() }()
+	mayReadMemoryCache := vector.Policy&SkipMemoryCacheReads == 0
+	mayReadDiskCache := vector.Policy&SkipDiskCacheReads == 0
+	if vector.prepareFileRead(l.memCache) {
+		goto read_local
+	}
 	if len(vector.Caches) > 0 {
 		source = beginCacheRead(vector, l.memCache, l.diskCache)
 	}
-	vector.prepareDecodeAllocation(l.memCache)
 
 	for _, cache := range vector.Caches {
 
@@ -564,8 +567,6 @@ read_disk_cache:
 		}
 	}
 
-	mayReadMemoryCache := vector.Policy&SkipMemoryCacheReads == 0
-	mayReadDiskCache := vector.Policy&SkipDiskCacheReads == 0
 	if mayReadMemoryCache || mayReadDiskCache {
 		// may read caches, merge
 		startLock := time.Now()
@@ -591,6 +592,7 @@ read_disk_cache:
 		}
 	}
 
+read_local:
 	// Count bytes that will be read from local disk (entries that are not done yet)
 	var localDiskReadBytes int64
 	for _, entry := range vector.Entries {
@@ -673,42 +675,13 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				C: bytesCounter,
 			}
 
-			if entry.ToCacheData.Decode != nil {
-				r = io.TeeReader(r, entry.WriterForRead)
-				counter := new(atomic.Int64)
-				cr := &countingReader{
-					R: r,
-					C: counter,
-				}
-				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData.Decode(ctx, cr, nil, entry.allocatorForDecode(l))
-				if err != nil {
-					return err
-				}
-				if cacheData == nil {
-					panic("ToCacheData returns nil cache data")
-				}
-				vector.Entries[i].CachedData = cacheData
-				if entry.Size > 0 && counter.Load() != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
-
-			} else {
-				var buf []byte
-				put := ioBufferPool.Get(&buf)
-				defer put.Put()
-				n, err := io.CopyBuffer(entry.WriterForRead, r, buf)
-				if err != nil {
-					return err
-				}
-				if entry.Size > 0 && n != int64(entry.Size) {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+			if err := vector.Entries[i].readToWriter(ctx, r, l, path.File); err != nil {
+				return err
 			}
+			fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
 
-		} else if entry.ReadCloserForRead != nil {
+		}
+		if entry.ReadCloserForRead != nil {
 			if err := l.handleReadCloserForRead(
 				ctx,
 				vector,
@@ -720,7 +693,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				return err
 			}
 
-		} else {
+		} else if entry.WriterForRead == nil {
 			fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
 			defer put.Put()
 
@@ -769,7 +742,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				}
 			}
 
-			if err = dataEntry.setCachedData(ctx, l); err != nil {
+			if err = dataEntry.setCachedData(ctx, dataEntry.Data, l); err != nil {
 				return err
 			}
 			fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
@@ -828,35 +801,13 @@ func (l *LocalFS) handleReadCloserForRead(
 		C: bytesCounter,
 	}
 
-	if entry.ToCacheData.Decode == nil {
-		*entry.ReadCloserForRead = &readCloser{
-			r: r,
-			closeFunc: func() error {
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
-				return file.Close()
-			},
-		}
-
-	} else {
-		buf := new(bytes.Buffer)
-		*entry.ReadCloserForRead = &readCloser{
-			r: io.TeeReader(r, buf),
-			closeFunc: func() error {
-				defer file.Close()
-				defer fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
-				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
-				if err != nil {
-					return err
-				}
-				if cacheData == nil {
-					panic("ToCacheData returns nil cache data")
-				}
-				vector.Entries[i].CachedData = cacheData
-				return nil
-			},
-		}
-	}
+	vector.Entries[i].setReadCloser(ctx, &readCloser{
+		r: r,
+		closeFunc: func() error {
+			fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+			return file.Close()
+		},
+	}, l)
 
 	return nil
 }

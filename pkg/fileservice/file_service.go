@@ -140,15 +140,16 @@ type IOEntry struct {
 	// when reading, pass -1 to read to the end of file
 	Size int64
 
-	// raw content
-	// when reading, if len(Data) < Size, a new Size-lengthed byte slice will be allocated
+	// Raw content. With no stream destination, a non-nil slice requests the
+	// file bytes even when ToCacheData is set. Read grows it as needed.
 	Data        []byte
 	releaseData func()
 
 	// when reading, if Writer is not nil, write data to it instead of setting Data field
 	WriterForRead io.Writer
 
-	// when reading, if ReadCloser is not nil, set an io.ReadCloser instead of setting Data field
+	// Set a reader over the raw extent. With ToCacheData, consume the range
+	// and close the reader before using CachedData or releasing the vector.
 	ReadCloserForRead *io.ReadCloser
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
