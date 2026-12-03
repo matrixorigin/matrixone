@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -992,6 +993,21 @@ func isDeleteDatabaseRelationDeletedInTxn(db *txnDatabase, accountId uint32, rel
 	}
 	key := genTableKey(accountId, relName, db.databaseId, db.databaseName)
 	return db.getTxn().tableOps.existAndDeleted(key)
+}
+
+// ObserveRelationWritesForTesting registers a post-write callback for one
+// transaction and table on a test CN. The fixture owns the registration.
+func (e *Engine) ObserveRelationWritesForTesting(
+	txnID []byte, tableID uint64, afterWrite func(context.Context) error,
+) (func(), error) {
+	if !moruntime.InTesting(e.service) || len(txnID) == 0 || tableID == 0 || afterWrite == nil {
+		return nil, moerr.NewInvalidStateNoCtx("relation write observer requires a test CN, transaction and table")
+	}
+	observer := &relationWriteTestObserver{txnID: bytes.Clone(txnID), tableID: tableID, afterWrite: afterWrite}
+	if !e.writeTestObserver.CompareAndSwap(nil, observer) {
+		return nil, moerr.NewInvalidStateNoCtx("relation write observer already installed")
+	}
+	return func() { e.writeTestObserver.CompareAndSwap(observer, nil) }, nil
 }
 
 func (e *Engine) New(ctx context.Context, op client.TxnOperator) error {

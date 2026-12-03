@@ -71,12 +71,6 @@ type mysqlValuesList struct {
     hasRowWord bool
 }
 
-func makeInsertValuesClause(values *mysqlValuesList) *tree.ValuesClause {
-    clause := tree.NewValuesClause(values.rows)
-    clause.HasRowWord = values.hasRowWord
-    return clause
-}
-
 func sqlTaskInt64(v any) int64 {
     switch value := v.(type) {
     case int:
@@ -6441,7 +6435,7 @@ replace_stmt:
 replace_data:
     VALUES values_list
     {
-        vc := makeInsertValuesClause($2)
+        vc := tree.NewValuesClause($2.rows)
         $$ = &tree.Replace{
             Rows: tree.NewSelect(vc, nil, nil),
         }
@@ -6454,7 +6448,7 @@ replace_data:
     }
 |   '(' insert_column_list ')' VALUES values_list
     {
-        vc := makeInsertValuesClause($5)
+        vc := tree.NewValuesClause($5.rows)
         $$ = &tree.Replace{
             Columns: $2.Identifiers,
             ColumnNames: $2.Names,
@@ -6463,7 +6457,7 @@ replace_data:
     }
 |   '(' ')' VALUES values_list
     {
-        vc := makeInsertValuesClause($4)
+        vc := tree.NewValuesClause($4.rows)
         $$ = &tree.Replace{
             Rows: tree.NewSelect(vc, nil, nil),
         }
@@ -6834,7 +6828,7 @@ insert_data:
             yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
             goto ret1
         }
-        vc := makeInsertValuesClause($2)
+        vc := tree.NewValuesClause($2.rows)
         $$ = &tree.Insert{
             Rows: tree.NewSelect(vc, nil, nil),
             RowAlias: $3,
@@ -6852,7 +6846,7 @@ insert_data:
             yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
             goto ret1
         }
-        vc := makeInsertValuesClause($5)
+        vc := tree.NewValuesClause($5.rows)
         $$ = &tree.Insert{
             Columns: $2.Identifiers,
             ColumnNames: $2.Names,
@@ -6866,7 +6860,7 @@ insert_data:
             yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
             goto ret1
         }
-        vc := makeInsertValuesClause($4)
+        vc := tree.NewValuesClause($4.rows)
         $$ = &tree.Insert{
             Rows: tree.NewSelect(vc, nil, nil),
             RowAlias: $5,

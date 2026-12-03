@@ -393,8 +393,8 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 	if b.rowAlias != nil {
 		aliasKey := normalizeInsertColumnName(colName)
 		_, incoming := b.rowAlias.cols[aliasKey]
-		_, target := lookupInsertTableColumn(b.tableDef, colName, b.lowerCaseTableNames)
-		if incoming && target {
+		targetIdx, target := lookupInsertTableColumn(b.tableDef, colName, b.lowerCaseTableNames)
+		if incoming && target && !b.tableDef.Cols[targetIdx].Hidden {
 			return nil, moerr.NewInvalidInputf(b.GetContext(),
 				"ambiguous column reference '%s'", astExpr.ColNameOrigin())
 		}

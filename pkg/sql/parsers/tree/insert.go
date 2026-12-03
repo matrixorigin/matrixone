@@ -111,14 +111,20 @@ func (node *Insert) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		node.Rows.Format(ctx)
 	}
+	updateCtx := ctx
 	if node.RowAlias != nil {
+		// The alias names may require quoting in both their declaration
+		// and the UPDATE expressions that refer to them.
+		quoted := *ctx
+		quoted.quoteIdentifier = true
+		updateCtx = &quoted
 		ctx.WriteString(" as ")
-		node.RowAlias.Format(ctx)
+		node.RowAlias.Format(updateCtx)
 	}
 	updates := node.GetOnDuplicateUpdate()
 	if len(updates) > 0 {
 		ctx.WriteString(" on duplicate key update ")
-		updates.Format(ctx)
+		updates.Format(updateCtx)
 	}
 	if node.HasReturning() {
 		ctx.WriteString(" returning ")

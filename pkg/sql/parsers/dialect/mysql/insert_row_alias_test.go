@@ -34,24 +34,30 @@ func TestInsertRowAliasASTAndFormat(t *testing.T) {
 			sql:       "insert into t values (1, 2), (3, 4) as n(x, y) on duplicate key update a = n.x",
 			row:       "n",
 			cols:      tree.IdentifierList{"x", "y"},
-			formatted: "insert into t values (1, 2), (3, 4) as n(x, y) on duplicate key update a = n.x",
+			formatted: "insert into t values (1, 2), (3, 4) as `n`(`x`, `y`) on duplicate key update `a` = `n`.`x`",
 		},
 		{
 			sql:       "insert into t values (1, 2) AS Incoming(X, Y)",
 			row:       "Incoming",
 			cols:      tree.IdentifierList{"X", "Y"},
-			formatted: "insert into t values (1, 2) as Incoming(X, Y)",
+			formatted: "insert into t values (1, 2) as `Incoming`(`X`, `Y`)",
 		},
 		{
 			sql:       "insert into t (b, a) values (2, 1) as incoming",
 			row:       "incoming",
-			formatted: "insert into t (b, a) values (2, 1) as incoming",
+			formatted: "insert into t (b, a) values (2, 1) as `incoming`",
+		},
+		{
+			sql:       "insert into t values (1, 2) as `select`(`x y`, `a``b`) on duplicate key update a = `select`.`a``b`",
+			row:       "select",
+			cols:      tree.IdentifierList{"x y", "a`b"},
+			formatted: "insert into t values (1, 2) as `select`(`x y`, `a``b`) on duplicate key update `a` = `select`.`a``b`",
 		},
 		{
 			sql:       "insert into t set a = 1, b = 2 as incoming(a1, b1)",
 			row:       "incoming",
 			cols:      tree.IdentifierList{"a1", "b1"},
-			formatted: "insert into t (a, b) values (1, 2) as incoming(a1, b1)",
+			formatted: "insert into t (a, b) values (1, 2) as `incoming`(`a1`, `b1`)",
 		},
 	}
 
@@ -68,7 +74,9 @@ func TestInsertRowAliasASTAndFormat(t *testing.T) {
 
 		roundTripped, err := ParseOne(context.Background(), formatted, 1)
 		require.NoError(t, err, formatted)
-		require.Equal(t, formatted, tree.String(roundTripped, dialect.MYSQL))
+		reparsed := roundTripped.(*tree.Insert)
+		require.Equal(t, insertStmt.RowAlias, reparsed.RowAlias)
+		require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
 	}
 }
 

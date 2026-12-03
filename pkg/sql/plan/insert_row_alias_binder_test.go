@@ -30,44 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This is the internal bound-plan walk contract, not an expansion of the
-// supported row-alias RHS subquery admission boundary.
-func TestInsertRowAliasSubqueryRetargetsIndexSearchExpressions(t *testing.T) {
-	const oldTag, newTag, otherTag int32 = 11, 22, 33
-	column := func(tag, pos int32) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: pos}}}
-	}
-	query, limit, budget := column(oldTag, 0), column(oldTag, 1), column(oldTag, 2)
-	filter, lower, upper := column(oldTag, 3), column(oldTag, 4), column(otherTag, 5)
-	correlated := &planpb.Expr{Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: oldTag, ColPos: 6, Depth: 1}}}
-	scan := &planpb.IndexSearchScan{
-		Index:        &planpb.IndexDef{IndexName: "idx", IndexAlgo: "ivfflat"},
-		QueryPayload: query, CandidateLimit: limit,
-		AlgoExprNames: []string{"first_round_limit"}, AlgoExprs: []*planpb.Expr{budget},
-		PreFilters:    []*planpb.Expr{filter, correlated},
-		DistanceRange: &planpb.DistRange{LowerBound: lower, UpperBound: upper},
-	}
-	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{{
-		NodeId: 0, NodeType: planpb.Node_INDEX_SEARCH_SCAN, IndexSearchScan: scan,
-	}}}}
-	root := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{NodeId: 0}}}
-	builder.rewriteInsertSubqueryOuterTag(root, oldTag, newTag)
-	for pos, expr := range []*planpb.Expr{query, limit, budget, filter, lower} {
-		require.Equal(t, newTag, expr.GetCol().RelPos)
-		require.Equal(t, int32(pos), expr.GetCol().ColPos)
-	}
-	require.Equal(t, otherTag, upper.GetCol().RelPos)
-	require.Equal(t, int32(5), upper.GetCol().ColPos)
-	require.Equal(t, newTag, correlated.GetCorr().RelPos)
-	require.Equal(t, int32(6), correlated.GetCorr().ColPos)
-	require.Equal(t, int32(1), correlated.GetCorr().Depth)
-	// Repeating the walk must not alter unrelated identity or offsets.
-	builder.rewriteInsertSubqueryOuterTag(root, oldTag, newTag)
-	require.Equal(t, newTag, budget.GetCol().RelPos)
-	require.Equal(t, otherTag, upper.GetCol().RelPos)
-	require.Equal(t, int32(1), correlated.GetCorr().Depth)
-}
-
 func testInsertAliasTable() *planpb.TableDef {
 	return &planpb.TableDef{
 		Name: "t",
@@ -408,16 +370,6 @@ func TestInsertRowAliasColumnNamesIgnoreTableCaseSetting(t *testing.T) {
 	require.ErrorContains(t, err, "column name")
 }
 
-func TestInsertRowAliasFallbackCollectsNestedParameters(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL,
-		"insert into t values (1) as n on duplicate key update a = case when ? then n.a + ? else (select ?) end", 1,
-	)
-	require.NoError(t, err)
-	insert := stmt.(*tree.Insert)
-	require.Equal(t, []int{1, 2, 3}, collectParamExprOffsets(insert.OnDuplicateUpdate[0].Expr))
-}
-
 func TestInsertRowAliasValidationEdges(t *testing.T) {
 	tableDef := testInsertAliasTable()
 	tests := []struct {
@@ -464,7 +416,6 @@ func TestInsertRowAliasSourceColumnResolutionEdges(t *testing.T) {
 	require.Error(t, err)
 	_, err = builder.getInsertColsForRowAlias(tree.IdentifierList{"missing"}, tableDef)
 	require.Error(t, err)
-	require.Nil(t, cloneInsertRowsForGeneratedRewrite(nil))
 }
 
 func TestInsertRowAliasUpdateTargetValidationEdges(t *testing.T) {
@@ -538,17 +489,6 @@ func TestInsertRowAliasBinderResolvesBareAndRejectsQualifiedEdges(t *testing.T) 
 
 	_, err = binder.BindColRef(testInsertAliasName("missing"), 0, true)
 	require.Error(t, err)
-}
-
-func TestInsertRowAliasParamOffsetsHandleEmptyExpressions(t *testing.T) {
-	require.Nil(t, collectParamExprOffsets(nil))
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL,
-		"insert into t values (1) as n on duplicate key update a = 1", 1,
-	)
-	require.NoError(t, err)
-	insert := stmt.(*tree.Insert)
-	require.Nil(t, collectParamExprOffsets(insert.OnDuplicateUpdate[0].Expr))
 }
 
 // The approved row-alias subset excludes all RHS subqueries, including an

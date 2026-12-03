@@ -17,12 +17,18 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/stretchr/testify/require"
 )
 
@@ -154,5 +160,126 @@ func TestInsertRowAliasSQLContracts(t *testing.T) {
 		exec("delete from keyed where id=2")
 		exec("insert into keyed values(1,99,88) as n on duplicate key update b=n.b")
 		scalar("select concat(a,',',b) from keyed", "13,88")
+	})
+}
+
+func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		peer, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer peer.Close()
+
+		const schema = "odku_workspace_rollback"
+		const table = schema + ".writes"
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
+		defer func() {
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := conn.ExecContext(rollbackCtx, "rollback")
+			require.NoError(t, err)
+		}()
+		exec := func(conn *sql.Conn, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		check := func(conn *sql.Conn, where string, count, sum int) {
+			t.Helper()
+			var rows, values int
+			query := "select count(*), sum(v) from " + table + " where " + where
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&rows, &values))
+			require.Equal(t, count, rows)
+			require.Equal(t, sum, values)
+		}
+
+		exec(conn, "create database "+schema)
+		exec(conn, "create table "+table+" (id int primary key, v int not null)")
+		exec(conn, "insert into "+table+" values (1, 10)")
+		exec(conn, "set sql_mode = 'STRICT_TRANS_TABLES'")
+		var stmt strings.Builder
+		stmt.WriteString("insert into " + table + " values ")
+		for id := 1; id <= 8193; id++ {
+			if id != 1 {
+				stmt.WriteByte(',')
+			}
+			fmt.Fprintf(&stmt, "(%d,%d)", id, id+10)
+		}
+		stmt.WriteString(" as n(k,x) on duplicate key update v=n.x")
+		prepared, err := conn.PrepareContext(ctx, stmt.String())
+		require.NoError(t, err)
+		defer prepared.Close()
+
+		var connID, tableID uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
+		require.NoError(t, peer.QueryRowContext(ctx,
+			"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='writes'", schema).Scan(&tableID))
+		store := cn.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
+		observe := func(afterWrite func(context.Context) error) func() {
+			t.Helper()
+			var txnHex string
+			require.NoError(t, peer.QueryRowContext(ctx, "select s.txn_id from mo_sessions() as s where s.conn_id=?", connID).Scan(&txnHex))
+			txnID, err := hex.DecodeString(txnHex)
+			require.NoError(t, err)
+			stop, err := store.ObserveRelationWritesForTesting(txnID, tableID, afterWrite)
+			require.NoError(t, err)
+			return stop
+		}
+
+		exec(conn, "begin")
+		exec(conn, "insert into "+table+" values (90000, 90)")
+		var observed atomic.Int32
+		const fixtureErr = "test workspace write rejected after staging"
+		stop := observe(func(ctx context.Context) error {
+			if observed.Add(1) == 2 {
+				return moerr.NewInternalError(ctx, fixtureErr)
+			}
+			return ctx.Err()
+		})
+		defer stop()
+
+		// A separate transaction on the same table does not enter the observer.
+		exec(peer, "insert into "+table+" values (90001, 91)")
+		check(peer, "id=90001", 1, 91)
+		require.Zero(t, observed.Load())
+		_, err = conn.ExecContext(ctx, "insert into "+table+
+			" values (1, NULL), (2, 12) as n(k,x) on duplicate key update v=n.x")
+		var wire *mysql.MySQLError
+		require.ErrorAs(t, err, &wire)
+		require.Equal(t, uint16(1048), wire.Number)
+		require.Zero(t, observed.Load())
+
+		_, err = prepared.ExecContext(ctx)
+		require.ErrorAs(t, err, &wire)
+		require.Contains(t, wire.Message, fixtureErr)
+		require.EqualValues(t, 2, observed.Load())
+		check(conn, "id<=90000", 2, 100)
+		check(peer, "id<=90000", 1, 10)
+		stop()
+		exec(conn, "rollback")
+		check(conn, "id<=90000", 1, 10)
+
+		exec(conn, "begin")
+		observed.Store(0)
+		stopRetry := observe(func(ctx context.Context) error {
+			observed.Add(1)
+			return ctx.Err()
+		})
+		defer stopRetry()
+		_, err = prepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, observed.Load())
+		check(conn, "id<=90000", 8193, 33648651)
+		exec(conn, "commit")
+		check(peer, "id<=90000", 8193, 33648651)
 	})
 }

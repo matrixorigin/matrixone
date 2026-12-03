@@ -141,10 +141,6 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 			return 0, moerr.NewInvalidInput(builder.GetContext(),
 				"INSERT row aliases are supported only for VALUES or SET")
 		}
-		if values.HasRowWord {
-			return 0, moerr.NewInvalidInput(builder.GetContext(),
-				"VALUES ROW(...) does not support an INSERT row alias")
-		}
 		// Validate against the original INSERT column order. Generated columns
 		// written as DEFAULT are removed from the executable source later, but
 		// their names still occupy an alias position and are remapped by target
@@ -3351,64 +3347,20 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	} else if len(astUpdateExprs) == 1 && astUpdateExprs[0] == nil {
 		onDupAction = plan.Node_IGNORE
-	} else if isFakePK && firstUniqueIdxPos < 0 && !builder.isInsertIgnore {
-		// No primary key and no unique key: a duplicate can never occur, so the
-		// modern dedup+MULTI_UPDATE has no key to represent ON DUPLICATE KEY
-		// UPDATE. The statement is semantically a plain INSERT, but a prepared
-		// statement still carries the update clause's parameter markers, which
-		// the modern plan would drop (parameters are collected from the bound
-		// plan tree). Defer this degenerate corner to the legacy planner, which
-		// keeps the parameters and inserts the row. Row aliases still have to be
-		// fully name/type checked before the fallback discards the update clause.
-		if rowAlias != nil {
-			binder := NewOndupUpdateBinder(
-				builder.GetContext(), builder, bindCtx, scanTag, selectTag, tableDef,
-				dmlCtx.targetDBName, dmlCtx.targetTableName, builder.compCtx.GetLowerCaseTableNames(),
-				rowAlias,
-			)
-			previousBinder := bindCtx.binder
-			bindCtx.binder = binder
-			defer func() { bindCtx.binder = previousBinder }()
-			for _, astUpdateExpr := range astUpdateExprs {
-				colIdx, ok := lookupInsertTableColumn(tableDef, astUpdateExpr.Names[0].ColName(), builder.compCtx.GetLowerCaseTableNames())
-				if !ok {
-					return 0, moerr.NewBadFieldErrorf(builder.GetContext(),
-						"invalid input: column '%s' does not exist", astUpdateExpr.Names[0].ColNameOrigin())
-				}
-				colDef := tableDef.Cols[colIdx]
-				if _, ok := astUpdateExpr.Expr.(*tree.DefaultVal); ok {
-					if colDef.GeneratedCol != nil {
-						continue
-					}
-					if colDef.Typ.AutoIncr {
-						return 0, moerr.NewUnsupportedDML(builder.GetContext(), "auto_increment default value")
-					}
-					continue
-				}
-				if colDef.GeneratedCol != nil {
-					return 0, moerr.NewInvalidInputf(builder.GetContext(),
-						"the value specified for generated column '%s' in table '%s' is not allowed",
-						colDef.Name, tableDef.Name)
-				}
-				updateExpr, err := binder.BindAssignmentExpr(astUpdateExpr.Expr, colDef.Typ)
-				if err != nil {
-					return 0, err
-				}
-				// Validate scalar assignment before discarding the unreachable arm.
-				// This builds the same conversion as keyed ODKU without evaluating it.
-				if _, err := builder.forceAssignmentCastExpr(updateExpr, colDef.Typ, builder.isInsertIgnore, colDef.Name); err != nil {
-					return 0, err
-				}
-			}
-		}
-		// Signalled distinctly so only this case (not real PK/unique-key ODKU)
-		// is allowed to fall back.
-		return 0, moerr.NewUnsupportedDML(builder.GetContext(), noPkOnDupUpdateCause)
 	} else {
 		canConflict := !isFakePK || firstUniqueIdxPos >= 0
 		onDupAction = plan.Node_UPDATE
 		if !canConflict {
-			onDupAction = plan.Node_IGNORE
+			// Keep the legacy no-key route. For a row alias, validate its
+			// assignments here and use the ordinary modern INSERT action.
+			// Prepare retains discarded RHS markers from the source AST.
+			if !builder.isInsertIgnore && rowAlias == nil {
+				return 0, moerr.NewUnsupportedDML(builder.GetContext(), noPkOnDupUpdateCause)
+			}
+			onDupAction = plan.Node_FAIL
+			if builder.isInsertIgnore {
+				onDupAction = plan.Node_IGNORE
+			}
 		}
 
 		binder := NewOndupUpdateBinder(
@@ -3868,7 +3820,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// row at the same column positions. Retarget from the original binding.
 	if selectTag != updateInputTag {
 		for _, expr := range updateColExprList {
-			builder.rewriteInsertSubqueryOuterTag(expr, updateInputTag, selectTag)
+			replaceColRefTag(expr, updateInputTag, selectTag)
 		}
 	}
 
@@ -5409,180 +5361,6 @@ func buildODKUPKIdentityGuard(builder *QueryBuilder, oldPrimaryKey, candidate *p
 	return guard, nil
 }
 
-// rewriteInsertSubqueryOuterTag retargets references to the incoming INSERT
-// row after constraint checking or target arbitration changes its projection.
-// Legacy ODKU can retain bound subquery plans, so follow their correlation
-// predicates as well as the outer expressions and dependent captures.
-func (builder *QueryBuilder) rewriteInsertSubqueryOuterTag(expr *plan.Expr, oldTag, newTag int32) {
-	if expr == nil || oldTag == newTag {
-		return
-	}
-
-	visitedNodes := make(map[int32]struct{})
-	var rewriteExpr func(*plan.Expr)
-	var rewriteNode func(int32)
-
-	rewriteExpr = func(current *plan.Expr) {
-		if current == nil {
-			return
-		}
-		switch impl := current.Expr.(type) {
-		case *plan.Expr_Col:
-			if impl.Col != nil && impl.Col.RelPos == oldTag {
-				impl.Col.RelPos = newTag
-			}
-		case *plan.Expr_Corr:
-			if impl.Corr != nil && impl.Corr.RelPos == oldTag {
-				impl.Corr.RelPos = newTag
-			}
-		case *plan.Expr_F:
-			if impl.F != nil {
-				for _, arg := range impl.F.Args {
-					rewriteExpr(arg)
-				}
-			}
-		case *plan.Expr_Lit:
-			if impl.Lit != nil {
-				rewriteExpr(impl.Lit.Src)
-			}
-		case *plan.Expr_List:
-			if impl.List != nil {
-				for _, item := range impl.List.List {
-					rewriteExpr(item)
-				}
-			}
-		case *plan.Expr_Sub:
-			if impl.Sub != nil {
-				rewriteExpr(impl.Sub.Child)
-				rewriteNode(impl.Sub.NodeId)
-			}
-		case *plan.Expr_Dependent:
-			if impl.Dependent != nil {
-				// Comparison uses the dependent executor's local tuple.
-				for _, inputs := range [][]*plan.Expr{impl.Dependent.Inputs, impl.Dependent.Lhs} {
-					for _, input := range inputs {
-						rewriteExpr(input)
-					}
-				}
-			}
-		case *plan.Expr_W:
-			if impl.W == nil {
-				return
-			}
-			rewriteExpr(impl.W.WindowFunc)
-			for _, item := range impl.W.PartitionBy {
-				rewriteExpr(item)
-			}
-			for _, order := range impl.W.OrderBy {
-				if order != nil {
-					rewriteExpr(order.Expr)
-				}
-			}
-			if impl.W.Frame != nil {
-				if impl.W.Frame.Start != nil {
-					rewriteExpr(impl.W.Frame.Start.Val)
-				}
-				if impl.W.Frame.End != nil {
-					rewriteExpr(impl.W.Frame.End.Val)
-				}
-			}
-		}
-	}
-
-	rewriteNode = func(nodeID int32) {
-		if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
-			return
-		}
-		if _, ok := visitedNodes[nodeID]; ok {
-			return
-		}
-		visitedNodes[nodeID] = struct{}{}
-		node := builder.qry.Nodes[nodeID]
-		if node == nil {
-			return
-		}
-		for _, childID := range node.Children {
-			rewriteNode(childID)
-		}
-
-		visitExprList := func(exprs []*plan.Expr) {
-			for _, item := range exprs {
-				rewriteExpr(item)
-			}
-		}
-		visitExprList([]*plan.Expr{
-			node.Limit, node.Offset, node.Interval, node.Sliding, node.Timestamp,
-			node.WEnd, node.GapFillStart, node.GapFillEnd,
-		})
-		visitExprList(node.OnList)
-		visitExprList(node.FilterList)
-		visitExprList(node.ProjectList)
-		visitExprList(node.GroupBy)
-		visitExprList(node.AggList)
-		visitExprList(node.WinSpecList)
-		visitExprList(node.TblFuncExprList)
-		visitExprList(node.BlockFilterList)
-		visitExprList(node.FillVal)
-		visitExprList(node.OnUpdateExprs)
-		visitExprList(node.TimeWindowPartitionBy)
-		visitExprList(node.PhysicalEqualityKeyList)
-		for _, order := range node.OrderBy {
-			if order != nil {
-				rewriteExpr(order.Expr)
-			}
-		}
-
-		if param := node.IndexReaderParam; param != nil {
-			rewriteExpr(param.Limit)
-			for _, order := range param.OrderBy {
-				if order != nil {
-					rewriteExpr(order.Expr)
-				}
-			}
-			if param.DistRange != nil {
-				rewriteExpr(param.DistRange.LowerBound)
-				rewriteExpr(param.DistRange.UpperBound)
-			}
-		}
-		if scan := node.IndexSearchScan; scan != nil {
-			rewriteExpr(scan.QueryPayload)
-			rewriteExpr(scan.CandidateLimit)
-			visitExprList(scan.AlgoExprs)
-			visitExprList(scan.PreFilters)
-			if scan.DistanceRange != nil {
-				rewriteExpr(scan.DistanceRange.LowerBound)
-				rewriteExpr(scan.DistanceRange.UpperBound)
-			}
-		}
-		for _, target := range node.LockTargets {
-			if target != nil {
-				rewriteExpr(target.LockRows)
-			}
-		}
-		if rowset := node.RowsetData; rowset != nil {
-			for _, col := range rowset.Cols {
-				if col == nil {
-					continue
-				}
-				for _, row := range col.Data {
-					if row != nil {
-						rewriteExpr(row.Expr)
-					}
-				}
-			}
-		}
-		if preInsert := node.PreInsertCtx; preInsert != nil {
-			rewriteExpr(preInsert.CompPkeyExpr)
-			rewriteExpr(preInsert.ClusterByExpr)
-		}
-		if dedup := node.DedupJoinCtx; dedup != nil {
-			visitExprList(dedup.UpdateColExprList)
-		}
-	}
-
-	rewriteExpr(expr)
-}
-
 // isAlterCopyFakePrimaryKey admits only the row identity preserved by the
 // engine-owned COPY statement for this destination. Ordinary SQL has no COPY
 // authority, and other hidden columns are never explicit insert targets.
@@ -5831,15 +5609,9 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	// Strip generated columns with DEFAULT values from INSERT column list.
 	// MySQL allows INSERT INTO t(gen_col) VALUES(DEFAULT) — silently ignore those columns.
 	cleanedCols := astCols
-	effectiveRows := astRows
 	implicitValueColumnsHandled := false
 	if astCols != nil {
-		// stripGeneratedDefaultCols rewrites the ValuesClause in place. Keep that
-		// rewrite local to the modern source so an unsupported modern route can
-		// retry the original statement through the legacy fallback without a
-		// column/value width mismatch.
-		effectiveRows = cloneInsertRowsForGeneratedRewrite(astRows)
-		cleanedCols, effectiveRows, err = builder.stripGeneratedDefaultCols(astCols, effectiveRows, tableDef)
+		cleanedCols, rowsForInsert, err = builder.stripGeneratedDefaultCols(astCols, rowsForInsert, tableDef)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
@@ -5858,7 +5630,6 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 			if err != nil {
 				return 0, nil, nil, -1, err
 			}
-			effectiveRows = rowsForInsert
 		}
 	}
 
@@ -5870,7 +5641,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	}
 
 	var astSelect *tree.Select
-	switch selectImpl := effectiveRows.Select.(type) {
+	switch selectImpl := rowsForInsert.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
 		isAllDefault := false
@@ -5906,7 +5677,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		insertColumns = valueScanColumns
 
 	case *tree.SelectClause, *tree.UnionClause:
-		astSelect = effectiveRows
+		astSelect = astRows
 
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
@@ -5976,24 +5747,6 @@ func (builder *QueryBuilder) insertDecimalRadixAssignment(nodeID int32, pos int,
 	nullValue.Typ = radix.Typ
 	nullValue.Typ.NotNullable = false
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*Expr{isNull, nullValue, radix})
-}
-
-func cloneInsertRowsForGeneratedRewrite(rows *tree.Select) *tree.Select {
-	if rows == nil {
-		return nil
-	}
-	clone := *rows
-	if values, ok := rows.Select.(*tree.ValuesClause); ok {
-		valuesClone := *values
-		valuesClone.Rows = make([]tree.Exprs, len(values.Rows))
-		for i, row := range values.Rows {
-			if row != nil {
-				valuesClone.Rows[i] = append(tree.Exprs(nil), row...)
-			}
-		}
-		clone.Select = &valuesClone
-	}
-	return &clone
 }
 
 // castInsertSourceColumn casts one bound source column to its target column

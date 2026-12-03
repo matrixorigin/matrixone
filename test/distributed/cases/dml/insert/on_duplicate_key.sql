@@ -477,42 +477,10 @@ select a, g from t_odku_hidden_alias order by a;
 insert into t_odku_hidden_alias values () as n(x, y) on duplicate key update __mo_fake_pk_col = n.x;
 insert into t_odku_hidden_alias values () as n(x, y) on duplicate key update a = t_odku_hidden_alias.__mo_fake_pk_col;
 select a, g from t_odku_hidden_alias order by a;
+insert into t_odku_hidden_alias values (9, default) as n(__mo_fake_pk_col, y) on duplicate key update a = __mo_fake_pk_col;
+insert into t_odku_hidden_alias (g) values (default), (default) as n(y) on duplicate key update a = n.y;
+select a, g from t_odku_hidden_alias order by a;
 drop table t_odku_hidden_alias;
-
--- #28160: actual main-table writes before a later batch fails (ValueScan boundary 8192).
--- Fail at the second successful write and verify statement rollback before retrying the same prepared SQL.
--- The observation point runs after successful engine writes, never on constructed batches.
-set @r8_old_group_concat = @@group_concat_max_len;
-set group_concat_max_len = 1048576;
-create table t_odku_action_batches (id int primary key, v int not null);
-insert into t_odku_action_batches values (1, 10);
-set @r8_fault_enabled = enable_fault_injection();
-set @r8_added = add_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches', ':::', 'echo', 0, '');
-set @r8_added = add_fault_point('row_alias_batch_count', ':::', 'getcount', 0, 'fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches');
-insert into t_odku_action_batches values (1, NULL), (2, 12) as n(id, v) on duplicate key update v = n.v;
-select trigger_fault_point('row_alias_batch_count') = 0 as no_action_on_first_batch_error;
-set @r8_batch_sql = (select concat('insert into t_odku_action_batches values ', group_concat(concat('(', result, ',', result + 10, ')') order by result separator ','), ' as n(id,v) on duplicate key update v=n.v') from generate_series(1, 8193) g);
-prepare row_alias_batch from @r8_batch_sql;
-start transaction;
-insert into t_odku_action_batches values (90000, 90);
-set @r8_removed = remove_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches');
-set @r8_added = add_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches', '2:2::', 'echo', 1, '');
-execute row_alias_batch;
-select trigger_fault_point('row_alias_batch_count') = 2 as both_batches_reached_main_table;
-select count(*) = 2 and sum(v) = 100 as failed_statement_rows_rolled_back from t_odku_action_batches;
-rollback;
-select count(*) = 1 and sum(v) = 10 as transaction_marker_rolled_back from t_odku_action_batches;
-set @r8_removed = remove_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches');
-set @r8_added = add_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches', ':::', 'echo', 0, '');
-execute row_alias_batch;
-select trigger_fault_point('row_alias_batch_count') = 2 as two_real_write_batches;
-select count(*) = 8193 and sum(v) = 33648651 as reused_statement_data from t_odku_action_batches;
-deallocate prepare row_alias_batch;
-set @r8_removed = remove_fault_point('fj/sql/main_table_write/on_duplicate_key/t_odku_action_batches');
-set @r8_removed = remove_fault_point('row_alias_batch_count');
-set @r8_fault_disabled = disable_fault_injection();
-drop table t_odku_action_batches;
-set group_concat_max_len = @r8_old_group_concat;
 
 -- #28160: no-key legacy ODKU and prepared-statement compatibility controls.
 drop table if exists t_odku_correlated_nokey;

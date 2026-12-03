@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -181,7 +180,7 @@ func (update *MultiUpdate) check_null_and_insert_main_table(
 		return err
 	}
 	analyzer.AddWrittenRows(int64(newRowCount))
-	return observeMainTableWrite(proc, updateCtx)
+	return nil
 }
 
 func (update *MultiUpdate) insert_secondary_index_table(
@@ -272,10 +271,7 @@ func (update *MultiUpdate) insert_table(
 		return err
 	}
 	analyzer.AddWrittenRows(int64(writeBatch.RowCount()))
-	if info.tableType == UpdateMainTable {
-		return observeMainTableWrite(proc, updateCtx)
-	}
-	return nil
+	return
 }
 
 // checkZeroTemporalInStrictMode also enforces the unconditional lower bound for
@@ -364,18 +360,4 @@ func (update *MultiUpdate) check_null_and_insert_table(
 		analyzer.AddWrittenRows(int64(insertBatch.RowCount()))
 	}
 	return
-}
-
-// observeMainTableWrite runs after a successful Relation.Write. A nonzero ECHO
-// result injects an error so tests can exercise rollback after a real write.
-func observeMainTableWrite(proc *process.Process, updateCtx *MultiUpdateCtx) error {
-	if !fault.Status() || updateCtx.ObjRef == nil {
-		return nil
-	}
-	code, _, _ := fault.TriggerFaultWithContext(proc.Ctx, "fj/sql/main_table_write/"+
-		updateCtx.ObjRef.SchemaName+"/"+updateCtx.ObjRef.ObjName)
-	if code != 0 {
-		return moerr.NewInternalError(proc.Ctx, "injected error after main-table write")
-	}
-	return nil
 }

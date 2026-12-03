@@ -1023,10 +1023,9 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 		pks: []int{0},
 	}
 
-	// A synthetic-PK table without any usable unique key exercises the legacy
-	// plain-insert fallback.  The stored generated column lets planner tests
-	// verify that an INSERT ... (generated_col) VALUES(DEFAULT) source is
-	// trimmed consistently before that fallback is built.
+	// A synthetic-PK table without a usable unique key exercises alias
+	// validation when the UPDATE arm is unreachable. Keep a generated column
+	// to check that stripping its DEFAULT slot preserves the source mapping.
 	constraintTestSchema["fake_pk_no_unique_gen"] = &Schema{
 		tblId: 88903,
 		cols: []col{

@@ -71,8 +71,8 @@ direct expressions when they contain no subquery.
 | Any subquery in a new row-alias ODKU RHS, including uncorrelated scalar/`EXISTS`/`IN`, correlated, nested, and multi-row forms | Rejected in this revision | `ErrUnsupportedDML` before key lookup/flatten/build; exact wire error is specified below; no target mutation and the connection remains usable |
 | Legacy target-correlated ODKU subquery without a row alias | Supported where `main` supports it | Keep #30116 dependent execution, local name resolution, and the existing no-key behavior |
 | Legacy uncorrelated ODKU subquery and other legacy forms without a row alias | Compatibility preserved | Result, error code/text, diagnostics, and state match the target `main` revision |
-| No-key fallback with a direct row-alias RHS and generated-column `DEFAULT` | Supported boundary | Preserve generated slots while validating the alias mapping, accept `DEFAULT`, materialize the generated value, remap by target identity, discard the unreachable UPDATE arm, and perform the ordinary insert |
-| No-key fallback with a row-alias RHS containing a subquery | Rejected by the same pre-fallback gate | Return the row-alias subquery error without evaluating the unreachable subquery or partially inserting |
+| No-key target with a direct row-alias RHS and generated-column `DEFAULT` | Supported boundary | Preserve generated slots while validating the alias mapping, accept `DEFAULT`, materialize the generated value, remap by target identity, discard the unreachable UPDATE arm, and perform the ordinary insert |
+| No-key target with a row-alias RHS containing a subquery | Rejected by the same pre-binding gate | Return the row-alias subquery error without evaluating the unreachable subquery or partially inserting |
 | `INSERT ... SELECT`, `VALUES ROW(...)`, `REPLACE`, `INSERT OVERWRITE` row-alias forms | Rejected | Parser/planner error with no partial target mutation |
 
 The mapping-count rule is fixed before generated/default rewriting:
@@ -97,7 +97,7 @@ The mapping-count rule is fixed before generated/default rewriting:
   fails before any row is changed.
 
 For example, this explicit generated-column slot is supported on the no-key
-fallback path and produces `(a, g) = (1, 2)`:
+INSERT path and produces `(a, g) = (1, 2)`:
 
 ```sql
 CREATE TABLE t(a INT, g INT GENERATED ALWAYS AS (a + 1) STORED);
@@ -152,8 +152,9 @@ column legality is then checked against the source/assignment expression:
 execution. An AST-only walk rejects any RHS subquery before recursive
 binding or the keyed/no-key decision. The binder applies the same rejection
 if SQL UDF expansion introduces a subquery. A direct RHS enters ordinary
-name and type binding. The no-key fallback validates the row-alias UPDATE arm,
-retains its prepared parameter offsets, and discards the unreachable action.
+name and type binding. A row-alias INSERT on a no-key table validates the
+UPDATE arm through the common binder and discards the unreachable action.
+Prepare retains parameter ordinals from the original SQL AST.
 Legacy statements use the existing `main` binding and fallback paths.
 
 ## Error contract
@@ -309,16 +310,16 @@ corresponding control is `NOT_RUN`. The frozen September baseline used
 SQLSTATE `23000`, and `Column 'v' cannot be null`. Assert the packet for the
 tested revision alongside the transaction state.
 
-The implementation's two-batch BVT exercises statement rollback after real
-writes. First, submit an invalid offered row and assert zero observed writes.
-Then prepare a row-alias statement with 8193 valid rows. Begin a transaction,
-write a marker, and use the table-scoped post-write fault point to return an
-error on its second invocation. Require two completed main-table writes,
-the injected error, and only the seed and marker visible before explicit
-`ROLLBACK`. After rollback, require only the seed. Disarm the error and execute
-the same prepared statement again, asserting two writes and the final rows.
-The fault point runs after `Relation.Write`, so its count measures real writes
-independently of the textual order of the offered rows.
+The implementation's two-batch SQL integration test exercises statement
+rollback after real writes. Its embedded test CN observes successful workspace
+writes for the target transaction and table only. First, submit an invalid
+offered row and assert zero observed writes. Then execute one prepared
+row-alias statement with 8193 valid rows. The observer returns an error after
+its second write. Assert both writes, the exact retained seed and transaction
+marker, and the unchanged committed view from a second connection. After
+explicit ROLLBACK, execute the same prepared statement in a fresh transaction,
+observe both writes, and verify the committed rows. The test also asserts that
+a separate transaction's write to the same table never enters the observer.
 
 Prepared reuse is a separate implementation-head binary-protocol control. One
 `COM_STMT_PREPARE` creates this statement and is retained for all three
@@ -422,9 +423,8 @@ validation; it must not be used to justify evaluating a row-alias subquery.
   value to the wrong target identity or expose hidden columns.
 - Allowing eager subquery build and relying on an `ON` predicate is unsound:
   the build side can fail before the predicate or duplicate decision runs.
-- Treating no-key fallback as a subquery exemption is unsound because the
-  decision to take that fallback is made after the unsafe expression could be
-  built.
+- Exempting no-key targets from the subquery gate would allow an UPDATE
+  expression to be built before conflict arbitration.
 
 ## Acceptance evidence required from the implementation PR
 
@@ -438,11 +438,11 @@ before merge. Items 6–7 cover the post-merge QA handoff.
    widths, generated-column `DEFAULT` slots, reading a materialized generated
    value through the row alias, rejection of non-`DEFAULT` generated writes,
    hidden columns, legacy local shadowing, ambiguous names, direct no-key
-   fallback, the AST and UDF-expansion subquery gates, and complete parameter
+   INSERT, the AST and UDF-expansion subquery gates, and complete parameter
    traversal. Run the SQL integration tests for binding and execution
    through the public SQL entry point.
 3. BVT controls for an empty keyed target, a duplicate keyed target, a no-key
-   direct fallback, a no-key row-alias subquery rejection, direct aliases,
+   direct INSERT, a no-key row-alias subquery rejection, direct aliases,
    explicit and implicit generated-column slots, `VALUES()` all-default input
    with an ordinary default column and with a generated column, reading the
    materialized generated value, `generated_col = DEFAULT`, rejection of
@@ -452,8 +452,8 @@ before merge. Items 6–7 cover the post-merge QA handoff.
    rejected grammar shape. The transaction/error envelope compares fresh
    seeds with legacy `VALUES(v)` on the target `main` revision and row-alias
    syntax on the implementation head. Assert errno, SQLSTATE, exact text,
-   transaction-visible rows, rollback, and follow-up results. The two-batch
-   observer checks for completed writes and statement rollback on the
+   transaction-visible rows, rollback, and follow-up results. The two-batch SQL integration
+   fixture checks for completed writes and statement rollback on the
    implementation head.
 4. A defect-control run at the exact implementation head
    `dd2b0b38f056ac56671a5d78c9de33b68b06ef07` showing the eager-build failure
@@ -481,7 +481,7 @@ before merge. Items 6–7 cover the post-merge QA handoff.
 ## Approval checklist
 
 - [ ] The maintainer accepts the supported/rejected matrix above, including
-      the same pre-fallback rejection for keyed and no-key row-alias subqueries.
+      the same pre-binding rejection for keyed and no-key row-alias subqueries.
 - [ ] The maintainer accepts the legacy ODKU compatibility rule and fixed
       baseline corpus.
 - [ ] The `ErrUnsupportedDML` code, SQLSTATE, exact text, and no-partial-

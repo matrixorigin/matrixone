@@ -2498,7 +2498,15 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 		ibat.Clean(tbl.getTxn().workspaceMP())
 		return err
 	}
-	return tbl.getTxn().dumpBatch(ctx, tbl.getTxn().GetSnapshotWriteOffset())
+	txn := tbl.getTxn()
+	if err := txn.dumpBatch(ctx, txn.GetSnapshotWriteOffset()); err != nil {
+		return err
+	}
+	if observer := txn.engine.writeTestObserver.Load(); observer != nil &&
+		observer.tableID == tbl.tableId && bytes.Equal(observer.txnID, txn.op.Txn().ID) {
+		return observer.afterWrite(ctx)
+	}
+	return nil
 }
 
 func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {
