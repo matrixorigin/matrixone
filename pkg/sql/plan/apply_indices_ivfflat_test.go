@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2080,6 +2082,66 @@ func TestColRefsWithin_NestedFunction(t *testing.T) {
 	}
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
+}
+
+func TestIvfHistoricalPaginationAfterNullFilter(t *testing.T) {
+	for _, owner := range []plan.Node_NodeType{plan.Node_TABLE_SCAN, plan.Node_PROJECT} {
+		t.Run(owner.String(), func(t *testing.T) {
+			b, projID, sortID, _ := newExactVectorFallbackApplyIndicesCase(t, plan.OrderBySpec_ASC, nil)
+			b.compCtx = newVectorJoinMockCtx()
+			proj, originalSort := b.qry.Nodes[projID], b.qry.Nodes[sortID]
+			scanID := originalSort.Children[0]
+			scan := b.qry.Nodes[scanID]
+			scan.Stats = DefaultStats()
+			scan.ScanSnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+			window := scan
+			if owner == plan.Node_PROJECT {
+				window = proj
+			}
+			window.Limit, originalSort.Limit = originalSort.Limit, nil // LIMIT 2 OFFSET 3
+			window.Offset = makePlan2Uint64ConstExprWithType(3)
+			window.RankOption = &plan.RankOption{Mode: "pre"}
+
+			_, err := b.applyIndicesForProject(projID, proj, nil, nil)
+			require.NoError(t, err)
+			ranked := b.qry.Nodes[proj.Children[0]]
+			require.Equal(t, plan.Node_SORT, ranked.NodeType)
+			require.EqualValues(t, 2, ranked.Limit.GetLit().GetU64Val()) // not the candidate budget of 5
+			require.EqualValues(t, 3, ranked.Offset.GetLit().GetU64Val())
+			filter := b.qry.Nodes[ranked.Children[0]]
+			require.Equal(t, plan.Node_FILTER, filter.NodeType)
+			require.Len(t, filter.FilterList, 1)
+			predicate := filter.FilterList[0].GetF()
+			require.Equal(t, "isnotnull", predicate.GetFunc().GetObjName())
+			require.Len(t, predicate.Args, 1)
+			require.Equal(t, "l2_distance", predicate.Args[0].GetF().GetFunc().GetObjName())
+			require.Equal(t, []int32{scanID}, filter.Children)
+			for _, node := range []*plan.Node{proj, filter, scan} {
+				require.Nil(t, node.Limit)
+				require.Nil(t, node.Offset)
+			}
+		})
+	}
+}
+
+func TestIvfHistoricalAutoUsesExactRanking(t *testing.T) {
+	const query = "select id from equi_chunks%s where l2_distance(v,'[0,0]')<=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto'"
+	for _, tc := range []struct {
+		name, snapshot string
+		useIVF         bool
+	}{
+		{"current", "", true},
+		{"historical", " {MO_TS = 1}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.snapshot), false, false)
+			require.Equal(t, tc.useIVF, len(equiVectorSearchNodes(q)) > 0)
+			adaptive := slices.ContainsFunc(q.Nodes, func(n *plan.Node) bool {
+				return n.GetRankOption().GetMode() == "auto"
+			})
+			require.Equal(t, tc.useIVF, adaptive)
+		})
+	}
 }
 
 func TestCoveredIvfL2Domain(t *testing.T) {
