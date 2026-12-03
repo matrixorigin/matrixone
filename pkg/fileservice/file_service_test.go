@@ -127,6 +127,10 @@ func exactReadTestDecoder(size int) CacheDataConstructor {
 	}}
 }
 
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
 // A named decoder returns different bytes from the raw extent. Prime it first,
 // then check each caller destination whether the bytes come from disk or storage.
 func TestFileServiceReadDestinations(t *testing.T) {
@@ -141,7 +145,8 @@ func TestFileServiceReadDestinations(t *testing.T) {
 	for _, backend := range []string{"DISK", "S3", "DISK-ETL", "MEM"} {
 		t.Run(backend, func(t *testing.T) {
 			ctx := t.Context()
-			fs := newReadContractFS(t, backend, t.TempDir(), backend == "DISK" || backend == "S3")
+			root := t.TempDir()
+			fs := newReadContractFS(t, backend, root, backend == "DISK" || backend == "S3")
 			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "obj", Entries: []IOEntry{{Size: int64(len(raw)), Data: []byte(raw)}}}))
 			read := func(policy Policy, entry IOEntry) (*IOVector, error) {
 				entry.Size, entry.ToCacheData = int64(len(raw)), decode
@@ -214,12 +219,38 @@ func TestFileServiceReadDestinations(t *testing.T) {
 					}
 				}
 			})
+			t.Run("short fixed reader", func(t *testing.T) {
+				var rc io.ReadCloser
+				v := &IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
+					{Size: 1}, {Offset: 5, Size: 5, ReadCloserForRead: &rc},
+				}}
+				defer v.ReleaseReadResultOnError()
+				err := fs.Read(ctx, v)
+				if err == nil {
+					require.NotNil(t, rc)
+					defer rc.Close()
+					var b []byte
+					b, err = io.ReadAll(rc)
+					require.Equal(t, "ad", string(b))
+				}
+				require.True(t, moerr.IsMoErrCode(moerr.ConvertGoError(ctx, err), moerr.ErrUnexpectedEOF), "%v", err)
+			})
 			t.Run("multiple entries and destinations", func(t *testing.T) {
 				var dst bytes.Buffer
 				var rc io.ReadCloser
+				var output io.Writer = &dst
+				if backend != "MEM" {
+					peer := newReadContractFS(t, backend, root, false)
+					output = writerFunc(func(p []byte) (int, error) {
+						require.NoError(t, peer.Delete(ctx, "obj"))
+						require.NoError(t, peer.Write(ctx, IOVector{FilePath: "obj", Policy: SkipAllCache,
+							Entries: []IOEntry{{Data: []byte("changed"), Size: 7}}}))
+						return dst.Write(p)
+					})
+				}
 				v := &IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{
 					{Size: 1},
-					{Offset: 1, Size: 2, WriterForRead: &dst, ReadCloserForRead: &rc, ToCacheData: decode},
+					{Offset: 1, Size: 2, WriterForRead: output, ReadCloserForRead: &rc, ToCacheData: decode},
 				}}
 				require.NoError(t, fs.Read(ctx, v))
 				defer v.Release()

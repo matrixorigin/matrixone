@@ -69,13 +69,43 @@ func (i *IOVector) ReleaseReadResultOnError() {
 	}
 }
 
-func (i *IOVector) readMinimalRange(bufferedOnly bool) (*int64, *int64) {
+type readBatch struct {
+	entries    []IOEntry
+	start, end *int64
+	hasWriters bool
+	probeEOF   bool
+}
+
+// planReadBatch returns the physical bounds of the next group in caller order.
+// A writer can join a bounded batch, without forcing a later large read
+// before its first Write. Purely buffered reads keep their original bounds.
+func planReadBatch(entries []IOEntry, bufferedOnly bool) readBatch {
 	start, end := int64(math.MaxInt64), int64(0)
-	var toEOF bool
-	for idx := range i.Entries {
-		e := &i.Entries[idx]
-		if e.done || bufferedOnly && e.hasStreamDestination() {
+	count := len(entries)
+	remaining := int64(rangeReadSmall)
+	var toEOF, hasWriter, hasBuffer, hasDirect bool
+	for idx := range entries {
+		e := &entries[idx]
+		if e.done {
 			continue
+		}
+		if bufferedOnly {
+			if e.streamsDirectly(len(entries)) {
+				hasDirect = true
+				continue
+			}
+			writer := e.WriterForRead != nil
+			if e.Size < 0 || e.Size > remaining {
+				if writer || hasWriter {
+					count = idx
+					break
+				}
+				remaining = 0
+			} else {
+				remaining -= e.Size
+			}
+			hasWriter = hasWriter || writer
+			hasBuffer = hasBuffer || !writer
 		}
 		start = min(start, e.Offset)
 		if e.Size < 0 {
@@ -84,20 +114,33 @@ func (i *IOVector) readMinimalRange(bufferedOnly bool) (*int64, *int64) {
 			end = max(end, e.Offset+e.Size)
 		}
 	}
-	if toEOF {
-		return &start, nil
+	batch := readBatch{entries: entries[:count], start: &start, hasWriters: hasWriter}
+	// A complete small object can warm the disk cache with one EOF probe.
+	batch.probeEOF = batch.hasWriters && hasBuffer && !hasDirect && !toEOF && start == 0 && end > 0 && end <= rangeReadSmall
+	if !toEOF {
+		batch.end = &end
 	}
-	return &start, &end
+	return batch
+}
+
+// A single writer streams directly. Small writers sharing a request can
+// amortize a storage GET. Two outputs of one entry can share materialized bytes.
+func (i *IOEntry) streamsDirectly(entries int) bool {
+	if i.WriterForRead == nil {
+		return i.ReadCloserForRead != nil
+	}
+	return i.Size <= 0 || i.Size > rangeReadSmall || entries == 1 && i.ReadCloserForRead == nil
 }
 
 // Only a large, bounded window needs a second pass over requested sizes.
-func (i *IOVector) expensiveReadSpan(start, end *int64) (requested int64, expensive bool) {
-	if len(i.Entries) < 2 || end == nil || *start < 0 || *end-*start <= minExpensiveRangeReadSpan {
+func (b readBatch) expensiveSpan() (requested int64, expensive bool) {
+	entries, start, end := b.entries, b.start, b.end
+	if len(entries) < 2 || end == nil || *start < 0 || *end-*start <= minExpensiveRangeReadSpan {
 		return 0, false
 	}
-	for idx := range i.Entries {
-		e := &i.Entries[idx]
-		if e.done || e.hasStreamDestination() {
+	for idx := range entries {
+		e := &entries[idx]
+		if e.done || e.streamsDirectly(len(entries)) {
 			continue
 		}
 		if e.Size <= 0 || e.Offset > math.MaxInt64-e.Size || e.Size > math.MaxInt64/maxMinimalRangeReadAmplification-requested {

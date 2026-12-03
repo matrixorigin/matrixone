@@ -28,7 +28,7 @@ import (
 
 // start and end are physical file offsets. Overlapping entries share
 // the same bytes even if the caller ordered them differently. Only ranges
-// requiring buffered output are planned. A stream can reuse a covered range.
+// consumed in this batch are planned. A stream can reuse a covered range.
 type s3ReadSpan struct {
 	start, end int64
 	data       []byte
@@ -48,11 +48,19 @@ type sparseReadPlan struct {
 	cuts  []int
 }
 
-func planSparseReads(entries []IOEntry) sparseReadPlan {
+func (b readBatch) sparsePlan() sparseReadPlan {
+	entries := b.entries
+	if b.hasWriters {
+		if b.end == nil || *b.end-*b.start <= rangeReadSmall {
+			return sparseReadPlan{}
+		}
+	} else if _, expensive := b.expensiveSpan(); !expensive {
+		return sparseReadPlan{}
+	}
 	spans := make([]s3ReadSpan, 0, len(entries))
 	for i := range entries {
 		e := &entries[i]
-		if !e.done && !e.hasStreamDestination() {
+		if !e.done && !e.streamsDirectly(len(entries)) {
 			spans = append(spans, s3ReadSpan{start: e.Offset, end: e.Offset + e.Size})
 		}
 	}
@@ -64,6 +72,23 @@ func planSparseReads(entries []IOEntry) sparseReadPlan {
 		} else {
 			merged = append(merged, span)
 		}
+	}
+
+	// Writers can stream independent ranges. Coalesce small gaps without
+	// downloading arbitrary holes solely to stay within a fixed GET count.
+	if b.hasWriters {
+		var cuts []int
+		var skipped int64
+		for i := 1; i < len(merged); i++ {
+			gap := merged[i].start - merged[i-1].end
+			if gap > rangeReadSmall-skipped {
+				cuts = append(cuts, i)
+				skipped = 0
+			} else {
+				skipped += gap
+			}
+		}
+		return sparseReadPlan{spans: merged, cuts: cuts}
 	}
 
 	// Allocate at most seven extra GETs. Each must save at least one GET's
@@ -95,14 +120,15 @@ func (p sparseReadPlan) forEntry(entry *IOEntry) (*s3ReadSpan, []s3ReadSpan) {
 	if i == len(p.spans) || !entry.within(p.spans[i].start, &p.spans[i].end) {
 		return nil, nil
 	}
-	start := 0
-	for _, cut := range p.cuts {
-		if i < cut {
-			return &p.spans[i], p.spans[start:cut]
-		}
-		start = cut
+	j := sort.Search(len(p.cuts), func(j int) bool { return p.cuts[j] > i })
+	start, end := 0, len(p.spans)
+	if j > 0 {
+		start = p.cuts[j-1]
 	}
-	return &p.spans[i], p.spans[start:]
+	if j < len(p.cuts) {
+		end = p.cuts[j]
+	}
+	return &p.spans[i], p.spans[start:end]
 }
 
 // Consume a window once. Buffer only requested bytes, even across a large gap.

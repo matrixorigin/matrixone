@@ -656,101 +656,75 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 		}
 		numNotDoneEntries++
 
+		if entry.WriterForRead == nil && entry.ReadCloserForRead != nil {
+			if err := l.handleReadCloserForRead(ctx, vector, i, path, nativePath, bytesCounter); err != nil {
+				return err
+			}
+			continue
+		}
+
+		fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
+		defer put.Put()
+
+		if entry.Offset > 0 {
+			_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
+			if err != nil {
+				return err
+			}
+		}
+		r := (io.Reader)(fileWithChecksum)
+		if entry.Size > 0 {
+			r = io.LimitReader(r, int64(entry.Size))
+		}
+		r = &countingReader{
+			R: r,
+			C: bytesCounter,
+		}
 		if entry.WriterForRead != nil {
-			fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
-			defer put.Put()
-
-			if entry.Offset > 0 {
-				_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
-				if err != nil {
-					return err
-				}
-			}
-			r := (io.Reader)(fileWithChecksum)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-			r = &countingReader{
-				R: r,
-				C: bytesCounter,
-			}
-
 			if err := vector.Entries[i].readToWriter(ctx, r, l, path.File); err != nil {
 				return err
 			}
 			fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
-
+			continue
 		}
-		if entry.ReadCloserForRead != nil {
-			if err := l.handleReadCloserForRead(
-				ctx,
-				vector,
-				i,
-				path,
-				nativePath,
-				bytesCounter,
-			); err != nil {
+
+		dataEntry := &entry
+		if entry.Size < 0 {
+			var data []byte
+			data, err = io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			if err = entry.readFromBytes(ctx, data, l); err != nil {
 				return err
 			}
 
-		} else if entry.WriterForRead == nil {
-			fileWithChecksum, put := l.newChecksumOSFile(ctx, file)
-			defer put.Put()
-
-			if entry.Offset > 0 {
-				_, err = fileWithChecksum.Seek(int64(entry.Offset), io.SeekStart)
-				if err != nil {
-					return err
-				}
+		} else {
+			if cap(entry.Data) < int(entry.Size) {
+				// Rollback must clear the vector entry that owns the allocated data.
+				dataEntry = &vector.Entries[i]
 			}
-			r := (io.Reader)(fileWithChecksum)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
+			finally, prepareErr := dataEntry.prepareData(ctx)
+			if prepareErr != nil {
+				return prepareErr
 			}
-			r = &countingReader{
-				R: r,
-				C: bytesCounter,
+			defer finally(&err)
+			var n int
+			n, err = io.ReadFull(r, dataEntry.Data)
+			if err != nil {
+				return err
 			}
-
-			dataEntry := &entry
-			if entry.Size < 0 {
-				var data []byte
-				data, err = io.ReadAll(r)
-				if err != nil {
-					return err
-				}
-				if err = entry.readFromBytes(ctx, data, l); err != nil {
-					return err
-				}
-
-			} else {
-				if cap(entry.Data) < int(entry.Size) {
-					// Rollback must clear the vector entry that owns the allocated data.
-					dataEntry = &vector.Entries[i]
-				}
-				finally, prepareErr := dataEntry.prepareData(ctx)
-				if prepareErr != nil {
-					return prepareErr
-				}
-				defer finally(&err)
-				var n int
-				n, err = io.ReadFull(r, dataEntry.Data)
-				if err != nil {
-					return err
-				}
-				if int64(n) != dataEntry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-				if err = dataEntry.setCachedData(ctx, dataEntry.Data, l); err != nil {
-					return err
-				}
+			if int64(n) != dataEntry.Size {
+				return moerr.NewUnexpectedEOFNoCtx(path.File)
 			}
-			fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
-
-			if dataEntry == &entry {
-				vector.Entries[i] = entry
+			if err = dataEntry.setCachedData(ctx, dataEntry.Data, l); err != nil {
+				return err
 			}
+		}
+		fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
 
+		if dataEntry == &entry {
+			vector.Entries[i] = entry
 		}
 
 	}
@@ -793,9 +767,6 @@ func (l *LocalFS) handleReadCloserForRead(
 		}
 	}
 	r := (io.Reader)(fileWithChecksum)
-	if entry.Size > 0 {
-		r = io.LimitReader(r, int64(entry.Size))
-	}
 	r = &countingReader{
 		R: r,
 		C: bytesCounter,

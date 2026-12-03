@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -167,9 +168,42 @@ func unwrapReadDestinationError(err error) error {
 	return err
 }
 
+// A second destination replays the exact input of the writer. Keep small
+// extents in memory. A large or unbounded extent uses an anonymous scratch
+// file whose storage the OS releases on close, including after a process exit.
+func newExtentReplay(size int64) (io.Writer, io.ReadCloser, error) {
+	if size >= 0 && size <= rangeReadSmall {
+		buf := new(bytes.Buffer)
+		return buf, io.NopCloser(buf), nil
+	}
+	file, err := os.CreateTemp("", "mo-read-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, &readCloser{r: io.NewSectionReader(file, 0, math.MaxInt64), closeFunc: sync.OnceValue(file.Close)}, nil
+}
+
 // Stream into the writer. A converter consumes the same bytes as they are
 // delivered, including when the requested range extends to EOF.
-func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) error {
+func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) (err error) {
+	if output := i.ReadCloserForRead; output != nil {
+		sink, replay, openErr := newExtentReplay(i.Size)
+		if openErr != nil {
+			return openErr
+		}
+		r = io.TeeReader(r, sink)
+		defer func() {
+			if err == nil {
+				*output = replay
+			} else {
+				_ = replay.Close()
+			}
+		}()
+	}
 	// Always deliver through Write, even when the destination embeds a ReaderFrom.
 	dst := &errorRecordingWriter{Writer: i.WriterForRead}
 	if i.ToCacheData.Decode != nil {
@@ -229,17 +263,51 @@ func (r *capturedRead) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, allocator CacheDataAllocator) {
-	if i.ToCacheData.Decode == nil || i.CachedData != nil {
-		*i.ReadCloserForRead = source
-		return
+// A range GET can end at the physical EOF before its requested end. A
+// successful early Close is allowed. A consumer that reaches EOF must see
+// a short fixed extent as an error.
+type extentReadCloser struct {
+	io.ReadCloser
+	remaining int64
+	once      sync.Once
+	closeErr  error
+}
+
+func (r *extentReadCloser) Close() error {
+	r.once.Do(func() { r.closeErr = r.ReadCloser.Close() })
+	return r.closeErr
+}
+
+func (r *extentReadCloser) Read(p []byte) (int, error) {
+	if r.remaining < 0 {
+		return r.ReadCloser.Read(p)
 	}
-	capture := &capturedRead{source: source, buf: new(bytes.Buffer)}
+	if r.remaining == 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.ReadCloser.Read(p)
+	r.remaining -= int64(n)
+	if err == io.EOF && r.remaining > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, allocator CacheDataAllocator) *extentReadCloser {
+	raw := &extentReadCloser{ReadCloser: source, remaining: i.Size}
+	if i.ToCacheData.Decode == nil || i.CachedData != nil {
+		*i.ReadCloserForRead = raw
+		return raw
+	}
+	capture := &capturedRead{source: raw, buf: new(bytes.Buffer)}
 	*i.ReadCloserForRead = &readCloser{
 		r: capture,
 		closeFunc: sync.OnceValue(func() error {
 			// Close first so that a blocked source read can return.
-			closeErr := source.Close()
+			closeErr := raw.Close()
 			capture.mu.Lock()
 			data, readErr := capture.buf.Bytes(), capture.err
 			capture.buf = nil
@@ -251,14 +319,12 @@ func (i *IOEntry) setReadCloser(ctx context.Context, source io.ReadCloser, alloc
 				return readErr
 			}
 			if i.Size < 0 && readErr != io.EOF || i.Size >= 0 && int64(len(data)) != i.Size {
-				if readErr == io.EOF {
-					return io.ErrUnexpectedEOF
-				}
 				return nil // Caller closed before consuming the extent.
 			}
 			return i.decode(ctx, bytes.NewReader(data), data, allocator)
 		}),
 	}
+	return raw
 }
 
 func (i *IOEntry) ReadFromOSFile(ctx context.Context, file *os.File, allocator CacheDataAllocator) (err error) {

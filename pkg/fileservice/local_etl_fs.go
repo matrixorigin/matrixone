@@ -198,7 +198,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 }
 
 // A synchronous read closes its descriptor here. A returned reader takes
-// ownership of the same open file, including when the caller also used a writer.
+// ownership when it is the only stream destination.
 func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry) (err error) {
 	f, err := os.Open(nativePath)
 	if os.IsNotExist(err) {
@@ -208,7 +208,7 @@ func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry)
 		return err
 	}
 	defer func() {
-		if err != nil || e.ReadCloserForRead == nil {
+		if err != nil || e.ReadCloserForRead == nil || e.WriterForRead != nil {
 			_ = f.Close()
 		}
 	}()
@@ -217,19 +217,17 @@ func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry)
 	if size < 0 {
 		size = math.MaxInt64
 	}
-	readRange := func() *io.SectionReader { return io.NewSectionReader(f, max(e.Offset, 0), size) }
+	r := io.NewSectionReader(f, max(e.Offset, 0), size)
 	a := DefaultCacheDataAllocator()
 	if e.WriterForRead != nil {
-		if err := e.readToWriter(ctx, readRange(), a, path); err != nil || e.ReadCloserForRead == nil {
-			return err
-		}
+		return e.readToWriter(ctx, r, a, path)
 	}
 	if e.ReadCloserForRead != nil {
-		e.setReadCloser(ctx, &readCloser{r: readRange(), closeFunc: f.Close}, a)
+		e.setReadCloser(ctx, &readCloser{r: r, closeFunc: f.Close}, a)
 		return nil
 	}
 	if e.Size < 0 {
-		data, err := io.ReadAll(readRange())
+		data, err := io.ReadAll(r)
 		if err != nil {
 			return err
 		}
@@ -240,7 +238,7 @@ func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry)
 	} else {
 		e.Data = e.Data[:e.Size]
 	}
-	if _, err := io.ReadFull(readRange(), e.Data); err != nil {
+	if _, err := io.ReadFull(r, e.Data); err != nil {
 		return err
 	}
 	return e.setCachedData(ctx, e.Data, a)

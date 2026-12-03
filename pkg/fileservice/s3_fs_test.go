@@ -1899,6 +1899,116 @@ func TestS3FSSparseReadRanges(t *testing.T) {
 		})
 	}
 
+	t.Run("compact writers only cache a complete object", func(t *testing.T) {
+		data := append(bytes.Clone(prefix), 0)
+		require.NoError(t, os.WriteFile(path.Join(root, "small"), data, 0600))
+		readerFS := newReadContractFS(t, "S3", root, true).(*S3FS)
+		meter := &cacheFillReadMeter{ObjectStorage: readerFS.storage}
+		readerFS.storage = meter
+		for _, object := range []string{"small", "object"} {
+			for round := range 2 {
+				var out bytes.Buffer
+				v := IOVector{FilePath: object, Entries: []IOEntry{{Size: 1}}}
+				for i := 1; i < len(data); i++ {
+					v.Entries = append(v.Entries, IOEntry{Offset: int64(i), Size: 1, WriterForRead: &out})
+				}
+				wantFirst := data[0]
+				if object == "small" && round == 0 {
+					wantFirst ^= 0xff
+					v.Entries[len(v.Entries)-1].WriterForRead = writerFunc(func(p []byte) (int, error) {
+						v.Entries[0].Data[0] = wantFirst
+						return out.Write(p)
+					})
+				}
+				before, opens := meter.bytes.Load(), meter.opens
+				require.NoError(t, readerFS.Read(t.Context(), &v))
+				require.Equal(t, []byte{wantFirst}, v.Entries[0].Data)
+				require.Equal(t, data[1:], out.Bytes())
+				v.Release()
+				wantGETs, wantBytes := 1, len(data)+1
+				if object == "small" {
+					wantBytes = len(data)
+					if round == 1 {
+						wantGETs, wantBytes = 0, 0
+					}
+				}
+				require.Equal(t, wantGETs, meter.opens-opens)
+				require.EqualValues(t, wantBytes, meter.bytes.Load()-before)
+			}
+		}
+		// Replacement after the GET revokes publication of its old bytes.
+		ctx := t.Context()
+		require.NoError(t, os.WriteFile(path.Join(root, "replaced"), []byte("ab"), 0600))
+		replace := writerFunc(func(p []byte) (int, error) {
+			require.Equal(t, "b", string(p))
+			require.NoError(t, readerFS.Delete(ctx, "replaced"))
+			require.NoError(t, readerFS.Write(ctx, IOVector{FilePath: "replaced", Policy: SkipAllCache, Entries: []IOEntry{{Size: 2, Data: []byte("cd")}}}))
+			return len(p), nil
+		})
+		v := IOVector{FilePath: "replaced", Entries: []IOEntry{{Size: 1}, {Offset: 1, Size: 1, WriterForRead: replace}}}
+		require.NoError(t, readerFS.Read(ctx, &v))
+		v.Release()
+		v = IOVector{FilePath: "replaced", Entries: []IOEntry{{Size: 2}}}
+		require.NoError(t, readerFS.Read(ctx, &v))
+		defer v.Release()
+		require.Equal(t, "cd", string(v.Entries[0].Data))
+	})
+
+	t.Run("bounded batch and early writer failure", func(t *testing.T) {
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		v := IOVector{FilePath: "object", Policy: SkipAllCache}
+		for i := range 64 {
+			v.Entries = append(v.Entries, IOEntry{Offset: int64(i) << 14, Size: 16 << 10, WriterForRead: io.Discard})
+		}
+		v.Entries[0].WriterForRead = writerFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe })
+		require.ErrorIs(t, fs.Read(t.Context(), &v), io.ErrClosedPipe)
+		require.Equal(t, 1, meter.opens)
+		require.LessOrEqual(t, meter.bytes.Load(), int64(256<<10))
+		v.Entries[0].WriterForRead = io.Discard
+		require.NoError(t, fs.Read(t.Context(), &v))
+		require.LessOrEqual(t, meter.opens-1, 4)
+
+		before := meter.bytes.Load()
+		v.Entries = []IOEntry{{Size: 1, WriterForRead: &failingWriter{limit: 0, err: io.ErrClosedPipe}},
+			{Offset: 1, Size: 1 << 20}}
+		require.ErrorIs(t, fs.Read(t.Context(), &v), io.ErrClosedPipe)
+		require.EqualValues(t, 1, meter.bytes.Load()-before, "failing writer leaves the later buffer unread")
+		require.Equal(t, meter.opens, meter.closes)
+	})
+	t.Run("large dual output streams one object version", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("old"), 128<<10)
+		require.NoError(t, os.WriteFile(path.Join(root, "replay"), payload, 0600))
+		require.NoError(t, os.WriteFile(path.Join(root, "new"), []byte("changed"), 0600))
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		var rc io.ReadCloser
+		var dst bytes.Buffer
+		w := writerFunc(func(p []byte) (int, error) {
+			if dst.Len() == 0 {
+				require.Less(t, meter.bytes.Load(), int64(len(payload)), "first write precedes the end of the GET")
+				require.NoError(t, os.Rename(path.Join(root, "new"), path.Join(root, "replay")))
+			}
+			return dst.Write(p)
+		})
+		v := &IOVector{FilePath: "replay", Policy: SkipAllCache,
+			Entries: []IOEntry{{Size: -1, WriterForRead: w, ReadCloserForRead: &rc}}}
+		require.NoError(t, fs.Read(t.Context(), v))
+		defer v.Release()
+		require.NotNil(t, rc)
+		got, err := io.ReadAll(rc)
+		require.NoError(t, rc.Close())
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(payload, dst.Bytes()), "writer returned %d bytes from the original object", dst.Len())
+		require.True(t, bytes.Equal(dst.Bytes(), got), "reader replayed %d of %d original bytes", len(got), dst.Len())
+		require.Equal(t, 1, meter.opens)
+		require.Equal(t, meter.opens, meter.closes)
+
+		rc = nil
+		v.Entries[0].WriterForRead = &failingWriter{limit: 1, err: io.ErrClosedPipe}
+		require.ErrorIs(t, fs.Read(t.Context(), v), io.ErrClosedPipe)
+		require.Nil(t, rc)
+	})
 	t.Run("writer failure stops before the next window", func(t *testing.T) {
 		meter := &cacheFillReadMeter{ObjectStorage: storage}
 		fs.storage = meter
@@ -2702,7 +2812,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 	data := make([]byte, 16<<20)
 	data[0], data[far] = 'a', 'b'
 	for _, backend := range []string{"minio", "aws", "cos", "oss"} {
-		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "not-found"} {
+		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				var mu sync.Mutex
 				var ranges []string
@@ -2720,7 +2830,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 							bodyBytes += out.n
 						}
 					}()
-					if mode == "not-found" || mode == "at-eof" || mode == "past-eof-fixed" {
+					if mode != "sparse" {
 						w.Header().Set("Content-Type", "application/xml")
 						if mode == "not-found" {
 							out.WriteHeader(http.StatusNotFound)
@@ -2767,8 +2877,11 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				defer v.Release()
 				if mode == "at-eof" || mode == "not-found" {
 					v.Entries = []IOEntry{{Offset: int64(len(data)), Size: -1}}
-				} else if mode == "past-eof-fixed" {
+				} else if mode == "past-eof-fixed" || mode == "fixed-before-tail" {
 					v.Entries = []IOEntry{{Offset: int64(len(data)) + 1, Size: 1}}
+					if mode == "fixed-before-tail" {
+						v.Entries = append(v.Entries, IOEntry{Offset: int64(len(data)) + 2, Size: -1})
+					}
 				}
 				err = fs.Read(ctx, &v)
 				srv.Close() // join handlers before inspecting byte counts
@@ -2782,7 +2895,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				case "at-eof":
 					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrEmptyRange), "%v", err)
-				case "past-eof-fixed":
+				case "past-eof-fixed", "fixed-before-tail":
 					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
 				case "not-found":

@@ -169,10 +169,10 @@ func (i *IOVector) ioMergeKey() IOMergeKey {
 		key.FullObject = true
 		return key
 	}
-	start, end := i.readMinimalRange(false)
-	key.Offset = *start
-	if end != nil {
-		key.End = *end
+	batch := planReadBatch(i.Entries, false)
+	key.Offset = *batch.start
+	if batch.end != nil {
+		key.End = *batch.end
 	}
 	return key
 }

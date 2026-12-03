@@ -658,10 +658,9 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 			v := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
 				ShareDecoded: true, ToCacheData: CacheOriginalData}}}
 			tc.change(&v)
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
+			scope, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
 			require.NoError(t, err)
 			require.Nil(t, scope)
-			require.Nil(t, ticket)
 			require.False(t, attempted)
 			require.Zero(t, r.reads)
 			requireDecodeDrained(t, r)
@@ -873,18 +872,16 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			require.Equal(t, tc.want, sharedDecodeFillMayStart(m, tc.size))
 			v := selectedDecodeVector(1)
 			v.Entries[1].CachedDataSize = tc.size
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
-			if scope != nil {
-				t.Cleanup(scope.finish)
-			}
-			t.Cleanup(ticket.finish)
+			scope, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
 			require.NoError(t, err)
+			require.NotNil(t, scope)
+			t.Cleanup(scope.finish)
 			require.Equal(t, tc.want, attempted)
 			if tc.want {
-				require.NotNil(t, ticket)
-				require.True(t, ticket.leader)
+				require.NotNil(t, scope.fill)
+				require.True(t, scope.fill.leader)
 			} else {
-				require.Nil(t, ticket)
+				require.Nil(t, scope.fill)
 			}
 			require.Equal(t, used, m.cache.Used(), "the hint must not evict data")
 		})

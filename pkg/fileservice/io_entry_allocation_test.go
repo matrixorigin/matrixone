@@ -347,7 +347,7 @@ func TestStreamConversionOnClose(t *testing.T) {
 			e.setReadCloser(t.Context(), io.NopCloser(strings.NewReader("abc")), DefaultCacheDataAllocator())
 			if tc.readAll {
 				_, err := io.Copy(io.Discard, rc)
-				require.NoError(t, err)
+				require.ErrorIs(t, err, tc.wantErr)
 			} else {
 				_, err := io.ReadFull(rc, make([]byte, 1))
 				require.NoError(t, err)

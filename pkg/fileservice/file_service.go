@@ -145,10 +145,12 @@ type IOEntry struct {
 	Data        []byte
 	releaseData func()
 
-	// when reading, if Writer is not nil, write data to it instead of setting Data field
+	// Write the raw extent synchronously. A reader requested on the same entry
+	// replays the bytes delivered to the writer.
 	WriterForRead io.Writer
 
-	// Set a reader over the raw extent. With ToCacheData, consume the range
+	// Set a reader over the raw extent. A bounded stream reports a short source
+	// when the caller reaches EOF. With ToCacheData, consume the range
 	// and close the reader before using CachedData or releasing the vector.
 	ReadCloserForRead *io.ReadCloser
 
