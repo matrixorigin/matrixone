@@ -172,8 +172,7 @@ func routeForSuperTenant(
 	}
 
 	// S4.1: If the root is super, return all servers.
-	username = strings.ToLower(username)
-	if username == "dump" || username == "root" {
+	if CanUsePrivilegedCNFallback(username) {
 		getCNService(clusterservice.NewSelector(), func(s metadata.CNService) bool {
 			if ctx.Err() != nil {
 				return false
@@ -189,6 +188,17 @@ func routeForSuperTenant(
 
 	// S4.2: No servers are returned.
 	return PoolResolutionNoMatch, ctx.Err()
+}
+
+// CanUsePrivilegedCNFallback reports whether a sys user may use any working
+// CN when the regular sys routing tiers are empty.
+func CanUsePrivilegedCNFallback(username string) bool {
+	switch strings.ToLower(username) {
+	case "dump", "root":
+		return true
+	default:
+		return false
+	}
 }
 
 // RouteForCommonTenant selects CN services for common tenant.

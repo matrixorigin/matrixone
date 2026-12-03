@@ -27,6 +27,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/stretchr/testify/require"
+
 	rt "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -38,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -481,7 +485,7 @@ func TestIvfWorkspaceReaderPreservesPhysicalPK(t *testing.T) {
 			require.NoError(t, vector.AppendBytes(prefixes, packer.GetBuf(), false, mp))
 			data, err := prefixes.MarshalBinary()
 			require.NoError(t, err)
-			expr := plan2.MakeInExpr(ctx, &plan.Expr{
+			expr := sqlutil.MakeInExpr(ctx, &plan.Expr{
 				Typ:  tableDef.Cols[4].Typ,
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 4, Name: catalog.CPrimaryKeyColName}},
 			}, 1, data, true)

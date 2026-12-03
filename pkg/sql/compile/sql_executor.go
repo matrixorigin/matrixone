@@ -729,6 +729,7 @@ func (exec *txnExecutor) exec(
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
 	c.skipDataBranchReclaim = statementOption.SkipDataBranchReclaim()
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
 	c.ignorePublish = statementOption.IgnorePublish()
 	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
 	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()

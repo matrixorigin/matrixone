@@ -971,25 +971,16 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
-	rankMode := vectorRankMode(vecCtx)
-	iterative := ivfIterativeMode(rankMode)
+	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
 	bucketExpandStep := uint64(0)
 	if iterative && !vecCtx.hasMembership && len(remainingFilters) == 0 {
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
-	providerChildren := vectorSearchProviderChildren(vecCtx)
-	// Explicit PRE covers a short page when the reader can count qualifying rows
-	// itself. An optional membership filter on a correlated probe cannot prove that.
-	// A single-list index has no later list to probe.
-	expandShortPage := rankMode == "pre" && ivfCtx.totalLists != 1 &&
-		(len(newFilterList) > 0 || distRange != nil || vecCtx.hasMembership) &&
-		(len(remainingFilters) == 0 || len(providerChildren) == 0 || vecCtx.hasMembership)
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
 	algoOptions, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
 		InitialProbeCount: uint32(ivfCtx.nProbe),
 		BucketExpandStep:  uint32(bucketExpandStep),
 		Iterative:         iterative,
-		ExpandShortPage:   expandShortPage,
 		ThreadsSearch:     ivfCtx.nThread,
 	})
 	if err != nil {
@@ -1004,9 +995,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		// Async index payload may be committed locally before every CN has
 		// replayed the corresponding object metadata. Keep search on one CN
 		// until the async path provides a global visibility watermark.
-		// Short-page expansion also needs one reader to count matches across
-		// all objects before deciding whether to probe another list.
-		Stats:  &plan.Stats{ForceOneCN: asyncIndex || expandShortPage},
+		Stats:  &plan.Stats{ForceOneCN: asyncIndex},
 		ObjRef: DeepCopyObjectRef(scanNode.ObjRef),
 		// Keep the generic node snapshot in sync with the vector-specific
 		// specification.  The compiler uses the node-level field to choose the
@@ -1018,7 +1007,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			Cols:      buildIvfSearchColDefs(tableFuncIncludeColumns, scanNode.TableDef),
 		},
 		BindingTags: []int32{tableFuncTag},
-		Children:    providerChildren,
+		Children:    vectorSearchProviderChildren(vecCtx),
 		IndexSearchScan: &plan.IndexSearchScan{
 			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
 			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
@@ -1101,6 +1090,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			tableFuncNode.Stats.Selectivity = safeSelectivityRatio(outcnt, tableFuncNode.Stats.TableCnt)
 		}
 	}
+	tableFuncNode.Stats.ForceOneCN = asyncIndex
 
 	// Determine join structure based on the effective filtering strategy:
 	//   no pre-filter: JOIN(scanNode, vectorScan)
@@ -1147,7 +1137,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			wrapCandidateInput: addNullCandidates,
 			annotateRequiredDomain: func(tableFuncNode *plan.Node, requiredDomain bool) error {
 				if asyncIndex || candidateNodeID != tableFuncNodeID || !requiredDomain ||
-					bucketExpandStep != 0 || expandShortPage ||
+					bucketExpandStep != 0 ||
 					!types.T(ivfCtx.pkType.Id).IsInteger() {
 					return nil
 				}
@@ -1369,10 +1359,8 @@ func (builder *QueryBuilder) buildAdaptiveIvfTop(
 		nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, autoCtx, false)
 }
 
-// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. The post
-// branch keeps autoCtx, so AUTO's adaptive nprobe and other resolved search
-// parameters survive; re-running prepare after changing RankOption to explicit POST
-// would collapse nprobe back to the session probe_limit.
+// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. Both AUTO
+// index branches keep the resolved probe budget after rewriting their rank modes.
 func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 	nodeID int32,
 	vecCtx *vectorSortContext,
@@ -1392,6 +1380,7 @@ func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 			if err != nil || prepared == nil {
 				return root, err
 			}
+			prepared.nProbe = autoCtx.nProbe
 			prepared.preserveSQLNulls = autoCtx.preserveSQLNulls
 			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
 		},
