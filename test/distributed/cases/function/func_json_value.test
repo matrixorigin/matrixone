@@ -309,3 +309,14 @@ select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted
 select json_value('{"a" 3}', '$' returning signed default 7 on error) as missing_colon;
 show warnings;
 select json_value('{"a" 3}', '$' returning signed error on error) as missing_colon_error;
+
+-- Preserve fixed-point SQL literals through binding and materialize both policies.
+select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_default, json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_error;
+select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty);
+select json_value('{}', '$.x' returning signed default 1.0 on empty);
+select json_value('"1 "', '$' returning double default 17 on error) as double_trim, json_value('"1 "', '$' returning float default 17 on error) as float_trim, json_value('" 1"', '$' returning double default 17 on error) as leading_space, json_value('{}', '$.x' returning double default '1 ' on empty) as string_default;
+select json_value('{}', '$.x' returning date default date '200102' on empty) as compact_date, json_value('{}', '$.x' returning datetime default '20200102' on empty) as compact_midnight;
+select json_value('{}', '$.x' returning datetime(6) default timestamp '200102123456.9999999' on empty) as compact_typed, json_value('"200102123456.9999999"', '$' returning datetime(6)) as compact_extracted;
+select json_value('{"a":1e}', '$' returning signed default 7 on error) as missing_exponent;
+show warnings;
+select json_value('{"a":1.}', '$' returning signed error on error);

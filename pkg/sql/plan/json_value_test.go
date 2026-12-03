@@ -83,7 +83,7 @@ func TestJSONValueBindingContract(t *testing.T) {
 
 	for _, prepare := range []bool{false, true} {
 		for _, policy := range []string{"empty", "error"} {
-			for _, invalid := range []string{"'true'", "9007199254740993e0", "' 12 '"} {
+			for _, invalid := range []string{"'true'", "9007199254740993e0", "1.0", "' 12 '"} {
 				_, err := bind("select json_value('1', '$' returning signed default "+invalid+" on "+policy+")", prepare)
 				require.Error(t, err, "invalid unused default on %s; prepare=%v", policy, prepare)
 			}
@@ -110,6 +110,25 @@ func TestJSONValueBindingContract(t *testing.T) {
 			require.Equal(t, tc.code, sqlErr.MySQLCode(), tc.sql)
 		}
 	}
+	t.Run("fixed-point and compact temporal defaults", func(t *testing.T) {
+		expr, err := bind(`select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty)`, false)
+		require.NoError(t, err)
+		d := expr.GetF().Args[4].GetLit().GetDecimal128Val()
+		require.NotNil(t, d)
+		value := types.Decimal128{B0_63: uint64(d.A), B64_127: uint64(d.B)}
+		require.Equal(t, "9007199254740993.00", value.Format(2))
+
+		_, err = bind(`select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty)`, false)
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, uint16(1690), sqlErr.MySQLCode())
+
+		expr, err = bind(`select json_value('{}', '$.x' returning datetime(6) default timestamp '200102123456.9999999' on empty)`, false)
+		require.NoError(t, err)
+		datetime := types.Datetime(expr.GetF().Args[4].GetLit().GetDatetimeval())
+		require.Equal(t, "2020-01-02 12:34:57.000000", datetime.String2(6))
+	})
+
 	t.Run("typed date default converts to midnight", func(t *testing.T) {
 		expr, err := bind(`select json_value('{}', '$.a' returning time default date '2020-01-02' on empty)`, false)
 		require.NoError(t, err)

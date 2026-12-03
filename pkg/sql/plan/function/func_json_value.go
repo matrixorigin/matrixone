@@ -389,6 +389,19 @@ func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
 			if len(doc) != 0 && doc[pos-1] == '{' {
 				reason = "Missing a name for object member."
 			}
+		case strings.Contains(syntax.Error(), "numeric literal") && pos > 0 && pos <= len(doc):
+			// Newer encoding/json versions give one diagnostic for both
+			// numeric states. The preceding token byte distinguishes them.
+			marker := doc[pos-1]
+			if pos > 1 && (marker == '+' || marker == '-') {
+				marker = doc[pos-2]
+			}
+			switch marker {
+			case 'e', 'E':
+				reason = "Miss exponent in number."
+			case '.':
+				reason = "Miss fraction part in number."
+			}
 		case strings.Contains(syntax.Error(), "after top-level value"):
 			reason = "The document root must not be followed by other values."
 		case strings.Contains(syntax.Error(), "looking for beginning of object key"):
@@ -727,6 +740,15 @@ func parseJSONValueFloat64(e jsonValueExtracted, _ types.Type) (float64, error) 
 	if err != nil {
 		return 0, err
 	}
+	if e.value.Type == bytejson.TpCodeString {
+		// The JSON string parser permits leading whitespace and requires
+		// that conversion consume the final byte.
+		s = strings.TrimLeft(e.text, " \t\n\r\v\f")
+	}
+	return jsonValueFloatText(s)
+}
+
+func jsonValueFloatText(s string) (float64, error) {
 	v, err := strconv.ParseFloat(s, 64)
 	_, valid := jsonValueDecimalLayout(s)
 	if !valid || err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
@@ -879,20 +901,27 @@ func parseJSONValueDatetime(e jsonValueExtracted, target types.Type) (types.Date
 	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
 		s = wall
 	}
-	whole, fraction, fractional := strings.Cut(s, ".")
-	if strings.Trim(whole, "0123456789") == "" {
-		if len(whole) == 6 || len(whole) == 12 {
-			whole = jsonValueExpandShortYear(whole)
-		}
-		if len(whole) == 8 {
-			whole += "000000"
-		}
-		s = whole
-		if fractional {
-			s += "." + fraction
-		}
-	}
 	return jsonValueDatetime(s, target.Scale, false, false)
+}
+
+// Expand the compact calendar before applying any source-specific scale
+// policy. Separation from conversion keeps SQL literal rounding independent
+// of JSON string truncation.
+func jsonValueCompactDatetime(text string) string {
+	whole, fraction, fractional := strings.Cut(text, ".")
+	if strings.Trim(whole, "0123456789") != "" {
+		return text
+	}
+	if len(whole) == 6 || len(whole) == 12 {
+		whole = jsonValueExpandShortYear(whole)
+	}
+	if len(whole) == 8 && !fractional {
+		return whole + "000000"
+	}
+	if fractional {
+		return whole + "." + fraction
+	}
+	return whole
 }
 
 func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
@@ -905,6 +934,7 @@ func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
 }
 
 func jsonValueDatetime(text string, scale int32, allowDate, roundFraction bool) (types.Datetime, error) {
+	text = jsonValueCompactDatetime(text)
 	if !allowDate && !strings.ContainsAny(text, " T") && len(text) < 14 {
 		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", text)
 	}
@@ -956,7 +986,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 	case types.T_int64, types.T_uint64, types.T_year:
 		return jsonValueIntegerDefault(ctx, text, target.Oid)
 	case types.T_float32:
-		value, err := parseJSONValueFloat64(e, target)
+		value, err := jsonValueFloatText(strings.TrimSpace(text))
 		if err != nil {
 			return nil, err
 		}
@@ -965,7 +995,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		}
 		return float32(value), nil
 	case types.T_float64:
-		return parseJSONValueFloat64(e, target)
+		return jsonValueFloatText(strings.TrimSpace(text))
 	case types.T_decimal64:
 		return convertJSONValueDecimal(text, target, true, types.ParseDecimal64)
 	case types.T_decimal128:
@@ -1049,7 +1079,11 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	}
 	switch temporal {
 	case "date":
-		v, err := types.ParseDateCastWithoutTime(text)
+		calendar := strings.TrimSpace(text)
+		if len(calendar) == 6 && strings.Trim(calendar, "0123456789") == "" {
+			calendar = jsonValueExpandShortYear(calendar)
+		}
+		v, err := types.ParseDateCastWithoutTime(calendar)
 		if err != nil || v == types.ZeroDate {
 			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "DATE", text)
 		}
