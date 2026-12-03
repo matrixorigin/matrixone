@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -705,6 +707,8 @@ func TestMetricMergePreservesIncompatibleFiles(t *testing.T) {
 
 type metricWriteFailure struct {
 	fileservice.FileService
+	mu          sync.Mutex
+	failurePath string
 	failures    int
 	commitFirst bool
 }
@@ -712,6 +716,11 @@ type metricWriteFailure struct {
 var errMetricTestWrite = errors.New("injected metric upload error")
 
 func (fs *metricWriteFailure) Write(ctx context.Context, vector fileservice.IOVector) error {
+	if fs.failurePath != "" && vector.FilePath != fs.failurePath {
+		return fs.FileService.Write(ctx, vector)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	if fs.failures == 0 {
 		return fs.FileService.Write(ctx, vector)
 	}
@@ -736,7 +745,7 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 			base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
 			require.NoError(t, err)
 			t.Cleanup(func() { base.Close(context.Background()) })
-			fs := &metricWriteFailure{FileService: base, failures: 2, commitFirst: committed}
+			fs := &metricWriteFailure{FileService: base, failurePath: "first.csv", failures: 2, commitFirst: committed}
 			publisher := newMetricPublisher(false)
 			first := &metricFileWriter{ctx: ctx, fs: fs, path: "first.csv", publisher: publisher}
 			payload := []byte("first sample")
@@ -773,6 +782,9 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 			require.NoError(t, handle("later"))
 			require.EqualValues(t, 2, publisher.next)
 			require.NoError(t, handle("last"))
+			factory := &metricWriterFactory{fs: fs}
+			factory.publishers.Store([2]string{"sys", "metric"}, publisher)
+			require.NoError(t, factory.DrainMetricUploads(ctx, "sys", "metric"))
 			for seq, file := range []string{first.path, "later.csv", "last.csv"} {
 				vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
 				require.NoError(t, base.Read(ctx, &vec))
@@ -791,55 +803,122 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 
 type stalledMetricFileService struct {
 	fileservice.FileService
-	stallFirst bool
-	attempts   int
+	started  chan struct{}
+	release  chan struct{}
+	finished chan struct{}
+	attempts atomic.Int32
 }
 
 func (fs *stalledMetricFileService) Write(ctx context.Context, vec fileservice.IOVector) error {
-	if vec.FilePath == "first.csv" {
-		fs.attempts++
-		if fs.attempts == 1 {
-			return errMetricTestWrite
+	if vec.FilePath != "first.csv" {
+		if strings.HasPrefix(vec.FilePath, "queued-") {
+			select {
+			case <-fs.release:
+			default:
+				return errMetricTestWrite
+			}
 		}
-		if fs.stallFirst {
-			<-ctx.Done()
-			return ctx.Err()
-		}
+		return fs.FileService.Write(ctx, vec)
 	}
-	return fs.FileService.Write(ctx, vec)
+	switch fs.attempts.Add(1) {
+	case 1:
+		return errMetricTestWrite
+	case 2:
+		defer close(fs.finished)
+		close(fs.started)
+		// Model a backend that holds the request and its buffers after
+		// cancellation, then commits when storage becomes responsive.
+		<-fs.release
+		return fs.FileService.Write(context.WithoutCancel(ctx), vec)
+	default:
+		return errors.New("unexpected second attempt while retry is in flight")
+	}
 }
 
 func TestMetricPublicationStalledRetryAllowsLaterKey(t *testing.T) {
 	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { base.Close(context.Background()) })
-	fs := &stalledMetricFileService{FileService: base, stallFirst: true}
+	fs := &stalledMetricFileService{
+		FileService: base,
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+		finished:    make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(fs.release) })
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-fs.started:
+			<-fs.finished
+		default:
+		}
+	})
 	publisher := newMetricPublisher(false)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	factory := &metricWriterFactory{fs: fs}
+	factory.publishers.Store([2]string{"sys", "metric"}, publisher)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	first := &metricFileWriter{ctx: ctx, fs: fs, path: "first.csv", publisher: publisher}
 	later := &metricFileWriter{ctx: ctx, fs: fs, path: "later.csv", publisher: publisher}
 
 	_, err = first.WriteString("first sample")
 	require.ErrorIs(t, err, errMetricTestWrite)
-	_, err = later.WriteString("later sample")
+	laterDone := make(chan error, 1)
+	go func() {
+		_, err := later.WriteString("later sample")
+		laterDone <- err
+		close(laterDone)
+	}()
+	defer func() {
+		release()
+		<-laterDone
+	}()
+	select {
+	case <-fs.started:
+	case <-ctx.Done():
+		t.Fatal("pending retry did not reach storage")
+	}
+	select {
+	case err := <-laterDone:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("later key could not publish while the old retry was in flight")
+	}
+	_, err = base.StatFile(ctx, first.path)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	for i := range maxMetricPendingFiles - 1 {
+		queued := &metricFileWriter{ctx: ctx, fs: fs, path: fmt.Sprintf("queued-%d.csv", i), publisher: publisher}
+		_, err = queued.WriteString("queued sample")
+		require.ErrorIs(t, err, errMetricTestWrite)
+	}
+	atCapacity := &metricFileWriter{ctx: ctx, fs: fs, path: "at-capacity.csv", publisher: publisher}
+	_, err = atCapacity.WriteString("at-capacity sample")
 	require.NoError(t, err)
-	require.Equal(t, 2, fs.attempts)
-	require.Equal(t, []metricPublication{{path: first.path, payload: "first sample", sequence: 1}}, publisher.pending)
-	require.Equal(t, len("first sample"), publisher.pendingBytes)
 
-	fs.stallFirst = false
-	_, err = first.WriteString("first sample")
-	require.NoError(t, err)
-	require.Empty(t, publisher.pending)
-	require.Zero(t, publisher.pendingBytes)
-	require.EqualValues(t, 2, publisher.next)
-	for i, file := range []string{first.path, later.path} {
+	retryCtx, cancelRetry := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelRetry()
+	sameKey := *first
+	sameKey.ctx = retryCtx
+	_, err = sameKey.WriteString("first sample")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	drainCtx, cancelDrain := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelDrain()
+	require.ErrorIs(t, factory.DrainMetricUploads(drainCtx, "sys", "metric"), context.DeadlineExceeded)
+	require.EqualValues(t, 2, fs.attempts.Load(), "cancellation must not release ownership of the stalled write")
+
+	release()
+	require.NoError(t, factory.DrainMetricUploads(ctx, "sys", "metric"))
+	require.EqualValues(t, maxMetricPendingFiles+2, publisher.next)
+	for file, sequence := range map[string]int{
+		first.path: 1, later.path: 2, atCapacity.path: maxMetricPendingFiles + 2,
+	} {
 		vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
 		require.NoError(t, base.Read(ctx, &vec))
 		defer vec.Release()
 		wire := vec.Entries[0].Data
-		require.EqualValues(t, i+1, binary.BigEndian.Uint64(wire[16:24]))
+		require.EqualValues(t, sequence, binary.BigEndian.Uint64(wire[16:24]))
 		require.Equal(t, strings.TrimSuffix(file, ".csv")+" sample", string(wire[metricFileHeaderSize:]))
 	}
 }
@@ -931,8 +1010,11 @@ func TestMetricPublicationRetryBufferFull(t *testing.T) {
 				require.Equal(t, wantAttempts, fs.activeAttempts)
 				require.EqualValues(t, capacity.files+1, fs.activeSequence)
 				require.EqualValues(t, capacity.files+1, publisher.next)
-				require.Len(t, publisher.pending, capacity.files)
-				require.Equal(t, capacity.files*len(capacity.payload), publisher.pendingBytes)
+				publisher.pendingMu.Lock()
+				pendingCount, pendingBytes := len(publisher.pending), publisher.pendingBytes
+				publisher.pendingMu.Unlock()
+				require.Equal(t, capacity.files, pendingCount)
+				require.Equal(t, capacity.files*len(capacity.payload), pendingBytes)
 				require.Empty(t, publisher.slot)
 			})
 		}
