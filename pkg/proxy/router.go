@@ -130,8 +130,9 @@ type transferRouter interface {
 	RouteForTransfer(ctx context.Context, sid string, client clientInfo, source transferSource, filter func(string) bool) (*CNServer, error)
 }
 
-// transferSource identifies the current backend and why the reservation
-// wants to move it. The zero value is used when establishing a session.
+// transferSource identifies the current backend and why the reservation wants
+// to move it. addr is the socket peer. cn holds the CN's advertised address.
+// The zero value is used when establishing a session.
 type transferSource struct {
 	addr string
 	cn   *CNServer
@@ -145,6 +146,22 @@ func (s transferSource) matches(id, addr string) bool {
 
 func (s transferSource) excludes(id, addr string, filter func(string) bool) bool {
 	return s.matches(id, addr) || filter != nil && filter(addr)
+}
+
+// A plugin recommendation identifies the live source by its registered
+// endpoint. A resolved socket peer is only a fallback when no endpoint was
+// registered.
+func (s transferSource) isCurrentBackend(id, addr string) bool {
+	endpoint := s.addr
+	if s.cn != nil {
+		if s.cn.uuid != "" && s.cn.uuid != id {
+			return false
+		}
+		if s.cn.addr != "" {
+			endpoint = s.cn.addr
+		}
+	}
+	return endpoint != "" && endpoint == addr
 }
 
 // cacheReuseChecker is implemented by routers that can decide whether a cached
@@ -399,10 +416,6 @@ func (r *router) routeForTransfer(
 	var pluginTarget *CNServer
 	var pluginKeepsSource bool
 	var sourcePresent, sourceServing, sourceDraining bool
-	sourceAddr := source.addr
-	if sourceAddr == "" && source.cn != nil {
-		sourceAddr = source.cn.addr
-	}
 	err := clusterservice.GetCNServiceWithoutWorkingStateWithContext(ctx, r.moCluster, clusterservice.NewSelector(),
 		func(cn metadata.CNService) bool {
 			serving := canRouteToCN(cn)
@@ -412,9 +425,7 @@ func (r *router) routeForTransfer(
 			if serving {
 				working = append(working, cn)
 				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress {
-					if source.typ == transferByEvacuation && source.matches(cn.ServiceID, cn.SQLAddress) &&
-						(sourceAddr == "" || sourceAddr == cn.SQLAddress) &&
-						(source.cn == nil || source.cn.uuid == "" || source.cn.uuid == cn.ServiceID) {
+					if source.typ == transferByEvacuation && source.isCurrentBackend(cn.ServiceID, cn.SQLAddress) {
 						// The plugin currently selects this serving backend. Excluding
 						// it as a transfer destination must not turn a valid source
 						// into an evacuation, even if it began with Bypass.

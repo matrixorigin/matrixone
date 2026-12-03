@@ -665,7 +665,13 @@ func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
 	hash := LabelHash("bypass-to-select-source")
 	tenant := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
 	other := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t2"}}}
-	source := prepareCN("source", hc, hash, labels, tenant)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	source := testMakeCNServer("source", net.JoinHostPort("localhost", port), 0, hash, labels)
+	hc.updateCN(source.uuid, source.addr, tenant)
 	target := prepareCN("target", hc, hash, labels, other)
 	mc.ForceRefresh(true)
 	manager := newConnManager()
@@ -676,11 +682,27 @@ func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
 		return recommendation, nil
 	}})
 	client := clientInfo{labelInfo: labels, hash: hash}
-	chosen, err := plugin.Route(t.Context(), "", client, nil)
+	connected, err := plugin.Route(t.Context(), "", client, nil)
 	require.NoError(t, err)
-	require.Equal(t, source.uuid, chosen.uuid)
-	require.False(t, chosen.pluginSelected, "initial Bypass records built-in origin")
-	manager.connect(chosen, newTunnel(t.Context(), rt.Logger(), nil))
+	require.Equal(t, source.uuid, connected.uuid)
+	require.False(t, connected.pluginSelected, "initial Bypass records built-in origin")
+	dialer := net.Dialer{}
+	backend, err := dialer.DialContext(t.Context(), "tcp4", connected.addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = backend.Close() })
+	peerAddr := backend.RemoteAddr().String()
+	require.Equal(t, listener.Addr().String(), peerAddr)
+	require.NotEqual(t, connected.addr, peerAddr)
+	tun := newTunnel(t.Context(), rt.Logger(), newCounterSet())
+	t.Cleanup(func() { require.NoError(t, tun.Close()) })
+	tun.cc = &clientConn{
+		ctx: t.Context(), log: rt.Logger(), router: noDialPluginRouter{plugin},
+		mysqlProto: &frontend.MysqlProtocolImpl{}, clientInfo: client, tun: tun,
+	}
+	tun.mu.serverConn = newMySQLConn(connServerName, backend, 0, nil, nil, false, 1)
+	tun.mu.sc = &mockServerConn{cn: connected}
+	manager.connect(connected, tun)
+	t.Cleanup(func() { manager.disconnect(connected, tun) })
 
 	// Built-in routing now prefers B, but the plugin explicitly keeps the
 	// still-serving A. The collector may queue A; destination selection must
@@ -689,7 +711,7 @@ func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
 	hc.updateCN(target.uuid, target.addr, tenant)
 	mc.ForceRefresh(true)
 	require.Len(t, re.collectRebalanceRequests(t.Context(), hash, re.startRebalancePass()), 1)
-	move := transferSource{addr: chosen.addr, cn: chosen, typ: transferByEvacuation}
+	move := transferSource{addr: peerAddr, cn: connected, typ: transferByEvacuation}
 	recommendation = &pluginpb.Recommendation{Action: pluginpb.Select, CN: &metadata.CNService{
 		ServiceID: source.uuid, SQLAddress: source.addr,
 	}}
@@ -697,16 +719,17 @@ func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, source.uuid, fresh.uuid, "a new session still routes to the source")
 	require.True(t, fresh.pluginSelected)
-	filterSource := func(addr string) bool { return addr == source.addr }
-	_, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
+	_, _, err = tun.getNewServerConn(t.Context(), transferByEvacuation)
 	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
-	byID := move
-	byID.addr = ""
-	_, err = plugin.RouteForTransfer(t.Context(), "", client, byID, filterSource)
+
+	filterSource := func(addr string) bool { return addr == peerAddr }
+	withoutPeer := move
+	withoutPeer.addr = ""
+	_, err = plugin.RouteForTransfer(t.Context(), "", client, withoutPeer, filterSource)
 	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 	balanced := move
 	balanced.typ = transferByRebalance
-	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, balanced, filterSource)
+	chosen, err := plugin.RouteForTransfer(t.Context(), "", client, balanced, filterSource)
 	require.NoError(t, err)
 	require.Equal(t, target.uuid, chosen.uuid, "the keep-source rule applies only to evacuation")
 
@@ -716,8 +739,10 @@ func TestEvacuationHonorsCurrentPluginSelectionAfterBypass(t *testing.T) {
 	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
 	require.NoError(t, err)
 	require.Equal(t, target.uuid, chosen.uuid)
-	hc.updateCN(source.uuid, source.addr+"-replacement", other)
-	recommendation.CN = &metadata.CNService{ServiceID: source.uuid, SQLAddress: source.addr + "-replacement"}
+	// Reusing the numeric peer as an advertised address does not make it
+	// the endpoint recorded when the session was routed.
+	hc.updateCN(source.uuid, peerAddr, other)
+	recommendation.CN = &metadata.CNService{ServiceID: source.uuid, SQLAddress: peerAddr}
 	mc.ForceRefresh(true)
 	chosen, err = plugin.RouteForTransfer(t.Context(), "", client, move, filterSource)
 	require.NoError(t, err)
