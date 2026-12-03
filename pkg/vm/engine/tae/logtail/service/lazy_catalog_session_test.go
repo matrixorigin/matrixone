@@ -15,6 +15,7 @@
 package service
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,8 +47,7 @@ func TestLazyCatalogFilterState_CompleteActivation(t *testing.T) {
 	_, inActivating := s.activatingSeqByAccount[10]
 	assert.False(t, inActivating)
 
-	_, inActive := s.activeAccounts[10]
-	assert.True(t, inActive)
+	assert.True(t, s.activeAccounts.contains(10))
 }
 
 func TestLazyCatalogFilterState_CompleteActivation_StaleSeq(t *testing.T) {
@@ -69,17 +69,15 @@ func TestLazyCatalogFilterState_ConfigureIdempotent(t *testing.T) {
 	s.configure([]uint32{0})
 	s.configure([]uint32{5})
 
-	_, ok := s.activeAccounts[0]
-	assert.True(t, ok)
-	_, ok = s.activeAccounts[5]
-	assert.True(t, ok)
+	assert.True(t, s.activeAccounts.contains(0))
+	assert.True(t, s.activeAccounts.contains(5))
 }
 
 func TestLazyCatalogFilterState_RefreshActiveAccountsSnapshot(t *testing.T) {
 	s := &lazyCatalogFilterState{}
 	s.configure([]uint32{0, 5, 10})
 
-	snapshot := s.activeAccountsSnapshot.Load()
+	snapshot := s.activeAccounts
 	if assert.NotNil(t, snapshot) {
 		assert.True(t, snapshot.contains(0))
 		assert.True(t, snapshot.contains(5))
@@ -89,9 +87,43 @@ func TestLazyCatalogFilterState_RefreshActiveAccountsSnapshot(t *testing.T) {
 	s.beginActivation(20, 1)
 	assert.True(t, s.completeActivation(20, 1))
 
-	snapshot = s.activeAccountsSnapshot.Load()
-	if assert.NotNil(t, snapshot) {
-		assert.True(t, snapshot.contains(20))
+	assert.False(t, snapshot.contains(20))
+	current := s.activeAccounts
+	assert.True(t, current.contains(20))
+	s.configure([]uint32{10, 20})
+	assert.Same(t, current, s.activeAccounts)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for id := uint32(21); id < 256; id++ {
+			s.beginActivation(id, uint64(id))
+			s.completeActivation(id, uint64(id))
+		}
+	}()
+	for id := uint32(21); id < 256; id++ {
+		assert.False(t, current.contains(id))
+	}
+	<-done
+	assert.True(t, s.activeAccounts.contains(255))
+}
+
+func BenchmarkLazyCatalogActivationSet(b *testing.B) {
+	for _, n := range []int{4000, 8000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				s := &lazyCatalogFilterState{}
+				s.configure([]uint32{0})
+				for id := uint32(1); id <= uint32(n); id++ {
+					s.beginActivation(id, uint64(id))
+					s.completeActivation(id, uint64(id))
+				}
+				if !s.activeAccounts.contains(uint32(n)) || s.activeAccounts.contains(uint32(n+1)) {
+					b.Fatal("unexpected active accounts")
+				}
+			}
+		})
 	}
 }
 
