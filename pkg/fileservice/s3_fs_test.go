@@ -3561,8 +3561,10 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 			{name: "body 416", first: 9 << 20, second: 25 << 20, bodyError: true, unexpected: true, opens: 2, closes: 2},
 			{name: "cancel", first: 9 << 20, second: 25 << 20, cancel: true, opens: 1, closes: 1},
 			{name: "converter 416", first: 9 << 20, second: 25 << 20, convert: true, opens: 2, closes: 2},
-			{name: "stream first", first: 9 << 20, second: 25 << 20, stream: true, secondErr: rangeStatusError{}, opens: 2, closes: 1},
-			{name: "writer first", first: 9 << 20, second: 25 << 20, writer: true, secondErr: rangeStatusError{}, opens: 2, closes: 1},
+			// The entry that does not stream is read before the streamed one, which gets the
+			// 416: below the offset that entry proved readable, it is not a short object.
+			{name: "stream first", first: 9 << 20, second: 25 << 20, stream: true, secondErr: rangeStatusError{}, opens: 2, closes: 1, offsets: []int64{25 << 20, 9 << 20}},
+			{name: "writer first", first: 9 << 20, second: 25 << 20, writer: true, secondErr: rangeStatusError{}, opens: 2, closes: 1, offsets: []int64{25 << 20, 9 << 20}},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(WithEventLogger(t.Context()))
@@ -6214,8 +6216,8 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 		name   string
 		goexit bool
 	}{
-		{name: "decoder_returns_error"},
-		{name: "decoder_calls_goexit", goexit: true},
+		{name: "writer_returns_error"},
+		{name: "writer_calls_goexit", goexit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
@@ -6225,16 +6227,16 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 			var stream io.ReadCloser
 			var opened *objectStream
 			decodeErr := errors.New("unable to decode entry")
-			// An exact read of entries apart reads them by offset: the stream opens first.
-			vector := &IOVector{FilePath: "object", Policy: SkipAllCache | ExactRead, Entries: []IOEntry{
+			// The streamed entries are read in order: the stream opens before the writer runs.
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
 				{Size: 8, ReadCloserForRead: &stream},
-				{Offset: 9, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				{Offset: 9, Size: 1, WriterForRead: writerFunc(func([]byte) (int, error) {
 					opened = stream.(*objectStream)
 					if tc.goexit {
 						runtime.Goexit()
 					}
-					return nil, decodeErr
-				}},
+					return 0, decodeErr
+				})},
 			}}
 			defer vector.Release()
 			var err error
@@ -6244,7 +6246,7 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 				err = fs.Read(context.Background(), vector)
 			}()
 			<-done
-			require.NotNil(t, opened, "the decoder ran after the first stream opened")
+			require.NotNil(t, opened, "the writer ran after the first stream opened")
 			defer opened.Close()
 			if !tc.goexit {
 				require.ErrorIs(t, err, decodeErr)
@@ -7638,4 +7640,248 @@ func TestStreamsStayOutsideTheServer(t *testing.T) {
 			v.Release()
 		}
 	})
+}
+
+// A read rejected for more stream entries than the limit leaves its outputs empty, and the
+// streams they held before open.
+func TestReadOverTheStreamLimitEmptiesItsOutputs(t *testing.T) {
+	setOpenStreamLimit(t, 1)
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{{"control", 1}, {"over_limit", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := io.NopCloser(strings.NewReader("previous"))
+			output := prior
+			entries := make([]IOEntry, tc.n)
+			for i := range entries {
+				entries[i] = IOEntry{Size: 1, WriterForRead: io.Discard}
+			}
+			entries[0].ReadCloserForRead = &output
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := (&S3FS{}).Read(ctx, &IOVector{Entries: entries})
+			require.Error(t, err)
+			require.Nil(t, output, "a failed read must leave its output empty")
+			b, err := io.ReadAll(prior)
+			require.NoError(t, err)
+			require.Equal(t, "previous", string(b))
+		})
+	}
+}
+
+// Caller code of an entry that does not stream may read streams of the same file service:
+// the read takes the slots of its own streams only after that entry is read.
+func TestStreamsTakeSlotsAfterOrdinaryEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{{"control", 1}, {"two_entries", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			setOpenStreamLimit(t, 2)
+			fs, _, _ := newStreamPartFS(t, 1024)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var nestedErr error
+			called := false
+			entries := []IOEntry{{Size: 10, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+				called = true
+				var first, second io.ReadCloser
+				nestedErr = fs.Read(ctx, &IOVector{FilePath: "1024", Policy: SkipAllCache, Entries: []IOEntry{
+					{Offset: 30, Size: 10, ReadCloserForRead: &first},
+					{Offset: 40, Size: 10, ReadCloserForRead: &second},
+				}})
+				if first != nil {
+					_ = first.Close()
+				}
+				if second != nil {
+					_ = second.Close()
+				}
+				if nestedErr != nil {
+					return nil, nestedErr
+				}
+				return CacheOriginalData(ctx, r, data, a)
+			}}}
+			outputs := make([]io.ReadCloser, tc.count)
+			for i := range outputs {
+				entries = append(entries, IOEntry{Offset: int64(10 + i*10), Size: 10, ReadCloserForRead: &outputs[i]})
+			}
+			vector := &IOVector{FilePath: "1024", Policy: SkipAllCache, Entries: entries}
+			err := fs.Read(ctx, vector)
+			for _, r := range outputs {
+				if r != nil {
+					_ = r.Close()
+				}
+			}
+			vector.Release()
+			require.True(t, called)
+			require.Zero(t, openStreamsInUse())
+			require.NoError(t, nestedErr, "the conversion must be able to finish its read")
+			require.NoError(t, err)
+		})
+	}
+}
+
+// An entry with both a writer and a ReadCloserForRead holds one slot across both streams, so
+// a read waiting for a slot cannot take it between them.
+func TestEntryWithBothStreamsHoldsOneSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		both bool
+	}{{"control", false}, {"both_outputs", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			setOpenStreamLimit(t, 2)
+			fs, _, _ := newStreamPartFS(t, 1024)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			otherCtx, stopOther := context.WithCancel(context.Background())
+			defer stopOther()
+			otherDone := make(chan error, 1)
+			otherOpened := make(chan struct{})
+			allowClose := make(chan struct{})
+			var once sync.Once
+			w := writerFunc(func(b []byte) (int, error) {
+				once.Do(func() {
+					go func() {
+						var r io.ReadCloser
+						err := fs.Read(otherCtx, &IOVector{FilePath: "1024", Policy: SkipAllCache,
+							Entries: []IOEntry{{Offset: 200, Size: 10, ReadCloserForRead: &r}}})
+						if err == nil {
+							close(otherOpened)
+							<-allowClose
+							err = r.Close()
+						}
+						otherDone <- err
+					}()
+					for {
+						openStreams.mu.Lock()
+						n := len(openStreams.waiters)
+						openStreams.mu.Unlock()
+						if n > 0 || ctx.Err() != nil {
+							break
+						}
+						time.Sleep(time.Millisecond)
+					}
+				})
+				return len(b), nil
+			})
+			var first, second io.ReadCloser
+			firstEntry := IOEntry{Size: 10, WriterForRead: w}
+			if tc.both {
+				firstEntry.ReadCloserForRead = &first
+			}
+			err := fs.Read(ctx, &IOVector{FilePath: "1024", Policy: SkipAllCache, Entries: []IOEntry{
+				firstEntry, {Offset: 10, Size: 10, ReadCloserForRead: &second},
+			}})
+			if first != nil {
+				_ = first.Close()
+			}
+			if second != nil {
+				_ = second.Close()
+			}
+			select {
+			case <-otherOpened:
+			case <-time.After(2 * time.Second):
+				stopOther()
+			}
+			close(allowClose)
+			otherErr := <-otherDone
+			require.NoError(t, otherErr)
+			require.Zero(t, openStreamsInUse())
+			require.NoError(t, err, "the read already received both of its slots")
+		})
+	}
+}
+
+// A stream served from cached bytes keeps them after the read's vector is released.
+func TestCachedStreamHoldsItsBytes(t *testing.T) {
+	for _, form := range []string{"writer", "conversion"} {
+		t.Run(form, func(t *testing.T) {
+			for _, tc := range []struct {
+				name         string
+				releaseFirst bool
+			}{{"control", false}, {"release_before_read", true}} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := context.Background()
+					fs, counting, data := newPrefetchRangeFS(t, 0, 64)
+					warm := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 8, Size: 16}}}
+					require.NoError(t, fs.Read(ctx, warm))
+					warm.Release()
+					fs.FlushCache(ctx)
+					before := counting.reads.Load()
+					allocator := &limitedReadAllocator{successes: 1}
+					readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
+					var stream io.ReadCloser
+					entry := IOEntry{Offset: 10, Size: 8, ReadCloserForRead: &stream}
+					if form == "writer" {
+						entry.WriterForRead = io.Discard
+					} else {
+						entry.ToCacheData = CacheOriginalData
+					}
+					vector := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{entry}}
+					require.NoError(t, fs.Read(readCtx, vector))
+					require.Equal(t, before, counting.reads.Load())
+					require.Equal(t, 1, allocator.calls)
+					require.NotNil(t, stream)
+					defer stream.Close()
+					buffer := vector.Entries[0].Data
+					if tc.releaseFirst {
+						vector.Release()
+						if allocator.releases != 0 {
+							clear(buffer)
+						}
+					}
+					got, err := io.ReadAll(stream)
+					require.NoError(t, err)
+					if !tc.releaseFirst {
+						vector.Release()
+					}
+					require.Equal(t, data[10:18], got, "the reader must retain its bytes until it closes")
+				})
+			}
+		})
+	}
+}
+
+// A write that is a stream holds no temporary file while it waits for its slot.
+func TestWaitingStreamWriteHoldsNoFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		skip bool
+	}{{"control", true}, {"cache_copy", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			setOpenStreamLimit(t, 1)
+			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, openStreams.acquire(ctx, 1))
+			var writeOptions Policy
+			if tc.skip {
+				writeOptions = SkipDiskCacheWrites
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- fs.Write(ctx, IOVector{FilePath: "output", Policy: writeOptions,
+					Entries: []IOEntry{{Size: -1, ReaderForWrite: strings.NewReader("data")}}})
+			}()
+			waiting := false
+			for !waiting && ctx.Err() == nil {
+				openStreams.mu.Lock()
+				waiting = len(openStreams.waiters) > 0
+				openStreams.mu.Unlock()
+				if !waiting {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			files, globErr := filepath.Glob(filepath.Join(fs.diskCache.path, "*"+cacheFileTempSuffix))
+			cancel()
+			writeErr := <-done
+			openStreams.release(1)
+			require.NoError(t, globErr)
+			require.True(t, waiting, "the write must reach the slot wait")
+			require.ErrorIs(t, writeErr, context.Canceled)
+			require.Empty(t, files, "a waiting write must not hold a temporary file")
+			require.Zero(t, openStreamsInUse())
+		})
+	}
 }

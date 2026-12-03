@@ -240,16 +240,22 @@ snapshots, `load_file` and datalinks, legacy column replay.
 - **Streams look up the caches and never fill them.** A stream entry is looked up in the
   memory and disk caches as on main. A hit is read from the cache with no slot and no
   connection, and holds its own backing until it closes: a section of the cache file it
-  holds open, or the entry's bytes; an open stream keeps its bytes after the file is
+  holds open, or the entry's bytes, which a release of the read's vector leaves to it; an open stream keeps its bytes after the file is
   evicted or deleted. A stream never joins a fill and caches nothing.
-- **A read takes the slots of its streams at once.** A read with several stream entries
-  takes a slot for each in one grant, in arrival order, before it reads, so it never holds
-  some while waiting for others; a read with more stream entries than the limit fails
-  with invalid input before it reads anything. Its other entries take the cache path
-  before its stream entries are read, each by itself, except in a read of entries apart,
-  which reads them by offset; a slot no stream took is freed when the read returns.
-- A read owns the stream slots of its entries. It empties it when it starts; a stream the slot
-  held before is neither closed nor kept. A read that fails closes the stream it opened
+- **A read takes the slots of its streams at once (decision, 2026-12-03).** A read first
+  reads its entries that do not stream, so caller code they run may open streams of its
+  own; then it takes a slot for each stream entry the caches did not serve in one grant,
+  in arrival order, so it never holds some while waiting for others, and reads them each
+  by itself. A read with more stream entries than the limit fails with invalid input
+  before it reads anything. An entry with both a `WriterForRead` and a
+  `ReadCloserForRead` holds one slot: the stream for its writer ends before the stream
+  for its `ReadCloserForRead` opens and takes that slot. A slot no stream took is freed
+  when the read returns.
+- **A write that is a stream takes its slot first.** A write of the caller's reader to
+  object storage without multipart upload takes its slot before it creates anything, such
+  as its copy for the disk cache; while it waits, it holds nothing.
+- A read owns the stream slots of its entries. It empties them when it starts, before it
+  can fail; a stream a slot held before is neither closed nor kept. A read that fails closes the stream it opened
   and leaves its slot empty. Each read is a new request with its own entries.
 - **Later, not now.** A stream may use the disk cache by a lookup and a tee above the
   stream governor, opt-in per caller. No caller does.

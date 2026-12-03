@@ -105,8 +105,13 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 	}
 
 	if i.ReadCloserForRead != nil {
-		// The stream reads the entry's bytes, which the entry keeps until it is released.
-		*i.ReadCloserForRead = heldStream(bytes.NewReader(i.Data), int64(len(i.Data)), func() {})
+		// The stream reads the entry's bytes and holds them until it closes.
+		release := i.releaseData
+		i.releaseData = nil
+		if release == nil {
+			release = func() {}
+		}
+		*i.ReadCloserForRead = heldStream(bytes.NewReader(i.Data), int64(len(i.Data)), release)
 	} else if i.CachedData != nil && i.releaseData != nil {
 		// Release the IO buffer early when CachedData holds the decompressed/copied result.
 		// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
