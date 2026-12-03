@@ -15,7 +15,7 @@
 package service
 
 import (
-	"sync/atomic"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -24,25 +24,40 @@ import (
 )
 
 type lazyCatalogAllowedAccounts struct {
-	accounts map[uint32]struct{}
+	// A stream only adds accounts. Readers keep their cutoff while a writer
+	// adds new IDs to the shared set; no activation copies earlier entries.
+	firstSeen *sync.Map // account ID -> first membership version
+	version   uint64
 }
 
 func newLazyCatalogAllowedAccounts(accountIDs ...uint32) *lazyCatalogAllowedAccounts {
-	allowed := &lazyCatalogAllowedAccounts{
-		accounts: make(map[uint32]struct{}, len(accountIDs)),
+	return (*lazyCatalogAllowedAccounts)(nil).with(accountIDs...)
+}
+
+// Writers are serialized by Session.mu; old views may still be filtering rows.
+func (s *lazyCatalogAllowedAccounts) with(ids ...uint32) *lazyCatalogAllowedAccounts {
+	if s == nil {
+		s = &lazyCatalogAllowedAccounts{firstSeen: new(sync.Map)}
 	}
-	for _, accountID := range accountIDs {
-		allowed.accounts[accountID] = struct{}{}
+	next := s.version + 1
+	added := false
+	for _, id := range ids {
+		if _, loaded := s.firstSeen.LoadOrStore(id, next); !loaded {
+			added = true
+		}
 	}
-	return allowed
+	if added {
+		return &lazyCatalogAllowedAccounts{firstSeen: s.firstSeen, version: next}
+	}
+	return s
 }
 
 func (s *lazyCatalogAllowedAccounts) contains(accountID uint32) bool {
 	if s == nil {
 		return false
 	}
-	_, ok := s.accounts[accountID]
-	return ok
+	version, ok := s.firstSeen.Load(accountID)
+	return ok && version.(uint64) <= s.version
 }
 
 // lazyCatalogFilterState keeps the per-session tenant filter state for the three
@@ -51,37 +66,14 @@ type lazyCatalogFilterState struct {
 	enabled bool
 
 	// activeAccounts are already allowed in steady-state push.
-	activeAccounts map[uint32]struct{}
-	// activeAccountsSnapshot is rebuilt only when the active set changes so the
-	// publish fast path can read a stable view without cloning on every push.
-	activeAccountsSnapshot atomic.Pointer[lazyCatalogAllowedAccounts]
+	activeAccounts *lazyCatalogAllowedAccounts
 	// activatingSeqByAccount rejects superseded activation attempts.
 	activatingSeqByAccount map[uint32]uint64
 }
 
-func (s *lazyCatalogFilterState) ensureActiveAccounts() {
-	if s.activeAccounts == nil {
-		s.activeAccounts = make(map[uint32]struct{})
-	}
-}
-
 func (s *lazyCatalogFilterState) configure(initialActiveAccounts []uint32) {
 	s.enabled = true
-	s.ensureActiveAccounts()
-	for _, accountID := range initialActiveAccounts {
-		s.activeAccounts[accountID] = struct{}{}
-	}
-	s.storeActiveAccountsSnapshot()
-}
-
-func (s *lazyCatalogFilterState) storeActiveAccountsSnapshot() {
-	snapshot := &lazyCatalogAllowedAccounts{
-		accounts: make(map[uint32]struct{}, len(s.activeAccounts)),
-	}
-	for accountID := range s.activeAccounts {
-		snapshot.accounts[accountID] = struct{}{}
-	}
-	s.activeAccountsSnapshot.Store(snapshot)
+	s.activeAccounts = s.activeAccounts.with(initialActiveAccounts...)
 }
 
 // beginActivation records that an activation is in progress for the given
@@ -110,9 +102,7 @@ func (s *lazyCatalogFilterState) completeActivation(accountID uint32, seq uint64
 		return false
 	}
 	delete(s.activatingSeqByAccount, accountID)
-	s.ensureActiveAccounts()
-	s.activeAccounts[accountID] = struct{}{}
-	s.storeActiveAccountsSnapshot()
+	s.activeAccounts = s.activeAccounts.with(accountID)
 	return true
 }
 
@@ -152,7 +142,7 @@ func (ss *Session) snapshotLazyCatalogActiveAccountsForFilter() (*lazyCatalogAll
 	if !ss.lazyCatalog.enabled {
 		return nil, false
 	}
-	return ss.lazyCatalog.activeAccountsSnapshot.Load(), true
+	return ss.lazyCatalog.activeAccounts, true
 }
 
 func (ss *Session) lazyCatalogSubscribeAccountsForFilter(

@@ -43,10 +43,8 @@ func TestSessionConfigureLazyCatalogSubscription(t *testing.T) {
 	}
 	require.NoError(t, ss.configureLazyCatalogSubscription(req))
 	require.True(t, ss.lazyCatalog.enabled)
-	_, ok := ss.lazyCatalog.activeAccounts[0]
-	require.True(t, ok)
-	_, ok = ss.lazyCatalog.activeAccounts[10]
-	require.True(t, ok)
+	require.True(t, ss.lazyCatalog.activeAccounts.contains(0))
+	require.True(t, ss.lazyCatalog.activeAccounts.contains(10))
 	require.Nil(t, ss.lazyCatalog.activatingSeqByAccount)
 
 	err := ss.configureLazyCatalogSubscription(&logtail.SubscribeRequest{
@@ -99,7 +97,7 @@ func TestFilterLazyCatalogSubscribeRowsInTailCopiesMixedInsertEntry(t *testing.T
 		Commands: []api.Entry{
 			mustCatalogColumnInsertEntry(t, []uint32{0, 10, 20}),
 		},
-	}, &lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{10: {}}}, false)
+	}, newLazyCatalogAllowedAccounts(10), false)
 	require.NoError(t, err)
 	require.NotNil(t, closeCB)
 	if closeCB != nil {
@@ -181,7 +179,7 @@ func TestFilterLazyCatalogSubscribeRowsInTailUsesCPKeyForDelete(t *testing.T) {
 		Commands: []api.Entry{
 			mustCatalogTableDeleteEntry(t, []uint32{0, 10}),
 		},
-	}, &lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{10: {}}}, false)
+	}, newLazyCatalogAllowedAccounts(10), false)
 	require.NoError(t, err)
 	require.NotNil(t, closeCB)
 	if closeCB != nil {
@@ -217,7 +215,7 @@ func TestFilterLazyCatalogActivationStripsObjectMetaEntries(t *testing.T) {
 			rowEntry,
 			tombEntry,
 		},
-	}, &lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{10: {}}}, true)
+	}, newLazyCatalogAllowedAccounts(10), true)
 	require.NoError(t, err)
 	if closeCB != nil {
 		t.Cleanup(closeCB)
@@ -233,7 +231,7 @@ func TestFilterLazyCatalogActivationStripsObjectMetaEntries(t *testing.T) {
 			rowEntry,
 			tombEntry,
 		},
-	}, &lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{10: {}}}, false)
+	}, newLazyCatalogAllowedAccounts(10), false)
 	require.NoError(t, err)
 	if closeCB2 != nil {
 		t.Cleanup(closeCB2)
@@ -257,7 +255,7 @@ func TestFilterLazyCatalogPublishRowsInTailUsesEntryAccountSummary(t *testing.T)
 
 	filtered, changed, closeCB, err := filterLazyCatalogPublishRowsInTail(
 		tail,
-		&lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{10: {}}},
+		newLazyCatalogAllowedAccounts(10),
 	)
 	require.NoError(t, err)
 	require.Nil(t, closeCB)
@@ -266,7 +264,7 @@ func TestFilterLazyCatalogPublishRowsInTailUsesEntryAccountSummary(t *testing.T)
 
 	filtered, changed, closeCB, err = filterLazyCatalogPublishRowsInTail(
 		tail,
-		&lazyCatalogAllowedAccounts{accounts: map[uint32]struct{}{20: {}}},
+		newLazyCatalogAllowedAccounts(20),
 	)
 	require.NoError(t, err)
 	require.Nil(t, closeCB)
