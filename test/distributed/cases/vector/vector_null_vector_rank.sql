@@ -32,10 +32,15 @@ select id, l2_distance(v,'[0,0]') as d from docs order by d limit 5 by rank with
 select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=auto';
 select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=force';
 select d.id from docs d join tags t on d.id = t.id order by l2_distance(d.v,'[0,0]') limit 5 by rank with option 'mode=force';
+(select id, w from docs where id <= 10) union all (select id, w from docs where id > 10) order by l2_distance(w,'[0,0]') limit 5 by rank with option 'mode=force';
+select id, w as q from docs order by l2_distance(q,'[0,0]') limit 5 by rank with option 'mode=force';
+select w, count(*) from docs group by w order by l2_distance(w,'[0,0]') limit 5 by rank with option 'mode=force';
 
 -- Without BY RANK, an index that serves the query still returns no NULL vector.
 select id from docs order by l2_distance(v,'[0,0]') limit 5;
 select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 3;
+select id from docs where category = 1 order by l2_distance(v,'[0,0]'), id limit 3;
+select d.id from docs d join tags t on d.id = t.id where d.category = 1 order by l2_distance(d.v,'[0,0]') limit 3;
 set session enable_vector_prefilter_by_default = 1;
 select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 3;
 set session enable_vector_prefilter_by_default = 0;

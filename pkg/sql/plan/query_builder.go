@@ -5682,6 +5682,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if distinct {
 		ctx.projects = ctx.projects[:resultLen]
 	}
+	if astRankOption != nil {
+		notNull, err := builder.vectorNotNullFilters(ctx, orderBys, true, false)
+		if err != nil {
+			return 0, err
+		}
+		if len(notNull) > 0 {
+			lastNodeID = builder.appendWhereNode(ctx, lastNodeID, notNull, false)
+		}
+	}
 	projectList := ctx.projects
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
@@ -6814,15 +6823,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 		}
 
-		boundSelectClause := selectClause
-		if where := rankedVectorNotNullWhere(selectClause, astOrderBy, astRankOption); where != selectClause.Where {
-			rankedClause := *selectClause
-			rankedClause.Where = where
-			boundSelectClause = &rankedClause
-		}
 		if nodeID, selectList, lockNode, notCacheable, boundTimeWindowGroupBy, havingBinder, boundHavingList, err = builder.bindSelectClause(
 			ctx,
-			boundSelectClause,
+			selectClause,
 			astOrderBy,
 			astLimit,
 			astTimeWindow,
@@ -6922,6 +6925,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if astOrderBy != nil {
 		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
+		}
+		if len(ctx.windows) == 0 && len(ctx.times) == 0 {
+			var notNull []*plan.Expr
+			if notNull, err = builder.vectorNotNullFilters(ctx, boundOrderBys, astRankOption != nil,
+				astLimit != nil && astLimit.Count != nil); err != nil {
+				return
+			}
+			if len(notNull) > 0 {
+				nodeID = builder.appendWhereNode(ctx, nodeID, notNull, false)
+			}
 		}
 	}
 	if astTimeWindow != nil && astTimeWindow.Fill != nil {

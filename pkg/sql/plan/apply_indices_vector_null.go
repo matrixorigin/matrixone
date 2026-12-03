@@ -21,75 +21,102 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
-// rankedVectorNotNullWhere returns where AND `c IS NOT NULL` for each column c read
-// by the distance function that orders a BY RANK query: its first ORDER BY key, or
-// the select-list expression that key names. It returns where unchanged otherwise.
-func rankedVectorNotNullWhere(clause *tree.SelectClause, orderBy tree.OrderBy, rank *tree.RankOption) *tree.Where {
-	where := clause.Where
-	if rank == nil || len(orderBy) == 0 {
-		return where
+// vectorNotNullFilters returns `c IS NOT NULL` for each column c of ctx that is an
+// argument of the distance function ordering a query by its first key, when the
+// query is ranked, or is limited, ascending and c has a vector index serving the
+// function. It returns nil otherwise.
+func (builder *QueryBuilder) vectorNotNullFilters(ctx *BindContext, orderBys []*plan.OrderBySpec, ranked, limited bool) ([]*plan.Expr, error) {
+	if len(orderBys) == 0 || (!ranked && !limited) {
+		return nil, nil
 	}
-	fn := vectorDistanceFuncExpr(clause, orderBy[0].Expr)
-	if fn == nil {
-		return where
+	key := orderBys[0].Expr
+	if col := key.GetCol(); col != nil && col.RelPos == ctx.projectTag && int(col.ColPos) < len(ctx.projects) {
+		key = ctx.projects[col.ColPos]
 	}
-	var cond tree.Expr
-	if where != nil {
-		cond = where.Expr
+	fn := key.GetF()
+	if fn == nil || fn.Func == nil {
+		return nil, nil
 	}
-	added := false
-	for _, arg := range fn.Exprs {
-		name, ok := arg.(*tree.UnresolvedName)
-		if !ok || name.Star {
+	if _, ok := metric.DistFuncOpTypes[fn.Func.ObjName]; !ok {
+		return nil, nil
+	}
+	if !ranked && orderBys[0].Flag&plan.OrderBySpec_DESC != 0 {
+		return nil, nil
+	}
+	var filters []*plan.Expr
+	seen := make(map[[2]int32]bool)
+	for _, arg := range fn.Args {
+		arg = unwrapVectorCast(arg)
+		if col := arg.GetCol(); col != nil && col.RelPos == ctx.groupTag && len(ctx.groups) > 0 && int(col.ColPos) < len(ctx.groups) {
+			arg = unwrapVectorCast(ctx.groups[col.ColPos])
+		}
+		col := arg.GetCol()
+		if col == nil || col.RelPos == ctx.projectTag || col.RelPos == ctx.groupTag || col.RelPos == ctx.aggregateTag ||
+			!types.T(arg.Typ.Id).IsArrayRelate() {
 			continue
 		}
-		notNull := tree.NewIsNotNullExpr(name)
-		if cond == nil {
-			cond = notNull
-		} else {
-			cond = tree.NewAndExpr(cond, notNull)
+		if seen[[2]int32{col.RelPos, col.ColPos}] {
+			continue
 		}
-		added = true
-	}
-	if !added {
-		return where
-	}
-	if where == nil {
-		return tree.NewWhere(cond)
-	}
-	return &tree.Where{Type: where.Type, Expr: cond}
-}
-
-// vectorDistanceFuncExpr returns expr, or the select-list expression an unqualified
-// name in expr refers to, when it is a call of a vector distance function.
-func vectorDistanceFuncExpr(clause *tree.SelectClause, expr tree.Expr) *tree.FuncExpr {
-	if paren, ok := expr.(*tree.ParenExpr); ok {
-		expr = paren.Expr
-	}
-	if name, ok := expr.(*tree.UnresolvedName); ok && name.NumParts == 1 && !name.Star {
-		for _, sel := range clause.Exprs {
-			if sel.As != nil && !sel.As.Empty() && strings.EqualFold(sel.As.Origin(), name.ColNameOrigin()) {
-				expr = sel.Expr
-				break
+		if !ranked {
+			binding := ctx.bindingByTag[col.RelPos]
+			if binding == nil || !builder.bindingColumnHasVectorIndex(binding, col.ColPos, fn.Func.ObjName) {
+				continue
 			}
 		}
+		seen[[2]int32{col.RelPos, col.ColPos}] = true
+		filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(arg)})
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, filter)
 	}
-	fn, ok := expr.(*tree.FuncExpr)
-	if !ok {
-		return nil
+	return filters, nil
+}
+
+func unwrapVectorCast(expr *plan.Expr) *plan.Expr {
+	for expr.GetF() != nil && expr.GetF().Func.GetObjName() == "cast" && len(expr.GetF().Args) > 0 {
+		expr = expr.GetF().Args[0]
 	}
-	ref, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)
-	if !ok {
-		return nil
+	return expr
+}
+
+// bindingColumnHasVectorIndex reports whether binding is a table scan whose column
+// pos has a vector index serving the distance function fnName.
+func (builder *QueryBuilder) bindingColumnHasVectorIndex(binding *Binding, pos int32, fnName string) bool {
+	if binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
+		return false
 	}
-	if _, ok := metric.DistFuncOpTypes[strings.ToLower(ref.ColName())]; !ok {
-		return nil
+	scan := builder.qry.Nodes[binding.nodeId]
+	if scan.NodeType != plan.Node_TABLE_SCAN || scan.TableDef == nil || pos < 0 || int(pos) >= len(scan.TableDef.Cols) {
+		return false
 	}
-	return fn
+	name := scan.TableDef.Cols[pos].Name
+	for _, def := range scan.TableDef.Indexes {
+		if def == nil || !indexplugin.IsVectorIndexAlgo(def.IndexAlgo) || len(def.Parts) == 0 ||
+			!strings.EqualFold(catalog.ResolveAlias(def.Parts[0]), name) {
+			continue
+		}
+		if indexDefServes(def, fnName) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexDefServes(def *plan.IndexDef, fnName string) bool {
+	if def.IndexAlgoParams == "" {
+		return false
+	}
+	params, err := decodeVectorIndexAlgoParams(def.IndexAlgoParams)
+	if err != nil {
+		return false
+	}
+	opType, ok := vectorIndexStringParam(params, catalog.IndexAlgoParamOpType)
+	return ok && metric.OpTypeServesDistFunc(opType, fnName)
 }
 
 // vectorSortColumnPos returns the position of the scan column that is the one
@@ -176,14 +203,7 @@ func vectorIndexServes(scan *plan.Node, index *MultiTableIndex, pos int32, fnNam
 			}
 			keyed = true
 		}
-		if def.IndexAlgoParams == "" {
-			continue
-		}
-		params, err := decodeVectorIndexAlgoParams(def.IndexAlgoParams)
-		if err != nil {
-			continue
-		}
-		if opType, ok := vectorIndexStringParam(params, catalog.IndexAlgoParamOpType); ok && metric.OpTypeServesDistFunc(opType, fnName) {
+		if indexDefServes(def, fnName) {
 			served = true
 		}
 	}

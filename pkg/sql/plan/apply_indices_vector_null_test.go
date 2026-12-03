@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -229,4 +230,38 @@ func TestUnrankedIndexedQueryRejectsNullVectors(t *testing.T) {
 	query := nullVectorPlan(t, `select id from vnull order by l2_distance(v,'[0,0]') limit 2`)
 	require.NotNil(t, findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN))
 	requireEveryScanRejects(t, notNullColumns(query, query.Steps[0]), "v")
+}
+
+func TestRankedVectorQueryShapesRejectNullVectors(t *testing.T) {
+	for _, tc := range []struct{ name, sql, col string }{
+		{"union", `(select w from vnull) union all (select w from vnull)
+			order by l2_distance(w,'[0,0]') desc limit 2 by rank with option 'mode=force'`, "w"},
+		{"parenthesized argument", `select id from vnull order by l2_distance((w),'[0,0]') limit 2 by rank with option 'mode=force'`, "w"},
+		{"parenthesized alias", `select id, (l2_distance(w,'[0,0]')) as d from vnull order by d limit 2 by rank with option 'mode=force'`, "w"},
+		{"argument alias", `select id, w as q from vnull order by l2_distance(q,'[0,0]') limit 2 by rank with option 'mode=force'`, "w"},
+		{"duplicate alias", `select id as d, l2_distance(w,'[0,0]') as d from vnull order by d limit 2 by rank with option 'mode=force'`, "w"},
+		{"group key", `select w, count(*) from vnull group by w order by l2_distance(w,'[0,0]') limit 2 by rank with option 'mode=force'`, "w"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := nullVectorPlan(t, tc.sql)
+			requireEveryScanRejects(t, notNullColumns(query, query.Steps[0]), tc.col)
+		})
+	}
+}
+
+func TestUnrankedIndexedShapesRejectNullVectors(t *testing.T) {
+	for _, tc := range []struct{ name, sql string }{
+		{"secondary key", `select id from vnull order by l2_distance(v,'[0,0]'), id limit 2`},
+		{"join", `select a.id from vnull a join vnull b on a.id = b.id order by l2_distance(a.v,'[0,0]') limit 2`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := nullVectorPlan(t, tc.sql)
+			scans := notNullColumns(query, query.Steps[0])
+			found := false
+			for _, cols := range scans {
+				found = found || slices.Contains(cols, "v")
+			}
+			require.True(t, found, "scans %v", scans)
+		})
+	}
 }
