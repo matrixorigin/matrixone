@@ -1228,7 +1228,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	// Stored NULL vectors are not ANN candidates. Only relax the old
 	// restriction for a literal probe against the current source snapshot.
 	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
-	if nullableSource && (vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || IsSnapshotValid(scanNode.ObjRef.GetSnapshot())) {
+	if nullableSource && (vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
@@ -1392,12 +1392,17 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// IVF opens its internal tables by name in the current account.
+func ivfCanReadSourceByName(scan *plan.Node) bool {
+	ref := scan.ObjRef
+	return ref != nil && ref.SchemaName != "" && ref.SubscriptionName == "" && ref.PubInfo == nil &&
+		!IsSnapshotValid(ref.Snapshot) && !scan.TableDef.IsTemporary
+}
+
 // coveredIvfScalar describes a source equality that the entries query can
 // repeat in the statement transaction without changing its comparison.
 func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
-	ref := scan.ObjRef
-	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
-		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+	if !ivfCanReadSourceByName(scan) {
 		return nil
 	}
 	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
