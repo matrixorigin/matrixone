@@ -69,15 +69,16 @@ type QueryPublicationRestoreDrop struct {
 	account         uint32
 	database, table string
 	physicalID      uint64
+	SchemaVersion   *uint32
 	Deleted         atomic.Bool
 }
 
 // WithQueryPublicationRestoreDrop binds one internal DROP to the source
 // generation proved by table restore. Other tables, including indexes, keep
 // their ordinary DROP behavior.
-func WithQueryPublicationRestoreDrop(ctx context.Context, account uint32, database, table string, physicalID uint64) context.Context {
+func WithQueryPublicationRestoreDrop(ctx context.Context, account uint32, database, table string, physicalID uint64, version *uint32) context.Context {
 	return context.WithValue(ctx, queryPublicationRestoreDropKey{}, &QueryPublicationRestoreDrop{
-		account: account, database: database, table: table, physicalID: physicalID,
+		account: account, database: database, table: table, physicalID: physicalID, SchemaVersion: version,
 	})
 }
 
@@ -96,6 +97,30 @@ func QueryPublicationRestoreDropID(ctx context.Context, database, table string) 
 		return 0
 	}
 	return drop.physicalID
+}
+
+type queryPublicationRestoreCloneKey struct{}
+
+// QueryPublicationRestoreClone binds a table origin to one verified internal
+// historical clone after the current source was dropped.
+type QueryPublicationRestoreClone struct {
+	Account         uint32
+	Database, Table string
+	SourceTableID   uint64
+	SourceVersion   uint32
+	Snapshot        int64
+	OriginTableID   uint64
+	OriginVersion   uint32
+}
+
+func WithQueryPublicationRestoreClone(ctx context.Context, proof QueryPublicationRestoreClone) context.Context {
+	return context.WithValue(ctx, queryPublicationRestoreCloneKey{}, proof)
+}
+
+func QueryPublicationRestoreCloneProof(ctx context.Context, database, table string) (QueryPublicationRestoreClone, bool) {
+	proof, ok := ctx.Value(queryPublicationRestoreCloneKey{}).(QueryPublicationRestoreClone)
+	account, err := GetAccountId(ctx)
+	return proof, ok && err == nil && account == proof.Account && database == proof.Database && table == proof.Table
 }
 
 // NewQueryPublicationRestoreGenerationError aborts the whole restore. Retrying

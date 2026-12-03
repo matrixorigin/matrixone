@@ -332,6 +332,31 @@ func TestQueryPublicationRestoreDDLReusesPublisherWrite(t *testing.T) {
 	require.NoError(t, c.lockQueryPublicationPublisher(11))
 }
 
+func TestQueryPublicationSourceFenceModeAndLegacyFallback(t *testing.T) {
+	for _, mode := range []txn.TxnMode{txn.TxnMode_Pessimistic, txn.TxnMode_Optimistic} {
+		for _, isolation := range []txn.TxnIsolation{txn.TxnIsolation_RC, txn.TxnIsolation_SI} {
+			meta := txn.TxnMeta{Mode: mode, Isolation: isolation}
+			require.Equal(t, mode == txn.TxnMode_Optimistic && isolation == txn.TxnIsolation_SI,
+				queryPublicationUsesSourceFence(meta), "%s %s", mode, isolation)
+		}
+	}
+	for _, isolation := range []txn.TxnIsolation{txn.TxnIsolation_RC, txn.TxnIsolation_SI} {
+		t.Run(isolation.String(), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			backend := executor_test.NewMockSQLExecutor(ctrl)
+			meta := txn.TxnMeta{Mode: txn.TxnMode_Optimistic, Isolation: isolation}
+			c := newAlterCopyPrecheckCompile(t, ctrl, backend)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(meta).AnyTimes()
+			txnOp.EXPECT().GetWorkspace().Return(nil).AnyTimes()
+			c.proc.Base.TxnOperator = txnOp
+			c.proc.Ctx = defines.AttachAccountId(c.proc.Ctx, 11)
+			backend.EXPECT().Exec(gomock.Any(), pubsub.QueryPublicationPublisherLockSQL(11), gomock.Any()).Return(executor.Result{AffectedRows: 1}, nil)
+			require.NoError(t, c.lockQueryPublicationSource(nil, &plan.TableDef{TblId: 40001}))
+		})
+	}
+}
+
 func TestQueryPublicationInplaceIdentityIgnoresEmptyActions(t *testing.T) {
 	empty := []*plan.AlterTable_Action{nil, {}}
 	require.False(t, changesQueryPublicationSourceIdentity(empty))

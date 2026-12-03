@@ -2783,6 +2783,9 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 			return nil, err
 		}
 	}
+	if err := txn.validateQueryPublicationPublisherWrites(ctx); err != nil {
+		return nil, err
+	}
 	reqs, err = genWriteReqs(ctx, txn)
 	if err != nil {
 		return nil, err
@@ -2934,6 +2937,15 @@ func (txn *Transaction) transferTombstonesByCommit(ctx context.Context) error {
 	txn.Lock()
 	defer txn.Unlock()
 
+	if !txn.queryPublicationSnapshot.IsEmpty() {
+		// Registration stages these writes after its final RC snapshot and
+		// tombstone transfer. A commit refresh could let an older source
+		// binding overwrite an index row replaced by concurrent DDL.
+		if !txn.op.SnapshotTS().Equal(txn.queryPublicationSnapshot) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		return nil
+	}
 	if !txn.op.Txn().IsRCIsolation() {
 		return nil
 	}

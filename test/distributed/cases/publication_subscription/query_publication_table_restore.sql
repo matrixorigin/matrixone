@@ -1,6 +1,11 @@
 drop snapshot if exists qp_table_restore_snap;
 drop snapshot if exists qp_table_restore_replaced;
+drop snapshot if exists qp_table_restore_before;
+drop snapshot if exists qp_table_restore_between;
+drop snapshot if exists qp_table_restore_before_replacement;
 drop publication if exists qp_table_restore_join;
+drop publication if exists qp_table_restore_new;
+drop publication if exists qp_table_restore_new_replacement;
 drop publication if exists qp_table_restore_retired;
 drop database if exists qp_table_restore;
 drop account if exists qp_table_restore_reader;
@@ -69,6 +74,68 @@ drop database qp_table_sub;
 drop database qp_table_sub;
 -- @session
 
+-- 恢复注册前的两个物理版本，包括同名旧发布仍存在的快照。
+create table qp_table_restore.before_registration(id int primary key, amount int);
+insert into qp_table_restore.before_registration values (1,10);
+create publication qp_table_restore_new database qp_table_restore query
+    (select id, amount from before_registration) account qp_table_restore_revoked;
+create snapshot qp_table_restore_before for table qp_table_restore before_registration;
+drop publication qp_table_restore_new;
+truncate table qp_table_restore.before_registration;
+insert into qp_table_restore.before_registration values (2,20);
+create snapshot qp_table_restore_between for table qp_table_restore before_registration;
+truncate table qp_table_restore.before_registration;
+insert into qp_table_restore.before_registration values (3,30);
+create publication qp_table_restore_new database qp_table_restore query
+    (select id, amount from before_registration) account qp_table_restore_reader;
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+create database qp_table_sub from sys publication qp_table_restore_new;
+select * from qp_table_sub.qp_table_restore_new;
+-- @session
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_before'};
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_sub.qp_table_restore_new;
+-- @session
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_between'};
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_sub.qp_table_restore_new;
+-- @session
+update qp_table_restore.before_registration set amount=40;
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_between'};
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_sub.qp_table_restore_new;
+drop database qp_table_sub;
+-- @session
+
+-- 同一事务中的列替换终止截断证明。随后截断可以重用列号。
+create table qp_table_restore.before_replacement(id int primary key, amount int);
+insert into qp_table_restore.before_replacement values (1,10);
+create snapshot qp_table_restore_before_replacement for table qp_table_restore before_replacement;
+begin;
+truncate table qp_table_restore.before_replacement;
+alter table qp_table_restore.before_replacement drop column amount;
+alter table qp_table_restore.before_replacement add column amount int;
+commit;
+truncate table qp_table_restore.before_replacement;
+insert into qp_table_restore.before_replacement values (2,20);
+create publication qp_table_restore_new_replacement database qp_table_restore query
+    (select id, amount from before_replacement) account qp_table_restore_reader;
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+create database qp_table_sub from sys publication qp_table_restore_new_replacement;
+select * from qp_table_sub.qp_table_restore_new_replacement;
+-- @session
+restore table qp_table_restore.before_replacement{snapshot='qp_table_restore_before_replacement'};
+select * from qp_table_restore.before_replacement;
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_sub.qp_table_restore_new_replacement;
+drop database qp_table_sub;
+-- @session
+
+drop publication qp_table_restore_new_replacement;
+drop publication qp_table_restore_new;
+drop snapshot qp_table_restore_before_replacement;
+drop snapshot qp_table_restore_between;
+drop snapshot qp_table_restore_before;
 drop snapshot qp_table_restore_replaced;
 drop snapshot qp_table_restore_snap;
 drop publication qp_table_restore_join;

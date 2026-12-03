@@ -27,8 +27,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
 type queryPublicationDependencyRow struct{ name, definition string }
@@ -47,7 +50,8 @@ func (c *Compile) lockQueryPublicationPublisher(account uint32) error {
 
 	// Pessimistic source DDL can share the publisher's lock. RC can
 	// refresh, while SI validates the publisher version at its fixed snapshot.
-	txn := c.proc.GetTxnOperator().Txn()
+	op := c.proc.GetTxnOperator()
+	txn := op.Txn()
 	shared := txn.IsPessimistic()
 	sql := pubsub.QueryPublicationPublisherLockSQL(account)
 	if shared {
@@ -65,6 +69,11 @@ func (c *Compile) lockQueryPublicationPublisher(account uint32) error {
 	if !shared {
 		if result.AffectedRows != 1 {
 			return moerr.NewTxnNeedRetry(ctx)
+		}
+		if txn.IsRCIsolation() {
+			if ws, ok := op.GetWorkspace().(*disttae.Transaction); ok {
+				ws.GuardQueryPublicationPublisher(account, txn.SnapshotTS)
+			}
 		}
 		return nil
 	}
@@ -94,14 +103,51 @@ func (c *Compile) runExactQueryPublicationCatalogSQL(sql string) (executor.Resul
 	return c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
 }
 
-// Source DDL locks the publisher first, as DROP ACCOUNT already locks this
-// row before entering its database and relation DDL.
-func (c *Compile) lockQueryPublicationSource() error {
+// Pessimistic source DDL takes the publisher lock before its database and
+// table locks. Optimistic SI and registration both write the same source
+// index row. RC can move its snapshot and still uses the publisher barrier.
+func (c *Compile) lockQueryPublicationSource(db engine.Database, def *plan.TableDef) error {
+	if queryPublicationUsesSourceFence(c.proc.GetTxnOperator().Txn()) && disttae.CanRewriteQueryPublicationSourceIndex(db, def.LogicalId) {
+		return nil
+	}
+	return c.lockQueryPublicationSourceAccount()
+}
+
+func (c *Compile) lockQueryPublicationSourceAccount() error {
 	account, err := defines.GetAccountId(c.proc.Ctx)
 	if err != nil {
 		return err
 	}
 	return c.lockQueryPublicationPublisher(account)
+}
+
+func queryPublicationUsesSourceFence(meta txn.TxnMeta) bool {
+	return meta.Mode == txn.TxnMode_Optimistic && meta.Isolation == txn.TxnIsolation_SI
+}
+
+// Direct DROP uses its source-key delete even when RC moves the snapshot.
+// If DROP sees no index row, use the publisher barrier to prevent registration
+// from backfilling a key that DROP has no tombstone for.
+func (c *Compile) lockMissingQueryPublicationSourceIndex(database, name string, def *plan.TableDef) error {
+	if !queryPublicationDependencySource(database, name, def) {
+		return nil
+	}
+	if def.LogicalId == 0 {
+		return c.lockQueryPublicationSourceAccount()
+	}
+	ctx := c.proc.Ctx
+	db, err := c.e.Database(ctx, database, c.proc.GetTxnOperator())
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return nil // DROP handles a database that is already gone.
+	}
+	if err != nil {
+		return err
+	}
+	found, err := disttae.QueryPublicationSourceFence(ctx, db, name, def.LogicalId, false)
+	if err != nil || found {
+		return err
+	}
+	return c.lockQueryPublicationSourceAccount()
 }
 
 func (c *Compile) refreshQueryPublicationDependencySnapshot() error {
@@ -134,8 +180,9 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 	opts := executor.StatementOption{}.WithDisableLog()
 	filter := fmt.Sprintf("account_id=%d and database_id=%d and scope_kind=%d",
 		account, old.DbId, pubsub.PublicationScopeQuery)
-	// The account barrier prevents registration of new candidates. Read the
-	// current candidates without locking unrelated publications in this database.
+	// Registration is ordered against DDL by the account lock in pessimistic
+	// mode or the source index write in optimistic mode. Scan candidates
+	// without locking unrelated publications in this database.
 	sql := "select pub_name,query_definition from mo_catalog.mo_pubs where " + filter + " order by pub_name"
 	res, err := c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), opts)
 	if err != nil {

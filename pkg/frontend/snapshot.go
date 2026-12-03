@@ -1702,11 +1702,12 @@ func recreateTable(
 	}
 
 	if restoreAccount == toAccountId {
+		cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 		beginTime := time.Now()
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.Exec(ctx, insertIntoSql); err != nil {
+		if err = bh.Exec(cloneCtx, insertIntoSql); err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
 				err = nil
 				tableRecreated = false

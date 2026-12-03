@@ -7672,6 +7672,16 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	options executor.StatementOption,
 	database string,
 ) (executor.Result, error) {
+	return c.runInternalSQL(sql, accountId, options, database, executor.Options{})
+}
+
+func (c *Compile) runInternalSQL(
+	sql string,
+	accountId int32,
+	options executor.StatementOption,
+	database string,
+	opts executor.Options,
+) (executor.Result, error) {
 	v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
 	if !ok {
 		panic("missing lock service")
@@ -7706,7 +7716,7 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	// see metadata=nil from BuildIdxcronMetadata and write '' into
 	// mo_index_update's JSON column. Mirrors the propagation already
 	// in pkg/vectorindex/sqlexec/sqlexec.go.
-	opts := executor.Options{}.
+	opts = opts.
 		// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
 		// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
 		WithDisableIncrStatement().

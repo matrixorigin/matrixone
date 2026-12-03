@@ -15,10 +15,11 @@
 package frontend
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -34,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
 func publicationCatalogProjection(ctx context.Context, bh BackgroundExec, sql string, restoreTS int64) string {
@@ -151,6 +153,12 @@ const queryPublicationDatabaseIdentityChanged = "query publication database iden
 func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 	meta *plan2.SubscriptionMeta, name string, snapshot *plan2.Snapshot,
 ) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveQueryPublicationSource(meta, name, snapshot, nil)
+}
+
+func (tcc *TxnCompilerContext) resolveQueryPublicationSource(
+	meta *plan2.SubscriptionMeta, name string, snapshot *plan2.Snapshot, identity *tableQueryPublicationSourceIdentity,
+) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	if meta.DbName == "" || meta.QueryDatabaseId == 0 || defines.IsTempTableName(name) {
 		return nil, nil, moerr.NewInvalidInput(tcc.GetContext(), "invalid query publication source")
 	}
@@ -177,8 +185,16 @@ func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 	if def == nil {
 		return nil, nil, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
 	}
+	tableID := table.GetTableID(ctx)
+	if identity != nil {
+		identity.version = tableQueryPublicationVersion{PhysicalID: tableID, SchemaVersion: def.Version}
+		originTableID, originVersion := table.GetExtraInfo().TableTruncateOrigin(
+			plan2.QueryPublicationLogicalID(def), tableID, def.Version,
+		)
+		identity.origin = tableQueryPublicationVersion{PhysicalID: originTableID, SchemaVersion: originVersion}
+	}
 	return &plan2.ObjectRef{
-		SchemaName: meta.DbName, ObjName: name, Obj: int64(table.GetTableID(ctx)),
+		SchemaName: meta.DbName, ObjName: name, Obj: int64(tableID),
 		PubInfo: &plan.PubInfo{TenantId: meta.AccountId},
 	}, def, nil
 }
@@ -238,19 +254,25 @@ func (back *backExec) queryPublicationSourcesAvailable(
 		if tableDef == nil {
 			return false, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
 		}
-		if tableDef.TableType != catalog.SystemOrdinaryRel || tableDef.IsTemporary ||
-			tableDef.DbId != databaseID || tableDef.TblId != source.PhysicalID || catalog.IsSystemTable(tableDef.TblId) ||
-			plan2.QueryPublicationLogicalID(tableDef) != source.LogicalID {
+		if !queryPublicationSourceMatchesTable(source, databaseID, tableDef) {
 			return false, nil
-		}
-		for _, column := range source.Columns {
-			bound := plan2.FindColumn(tableDef.Cols, column.Name)
-			if bound == nil || bound.Seqnum != column.Sequence || !column.MatchesSourceColumn(bound) {
-				return false, nil
-			}
 		}
 	}
 	return true, nil
+}
+
+func queryPublicationSourceMatchesTable(source pubsub.QueryPublicationSource, database uint64, def *plan.TableDef) bool {
+	if def.TableType != catalog.SystemOrdinaryRel || def.IsTemporary || def.DbId != database ||
+		def.TblId != source.PhysicalID || catalog.IsSystemTable(def.TblId) || plan2.QueryPublicationLogicalID(def) != source.LogicalID {
+		return false
+	}
+	for _, column := range source.Columns {
+		bound := plan2.FindColumn(def.Cols, column.Name)
+		if bound == nil || bound.Seqnum != column.Sequence || !column.MatchesSourceColumn(bound) {
+			return false
+		}
+	}
+	return true
 }
 
 func queryPublicationSubscriptionAtStatement(
@@ -422,7 +444,7 @@ func lockQueryPublicationPublisherShared(ctx context.Context, bh BackgroundExec,
 	return nil
 }
 
-func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64, replay *pubsub.QueryPublicationDefinition) ([]byte, error) {
+func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64) (*pubsub.QueryPublicationDefinition, error) {
 	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return nil, moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
@@ -431,7 +453,7 @@ func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.
 	// New registration already holds the publisher write barrier. Read the
 	// source at a snapshot taken after acquiring it.
 	txn := back.GetTxnOperator()
-	if replay == nil && txn.Txn().IsPessimistic() && txn.Txn().IsRCIsolation() {
+	if txn.Txn().IsPessimistic() && txn.Txn().IsRCIsolation() {
 		if _, err := databranchutils.AdvanceLineageSnapshot(ctx, txn); err != nil {
 			return nil, err
 		}
@@ -440,23 +462,46 @@ func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.
 	binding := InitTxnCompilerContext(name)
 	binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
 	meta := &plan.SubscriptionMeta{Name: string(stmt.Name), DbName: name, AccountId: int32(account), QueryDatabaseId: database}
-	definition := replay
-	if definition == nil {
-		lower, mode, precision := queryPublicationAuthorSettings(back.backSes)
-		current, err := plan2.BuildQueryPublicationDefinition(binding, stmt.Query, meta, lower, mode, precision)
-		if err != nil {
-			return nil, err
-		}
-		definition = current
+	lower, mode, precision := queryPublicationAuthorSettings(back.backSes)
+	return plan2.BuildQueryPublicationDefinition(binding, stmt.Query, meta, lower, mode, precision)
+}
+
+func fenceNewQueryPublicationSources(ctx context.Context, bh BackgroundExec, name string, database uint64, definition *pubsub.QueryPublicationDefinition) error {
+	back := unwrapBackgroundExec(bh).(*backExec)
+	handler := back.backSes.GetTxnHandler()
+	txn := handler.GetTxn()
+	// The catalog statements may have refreshed this RC transaction since
+	// binding. Revalidate against the snapshot that stages the source writes.
+	if _, err := databranchutils.AdvanceLineageSnapshot(ctx, txn); err != nil {
+		return err
 	}
-	encoded, err := json.Marshal(definition)
+	snapshot := txn.SnapshotTS()
+	db, err := handler.GetStorage().Database(ctx, name, txn)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(encoded) > pubsub.MaxQueryPublicationDefinitionBytes {
-		return nil, moerr.NewInvalidInput(ctx, "query publication definition is too large")
+	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(database, 10) {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	return encoded, nil
+	sources := slices.Clone(definition.Sources)
+	slices.SortFunc(sources, func(left, right pubsub.QueryPublicationSource) int {
+		return cmp.Compare(left.LogicalID, right.LogicalID)
+	})
+	for _, source := range sources {
+		relation, err := db.Relation(ctx, source.Name, nil)
+		if err != nil {
+			return err
+		}
+		def := relation.GetTableDef(ctx)
+		if def == nil || !queryPublicationSourceMatchesTable(source, database, def) || !txn.SnapshotTS().Equal(snapshot) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		// Sources without a durable logical ID retain the publisher barrier.
+		if _, err := disttae.QueryPublicationSourceFence(ctx, db, source.Name, def.LogicalId, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func queryPublicationAuthorSettings(ses FeSession) (lower int64, mode string, precision int32) {

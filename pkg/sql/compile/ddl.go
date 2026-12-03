@@ -642,7 +642,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	protectQueryPublication := changesQueryPublicationSourceIdentity(qry.Actions) &&
 		queryPublicationDependencySource(dbName, tblName, qry.TableDef)
 	if protectQueryPublication {
-		if err := c.lockQueryPublicationSource(); err != nil {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
 			return err
 		}
 	}
@@ -1406,10 +1406,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
-	return s.createTable(c, nil)
+	return s.createTable(c, nil, nil)
 }
 
-func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error {
+func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restored *defines.QueryPublicationRestoreClone) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -1583,11 +1583,18 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 		}
 	}
 
-	if err = dbSource.Create(
-		context.WithValue(c.proc.Ctx,
-			defines.SqlKey{}, c.sql), tblName,
-		append(exeCols, exeDefs...),
-	); err != nil {
+	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
+	if restored != nil {
+		dstID, err := c.e.AllocateIDByKey(c.proc.Ctx, "")
+		if err != nil {
+			return err
+		}
+		extra.TruncateOriginTableId = restored.OriginTableID
+		extra.TruncateOriginSchemaVersion = restored.OriginVersion
+		extra.TruncateOriginLogicalId = dstID
+		createCtx = context.WithValue(createCtx, defines.TableIDKey{}, dstID)
+	}
+	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
 			zap.String("databaseName", c.db),
 			zap.String("tableName", qry.GetTableDef().GetName()),
@@ -3491,7 +3498,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 	protectQueryPublication := queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
 	if protectQueryPublication {
-		if err := c.lockQueryPublicationPublisher(accountID); err != nil {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
 			return err
 		}
 	}
@@ -3537,6 +3544,20 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	if oldLogicalId != 0 {
 		createOpts = createOpts.WithKeepLogicalId(oldLogicalId)
 	}
+	var createExecOpts executor.Options
+	if protectQueryPublication && oldLogicalId != 0 {
+		originTableID, originVersion := rel.GetExtraInfo().TableTruncateOrigin(
+			oldLogicalId, tableDef.TblId, tableDef.Version,
+		)
+		// TRUNCATE and the equivalent DELETE fast path both re-create the
+		// same column set from SHOW CREATE. Other CREATE paths start fresh.
+		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(func(extra *api.SchemaExtra) error {
+			extra.TruncateOriginTableId = originTableID
+			extra.TruncateOriginSchemaVersion = originVersion
+			extra.TruncateOriginLogicalId = oldLogicalId
+			return nil
+		})
+	}
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)
 		if err != nil {
@@ -3576,13 +3597,11 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// create table
-	if err = c.runSqlWithAccountIdAndOptions(
-		createSQL,
-		int32(accountID),
-		createOpts,
-	); err != nil {
+	created, err := c.runInternalSQL(createSQL, int32(accountID), createOpts, db, createExecOpts)
+	if err != nil {
 		return err
 	}
+	created.Close()
 
 	rel, err = dbSource.Relation(c.proc.Ctx, table, nil)
 	if err != nil {
@@ -3760,6 +3779,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
+	if !c.ignorePublish && !isTemp && expectedRestoreID == 0 {
+		if err := c.lockMissingQueryPublicationSourceIndex(dbName, tblName, qry.TableDef); err != nil {
+			return err
+		}
+	}
 	if !c.disableLock {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
 			return err
@@ -3794,8 +3818,15 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		return err
 	}
 
-	if expectedRestoreID != 0 && rel.GetTableID(c.proc.Ctx) != expectedRestoreID {
-		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+	if expectedRestoreID != 0 {
+		if rel.GetTableID(c.proc.Ctx) != expectedRestoreID {
+			return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+		}
+		if version := defines.QueryPublicationRestoreDropState(c.proc.Ctx).SchemaVersion; version != nil {
+			if def := rel.GetTableDef(c.proc.Ctx); def == nil || def.Version != *version {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+		}
 	}
 
 	// Check if the table is a CCPR shared table
@@ -4278,8 +4309,17 @@ func (s *Scope) TableClone(c *Compile) error {
 			clone = s.RootOp.(*table_clone.TableClone).Ctx
 			clone.MainAutoIncrementSeeded = false
 		}
+		var restored *defines.QueryPublicationRestoreClone
+		if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, clonePlan.GetDstDatabaseName(), clonePlan.GetDstTableName()); ok {
+			if clone == nil || clonePlan.GetSrcTableDef().GetTblId() != proof.SourceTableID ||
+				clonePlan.GetSrcTableDef().GetVersion() != proof.SourceVersion ||
+				clonePlan.GetScanSnapshot().GetTS().GetPhysicalTime() != proof.Snapshot {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			restored = &proof
+		}
 		s.Plan = clonePlan.CreateTable
-		if err = s.createTable(c, clone); err != nil {
+		if err = s.createTable(c, clone, restored); err != nil {
 			return err
 		}
 	}

@@ -2469,13 +2469,15 @@ func TestDropTableSingleChecksQueryPublicationRestoreGeneration(t *testing.T) {
 		replacementID = uint64(102)
 	)
 	for _, test := range []struct {
-		name       string
-		plannedID  uint64
-		resolvedID uint64
+		name          string
+		plannedID     uint64
+		resolvedID    uint64
+		schemaChanged bool
 	}{
 		{name: "missing relation is not a successful IF EXISTS", resolvedID: 0},
 		{name: "replacement visible to planner", plannedID: replacementID, resolvedID: replacementID},
 		{name: "replacement visible only at execution", plannedID: oldID, resolvedID: replacementID},
+		{name: "schema changed without replacing the table", plannedID: oldID, resolvedID: oldID, schemaChanged: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const database, table = "published", "orders"
@@ -2485,9 +2487,15 @@ func TestDropTableSingleChecksQueryPublicationRestoreGeneration(t *testing.T) {
 			if test.resolvedID != 0 {
 				db.rels[table] = &stubRelation{name: table, tableID: test.resolvedID}
 			}
+			var expectedVersion *uint32
+			if test.schemaChanged {
+				currentVersion := uint32(4)
+				expectedVersion = &currentVersion
+				db.rels[table].tableDef = &plan2.TableDef{TblId: oldID, Version: currentVersion + 1}
+			}
 			proc := testutil.NewProcess(t)
 			proc.Base.SessionInfo.Buf = buffer.New()
-			ctx := defines.WithQueryPublicationRestoreDrop(defines.AttachAccountId(t.Context(), account), account, database, table, oldID)
+			ctx := defines.WithQueryPublicationRestoreDrop(defines.AttachAccountId(t.Context(), account), account, database, table, oldID, expectedVersion)
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
 			c := NewCompile(database, "test", "drop table if exists orders", "", "", eng, proc, nil, false, nil, time.Now())

@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -33,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -711,15 +713,18 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	compositePk []byte,
 	isUpdate bool,
 ) error {
-	txn := db.getTxn()
-	m := txn.proc.Mp()
-
 	// For UPDATE operations (ALTER/TRUNCATE), we need to delete the old record first
 	if isUpdate {
 		if err := db.syncLogicalIdIndexDelete(ctx, logicalId); err != nil {
 			return err
 		}
 	}
+	return db.insertLogicalIdIndexEntry(logicalId, compositePk)
+}
+
+func (db *txnDatabase) insertLogicalIdIndexEntry(logicalId uint64, compositePk []byte) error {
+	txn := db.getTxn()
+	m := txn.proc.Mp()
 
 	// Generate and execute INSERT batch for index table
 	bat, err := catalog.GenLogicalIdIndexInsertBatch(logicalId, compositePk, m)
@@ -744,9 +749,6 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	ctx context.Context,
 	logicalId uint64,
 ) error {
-	txn := db.getTxn()
-	m := txn.proc.Mp()
-
 	// Query the rowid from index table
 	sql := fmt.Sprintf(catalog.LogicalIdIndexRowidQueryFormat,
 		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
@@ -764,7 +766,12 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	}
 
 	rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+	return db.deleteLogicalIdIndexEntry(rowid, logicalId)
+}
 
+func (db *txnDatabase) deleteLogicalIdIndexEntry(rowid types.Rowid, logicalId uint64) error {
+	txn := db.getTxn()
+	m := txn.proc.Mp()
 	// Generate DELETE batch for index table
 	bat, err := catalog.GenLogicalIdIndexDeleteBatch(rowid, logicalId, m)
 	if err != nil {
@@ -772,13 +779,157 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	}
 
 	// Use deleteBatch to filter out rows that were created in this txn (same pattern as deleteTable)
-	if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID); bat.RowCount() > 0 {
-		note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
-		if _, err = txn.WriteBatch(
-			DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0]); err != nil {
-			bat.Clean(m)
+	if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID); bat.RowCount() == 0 {
+		bat.Clean(m)
+		return nil
+	}
+	note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
+	_, err = txn.WriteBatch(DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0])
+	if err != nil {
+		bat.Clean(m)
+	}
+	return err
+}
+
+// CanRewriteQueryPublicationSourceIndex reports whether replacement DDL uses the
+// same durable logical-ID index key as publication registration.
+func CanRewriteQueryPublicationSourceIndex(database engine.Database, logicalID uint64) bool {
+	_, ok := database.(*txnDatabase)
+	return ok && logicalID != 0
+}
+
+// QueryPublicationSourceFence checks whether the logical-ID index row exists.
+// Registration rewrites it or backfills the key for older source metadata,
+// so replacement DDL conflicts with its write without modifying schema.
+// The caller supplies the relation and holds its snapshot fixed during the check.
+func QueryPublicationSourceFence(ctx context.Context, database engine.Database, table string, logicalID uint64, write bool) (bool, error) {
+	db, ok := database.(*txnDatabase)
+	if !ok || logicalID == 0 {
+		return false, nil
+	}
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return false, err
+	}
+	snapshot := db.op.SnapshotTS()
+	sql := fmt.Sprintf("select %s, %s from %s.%s where %s = %d",
+		catalog.Row_ID, catalog.IndexTablePrimaryColName, catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+		catalog.IndexTableIndexColName, logicalID)
+	result, err := execReadSql(defines.AttachAccountId(ctx, catalog.System_Account), db.op, sql, true)
+	if err != nil {
+		return false, err
+	}
+	defer result.Close()
+	if !db.op.SnapshotTS().Equal(snapshot) {
+		return false, moerr.NewTxnNeedRetry(ctx)
+	}
+	var rowID types.Rowid
+	var primaryKey []byte
+	count := 0
+	result.ReadRows(func(n int, cols []*vector.Vector) bool {
+		count += n
+		if count > 1 {
+			return false
+		}
+		if n == 1 && !cols[0].IsNull(0) && !cols[1].IsNull(0) {
+			rowID = vector.GetFixedAtNoTypeCheck[types.Rowid](cols[0], 0)
+			primaryKey = cols[1].GetBytesAt(0)
+		}
+		return true
+	})
+	var packer *types.Packer
+	put := db.getEng().packerPool.Get(&packer)
+	defer put.Put()
+	packer.Reset()
+	packer.EncodeUint32(account)
+	packer.EncodeStringType([]byte(db.databaseName))
+	packer.EncodeStringType([]byte(table))
+	if count != 0 && (count != 1 || !bytes.Equal(primaryKey, packer.Bytes())) {
+		return false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if !write {
+		return count == 1, nil
+	}
+	if count == 1 {
+		if err := db.deleteLogicalIdIndexEntry(rowID, logicalID); err != nil {
+			return false, err
+		}
+	}
+	if err := db.insertLogicalIdIndexEntry(logicalID, packer.Bytes()); err != nil {
+		return false, err
+	}
+	txn := db.getTxn()
+	txn.Lock()
+	txn.queryPublicationSnapshot = snapshot
+	txn.Unlock()
+	return true, nil
+}
+
+type queryPublicationPublisherWrite struct {
+	account   uint32
+	snapshot  timestamp.Timestamp
+	statement int
+}
+
+// GuardQueryPublicationPublisher saves the first optimistic RC write to this publisher.
+func (txn *Transaction) GuardQueryPublicationPublisher(account uint32, snapshot timestamp.Timestamp) {
+	txn.Lock()
+	defer txn.Unlock()
+	for _, write := range txn.queryPublicationPublisherWrites {
+		if write.account == account {
+			return // Keep the first write's snapshot, including across statements.
+		}
+	}
+	txn.queryPublicationPublisherWrites = append(txn.queryPublicationPublisherWrites, queryPublicationPublisherWrite{
+		account: account, snapshot: snapshot, statement: txn.statementID,
+	})
+}
+
+// CN's RC tombstone transfer follows primary keys after a flush. For a
+// publisher coordination write, that can retarget a stale delete to a row
+// committed by registration. Validate the original write snapshots after the
+// final RC transfer. TN still checks writes committed beyond the final snapshot.
+func (txn *Transaction) validateQueryPublicationPublisherWrites(ctx context.Context) error {
+	if len(txn.queryPublicationPublisherWrites) == 0 {
+		return nil
+	}
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	end := txn.op.SnapshotTS()
+	var accountTable engine.Relation
+	key := batch.NewWithSize(1)
+	mp := txn.proc.Mp()
+	key.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	defer key.Clean(mp)
+	if err := vector.AppendFixed(key.Vecs[0], int32(0), false, mp); err != nil {
+		return err
+	}
+	key.SetRowCount(1)
+	for _, write := range txn.queryPublicationPublisherWrites {
+		if write.snapshot.Equal(end) {
+			continue
+		}
+		if write.snapshot.IsEmpty() || !write.snapshot.Less(end) {
+			return moerr.NewTxnNeedRetry(ctx)
+		}
+		if accountTable == nil {
+			var err error
+			accountTable, err = txn.getTable(ctx, catalog.System_Account, catalog.MO_CATALOG, catalog.MOAccountTable)
+			if err != nil {
+				return err
+			}
+		}
+		if err := vector.SetFixedAtNoTypeCheck(key.Vecs[0], 0, int32(write.account)); err != nil {
 			return err
+		}
+		// Persisted rows are checked with an exclusive lower bound. Starting
+		// at its successor would miss a commit at the next valid HLC timestamp.
+		changed, err := accountTable.PrimaryKeysMayBeModified(ctx, types.TimestampToTS(write.snapshot), types.TimestampToTS(end), key, 0, -1)
+		if err != nil {
+			return err
+		}
+		if changed {
+			return moerr.NewTxnWWConflict(ctx, accountTable.GetTableID(ctx), "query publication publisher changed after the original write snapshot")
 		}
 	}
 	return nil

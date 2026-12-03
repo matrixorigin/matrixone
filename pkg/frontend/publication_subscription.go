@@ -376,10 +376,21 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		return
 	}
 
+	var definition *pubsub.QueryPublicationDefinition
 	if cp.Query != nil {
-		encoded, err := bindNewQueryPublication(ctx, bh, cp, accountId, dbId, replay)
+		definition = replay
+		if definition == nil {
+			definition, err = bindNewQueryPublication(ctx, bh, cp, accountId, dbId)
+			if err != nil {
+				return err
+			}
+		}
+		encoded, err := json.Marshal(definition)
 		if err != nil {
 			return err
+		}
+		if len(encoded) > pubsub.MaxQueryPublicationDefinitionBytes {
+			return moerr.NewInvalidInput(ctx, "query publication definition is too large")
 		}
 		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
 		sql = fmt.Sprintf("%s, %d, unhex('%s'));", strings.TrimSuffix(sql, ");"), pubsub.PublicationScopeQuery, hex.EncodeToString(encoded))
@@ -449,6 +460,12 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		return
 	}
 
+	// Restore replay already writes the logical-ID index keys when it
+	// recreates its valid sources. Stage ordinary registration's source writes
+	// after all background SQL statements that could move the RC snapshot.
+	if definition != nil && replay == nil {
+		return fenceNewQueryPublicationSources(ctx, bh, dbName, dbId, definition)
+	}
 	return
 }
 

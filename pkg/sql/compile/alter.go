@@ -1182,7 +1182,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	lineageTxnOp := c.proc.GetTxnOperator()
 
 	if queryPublicationDependencySource(dbName, tblName, qry.TableDef) {
-		if err = c.lockQueryPublicationPublisher(accountId); err != nil {
+		if err = c.lockQueryPublicationSource(dbSource, originRel.GetTableDef(c.proc.Ctx)); err != nil {
 			return err
 		}
 	}

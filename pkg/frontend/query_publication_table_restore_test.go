@@ -90,6 +90,51 @@ func TestTableQueryPublicationRestoreHistoryRequiresColumnProvenance(t *testing.
 	}
 }
 
+func TestTableQueryPublicationRestoreBeforeRegistrationRequiresOrigin(t *testing.T) {
+	oldVersion := tableQueryPublicationVersion{PhysicalID: 22, SchemaVersion: 8}
+	newVersion := tableQueryPublicationVersion{PhysicalID: 33}
+	for _, test := range []struct {
+		name   string
+		change func(*pubsub.QueryPublicationSource, *pubsub.QueryPublicationSource, *tableQueryPublicationSourceIdentity, *tableQueryPublicationSourceIdentity)
+		want   bool
+	}{
+		{name: "shared truncate origin", want: true},
+		{name: "alter changed original schema", change: func(_, _ *pubsub.QueryPublicationSource, current, _ *tableQueryPublicationSourceIdentity) {
+			current.origin.SchemaVersion++
+		}},
+		{name: "ALTER COPY reused column layout", change: func(_, _ *pubsub.QueryPublicationSource, current, _ *tableQueryPublicationSourceIdentity) {
+			current.origin = current.version
+		}},
+		{name: "unrelated clone has a different origin", change: func(source, _ *pubsub.QueryPublicationSource, current, _ *tableQueryPublicationSourceIdentity) {
+			source.LogicalID++
+			current.origin = current.version
+		}},
+		{name: "restored table shares origin across logical IDs", want: true, change: func(source, _ *pubsub.QueryPublicationSource, _, _ *tableQueryPublicationSourceIdentity) {
+			source.LogicalID++
+		}},
+		{name: "restore another snapshot from the same origin", want: true, change: func(source, old *pubsub.QueryPublicationSource, _, historical *tableQueryPublicationSourceIdentity) {
+			source.LogicalID++
+			old.PhysicalID++
+			historical.version = tableQueryPublicationVersion{PhysicalID: old.PhysicalID}
+		}},
+		{name: "historical origin did not come from bound source", change: func(_, _ *pubsub.QueryPublicationSource, _, historical *tableQueryPublicationSourceIdentity) {
+			historical.version.PhysicalID++
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			historical := tableQueryPublicationRestoreFixture().Sources[1]
+			current := tableQueryPublicationRestoreFixture().Sources[1]
+			current.PhysicalID = newVersion.PhysicalID
+			historicalIdentity := tableQueryPublicationSourceIdentity{version: oldVersion, origin: oldVersion}
+			currentIdentity := tableQueryPublicationSourceIdentity{version: newVersion, origin: oldVersion}
+			if test.change != nil {
+				test.change(&current, &historical, &currentIdentity, &historicalIdentity)
+			}
+			require.Equal(t, test.want, tableQueryPublicationOriginMatches(current, historical, currentIdentity, historicalIdentity))
+		})
+	}
+}
+
 func TestTableQueryPublicationRestoreRemapsOnlyRecreatedSource(t *testing.T) {
 	const recreated, index = 33, 1
 	tests := []struct {
@@ -250,8 +295,13 @@ func TestTableQueryPublicationRestoreConsumesOnlyConfirmedDrop(t *testing.T) {
 	ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), 4))
 	state := queryPublicationRestoreState(ctx)
 	definition := tableQueryPublicationRestoreFixture()
+	proof := defines.QueryPublicationRestoreClone{
+		Account: 4, Database: "db", Table: "orders", SourceTableID: 10,
+		Snapshot: 11, OriginTableID: 10,
+	}
 	state.table = &tableQueryPublicationRestore{
-		target: queryPublicationRestoreTarget{source: 4, target: 4, db: "db", table: "orders"},
+		target:     queryPublicationRestoreTarget{source: 4, target: 4, db: "db", table: "orders"},
+		cloneProof: proof,
 		publications: []tableQueryPublicationRestoreCandidate{
 			{definition: definition, sourceIndex: 1},
 		},
@@ -286,8 +336,18 @@ func TestTableQueryPublicationRestoreConsumesOnlyConfirmedDrop(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	require.ErrorContains(t, err, "Retry the entire restore")
 	require.False(t, state.table.dropped)
+	_, ok := defines.QueryPublicationRestoreCloneProof(tableQueryPublicationRestoreCloneContext(ctx, "db", "orders"), "db", "orders")
+	require.False(t, ok)
 	require.NoError(t, dropQueryPublicationRestoreTable(ctx, bh, "db", "orders", sql))
 	require.True(t, state.table.dropped)
+	cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, "db", "orders")
+	gotProof, ok := defines.QueryPublicationRestoreCloneProof(cloneCtx, "db", "orders")
+	require.True(t, ok)
+	require.Equal(t, proof, gotProof)
+	_, ok = defines.QueryPublicationRestoreCloneProof(cloneCtx, "db", "orders_index")
+	require.False(t, ok)
+	_, ok = defines.QueryPublicationRestoreCloneProof(defines.AttachAccountId(cloneCtx, 5), "db", "orders")
+	require.False(t, ok)
 	require.NoError(t, dropQueryPublicationRestoreTable(ctx, bh, "db", "orders", sql))
 	require.Equal(t, 3, calls)
 }

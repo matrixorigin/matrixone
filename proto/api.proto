@@ -403,6 +403,11 @@ message SchemaExtra {
     // CHECK metadata uses this length-delimited protobuf field so older CNs
     // safely skip it instead of misreading the legacy constraint byte stream.
     repeated plan.CheckDef checks = 18;
+    // The first unchanged generation reached through truncates or a verified table restore.
+    // Use a separate tag range from main's table attributes at 19-22.
+    uint64 truncate_origin_table_id = 200;
+    uint32 truncate_origin_schema_version = 201;
+    uint64 truncate_origin_logical_id = 202;
 }
 
 // Int64Map mainly used in unit test
