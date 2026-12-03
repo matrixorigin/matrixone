@@ -56,6 +56,7 @@ type ivfIndexContext struct {
 	params          string
 	nThread         int64
 	nProbe          int64
+	probesAllLists  bool
 	pushdownEnabled bool
 
 	// Auto mode support.
@@ -1290,6 +1291,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		params:          idxDef.IndexAlgoParams,
 		nThread:         nThread.(int64),
 		nProbe:          nProbe,
+		probesAllLists:  totalLists > 0 && nProbe >= totalLists,
 		pushdownEnabled: (mode == "pre"),
 
 		// Auto mode fields.
@@ -1518,6 +1520,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// PRE matches floating keys by numeric equality and reads current IVF
 		// entries. Keep the source sort when either can change row identity.
 		if types.T(ivfCtx.pkType.Id).IsFloat() || IsSnapshotValid(scanNode.ScanSnapshot) {
+			return nodeID, nil
+		}
+		// A projected ORDER BY slot is rewritten to the IVF score below. For
+		// VECF32 its square root can differ from the SQL L2 used by WHERE.
+		if childNode != nil {
 			return nodeID, nil
 		}
 		distRange = nil
@@ -2340,7 +2347,9 @@ func (builder *QueryBuilder) ivfPreSourceOwnsL2Range(ivf *ivfIndexContext, filte
 	}
 	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
 		name, err := q.String()
-		if err != nil || !strings.EqualFold(name, "float32") {
+		// Explicit quantization previously kept a source sort. A partial
+		// probe can miss every qualifying key in an unprobed list.
+		if err != nil || !strings.EqualFold(name, "float32") || !ivf.probesAllLists {
 			return false
 		}
 	}

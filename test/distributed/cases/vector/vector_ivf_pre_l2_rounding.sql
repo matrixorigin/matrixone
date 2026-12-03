@@ -22,6 +22,18 @@ set @l2_entries=(select index_table_name from mo_catalog.mo_indexes where name='
 select mo_ctl('dn','flush','ivf_pre_l2_rounding.wide') like '%"OK"%' as flushed;
 select mo_ctl('dn','flush',concat('ivf_pre_l2_rounding.',@l2_entries)) like '%"OK"%' as flushed;
 create table inclusive_page(id int primary key);
+create table two_lists(id int primary key, g int, v vecf32(2));
+insert into two_lists select result,if(result<=600,0,7),cast(concat('[',if(result<=600,result/10000,100+(result-600)/10000),',0]') as vecf32(2)) from generate_series(1,1200) gs;
+create index iv_two using ivfflat on two_lists(v) lists=2 op_type 'vector_l2_ops' quantization 'float32';
+set @l2_saved_probe=@@probe_limit;
+set probe_limit=1;
+select id from two_lists where g=7 and l2_distance(v,'[0,0]')<=cast(101 as double) order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+set probe_limit=2;
+select id from two_lists where g=7 and l2_distance(v,'[0,0]')<=cast(101 as double) order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+set probe_limit=@l2_saved_probe;
+create table projected_page(d double);
+select l2_distance(v,'[0,0]') as d from small where g=1 and id=2 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 1 by rank with option 'mode=force';
+select l2_distance(v,'[0,0]') as d from small where g=1 and id=2 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 1 by rank with option 'mode=pre';
 create table strict_page(id int primary key);
 -- +0 and -0 are distinct stored keys. Only the +0 row qualifies.
 create table signed_keys(k double primary key, seq int, v vecf32(2));
@@ -30,11 +42,13 @@ create index iv_signed using ivfflat on signed_keys(v) lists=1 op_type 'vector_l
 create table signed_page(seq int);
 select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';
 begin;
+insert into projected_page select l2_distance(v,'[0,0]') as d from small where g=1 and id=2 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 1 by rank with option 'mode=pre';
 insert into signed_page select seq from signed_keys where seq>=0 and l2_distance(v,'[0,0]')<=cast('2' as double) order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=pre';
 insert into inclusive_page select id from wide where g=7 and id>0 and l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129)))<=cast('11.48912525177002' as double) order by l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129))) limit 9 offset 235 by rank with option 'mode=pre';
 insert into strict_page select id from wide where g in (7,19) and l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129)))<cast('11.48912525177002' as double) order by l2_distance(v,cast(concat('[',repeat('0,',128),'0]') as vecf32(129))) limit 9 offset 235 by rank with option 'mode=pre';
 commit;
 -- @session:id=1{
+select count(*) as rows_written, count(case when d=l2_distance(cast('[1,1]' as vecf32(2)),'[0,0]') and d<=cast('1.41421355' as double) then 1 end) as exact_scores from ivf_pre_l2_rounding.projected_page;
 select seq from ivf_pre_l2_rounding.signed_page order by seq;
 select id from ivf_pre_l2_rounding.inclusive_page order by id;
 select id from ivf_pre_l2_rounding.strict_page order by id;

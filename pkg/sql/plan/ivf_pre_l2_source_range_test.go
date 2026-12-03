@@ -29,10 +29,10 @@ func TestIvfPreSourceOwnsL2Range(t *testing.T) {
 	const probe = "[0,0]"
 	const part = 1
 	ivf := &ivfIndexContext{
-		pushdownEnabled: true,
-		vecCtx:          &vectorSortContext{rankOption: &pb.RankOption{Mode: "pre"}},
-		origFuncName:    metric.DistFn_L2Distance,
-		partPos:         part, partType: pb.Type{Id: int32(types.T_array_float32)},
+		pushdownEnabled: true, probesAllLists: true,
+		vecCtx:       &vectorSortContext{rankOption: &pb.RankOption{Mode: "pre"}},
+		origFuncName: metric.DistFn_L2Distance,
+		partPos:      part, partType: pb.Type{Id: int32(types.T_array_float32)},
 		vecLitArg: &pb.Expr{Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_VecVal{VecVal: probe}}}},
 	}
 	lower := makeDistFnFilter(">", ivf.origFuncName, 10, part, probe, f32Lit(1))
@@ -54,6 +54,11 @@ func TestIvfPreSourceOwnsL2Range(t *testing.T) {
 	strict := makeDistFnFilter("<", ivf.origFuncName, 11, part, probe, f32Lit(2))
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, []*pb.Expr{lower, strict}, bounds, false))
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, true))
+	ivf.probesAllLists = false
+	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
+	ivf.params = "{}"
+	require.Equal(t, !gpumode.GpuMode, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
+	ivf.probesAllLists = true
 	ivf.params = `{"quantization":"f16"}`
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
 	ivf.params = "{}"
@@ -85,7 +90,7 @@ func TestIvfPreL2RangePlan(t *testing.T) {
 				scan.ScanSnapshot = &pb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
 			}
 			for _, def := range index.IndexDefs {
-				def.IndexAlgoParams = `{"op_type":"vector_l2_ops","quantization":"` + tc.quantization + `"}`
+				def.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1","quantization":"` + tc.quantization + `"}`
 			}
 			scan.FilterList = []*pb.Expr{makeDistFnFilter("<=", metric.DistFn_L2Distance,
 				scan.BindingTags[0], 1, "[1,1,1]", f32Lit(2))}
