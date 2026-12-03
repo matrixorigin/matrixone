@@ -251,6 +251,138 @@ func (b *likeSearchBudget) charge() error {
 	return nil
 }
 
+// MatchRuneLike reports whether value matches a LIKE pattern under a
+// collation with one comparison rune per character. A nil fold compares
+// code points directly. Callers with expanding weights use MatchLikePattern.
+//
+// It uses constant scratch space. Literals and patterns with one '%' take
+// linear work. Patterns with multiple '%' can retry interior segments, but
+// the total work and the interval between cancellation checks are bounded.
+func MatchRuneLike(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, fold func(rune) rune) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	budget := likeSearchBudget{ctx: ctx}
+	limit := max(int64(1<<20), 8*(int64(len(value))+int64(len(pattern))))
+	patternPos, valuePos := 0, 0
+	retryPattern, retryValue := -1, 0
+	for {
+		if budget.total >= limit {
+			return false, fmt.Errorf("LIKE pattern resource limit exceeded: rune match work bound of %d steps", limit)
+		}
+		if err := budget.charge(); err != nil {
+			return false, err
+		}
+
+		if patternPos < len(pattern) {
+			token, kind, width := nextRuneLikeToken(pattern[patternPos:], escape, escapeEnabled)
+			if kind == LikeTokenAnySeq {
+				if retryPattern < 0 {
+					// Anchor the last fixed-width segment to the end before
+					// allowing any wildcard to consume subject characters.
+					prefix, tail, ok, err := anchorRuneLikeTail(&budget, value[valuePos:], pattern[patternPos+width:], escape, escapeEnabled, fold)
+					if err != nil || !ok {
+						return false, err
+					}
+					value = value[:valuePos+prefix]
+					pattern = pattern[:patternPos+width+tail]
+				}
+				patternPos += width
+				if patternPos == len(pattern) {
+					return true, nil
+				}
+				retryPattern, retryValue = patternPos, valuePos
+				continue
+			}
+			if valuePos < len(value) {
+				r, valueWidth := utf8.DecodeRune(value[valuePos:])
+				if runeLikeTokenMatches(token, kind, r, fold) {
+					patternPos += width
+					valuePos += valueWidth
+					continue
+				}
+			}
+		} else if valuePos == len(value) {
+			return true, nil
+		}
+		if retryPattern < 0 || retryValue == len(value) {
+			return false, nil
+		}
+		_, width := utf8.DecodeRune(value[retryValue:])
+		retryValue += width
+		patternPos, valuePos = retryPattern, retryValue
+	}
+}
+
+func nextRuneLikeToken(pattern []byte, escape rune, escapeEnabled bool) (rune, LikeTokenKind, int) {
+	token, width := utf8.DecodeRune(pattern)
+	switch {
+	case escapeEnabled && token == escape:
+		if width < len(pattern) {
+			next, nextWidth := utf8.DecodeRune(pattern[width:])
+			return next, LikeTokenLiteral, width + nextWidth
+		}
+	case token == '%':
+		return token, LikeTokenAnySeq, width
+	case token == '_':
+		return token, LikeTokenAnyOne, width
+	}
+	return token, LikeTokenLiteral, width
+}
+
+func runeLikeTokenMatches(token rune, kind LikeTokenKind, value rune, fold func(rune) rune) bool {
+	if kind == LikeTokenAnyOne {
+		return true
+	}
+	if fold != nil {
+		token, value = fold(token), fold(value)
+	}
+	return token == value
+}
+
+// anchorRuneLikeTail checks the tokens following the last '%' against the
+// subject suffix and returns the byte lengths of the prefixes to match.
+func anchorRuneLikeTail(budget *likeSearchBudget, value, pattern []byte, escape rune, escapeEnabled bool, fold func(rune) rune) (valuePrefix, patternPrefix int, ok bool, err error) {
+	suffixChars := 0
+	for pos := 0; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		_, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		pos += width
+		if kind == LikeTokenAnySeq {
+			patternPrefix, suffixChars = pos, 0
+		} else {
+			suffixChars++
+		}
+	}
+	valuePrefix = len(value)
+	for i := 0; i < suffixChars; i++ {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		if valuePrefix == 0 {
+			return 0, 0, false, nil
+		}
+		_, width := utf8.DecodeLastRune(value[:valuePrefix])
+		valuePrefix -= width
+	}
+	valuePos := valuePrefix
+	for pos := patternPrefix; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		token, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		r, valueWidth := utf8.DecodeRune(value[valuePos:])
+		if !runeLikeTokenMatches(token, kind, r, fold) {
+			return 0, 0, false, nil
+		}
+		pos += width
+		valuePos += valueWidth
+	}
+	return valuePrefix, patternPrefix, true, nil
+}
+
 // MatchLikePattern reports whether value matches the tokenized pattern:
 // a literal pattern character consumes exactly one value character and the
 // two compare by their collation weight streams, '_' consumes exactly one
