@@ -89,19 +89,36 @@ func TestIssue29208SnapshotLocksCoverHistoricalScope(t *testing.T) {
 		worker := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
 		defer worker.Close()
 		const db = "issue29208_snapshot_scope"
-		execSQLRequire(t, ctx, root, "create database "+db)
-		defer issue29208Cleanup(t, root, "drop database "+db)
+		const history = "issue29208_snapshot_history"
+		const unrelated = "issue29208_snapshot_other"
+		for _, name := range []string{db, history, unrelated} {
+			execSQLRequire(t, ctx, root, "create database "+name)
+			defer issue29208Cleanup(t, root, "drop database "+name)
+		}
 		execSQLRequire(t, ctx, root, "create table "+db+".before_rename(id int primary key, v int)")
 		execSQLRequire(t, ctx, root, "insert into "+db+".before_rename values (1,7)")
 		execSQLRequire(t, ctx, root, "create table "+db+".unrelated(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+unrelated+".other(id int primary key)")
+		execSQLRequire(t, ctx, root, "insert into "+unrelated+".other values (42)")
+		execSQLRequire(t, ctx, root,
+			"data branch create table "+history+".prior from "+db+".before_rename")
 		for _, snap := range []struct{ name, scope string }{
 			{"issue29208_earlier_table", "table " + db + " before_rename"},
 			{"issue29208_unrelated_table", "table " + db + " unrelated"},
 			{"issue29208_account_scope", "account"},
+			{"issue29208_current_db", "database " + db},
+			{"issue29208_historical_db", "database " + history},
+			{"issue29208_unrelated_db", "database " + unrelated},
 		} {
 			execSQLRequire(t, ctx, root, "create snapshot "+snap.name+" for "+snap.scope)
 			defer issue29208Cleanup(t, root, "drop snapshot "+snap.name)
 		}
+		// Retire the branch and reuse its database name. The named snapshot
+		// still contains the old branch even after its protect row is reclaimed.
+		execSQLRequire(t, ctx, root, "drop database "+history)
+		execSQLRequire(t, ctx, root, "create database "+history)
+		execSQLRequire(t, ctx, root, "create snapshot issue29208_reused_db for database "+history)
+		defer issue29208Cleanup(t, root, "drop snapshot issue29208_reused_db")
 		execSQLRequire(t, ctx, root,
 			"alter table "+db+".before_rename add column copy_id int default 11, algorithm=copy")
 		execSQLRequire(t, ctx, root, "rename table "+db+".before_rename to "+db+".current_name")
@@ -115,13 +132,30 @@ func TestIssue29208SnapshotLocksCoverHistoricalScope(t *testing.T) {
 		require.NoError(t, err)
 		owner := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
 		tableID := issue29208CatalogID(t, ctx, root, "mo_snapshots")
-		require.NoError(t, issue29208ProbeCatalogLock(t, ctx, owner, tableID,
-			"issue29208_unrelated_table", lock.LockMode_Exclusive))
-		for _, snapshot := range []string{"issue29208_earlier_table", "issue29208_account_scope"} {
+		for _, snapshot := range []string{"issue29208_unrelated_table", "issue29208_unrelated_db", "issue29208_reused_db"} {
+			require.NoError(t, issue29208ProbeCatalogLock(t, ctx, owner, tableID, snapshot, lock.LockMode_Exclusive),
+				"%s must remain independent", snapshot)
+		}
+		for _, snapshot := range []string{"issue29208_earlier_table", "issue29208_account_scope", "issue29208_current_db", "issue29208_historical_db"} {
 			err := issue29208ProbeCatalogLock(t, ctx, owner, tableID, snapshot, lock.LockMode_Exclusive)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%s must remain protected: %v", snapshot, err)
 		}
+		const proof = "issue29208_snapshot_proof"
+		execSQLRequire(t, ctx, root,
+			"data branch create database "+proof+" from "+unrelated+" {snapshot='issue29208_unrelated_db'}")
+		defer issue29208Cleanup(t, root, "drop database "+proof)
+		var id int
+		require.NoError(t, root.QueryRowContext(ctx, "select id from "+proof+".other").Scan(&id))
+		require.Equal(t, 42, id)
 		require.NoError(t, txn.Commit())
+
+		const recovered = "issue29208_snapshot_recovered"
+		execSQLRequire(t, ctx, root,
+			"data branch create database "+recovered+" from "+history+" {snapshot='issue29208_historical_db'}")
+		defer issue29208Cleanup(t, root, "drop database "+recovered)
+		var historicalValue int
+		require.NoError(t, root.QueryRowContext(ctx, "select v from "+recovered+".prior where id=1").Scan(&historicalValue))
+		require.Equal(t, 7, historicalValue)
 	})
 }
 

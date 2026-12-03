@@ -353,19 +353,102 @@ func (c *Compile) lockLineagePublicationRow(mode lock.LockMode, advanceSnapshot 
 	return publicationTS, nil
 }
 
-func alterCopySnapshotLockSQL(account, database, table string, tableIDs []uint64) string {
-	ids := make([]string, len(tableIDs))
-	for i, id := range tableIDs {
+func alterCopyCatalogIDList(values []uint64) string {
+	ids := make([]string, len(values))
+	for i, id := range values {
 		ids[i] = strconv.FormatUint(id, 10)
 	}
-	// Account and database snapshots can cover earlier generations of the table.
+	return strings.Join(ids, ",")
+}
+
+func alterCopySnapshotLockSQL(account, database, table string, tableIDs, databaseIDs []uint64) string {
 	return fmt.Sprintf(
 		"select sname from %s.%s where kind='user' and (level='cluster' or "+
-			"(account_name=%s and level in ('account', 'database')) or "+
+			"(level='account' and account_name=%s) or (level='database' and obj_id in (%s)) or "+
 			"(level='table' and (obj_id in (%s) or (account_name=%s and database_name=%s and table_name=%s)))) order by sname",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, sqlquote.String(account), strings.Join(ids, ","),
+		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, sqlquote.String(account),
+		alterCopyCatalogIDList(databaseIDs), alterCopyCatalogIDList(tableIDs),
 		sqlquote.String(account), sqlquote.String(database), sqlquote.String(table),
 	)
+}
+
+// Plain COPY history stays within the current database. Logical branches can
+// cross database boundaries, so resolve those generations at the owner snapshots.
+func (c *Compile) alterCopySnapshotDatabaseIDs(
+	dag databranchutils.BranchReclaimDag, tableIDs []uint64, accountID uint32, databaseID uint64,
+) ([]uint64, error) {
+	for _, id := range tableIDs {
+		node, ok := dag.Info[id]
+		if ok && node.ParentTableID != 0 && node.Level != databranchutils.AlterLineageLevel {
+			return c.loadAlterCopyHistoricalDatabaseIDs(tableIDs, accountID, databaseID)
+		}
+	}
+	return []uint64{databaseID}, nil
+}
+
+func (c *Compile) loadAlterCopyHistoricalDatabaseIDs(
+	tableIDs []uint64, accountID uint32, databaseID uint64,
+) ([]uint64, error) {
+	account := c.proc.GetSessionInfo().Account
+	filter := fmt.Sprintf(" and level='database' and account_name=%s and obj_id<>%d",
+		sqlquote.String(account), databaseID)
+	owners := []uint32{catalog.System_Account}
+	if accountID != catalog.System_Account {
+		owners = append(owners, accountID)
+	}
+	byTimestamp := make(map[int64]map[uint64]string)
+	for _, owner := range owners {
+		sources, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+			return c.runSqlWithResult(sql+filter, int32(owner))
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, source := range sources {
+			if byTimestamp[source.OldestTS] == nil {
+				byTimestamp[source.OldestTS] = make(map[uint64]string)
+			}
+			byTimestamp[source.OldestTS][source.ObjectID] = source.DatabaseName
+		}
+	}
+	if len(byTimestamp) == 0 {
+		return []uint64{databaseID}, nil
+	}
+	// A user database snapshot can outlive the branch's own protect row.
+	// Read catalog membership at its timestamp and use physical IDs so a
+	// database recreated under the same name does not inherit the lock.
+	tables := alterCopyCatalogIDList(tableIDs)
+	reads := make([]string, 0, len(byTimestamp))
+	for _, ts := range slices.Sorted(maps.Keys(byTimestamp)) {
+		databases := byTimestamp[ts]
+		ids := slices.Sorted(maps.Keys(databases))
+		names := make([]string, len(ids))
+		for i, id := range ids {
+			names[i] = sqlquote.String(databases[id])
+		}
+		reads = append(reads, fmt.Sprintf(
+			"select reldatabase_id from %s.%s {MO_TS = %d} where account_id=%d "+
+				"and reldatabase in (%s) and reldatabase_id in (%s) and rel_id in (%s)",
+			catalog.MO_CATALOG, catalog.MO_TABLES, ts, accountID, strings.Join(names, ","),
+			alterCopyCatalogIDList(ids), tables,
+		))
+	}
+	result, err := c.runSqlWithResult(strings.Join(reads, " union all "), int32(accountID))
+	if err != nil {
+		result.Close()
+		return nil, err
+	}
+	defer result.Close()
+	ids := map[uint64]struct{}{databaseID: {}}
+	result.ReadRows(func(rows int, vecs []*vector.Vector) bool {
+		if rows > 0 {
+			for _, id := range vector.MustFixedColNoTypeCheck[uint64](vecs[0]) {
+				ids[id] = struct{}{}
+			}
+		}
+		return true
+	})
+	return slices.Sorted(maps.Keys(ids)), nil
 }
 
 // Named branch clones lock the same snapshot keys exclusively. An ALTER can
@@ -406,7 +489,7 @@ func (c *Compile) lockAlterCopySnapshots(accountID uint32, query string) error {
 // lock. Re-read the owners after pinning their exact keys, then leave global
 // expiration to ordinary compaction. The shared path never promotes G to X.
 func (c *Compile) prepareSharedAlterCopyPublication(
-	qry *plan.AlterTable, accountID uint32, oldID uint64, dbName, tableName string,
+	qry *plan.AlterTable, accountID uint32, oldID, databaseID uint64, dbName, tableName string,
 ) (alterDataBranchLineagePlan, error) {
 	lineage := alterDataBranchLineagePlan{scopedReplacement: true}
 	participates, err := c.alterTableParticipatesInDataBranch(oldID)
@@ -414,6 +497,7 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 		return lineage, err
 	}
 	tableIDs := []uint64{oldID}
+	databaseIDs := []uint64{databaseID}
 	if participates {
 		dag, err := c.loadAlterDataBranchDAG(false)
 		if err != nil {
@@ -421,9 +505,13 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 		}
 		// A table snapshot records the physical ID even under a former name.
 		tableIDs, _ = dag.LineageComponent(oldID)
+		databaseIDs, err = c.alterCopySnapshotDatabaseIDs(dag, tableIDs, accountID, databaseID)
+		if err != nil {
+			return lineage, err
+		}
 	}
 	account := c.proc.GetSessionInfo().Account
-	query := alterCopySnapshotLockSQL(account, dbName, tableName, tableIDs)
+	query := alterCopySnapshotLockSQL(account, dbName, tableName, tableIDs, databaseIDs)
 	if err := c.lockAlterCopySnapshots(catalog.System_Account, query); err != nil {
 		return lineage, err
 	}
@@ -1609,7 +1697,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		if originRel, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
 			return err
 		}
-		if lineagePlan, err = c.prepareSharedAlterCopyPublication(qry, accountId, oldId, dbName, tblName); err != nil {
+		if lineagePlan, err = c.prepareSharedAlterCopyPublication(qry, accountId, oldId, originRel.GetDBID(c.proc.Ctx), dbName, tblName); err != nil {
 			return err
 		}
 	} else {
