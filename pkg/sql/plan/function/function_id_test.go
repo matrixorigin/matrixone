@@ -933,8 +933,8 @@ var predefinedFunids = map[int]int{
 	FK_IGNORE_CHECK:          637,
 	MO_IVF_EXACT_RANKABLE:    638,
 	NOT_NULL_ASSERT:          639,
-	JSON_SEARCH:              640,
-	FUNCTION_END_NUMBER:      641,
+	JSON_SEARCH:              641,
+	FUNCTION_END_NUMBER:      642,
 }
 
 func Test_funids(t *testing.T) {
