@@ -724,38 +724,49 @@ func TestTableDumpGermanMonthLengthRanksLocaleWithinBudget(t *testing.T) {
 }
 
 func TestTableDumpConditionalLocaleDefaultFindsMinuteOffset(t *testing.T) {
-	proc := newPlanTestProcess(t)
-	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
-	proc.GetSessionInfo().LCTimeNames = "de_DE"
-	compiler := NewMockCompilerContext(false, proc)
-	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
-		switch name {
-		case "lc_time_names":
-			return proc.GetSessionInfo().LCTimeNames, nil
-		case "div_precision_increment":
-			return int64(0), nil
-		case "explicit_defaults_for_timestamp":
-			return true, nil
-		}
-		return "", nil
+	for _, tc := range []struct {
+		name, format, want string
+		literalCount       int
+	}{
+		{"iso", "%Y-%m-%d %H:%i", "7:2024-02-01 13:47", 120},
+		{"numeric-non-iso", "%m/%d/%Y %H:%i", "7:02/01/2024 13:47", 180},
+		{"reordered-non-iso", "%H:%i %d.%m.%Y", "7:13:47 01.02.2024", 180},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
+			proc.GetSessionInfo().LCTimeNames = "de_DE"
+			compiler := NewMockCompilerContext(false, proc)
+			compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+				switch name {
+				case "lc_time_names":
+					return proc.GetSessionInfo().LCTimeNames, nil
+				case "div_precision_increment":
+					return int64(0), nil
+				case "explicit_defaults_for_timestamp":
+					return true, nil
+				}
+				return "", nil
+			}
+			defaultSQL := "concat(if(minute(from_unixtime(1706745600))=47, " +
+				"length(date_format(from_unixtime(1706745600), '%M')), 0), ':', " +
+				"date_format(from_unixtime(1706745600), '" + tc.format + "')" +
+				strings.Repeat(", 'x'", tc.literalCount) + ")"
+			stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(compiler, stmt, false, nil)
+			require.NoError(t, err)
+			def := built.GetDdl().GetCreateTable().GetTableDef()
+			require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), tc.want)
+			before := proto.Clone(def)
+			proc.GetSessionInfo().TimeZone = time.UTC
+			proc.GetSessionInfo().LCTimeNames = "en_US"
+			_, err = AnalyzeTableDumpBindings(compiler, def, def)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(before, def))
+		})
 	}
-	defaultSQL := "concat(if(minute(from_unixtime(1706745600))=47, " +
-		"length(date_format(from_unixtime(1706745600), '%M')), 0), ':', " +
-		"date_format(from_unixtime(1706745600), '%Y-%m-%d %H:%i')" +
-		strings.Repeat(", 'x'", 120) + ")"
-	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
-	def := built.GetDdl().GetCreateTable().GetTableDef()
-	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "7:2024-02-01 13:47")
-	before := proto.Clone(def)
-	proc.GetSessionInfo().TimeZone = time.UTC
-	proc.GetSessionInfo().LCTimeNames = "en_US"
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err)
-	require.True(t, proto.Equal(before, def))
 }
 
 func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {

@@ -1412,6 +1412,7 @@ func tableDumpLiteralMinuteOffsets(wantMinutes []int64, candidate *planpb.Expr) 
 // callback owns cancellation/budget checks and returns only fatal proof errors.
 func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale string,
 	timeZones func(func(*time.Location) bool), sessions []tableDumpSessionCandidate,
+	budget *tableDumpBindingBudget, candidateVisitLimit, visitNodes int,
 	bind func(tableDumpSessionCandidate, *time.Location, string) (*planpb.Expr, error),
 	match func(tableDumpSessionCandidate, *planpb.Expr) bool) (bool, error) {
 	locales := []string{locale}
@@ -1577,6 +1578,61 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 				}
 			}
 			break
+		}
+	}
+	// When the stored literal does not use the ISO layout, rank fixed offsets
+	// using a complete rebind under one locale. The ranking compares output
+	// text, without parsing a particular DATE_FORMAT layout. It only schedules
+	// witnesses; every accepted candidate still needs a full expression match.
+	if want.GetLit() != nil && len(tableDumpLiteralDateMinutes(want)) == 0 {
+		var sample *tableDumpSessionCandidate
+		for i := range sessions {
+			if sessions[i].dependency.timeZone && sessions[i].dependency.locale &&
+				sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 {
+				sample = &sessions[i]
+				break
+			}
+		}
+		const maxRankedOffsets = 4
+		const offsetCount = tableDumpMaxTimeZoneMinute - tableDumpMinTimeZoneMinute + 1
+		// A fallback that spends the entire shared budget before trying other
+		// witnesses would recreate the original failure. Keep enough room for
+		// every ranked offset, locale, and binding mode.
+		estimatedVisits := 2 * int64(visitNodes) *
+			(int64(offsetCount) + int64(maxRankedOffsets)*int64(len(locales))*int64(len(sessions)))
+		if sample != nil && int64(candidateVisitLimit-budget.visits) > estimatedVisits {
+			type rankedOffset struct{ minute, score int }
+			ranked := make([]rankedOffset, 0, offsetCount)
+			for minute := tableDumpMinTimeZoneMinute; minute <= tableDumpMaxTimeZoneMinute; minute++ {
+				tz := time.FixedZone("table dump ranked offset", minute*60)
+				candidate, err := bind(*sample, tz, locale)
+				if err != nil {
+					return false, err
+				}
+				ranked = append(ranked, rankedOffset{minute, tableDumpStringSimilarity(want, candidate, false)})
+			}
+			sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
+			// A tied score conveys no useful offset information; leave those
+			// candidates to the ordinary bounded search below.
+			if ranked[0].score > 0 && ranked[0].score > ranked[maxRankedOffsets].score {
+				for _, candidate := range ranked[:maxRankedOffsets] {
+					for _, search := range sessions {
+						if !search.dependency.timeZone {
+							continue
+						}
+						for _, lc := range localesFor(search) {
+							tz := time.FixedZone("table dump ranked witness", candidate.minute*60)
+							rebound, err := bind(search, tz, lc)
+							if err != nil {
+								return false, err
+							}
+							if match(search, rebound) {
+								return true, nil
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, search := range sessions {
@@ -2426,7 +2482,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						return matchCandidate(search.mode, rebound)
 					})
 				if !matched && err == nil && fatal == nil {
-					matched, err = matchTableDumpSessions(want, zone, locale, timeZones, sessions, bindSession, matchSession)
+					matched, err = matchTableDumpSessions(want, zone, locale, timeZones, sessions,
+						budget, candidateVisitLimit, visit.nodes, bindSession, matchSession)
 				}
 				if err == nil {
 					err = fatal
