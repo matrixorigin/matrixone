@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,7 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 				"' and table_name='"+table+"' order by ordinal_position", nil, expected)
 		}
 		t.Run("grouping rewrite preserves CTAS roots", func(t *testing.T) {
+			storedTypes := make(map[string][]string)
 			for groupIndex, group := range []string{"%s", "%s with rollup", "cube(%s)", "grouping sets ((%s),())"} {
 				for windowIndex, window := range []struct{ projection, order string }{
 					{"", ""}, {",row_number() over () as rn", ""}, {"", " order by row_number() over ()"},
@@ -208,13 +210,12 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 						if window.projection != "" {
 							stored = append(stored, "bigint unsigned")
 						}
-						checkColumnTypes(t, table, stored...)
+						storedTypes[table] = stored
 						query(t, "select "+strings.Join(names, ",")+" from "+table+" order by x", wire, want)
 						if window.projection != "" {
 							count := len(want)
 							query(t, "select count(distinct rn),min(rn),max(rn),sum(rn) from "+table, nil, [][]string{{fmt.Sprint(count), "1", fmt.Sprint(count), fmt.Sprint(count * (count + 1) / 2)}})
 						}
-						exec("drop table " + table)
 					}
 				}
 			}
@@ -227,12 +228,16 @@ func TestIntegerArithmeticWidth(t *testing.T) {
 			} {
 				table := fmt.Sprintf("grouped_real_ref_%d", index)
 				exec("create table " + table + " as " + selectSQL)
-				var typ string
-				require.NoError(t, conn.QueryRowContext(ctx, "select column_type from information_schema.columns where table_schema=? and table_name=? and column_name='x'", schema, table).Scan(&typ))
-				require.Equal(t, "bigint", typ, selectSQL)
+				storedTypes[table] = []string{"bigint"}
 				query(t, "select x from "+table+" order by x", []string{"BIGINT"}, [][]string{{"NULL"}, {"-2097152"}, {"1000000"}})
-				exec("drop table " + table)
 			}
+			requireSQLColumnTypes(t, ctx, conn, schema, storedTypes)
+			tables := make([]string, 0, len(storedTypes))
+			for table := range storedTypes {
+				tables = append(tables, table)
+			}
+			sort.Strings(tables)
+			exec("drop table " + strings.Join(tables, ","))
 			var transientTables int
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select count(*) from information_schema.tables where table_schema=? and left(table_name,8)='grouped_'", schema).

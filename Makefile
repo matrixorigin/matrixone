@@ -1656,36 +1656,28 @@ static-check-golangci: STATIC_CHECK_GO_CONCURRENCY = $(strip $(GOLANGCI_LINT_CON
 static-check-golangci:
 	$(STATIC_CHECK_GOLANGCI)
 
-fmtErrs := $(shell grep -onr 'fmt.Errorf' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+fmtErrs = $(shell grep -onr 'fmt.Errorf' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-errNews := $(shell grep -onr 'errors.New' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+errNews = $(shell grep -onr 'errors.New' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-withTimeout := $(shell grep -onr 'context\.WithTimeout[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+withTimeout = $(shell grep -onr 'context\.WithTimeout[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
-withDeadline := $(shell grep -onr 'context\.WithDeadline[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
+withDeadline = $(shell grep -onr 'context\.WithDeadline[^C]' pkg/ --exclude-dir=.git --exclude-dir=vendor \
 				--exclude=*.pb.go --exclude=*_test.go --exclude=system_vars.go --exclude=Makefile)
 
+
+# Expand each scan only when err-check runs, not for every Make invocation.
+# Passing the results to a function also evaluates each scan just once.
+define report-err-check
+$(if $(strip $(1)$(2)),\
+  $(if $(strip $(1)),$(warning 'fmt.Errorf()' is found.)$(warning One of 'fmt.Errorf()' is called at: $(firstword $(1))))\
+  $(if $(strip $(2)),$(warning 'errors.New()' is found.)$(warning One of 'errors.New()' is called at: $(firstword $(2))))\
+  $(if $(strip $(3)),$(warning 'context.WithTimeout' is found.)$(warning One of 'context.WithTimeout' is called at: $(firstword $(3))))\
+  $(if $(strip $(4)),$(warning 'context.WithDeadline' is found.)$(warning One of 'context.WithDeadline' is called at: $(firstword $(4))))\
+  $(error Use moerr instead.),\
+  $(info Does not find 'fmt.Errorf()', 'errors.New()','context.WithTimeout' and 'context.WithDeadline'))
+endef
 
 .PHONY: err-check
 err-check:
-ifneq ("$(strip $(fmtErrs))$(strip $(errNews))", "")
- ifneq ("$(strip $(fmtErrs))", "")
-		$(warning 'fmt.Errorf()' is found.)
-		$(warning One of 'fmt.Errorf()' is called at: $(firstword $(fmtErrs)))
- endif
- ifneq ("$(strip $(errNews))", "")
-		$(warning 'errors.New()' is found.)
-		$(warning One of 'errors.New()' is called at: $(firstword $(errNews)))
- endif
- ifneq ("$(strip $(withTimeout))", "")
-		$(warning 'context.WithTimeout' is found.)
-		$(warning One of 'context.WithTimeout' is called at: $(firstword $(withTimeout)))
- endif
- ifneq ("$(strip $(withDeadline))", "")
-		$(warning 'context.WithDeadline' is found.)
-		$(warning One of 'context.WithDeadline' is called at: $(firstword $(withDeadline)))
- endif
-	$(error Use moerr instead.)
-else
-	$(info Does not find 'fmt.Errorf()', 'errors.New()','context.WithTimeout' and 'context.WithDeadline')
-endif
+	$(call report-err-check,$(fmtErrs),$(errNews),$(withTimeout),$(withDeadline))

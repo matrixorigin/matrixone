@@ -51,12 +51,19 @@ const likeBudgetTestAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789" +
 	"αβγδεζηθικλμνξοπρστυφχψω" +
 	"абвгдежзийклмнопрстуфхцчшщъыьэюя"
 
+const (
+	fragmentedPrefixPairs  = 11200
+	fragmentedSegmentWidth = 2*fragmentedPrefixPairs + 2*92
+	fragmentedSubjectChars = 24200
+	fragmentedWorkBound    = int64(4 * 353 * fragmentedSubjectChars)
+)
+
 // likeBudgetFragmentedTokens builds the design's fragmented counterexample
-// pattern (issue #31175 design, invariant 7): '%' + 15,000 'a_' pairs +
+// pattern (issue #31175 design, invariant 7): '%' + 11,200 'a_' pairs +
 // the 92-weight alphabet interleaved with '_' + '%'. The middle is one
-// 30,184-wide segment of one-character literals separated by '_' whose 93
-// distinct weight vectors exceed the Shift-And mask budget, forcing the
-// longest-literal anchor fallback with a one-character anchor.
+// 22,584-wide segment of one-character literals separated by '_'. Its 92
+// distinct weight vectors and wildcard mask exceed the Shift-And budget,
+// forcing the longest-literal anchor fallback with a one-character anchor.
 func likeBudgetFragmentedTokens(t *testing.T) []LikeToken {
 	t.Helper()
 	if utf8.RuneCountInString(likeBudgetTestAlphabet) != 92 {
@@ -64,7 +71,7 @@ func likeBudgetFragmentedTokens(t *testing.T) []LikeToken {
 	}
 	var sb strings.Builder
 	sb.WriteByte('%')
-	sb.WriteString(strings.Repeat("a_", 15000))
+	sb.WriteString(strings.Repeat("a_", fragmentedPrefixPairs))
 	for _, r := range likeBudgetTestAlphabet {
 		sb.WriteRune(r)
 		sb.WriteByte('_')
@@ -74,10 +81,10 @@ func likeBudgetFragmentedTokens(t *testing.T) []LikeToken {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tokens) != 2+15000*2+92*2 {
+	if len(tokens) != 2+fragmentedSegmentWidth {
 		t.Fatalf("unexpected tokenization: %d tokens", len(tokens))
 	}
-	seg := likeSegment{tokens: tokens[1 : len(tokens)-1], width: 30184}
+	seg := likeSegment{tokens: tokens[1 : len(tokens)-1], width: fragmentedSegmentWidth}
 	if shiftAndLikeSegmentFits(seg) {
 		t.Fatal("the fragmented segment must exceed the Shift-And mask budget and take the anchor fallback")
 	}
@@ -87,14 +94,13 @@ func likeBudgetFragmentedTokens(t *testing.T) []LikeToken {
 // TestMatchLikePatternAnchorSearchResourceLimit pins the total-work bound
 // of the anchor-search fallback (issue #31175 design, invariant 7): against
 // an all-'a' subject every position is a candidate for the one-character
-// anchor, and each candidate verifies 30,001 positions before the alphabet
+// anchor, and each candidate verifies the repeated prefix before the alphabet
 // tail rejects it, so the cumulative charged comparisons cross
 // 4 × words × subjectChars and the match reports the typed bounded
-// resource-limit error instead of running hundreds of millions of
-// comparisons.
+// resource-limit error before scanning the remaining candidates.
 func TestMatchLikePatternAnchorSearchResourceLimit(t *testing.T) {
 	tokens := likeBudgetFragmentedTokens(t)
-	subject := strings.Repeat("a", 60000)
+	subject := strings.Repeat("a", fragmentedSubjectChars)
 	_, err := MatchLikePattern(context.Background(), tokens, []byte(subject), UCA400CharWeight)
 	var limitErr *LikeResourceLimitError
 	if !errors.As(err, &limitErr) {
@@ -103,10 +109,9 @@ func TestMatchLikePatternAnchorSearchResourceLimit(t *testing.T) {
 	if !strings.HasPrefix(err.Error(), "LIKE pattern resource limit exceeded: total anchor-search work bound") {
 		t.Fatalf("the error must keep the stable SQL-visible prefix, got %q", err.Error())
 	}
-	// words = ceil((30184+1)/64) = 472, so the bound is 4*472*60000.
-	wantBound := int64(4) * 472 * 60000
-	if limitErr.Bound != wantBound || limitErr.Width != 30184 || limitErr.SubjectChars != 60000 {
-		t.Fatalf("unexpected bound fields: %+v, want bound %d width 30184 subject 60000", limitErr, wantBound)
+	// ceil((22584+1)/64) = 353 words, just over the real mask limit.
+	if limitErr.Bound != fragmentedWorkBound || limitErr.Width != fragmentedSegmentWidth || limitErr.SubjectChars != fragmentedSubjectChars {
+		t.Fatalf("unexpected bound fields: %+v, want bound %d width %d subject %d", limitErr, fragmentedWorkBound, fragmentedSegmentWidth, fragmentedSubjectChars)
 	}
 }
 
@@ -116,24 +121,39 @@ func TestMatchLikePatternAnchorSearchResourceLimit(t *testing.T) {
 // aborts at or under it, never after overshooting (issue #31175 design,
 // invariant 7).
 func TestMatchLikePatternAnchorSearchChargedCount(t *testing.T) {
-	tokens := likeBudgetFragmentedTokens(t)
-	subject := strings.Repeat("a", 60000)
+	// The public-path test above proves dispatch to the fallback at the real
+	// mask threshold. Exercise the fallback's shared counter directly here so
+	// this check needs only its minimum work bound, not a second large search.
+	const pairs, width, subjectChars = 600, 1202, 2300
+	pattern := "%" + strings.Repeat("a_", pairs) + "b_%"
+	tokens, err := TokenizeLikePattern(context.Background(), []byte(pattern), '\\', true, UCA400CharWeight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := strings.Repeat("a", subjectChars)
 	chars, err := prepareLikeSubjectChars(context.Background(), []byte(subject), UCA400CharWeight)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b := &likeSearchBudget{ctx: context.Background()}
-	_, err = matchLikeChars(b, tokens, chars)
+	segment := likeSegment{tokens: tokens[1 : len(tokens)-1], width: width}
+	_, _, err = anchorLikeSegmentSearch(b, segment, chars, 0, len(chars))
 	var limitErr *LikeResourceLimitError
 	if !errors.As(err, &limitErr) {
 		t.Fatalf("expected LikeResourceLimitError, got %v", err)
 	}
-	wantBound := int64(4) * 472 * 60000
+	const wantBound = 1 << 20
+	if limitErr.Bound != wantBound || limitErr.Width != width || limitErr.SubjectChars != subjectChars {
+		t.Fatalf("unexpected bound fields: %+v", limitErr)
+	}
 	if b.total > wantBound {
 		t.Fatalf("charged comparisons crossed the bound: %d > %d", b.total, wantBound)
 	}
 	if b.total != wantBound {
 		t.Fatalf("the search must abort exactly at the bound: %d, want %d", b.total, wantBound)
+	}
+	if b.limit != 0 || b.limitErr != nil {
+		t.Fatalf("fallback must restore its caller's budget: %+v", b)
 	}
 }
 
@@ -144,7 +164,7 @@ func TestMatchLikePatternAnchorSearchChargedCount(t *testing.T) {
 func TestMatchLikePatternAnchorSearchBelowBound(t *testing.T) {
 	tokens := likeBudgetFragmentedTokens(t)
 	var middle strings.Builder
-	middle.WriteString(strings.Repeat("aX", 15000))
+	middle.WriteString(strings.Repeat("aX", fragmentedPrefixPairs))
 	for _, r := range likeBudgetTestAlphabet {
 		middle.WriteRune(r)
 		middle.WriteByte('X')
@@ -156,7 +176,7 @@ func TestMatchLikePatternAnchorSearchBelowBound(t *testing.T) {
 	}
 	// No 'a' anywhere: the anchor never occurs, so the search scans the
 	// subject once and reports no match well under the bound.
-	match, err = MatchLikePattern(context.Background(), tokens, []byte(strings.Repeat("b", 60000)), UCA400CharWeight)
+	match, err = MatchLikePattern(context.Background(), tokens, []byte(strings.Repeat("b", fragmentedSubjectChars)), UCA400CharWeight)
 	if err != nil || match {
 		t.Errorf("an anchor-free subject must not match: %v %v", match, err)
 	}
@@ -177,11 +197,24 @@ func TestMatchLikeSegmentMaskTransition(t *testing.T) {
 		seg := likeSegment{tokens: tokens[1 : len(tokens)-1], width: 92*k + 1}
 		return tokens, shiftAndLikeSegmentFits(seg)
 	}
-	// Locate the boundary: the last repetition count whose masks fit.
+	// Weights are per character and context-free. Reuse one decoded alphabet
+	// while checking every repetition count, then tokenize both boundary
+	// patterns normally for the end-to-end match checks below.
+	seed, err := TokenizeLikePattern(context.Background(), []byte("%"+likeBudgetTestAlphabet+"_%"), '\\', true, UCA400CharWeight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seed) != 4 || seed[0].Kind != LikeTokenAnySeq || seed[1].Kind != LikeTokenLiteral ||
+		len(seed[1].Chars) != 92 || seed[2].Kind != LikeTokenAnyOne || seed[3].Kind != LikeTokenAnySeq {
+		t.Fatal("unexpected alphabet tokenization")
+	}
+	alphabet := seed[1].Chars
+	segment := []LikeToken{seed[1], seed[2]}
+	segment[0].Chars = nil
 	fitsK, k := -1, 1
 	for ; ; k++ {
-		_, fits := build(k)
-		if !fits {
+		segment[0].Chars = append(segment[0].Chars, alphabet...)
+		if !shiftAndLikeSegmentFits(likeSegment{tokens: segment, width: 92*k + 1}) {
 			break
 		}
 		fitsK = k
