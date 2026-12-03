@@ -1905,33 +1905,21 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 	// The lock, coverage row and daemon row belong to one transaction. An
 	// optimistic transaction would skip the locking read; RC lets a waiter
 	// see writes committed by the previous owner.
-	err = sqlExec.ExecTxn(ctx, func(tx executor.TxnExecutor) (err error) {
-		// ExecTxn rolls back on returned errors.
+	err = sqlExec.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+		// ExecTxn handles returned errors. Roll back the CDC-owned transaction
+		// if the callback unwinds before returning to ExecTxn.
+		returned := false
 		defer func() {
-			if recovered := recover(); recovered != nil {
-				err = moerr.ConvertPanicError(ctx, recovered)
+			if !returned {
+				if err := tx.Txn().Rollback(ctx); err != nil {
+					logutil.Error("rollback CDC registration during panic", zap.Error(err))
+				}
 			}
 		}()
-		if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		covered, err := write(ctx, tx)
-		if err != nil {
-			return err
-		}
-		result, err := tx.Exec(insert, executor.StatementOption{})
-		if err != nil {
-			return err
-		}
-		defer result.Close()
-		registered = int(result.AffectedRows)
-		if covered != registered {
-			return moerr.NewInternalError(ctx, "add cdc task status failed.")
-		}
-		return ctx.Err()
+		count, err := writeCDCTaskRegistration(ctx, tx, insert, write)
+		registered = count
+		returned = true
+		return err
 	}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MOTaskDB).
 		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC).
 		WithLockWaitTimeout(cdcRegistrationTimeout).WithBoundedTxnUnlock())
@@ -1939,6 +1927,29 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 		return 0, err
 	}
 	return registered, nil
+}
+
+func writeCDCTaskRegistration(ctx context.Context, tx executor.TxnExecutor, insert string, write CDCTaskWriter) (int, error) {
+	if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	covered, err := write(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	result, err := tx.Exec(insert, executor.StatementOption{})
+	if err != nil {
+		return 0, err
+	}
+	defer result.Close()
+	registered := int(result.AffectedRows)
+	if covered != registered {
+		return 0, moerr.NewInternalError(ctx, "add cdc task status failed.")
+	}
+	return registered, ctx.Err()
 }
 
 func lockCDCSchemaEvolution(ctx context.Context, tx executor.TxnExecutor) error {
