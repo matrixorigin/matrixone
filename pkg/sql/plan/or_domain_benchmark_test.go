@@ -85,6 +85,37 @@ func BenchmarkInDomainORNormalization(b *testing.B) {
 	}
 }
 
+// A conjunction nested below OR must be visited once, even when no term can
+// participate in a point-domain merge.
+func BenchmarkInDomainNestedAND(b *testing.B) {
+	for _, n := range []int{256, 4096} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			ctx := NewMockCompilerContext(true, newPlanTestProcess(b))
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+			col := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_int64)},
+				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a"}}}
+			leaf, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*planpb.Expr{col, MakePlan2Int64ConstExprWithType(1)})
+			require.NoError(b, err)
+			terms := make([]*planpb.Expr, n)
+			for i := range terms {
+				terms[i] = DeepCopyExpr(leaf)
+			}
+			conjunction, err := combinePlanConjunction(ctx.GetContext(), terms)
+			require.NoError(b, err)
+			predicate, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{conjunction, DeepCopyExpr(leaf)})
+			require.NoError(b, err)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				input := DeepCopyExpr(predicate)
+				b.StartTimer()
+				builder.normalizeColumnDomain([]*planpb.Expr{input})
+			}
+		})
+	}
+}
+
 func largeORPredicate(n int, shape string) string {
 	terms := make([]string, n)
 	for i := range terms {
