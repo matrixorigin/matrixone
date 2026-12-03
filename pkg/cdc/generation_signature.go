@@ -63,6 +63,7 @@ var safeFunctionNames = map[string]struct{}{
 	"-":               {},
 	"*":               {},
 	"~":               {}, // unary int minus
+	"abs":             {},
 	"st_geomfromtext": {},
 }
 
@@ -251,7 +252,11 @@ func safeGeneratedExpr(e *plan.Expr, ordinaryOrdinal func(int32) bool, resultTyp
 		if !intFamily(resultType) {
 			return false
 		}
-		if len(n.F.Args) != 2 && name != "~" {
+		arity := 2
+		if name == "~" || name == "abs" {
+			arity = 1
+		}
+		if len(n.F.Args) != arity {
 			return false
 		}
 		for _, arg := range n.F.Args {
@@ -708,12 +713,11 @@ func classifyShowColumnsOrdinary(
 		contract.Copy[ordinal] = true
 		ordinal++
 	}
-	if err == nil {
-		err = rows.Err()
-	}
-	if err != nil {
-		return nil, moerr.NewInternalErrorf(ctx,
-			"CDC target %s.%s SHOW metadata cannot be read: %v", info.SinkDbName, info.SinkTblName, err)
+	if err := rows.Err(); err != nil {
+		return nil, &targetGenerationError{
+			msg:   fmt.Sprintf("CDC target %s.%s SHOW metadata cannot be read", info.SinkDbName, info.SinkTblName),
+			cause: err,
+		}
 	}
 	if ordinal != len(visible) {
 		return nil, moerr.NewInternalErrorf(ctx,

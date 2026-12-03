@@ -1496,6 +1496,60 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		cleanupExec("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
 		awaitTaskGone("cdc_rp_task_vb", vbTaskID)
 
+		// An existing writable TIME target must receive both the materialized
+		// generated value and NULL through the ordinary NoFull sink path.
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.gt (id INT PRIMARY KEY, a VARCHAR(25), g TIME GENERATED ALWAYS AS (TIME(a)) STORED)"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.gt (id INT PRIMARY KEY, a VARCHAR(25), g TIME)"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_gt '%s' 'matrixone' '%s' 'cdc_rp_src.gt:cdc_rp_sink.gt' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer bestEffortDrop("drop generated time task", "DROP CDC TASK cdc_rp_task_gt")()
+		gtTaskID := awaitTaskReady("cdc_rp_task_gt")
+		gtCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.gt (id, a) VALUES (1, '12:34:56'), (2, NULL)")
+		readTimes := func(table string) (values [2]sql.NullString, ok bool) {
+			firstErr := db.QueryRowContext(ctx, "SELECT g FROM "+table+" WHERE id = 1").Scan(&values[0])
+			secondErr := db.QueryRowContext(ctx, "SELECT g FROM "+table+" WHERE id = 2").Scan(&values[1])
+			return values, firstErr == nil && secondErr == nil
+		}
+		wantTimes := [2]sql.NullString{{String: "12:34:56", Valid: true}, {}}
+		sourceTimes, sourceOK := readTimes("cdc_rp_src.gt")
+		require.True(t, sourceOK)
+		require.Equal(t, wantTimes, sourceTimes)
+		require.Eventually(t, func() bool {
+			sinkTimes, sinkOK := readTimes("cdc_rp_sink.gt")
+			return sinkOK && sinkTimes == wantTimes
+		}, 60*time.Second, 300*time.Millisecond, "generated TIME and NULL must reach the writable target")
+		checkpointAtLeast("cdc_rp_task_gt", "generated-time-copy", gtCommit)
+		cleanupExec("drop generated time task", "DROP CDC TASK cdc_rp_task_gt")()
+		awaitTaskGone("cdc_rp_task_gt", gtTaskID)
+
+		// A full task creates a matching target and omits the generated ABS
+		// column from both snapshot and incremental sink DML.
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.ga (id INT PRIMARY KEY, a INT, g INT GENERATED ALWAYS AS (ABS(a)) STORED)"))
+		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_src.ga (id, a) VALUES (1, -7)"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_ga '%s' 'matrixone' '%s' 'cdc_rp_src.ga:cdc_rp_sink.ga' {'Level'='table'}",
+			uri, uri)))
+		defer bestEffortDrop("drop generated abs task", "DROP CDC TASK cdc_rp_task_ga")()
+		gaTaskID := awaitTaskReady("cdc_rp_task_ga")
+		awaitAbs := func(operand, generated int) {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				var a, g int
+				err := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.ga WHERE id = 1").Scan(&a, &g)
+				return err == nil && a == operand && g == generated
+			}, 60*time.Second, 300*time.Millisecond, "the matching target must recompute ABS(%d) as %d", operand, generated)
+		}
+		awaitAbs(-7, 7)
+		gaCommit := boundWrite("cdc_rp_src", "UPDATE cdc_rp_src.ga SET a = -12 WHERE id = 1")
+		awaitAbs(-12, 12)
+		checkpointAtLeast("cdc_rp_task_ga", "generated-abs-recompute", gaCommit)
+		cleanupExec("drop generated abs task", "DROP CDC TASK cdc_rp_task_ga")()
+		awaitTaskGone("cdc_rp_task_ga", gaTaskID)
+
 		// ---------- (3a) a COPIED generated key keeps the ordinary ODKU semantics ------
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_src.pkw (a INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
