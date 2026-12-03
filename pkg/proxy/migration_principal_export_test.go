@@ -38,11 +38,13 @@ func MigrationTestTransfer(ctx context.Context, s *Server, id uint32) (before, a
 	}
 	selected.mu.Lock()
 	before = selected.mu.serverConn.RemoteAddr().String()
-	selected.mu.Unlock()
-	if !selected.tryStartTransferAttempt() {
-		return before, before, fmt.Errorf("transfer already active")
+	if selected.mu.closed || selected.mu.inTransfer {
+		selected.mu.Unlock()
+		return before, before, fmt.Errorf("transfer unavailable")
 	}
-	err = selected.transfer(ctx)
+	selected.mu.inTransfer = true
+	selected.mu.Unlock()
+	err = selected.transfer(ctx, transferByRebalance)
 	selected.mu.Lock()
 	after = selected.mu.serverConn.RemoteAddr().String()
 	selected.mu.Unlock()
