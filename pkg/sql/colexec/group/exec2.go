@@ -781,6 +781,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		if compactHitRows > 0 {
 			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupCompactLookupRows", compactHitRows)
 		}
+		if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok && h.DirectIndexed() {
+			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupDirectIndexRows", int64(count))
+		}
 		observeHashGrowth(group.OpAnalyzer.GetOpStats(), "GroupHashBuild", hashBytesBefore, group.ctr.hr.Hash.Size())
 		// Prefer subdividing eligible exact DISTINCT keys before generic Group
 		// spill. A hot group's key set can make progress only on this axis.
@@ -943,6 +946,10 @@ func observeHashGrowth(stats *process.OperatorStats, prefix string, before, afte
 }
 
 func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) error {
+	// NOT NULL integer keys are indexed directly while they stay clustered. A
+	// presized table (spill reload) already knows its size and gets
+	// hash-partitioned keys, so it starts as a hash table.
+	directIndex := ctr.mtyp == H8 && !ctr.keyNullable && preAllocated == 0
 	if preAllocated < aggHtPreAllocSize {
 		preAllocated = aggHtPreAllocSize
 	}
@@ -953,6 +960,7 @@ func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) e
 		ctr.mtyp == HStr,
 		ctr.keyNullable,
 		preAllocated,
+		directIndex,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {

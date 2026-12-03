@@ -2629,6 +2629,18 @@ func TestAccountedGroupRetriesAnyValuePreflight(t *testing.T) {
 }
 
 func TestAccountedGroupCapacityPressureSpillsAndRetriesSameInput(t *testing.T) {
+	notNull := colExpr(0, types.T_int32)
+	notNull.Typ.NotNullable = true
+	t.Run("hash table", func(t *testing.T) {
+		testGroupCapacityPressureSpillsAndRetriesSameInput(t, colExpr(0, types.T_int32), false)
+	})
+	// NOT NULL integer keys start in the direct index.
+	t.Run("direct index", func(t *testing.T) {
+		testGroupCapacityPressureSpillsAndRetriesSameInput(t, notNull, true)
+	})
+}
+
+func testGroupCapacityPressureSpillsAndRetriesSameInput(t *testing.T, key *plan.Expr, direct bool) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	const groupsPerWave = aggBatchSize
@@ -2645,7 +2657,7 @@ func TestAccountedGroupCapacityPressureSpillsAndRetriesSameInput(t *testing.T) {
 	first := makeInput(0)
 	second := makeInput(groupsPerWave)
 
-	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int32)},
+	g := newGroupOp(proc, []*plan.Expr{key},
 		[]aggexec.AggFuncExecExpression{countStarAgg()})
 	g.SpillMem = 1 << 30
 	allocation := installGroupTestAllocation(t, g, proc, 32<<20)
@@ -2687,6 +2699,7 @@ func TestAccountedGroupCapacityPressureSpillsAndRetriesSameInput(t *testing.T) {
 	require.Equal(t, groupsPerWave*2, rows)
 	require.Positive(t, allocation.generation.Snapshot().RejectCount)
 	require.Positive(t, g.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillRecords"])
+	require.Equal(t, direct, g.OpAnalyzer.GetOpStats().ExtraStats["GroupDirectIndexRows"] > 0)
 
 	g.Free(proc, false, nil)
 	require.Zero(t, allocation.account.Snapshot().Used)
