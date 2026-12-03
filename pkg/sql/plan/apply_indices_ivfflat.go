@@ -1579,6 +1579,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		if err != nil {
 			return nodeID, err
 		}
+		// The source snapshot gives the complete result. An empty AUTO search
+		// would otherwise replay the same exact ranking in PRE mode.
+		if vecCtx.rankOption.GetMode() == "auto" {
+			vecCtx.rankOption.Mode = "force"
+		}
 		builder.stabilizeExactVectorSort(vecCtx)
 		historicalSort := DeepCopyNode(sortNode)
 		historicalSort.Children[0] = builder.appendNode(&plan.Node{

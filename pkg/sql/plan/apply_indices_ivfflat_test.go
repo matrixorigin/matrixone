@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2080,6 +2082,26 @@ func TestColRefsWithin_NestedFunction(t *testing.T) {
 	}
 	result := colRefsWithin(expr, 10)
 	assert.True(t, result)
+}
+
+func TestIvfHistoricalAutoUsesExactRanking(t *testing.T) {
+	const query = "select id from equi_chunks%s where l2_distance(v,'[0,0]')<=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto'"
+	for _, tc := range []struct {
+		name, snapshot string
+		useIVF         bool
+	}{
+		{"current", "", true},
+		{"historical", " {MO_TS = 1}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.snapshot), false, false)
+			require.Equal(t, tc.useIVF, len(equiVectorSearchNodes(q)) > 0)
+			adaptive := slices.ContainsFunc(q.Nodes, func(n *plan.Node) bool {
+				return n.GetRankOption().GetMode() == "auto"
+			})
+			require.Equal(t, tc.useIVF, adaptive)
+		})
+	}
 }
 
 func TestCoveredIvfL2Domain(t *testing.T) {
