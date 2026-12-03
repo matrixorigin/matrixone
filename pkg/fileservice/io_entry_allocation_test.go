@@ -132,9 +132,9 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 				Policy:   SkipMemoryCache | SkipDiskCacheWrites | SkipFullFilePreloads,
 				Entries: []IOEntry{{
 					Size: 1,
-					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
-						return CacheOriginalData(ctx, r, data, cacheAllocator)
-					},
+					ToCacheData: CacheDataConstructor{Decode: func(ctx context.Context, r io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
+						return CacheOriginalData.Decode(ctx, r, data, cacheAllocator)
+					}},
 				}},
 			}
 			t.Cleanup(vector.Release)
@@ -304,7 +304,7 @@ func TestLocalFSReadPublishesReusedDataOnSuccess(t *testing.T) {
 			reserved := []byte("abc")[:1]
 			vector := &IOVector{
 				FilePath: path,
-				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: tc.convert}},
+				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: CacheDataConstructor{Decode: tc.convert}}},
 			}
 			t.Cleanup(vector.Release)
 

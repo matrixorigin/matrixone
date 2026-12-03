@@ -59,10 +59,10 @@ func TestMemCacheLeak(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: "test/value", Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						cacheData := allocator.CopyToCacheData(ctx, []byte{42})
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 		}
@@ -86,21 +86,6 @@ func TestMemCacheLeak(t *testing.T) {
 	assert.Equal(t, int64(size-1), m.cache.Available())
 
 	// read from cache
-	newReadVec = func() *IOVector {
-		vec := &IOVector{
-			FilePath: "foo",
-			Entries: []IOEntry{
-				{
-					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-						cacheData := allocator.CopyToCacheData(ctx, []byte{42})
-						return cacheData, nil
-					},
-				},
-			},
-		}
-		return vec
-	}
 	vec = newReadVec()
 	err = m.Read(ctx, vec)
 	assert.Nil(t, err)
@@ -766,10 +751,10 @@ func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
 
 	assert.Equal(t, int64(2), cache.cache.EvictToTargetWithWait(ctx, 2))
 	assert.Equal(t, int64(2), cache.cache.Used())
-	key0 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
-	key1 := fscache.CacheKey{Path: "foo", Offset: 1, Sz: 1}
-	key2 := fscache.CacheKey{Path: "foo", Offset: 2, Sz: 1}
-	key3 := fscache.CacheKey{Path: "foo", Offset: 3, Sz: 1}
+	key0 := fscache.CacheKey{Path: "foo", Representation: rawCacheFormat, Offset: 0, Sz: 1}
+	key1 := fscache.CacheKey{Path: "foo", Representation: rawCacheFormat, Offset: 1, Sz: 1}
+	key2 := fscache.CacheKey{Path: "foo", Representation: rawCacheFormat, Offset: 2, Sz: 1}
+	key3 := fscache.CacheKey{Path: "foo", Representation: rawCacheFormat, Offset: 3, Sz: 1}
 	_, ok := cache.cache.Get(ctx, key0)
 	assert.False(t, ok)
 	_, ok = cache.cache.Get(ctx, key1)

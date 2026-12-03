@@ -295,10 +295,10 @@ func TestRemoteCacheReadReleasesRejectedValidatedData(t *testing.T) {
 			Offset:         0,
 			Size:           1,
 			CachedDataSize: 2,
-			ValidateCacheData: func(data fscache.Data) (fscache.Data, error) {
+			ToCacheData: CacheDataConstructor{Format: "test/validated", Validate: func(data fscache.Data) (fscache.Data, error) {
 				received = data
 				return nil, fmt.Errorf("invalid final cache representation")
-			},
+			}},
 		}},
 	}
 
@@ -381,11 +381,11 @@ func TestLocalFSFallsBackAfterInvalidRemoteCacheHit(t *testing.T) {
 	}))
 	vector := &IOVector{
 		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 3}},
+		Entries:  []IOEntry{{Offset: 0, Size: 3, ToCacheData: CacheOriginalData}},
 	}
 	require.NoError(t, fs.Read(ctx, vector))
 	defer vector.Release()
-	require.Equal(t, []byte{1, 2, 3}, vector.Entries[0].Data)
+	require.Equal(t, []byte{1, 2, 3}, vector.Entries[0].CachedData.Bytes())
 	require.Nil(t, vector.Entries[0].fromCache)
 	require.Equal(t, 1, qt.releaseCount)
 }
@@ -427,39 +427,26 @@ func TestRemoteCache(t *testing.T) {
 		assert.Equal(t, []byte{1, 2}, ioVec1.Entries[0].Data)
 		ioVec1.Release()
 
-		ioVec2 := &IOVector{
-			FilePath: "foo",
-			Entries: []IOEntry{
-				{
-					Offset: 0,
-					Size:   2,
-				},
-			},
-		}
-		err = sf2.rc.Read(ctx, ioVec2)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ioVec2.Entries))
-		assert.Equal(t, []byte{1, 2}, ioVec2.Entries[0].CachedData.Bytes())
-		assert.Equal(t, true, ioVec2.Entries[0].done)
-		assert.NotNil(t, ioVec2.Entries[0].fromCache)
-		ioVec2.Release()
-
 		// Same size and same codec, but different parameters produce different
 		// bytes. Exercise memory, the real peer protocol and an exact miss.
-		for _, mask := range []uint64{0x10, 0x20} {
-			descriptor := DecodeSharing{Codec: "xor", Parameters: [2]uint64{mask}}
+		for _, mask := range []byte{0x10, 0x20, 0x30} {
+			descriptor := fmt.Sprintf("xor/%x", mask)
+			if mask == 0x30 {
+				descriptor = "" // The converter must run without publishing a value.
+			}
 			src := IOVector{FilePath: "foo", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{
-				Size: 2, CachedDataSize: 2, DecodeSharing: descriptor,
-				ToCacheData: func(ctx context.Context, _ io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
-					return alloc.CopyToCacheData(ctx, []byte{b[0] ^ byte(mask), b[1] ^ byte(mask)}), nil
-				},
+				Size: 2, CachedDataSize: 2,
+				ToCacheData: CacheDataConstructor{Format: descriptor, Decode: func(ctx context.Context, _ io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+					return alloc.CopyToCacheData(ctx, []byte{b[0] ^ mask, b[1] ^ mask}), nil
+				}},
 			}}}
 			require.NoError(t, sf1.fs.Read(ctx, &src))
+			require.Equal(t, []byte{1 ^ mask, 2 ^ mask}, src.Entries[0].CachedData.Bytes())
 			src.Release()
 		}
 		for _, mask := range []uint64{0x10, 0x20, 0x30} {
 			v := IOVector{FilePath: "foo", Entries: []IOEntry{{
-				Size: 2, DecodeSharing: DecodeSharing{Codec: "xor", Parameters: [2]uint64{mask}},
+				Size: 2, ToCacheData: CacheDataConstructor{Format: fmt.Sprintf("xor/%x", mask)},
 			}}}
 			require.NoError(t, sf2.rc.Read(ctx, &v))
 			if mask == 0x30 {
@@ -469,6 +456,12 @@ func TestRemoteCache(t *testing.T) {
 			}
 			v.Release()
 		}
+		// None of the conversions can overwrite the raw peer entry.
+		raw := IOVector{FilePath: "foo", Entries: []IOEntry{{Size: 2}}}
+		require.NoError(t, sf2.rc.Read(ctx, &raw))
+		require.Same(t, sf2.rc, raw.Entries[0].fromCache)
+		require.Equal(t, []byte{1, 2}, raw.Entries[0].CachedData.Bytes())
+		raw.Release()
 		sf1.fs.Close(ctx)
 	})
 }

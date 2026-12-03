@@ -310,7 +310,7 @@ func TestConstructorFactoryReleasesDecompressionDataOnError(t *testing.T) {
 		},
 	}
 
-	cacheData, err := constructorFactory(16, compress.Lz4)(
+	cacheData, err := constructorFactory(16, compress.Lz4).Decode(
 		context.Background(),
 		bytes.NewReader([]byte("not-lz4")),
 		[]byte("not-lz4"),
@@ -335,7 +335,7 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	})...)
 	encoded = append(encoded, payload...)
 
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -884,7 +884,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 			bytes:    encoded,
 		},
 	}
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -902,7 +902,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 
 func TestColumnCacheConstructorRejectsNilCacheData(t *testing.T) {
 	allocator := &trackingCacheDataAllocator{}
-	cacheData, err := columnCacheConstructorFactory(1, compress.None)(
+	cacheData, err := columnCacheConstructorFactory(1, compress.None).Decode(
 		context.Background(),
 		bytes.NewReader([]byte{1}),
 		[]byte{1},
@@ -1080,12 +1080,19 @@ func TestCompressedColumnAndRawExtentUseDistinctCacheKeys(t *testing.T) {
 					read(first, true)
 					read(second, true)
 
+					// A physical stream has a destination even when the raw value is warm.
+					var out bytes.Buffer
+					stream := fileservice.IOVector{FilePath: first, Entries: []fileservice.IOEntry{{Size: int64(len(raw)), WriterForRead: &out}}}
+					require.NoError(t, fs.Read(ctx, &stream))
+					defer stream.Release()
+					require.Equal(t, raw, out.Bytes())
+
 					req := &query.Request{GetCacheDataRequest: &query.GetCacheDataRequest{
 						MatchRepresentation: true,
 						RequestCacheKey: []*query.RequestCacheKey{
-							{Index: 0, CacheKey: &query.CacheKey{Path: first, Sz: int64(len(raw))}},
+							{Index: 0, CacheKey: &query.CacheKey{Path: first, Sz: int64(len(raw)), Representation: fileservice.CacheOriginalData.Format}},
 							{Index: 1, CacheKey: &query.CacheKey{
-								Path: first, Sz: int64(len(raw)), Representation: fileservice.CanonicalCacheCodec,
+								Path: first, Sz: int64(len(raw)), Representation: columnCacheConstructorFactory(int64(len(encoded)), compress.Lz4).Format,
 							}},
 						},
 					}}
@@ -1124,9 +1131,10 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	write := fileservice.IOVector{
 		FilePath: "object",
 		Entries: []fileservice.IOEntry{{
-			Offset:     0,
-			Size:       int64(len(encoded)),
-			CachedData: cacheData,
+			ToCacheData: columnCacheConstructorFactory(int64(len(encoded)), compress.None),
+			Offset:      0,
+			Size:        int64(len(encoded)),
+			CachedData:  cacheData,
 		}},
 	}
 	require.NoError(t, cache.Update(ctx, &write, false))
@@ -1135,8 +1143,9 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	read := fileservice.IOVector{
 		FilePath: "object",
 		Entries: []fileservice.IOEntry{{
-			Offset: 0,
-			Size:   int64(len(encoded)),
+			ToCacheData: columnCacheConstructorFactory(int64(len(encoded)), compress.None),
+			Offset:      0,
+			Size:        int64(len(encoded)),
 		}},
 	}
 	require.NoError(t, cache.Read(ctx, &read))
@@ -1202,8 +1211,8 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	var validations atomic.Int32
 	newRead := func() *fileservice.IOVector {
 		entry := newColumnIOEntry(ext, columnCacheConstructorFactory)
-		validate := entry.ValidateCacheData
-		entry.ValidateCacheData = func(data fscache.Data) (fscache.Data, error) {
+		validate := entry.ToCacheData.Validate
+		entry.ToCacheData.Validate = func(data fscache.Data) (fscache.Data, error) {
 			validations.Add(1)
 			return validate(data)
 		}

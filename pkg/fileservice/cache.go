@@ -187,7 +187,44 @@ func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, 
 }
 
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
-	return readCacheWith(ctx, cache, vector, cache.Read)
+	return readCacheWith(ctx, cache, vector, func(ctx context.Context, v *IOVector) error {
+		return readFileCache(ctx, cache, v)
+	})
+}
+
+// Value caches return CachedData. During a file read only a caller requesting
+// a converted result can consume it. Byte and stream requests use the raw tiers.
+func readFileCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	if c, ok := cache.(interface {
+		readValues(context.Context, *IOVector, bool) error
+	}); ok {
+		return c.readValues(ctx, vector, false)
+	}
+	return cache.Read(ctx, vector)
+}
+
+// ReadCache is a lookup for a value, including raw bytes when no format is supplied.
+func readCacheOnly(ctx context.Context, vector *IOVector, memory *MemCache) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(vector.Entries) == 0 {
+		return moerr.NewEmptyVectorNoCtx()
+	}
+	for _, cache := range vector.Caches {
+		if err := readCacheWith(ctx, cache, vector, cache.Read); err != nil || vector.allDone() {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = cache.Update(ctx, vector, false)
+			}
+		}()
+	}
+	if memory != nil {
+		return readCacheWith(ctx, memory, vector, memory.Read)
+	}
+	return nil
 }
 
 func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {

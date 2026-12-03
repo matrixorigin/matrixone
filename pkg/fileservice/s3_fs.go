@@ -1138,40 +1138,8 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 	return nil
 }
 
-func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	if len(vector.Entries) == 0 {
-		return moerr.NewEmptyVectorNoCtx()
-	}
-
-	for _, cache := range vector.Caches {
-		if err := readCache(ctx, cache, vector); err != nil {
-			return err
-		}
-		if vector.allDone() {
-			return nil
-		}
-		defer func() {
-			if err != nil {
-				return
-			}
-			err = cache.Update(ctx, vector, false)
-		}()
-	}
-
-	if s.memCache != nil {
-		if err := readCache(ctx, s.memCache, vector); err != nil {
-			return err
-		}
-		if vector.allDone() {
-			return nil
-		}
-	}
-
-	return nil
+func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) error {
+	return readCacheOnly(ctx, vector, s.memCache)
 }
 
 type s3ReadMode uint8
@@ -1540,7 +1508,7 @@ func (s *S3FS) singleEntryRangeMergeKey(vector *IOVector) (IOMergeKey, bool) {
 		return IOMergeKey{}, false
 	}
 
-	canPublish := target.ToCacheData != nil && target.cacheAllocationMode != cacheAllocationTransient && s.memCache != nil &&
+	canPublish := target.ToCacheData.Decode != nil && target.cacheAllocationMode != cacheAllocationTransient && s.memCache != nil &&
 		!vector.Policy.Any(SkipMemoryCacheReads, SkipMemoryCacheWrites)
 	if canPublish && vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(target.CachedDataSize) {
 		canPublish = false

@@ -196,7 +196,7 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}
 
 	for _, cache := range m.caches {
-		if err := cache.Read(ctx, vector); err != nil {
+		if err := readFileCache(ctx, cache, vector); err != nil {
 			return err
 		}
 		defer func() {

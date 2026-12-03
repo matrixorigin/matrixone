@@ -27,24 +27,7 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-// CanonicalCacheCodec lets a scoped reader share the file format's default
-// decoded value with ordinary reads of the same extent.
-const CanonicalCacheCodec = "fileservice/canonical"
-
 const maxDecodeCodecBytes = 64
-
-// DecodeSharing opts a scoped reader into sharing immutable conversion results.
-// Codec and Parameters identify the conversion and validation semantics.
-// Use CanonicalCacheCodec for the default representation of an extent. The
-// caller must consume every borrowed decoded view before releasing the complete
-// IOVector; only owned results may escape that scope.
-// A zero descriptor is ignored. Only write-once, non-reused paths are eligible.
-// Results without trustworthy logical and retained-size information use the
-// ordinary unshared path.
-type DecodeSharing struct {
-	Codec      string
-	Parameters [2]uint64
-}
 
 const (
 	sharedDecodeMaxBytes            = 64 << 20
@@ -61,7 +44,7 @@ type decodedReadKey struct {
 	path                  string
 	offset, size, decoded int64
 	policy                Policy
-	codec                 DecodeSharing
+	codec                 string
 }
 
 type decodedRead struct {
@@ -115,7 +98,7 @@ type decodedReadScope struct {
 
 func (scope *decodedReadScope) finish() {
 	entry := &scope.vector.Entries[scope.index]
-	entry.ToCacheData = scope.original
+	entry.ToCacheData.Decode = scope.original
 	if entry.CachedData != nil {
 		entry.decodeLease = scope.lease
 	} else {
@@ -549,7 +532,7 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (
 	}
 	index := -1
 	for i := range vector.Entries {
-		if vector.Entries[i].DecodeSharing.Codec == "" {
+		if !vector.Entries[i].ShareDecoded {
 			continue
 		}
 		// One selected entry per request. Do not grow per-entry wrapper state
@@ -566,10 +549,10 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (
 	if entry.cacheAllocationMode == cacheAllocationTransient {
 		return nil, nil, false, nil
 	}
-	sharing := entry.DecodeSharing
-	if sharing.Codec == "" || len(sharing.Codec) > maxDecodeCodecBytes || len(vector.FilePath) > 4096 ||
+	format := entry.ToCacheData.Format
+	if format == "" || len(format) > maxDecodeCodecBytes || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
-		entry.ToCacheData == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
+		entry.ToCacheData.Decode == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
 		entry.done || entry.Data != nil || entry.CachedData != nil || entry.decodeLease != nil {
 		return nil, nil, false, nil
 	}
@@ -583,9 +566,9 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (
 	key := decodedReadKey{
 		source: source,
 		path:   canonicalCachePath(path.File), offset: entry.Offset, size: entry.Size,
-		decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing,
+		decoded: entry.CachedDataSize, policy: vector.Policy, codec: format,
 	}
-	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData}
+	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData.Decode}
 	var fill *decodedFillTicket
 	fillAttempted := false
 	if s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheReads) {
@@ -599,7 +582,7 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (
 			scope.checkFullFileFill = true
 		}
 	}
-	entry.ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+	entry.ToCacheData.Decode = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		var result fscache.Data
 		var err error
 		if scope.bypassSharing {

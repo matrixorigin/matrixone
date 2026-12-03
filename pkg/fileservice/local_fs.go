@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -340,20 +341,6 @@ func (l *LocalFS) Write(ctx context.Context, vector IOVector) error {
 		metric.LocalWriteIOBytesHistogram.Observe(float64(bytesWritten))
 	}()
 
-	path, err := ParsePathAtService(vector.FilePath, l.name)
-	if err != nil {
-		return err
-	}
-	nativePath := l.toNativeFilePath(path.File)
-
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		err = moerr.NewFileAlreadyExistsNoCtx(path.File)
-		return err
-	}
-
 	bytesWritten, err = l.write(ctx, vector, false)
 	return err
 }
@@ -368,6 +355,14 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 	nativePath := l.toNativeFilePath(path.File)
+
+	if !replace {
+		if _, err := os.Stat(nativePath); err == nil {
+			return 0, moerr.NewFileAlreadyExistsNoCtx(path.File)
+		} else if !os.IsNotExist(err) {
+			return 0, err
+		}
+	}
 
 	// sort
 	slices.SortFunc(vector.Entries, func(a, b IOEntry) int {
@@ -641,44 +636,10 @@ read_disk_cache:
 	return nil
 }
 
-func (l *LocalFS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
+func (l *LocalFS) ReadCache(ctx context.Context, vector *IOVector) error {
 	ctx, span := trace.Start(ctx, "LocalFS.ReadCache")
 	defer span.End()
-
-	if len(vector.Entries) == 0 {
-		return moerr.NewEmptyVectorNoCtx()
-	}
-
-	for _, cache := range vector.Caches {
-		if err := readCache(ctx, cache, vector); err != nil {
-			return err
-		}
-		if vector.allDone() {
-			return nil
-		}
-
-		defer func() {
-			if err != nil {
-				return
-			}
-			err = cache.Update(ctx, vector, false)
-		}()
-	}
-
-	if l.memCache != nil {
-		if err := readCache(ctx, l.memCache, vector); err != nil {
-			return err
-		}
-		if vector.allDone() {
-			return nil
-		}
-	}
-
-	return nil
+	return readCacheOnly(ctx, vector, l.memCache)
 }
 
 func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atomic.Int64) (err error) {
@@ -736,7 +697,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				C: bytesCounter,
 			}
 
-			if entry.ToCacheData != nil {
+			if entry.ToCacheData.Decode != nil {
 				r = io.TeeReader(r, entry.WriterForRead)
 				counter := new(atomic.Int64)
 				cr := &countingReader{
@@ -744,7 +705,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 					C: counter,
 				}
 				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData(ctx, cr, nil, entry.allocatorForDecode(l))
+				cacheData, err = entry.ToCacheData.Decode(ctx, cr, nil, entry.allocatorForDecode(l))
 				if err != nil {
 					return err
 				}
@@ -891,7 +852,7 @@ func (l *LocalFS) handleReadCloserForRead(
 		C: bytesCounter,
 	}
 
-	if entry.ToCacheData == nil {
+	if entry.ToCacheData.Decode == nil {
 		*entry.ReadCloserForRead = &readCloser{
 			r: r,
 			closeFunc: func() error {
@@ -908,7 +869,7 @@ func (l *LocalFS) handleReadCloserForRead(
 				defer file.Close()
 				defer fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
 				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
+				cacheData, err = entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
 				if err != nil {
 					return err
 				}
@@ -1316,18 +1277,18 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 		}()
 	}
 
-	// write
+	var buf []byte
 	for _, entry := range entries {
-
 		if entry.ReaderForWrite != nil {
 			// seek and copy
 			_, err := l.fileWithChecksum.Seek(entry.Offset+baseOffset, 0)
 			if err != nil {
 				return err
 			}
-			var buf []byte
-			put := ioBufferPool.Get(&buf)
-			defer put.Put()
+			if buf == nil {
+				put := ioBufferPool.Get(&buf)
+				defer put.Put()
+			}
 			mayHaveWritten = true
 			n, err := io.CopyBuffer(l.fileWithChecksum, entry.ReaderForWrite, buf)
 			if err != nil {
@@ -1354,18 +1315,9 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 }
 
 func (l *LocalFSMutator) Close() error {
-	// sync
-	if err := l.osFile.Sync(); err != nil {
-		return err
-	}
+	syncErr := l.osFile.Sync()
 	fadviseDontNeed(l.osFile, 0, 0)
-
-	// close
-	if err := l.osFile.Close(); err != nil {
-		return err
-	}
-
-	return nil
+	return errors.Join(syncErr, l.osFile.Close())
 }
 
 var _ ReplaceableFileService = new(LocalFS)

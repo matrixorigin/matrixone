@@ -545,18 +545,18 @@ func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
 					read := func() *IOVector {
 						v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
 							Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData,
-							DecodeSharing: DecodeSharing{Codec: "raw"},
+							ShareDecoded: true,
 						}}}
 						t.Cleanup(v.Release)
 						return v
 					}
 					write("old")
 					old := read()
-					old.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+					old.Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 						if err := fs.Delete(ctx, "qa:/"+path); err != nil {
 							return nil, err
 						}
-						return CacheOriginalData(ctx, r, b, alloc)
+						return CacheOriginalData.Decode(ctx, r, b, alloc)
 					}
 					require.NoError(t, fs.Read(ctx, old))
 					require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
@@ -592,15 +592,15 @@ func TestS3FSDeletedRangeCannotBeRepublished(t *testing.T) {
 			require.NoError(t, write("xoldz"))
 			old := IOVector{FilePath: "dir/obj", Policy: SkipFullFilePreloads | SkipMemoryCache, Entries: []IOEntry{{
 				Offset: 1, Size: 3,
-				ToCacheData: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
 					if err := fs.Delete(ctx, "data:/dir//obj"); err != nil {
 						return nil, err
 					}
 					if err := write("xnewz"); err != nil {
 						return nil, err
 					}
-					return CacheOriginalData(ctx, r, b, a)
-				},
+					return CacheOriginalData.Decode(ctx, r, b, a)
+				}},
 			}}}
 			defer old.Release()
 			require.NoError(t, fs.Read(ctx, &old))

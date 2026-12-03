@@ -304,9 +304,9 @@ func TestIOEntryCacheConversionErrorClearsAllocatedReader(t *testing.T) {
 	entry := IOEntry{
 		Size:              3,
 		ReadCloserForRead: &reader,
-		ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, fmt.Errorf("cache conversion failed")
-		},
+		}},
 	}
 	err = entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator())
 	require.EqualError(t, err, "cache conversion failed")
@@ -1222,8 +1222,6 @@ func TestIsWholeObjectCachedOnlyCountsFullFiles(t *testing.T) {
 	checkRead(0, 1, "") // The exact range existed before the full file.
 }
 
-// The name begins with a digit so (size=1,path="23") and (size=12,path="3")
-// would denote the same file if the range and object had no boundary.
 func TestDiskCacheReclaimsEmptyRangeDirectories(t *testing.T) {
 	ctx := t.Context()
 	capacity := int64(1 << 20)
@@ -1258,6 +1256,8 @@ func TestDiskCacheReclaimsEmptyRangeDirectories(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// The name begins with a digit so (size=1,path="23") and (size=12,path="3")
+// would denote the same file if the range and object had no boundary.
 func TestDiskCacheDeleteRangesAfterReopen(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

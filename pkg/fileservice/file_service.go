@@ -47,8 +47,8 @@ type FileService interface {
 	// returns ErrEmptyVector if no IOEntry is passed
 	Read(ctx context.Context, vector *IOVector) error
 
-	// ReadCache reads cached data if any
-	// if cache hit, IOEntry.CachedData will be set
+	// ReadCache looks up each requested format, defaulting to physical bytes.
+	// A hit sets IOEntry.CachedData.
 	ReadCache(ctx context.Context, vector *IOVector) error
 
 	// List lists sub-entries in a dir
@@ -119,6 +119,17 @@ type IOVector struct {
 	downloadDeclined bool
 }
 
+// CacheDataConstructor names the value produced by Decode. Format must include
+// any options that change its bytes or validation contract. An unnamed decoder
+// runs normally but its result cannot be reused by another read.
+type CacheDataConstructor struct {
+	Format string
+	Decode func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error)
+	// Validate takes ownership of a successfully validated peer value. On error
+	// the caller releases the input. Local decoders return their validated value.
+	Validate CacheDataValidator
+}
+
 type IOEntry struct {
 	// offset in file
 	// when writing or mutating, offset can be arbitrary value, gaps between provided data are zero-filled
@@ -145,9 +156,8 @@ type IOEntry struct {
 	// if number of bytes is unknown, set Size field to -1
 	ReaderForWrite io.Reader
 
-	// When reading, if the ToCacheData field is not nil, the returning object's byte slice will be set to this field
-	// Data, WriterForRead, ReadCloserForRead may be empty if CachedData is not null
-	// if ToCacheData is provided, caller should always read CachedData instead of Data, WriterForRead or ReadCloserForRead
+	// Read returns converted values here when ToCacheData.Decode is supplied.
+	// ReadCache returns the value here on a hit.
 	CachedData fscache.Data
 	// Scoped to the current read and its destination cache.
 	cacheAdmissionOwner *MemCache
@@ -156,26 +166,17 @@ type IOEntry struct {
 	// Zero means Size. It may differ from Size when ToCacheData decompresses the
 	// storage extent before cache admission.
 	CachedDataSize int64
-	// CacheRepresentation identifies the converted bytes independently of
-	// whether concurrent decoding is shared. Raw reads leave it empty.
-	CacheRepresentation string
-	// DecodeSharing is opt-in for immutable conversion results whose lifetime
-	// is scoped to this complete IOVector, including its release ticket. Its zero
-	// value disables sharing; storing it inline avoids per-read metadata allocation.
-	DecodeSharing DecodeSharing
-	decodeLease   *decodedReadLease
-	// ValidateCacheData validates a final representation received from a cache
-	// tier. The caller transfers its one input reference to a successful return;
-	// on error the caller releases the input. Implementations may return a sealed
-	// wrapper without retaining the input.
-	ValidateCacheData CacheDataValidator
-
+	decodeLease    *decodedReadLease
 	// ToCacheData constructs an object byte slice from entry contents
 	// reader or data must not be retained after returns
 	// reader always contains entry contents
 	// data may contains entry contents if available
 	// if data is empty, the io.Reader must be fully read before returning nil error
-	ToCacheData func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (cacheData fscache.Data, err error)
+	ToCacheData CacheDataConstructor
+
+	// ShareDecoded permits a scoped S3 read to borrow this immutable result
+	// until the complete IOVector is released.
+	ShareDecoded bool
 
 	// done indicates whether the entry is filled with data
 	// for implementing cascade cache

@@ -192,11 +192,11 @@ func TestNoEvictAllocationFailureAndDecodeCancellation(t *testing.T) {
 	cache.allocator.allocator = original
 	canceled, cancel := context.WithCancel(ctx)
 	defer cancel()
-	v := &IOVector{FilePath: "cancel", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, ToCacheData: func(ctx context.Context, _ io.Reader, raw []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+	v := &IOVector{FilePath: "cancel", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, raw []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		data := allocator.AllocateCacheDataWithHint(ctx, len(raw), malloc.DoNotReuse)
 		cancel()
 		return data, nil
-	}}}}
+	}}}}}
 	require.NoError(t, cache.Read(ctx, v))
 	require.ErrorIs(t, decodeTestEntryBytes(canceled, v, []byte("abc"), cache), context.Canceled)
 	require.Zero(t, cache.backingBytes.Load())
@@ -227,9 +227,9 @@ func TestNoEvictExplicitSkipAndDestination(t *testing.T) {
 		}()
 		first.Flush(ctx)
 	}
-	closed := &IOVector{FilePath: "closed", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+	closed := &IOVector{FilePath: "closed", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 		return nil, moerr.NewInternalErrorNoCtx("decode failure")
-	}}}}
+	}}}}}
 	require.NoError(t, first.Read(ctx, closed))
 	require.Error(t, decodeTestEntryBytes(ctx, closed, []byte("abc"), first))
 	require.Zero(t, first.backingBytes.Load())
@@ -250,11 +250,11 @@ func TestNoEvictSharedDecodeDiskConversion(t *testing.T) {
 	var conversions atomic.Int32
 	vector := func(policy Policy) *IOVector {
 		return &IOVector{FilePath: "columns", Policy: policy | SkipFullFilePreloads,
-			Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "no-evict-test"},
-				ToCacheData: func(ctx context.Context, _ io.Reader, raw []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+			Entries: []IOEntry{{Size: 3, CachedDataSize: 3, ShareDecoded: true,
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, raw []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					conversions.Add(1)
 					return allocator.CopyToCacheData(ctx, raw), nil
-				}}}}
+				}}}}}
 	}
 	read := func(v *IOVector) {
 		require.NoError(t, fs.Read(ctx, v))
@@ -279,7 +279,7 @@ func TestNoEvictSharedDecodeDiskConversion(t *testing.T) {
 
 func decodeTestEntryBytes(ctx context.Context, v *IOVector, data []byte, allocator CacheDataAllocator) error {
 	e := &v.Entries[0]
-	result, err := e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+	result, err := e.ToCacheData.Decode(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
 	if err == nil {
 		err = ctx.Err()
 	}

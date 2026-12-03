@@ -17,7 +17,6 @@ package fileservice
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"time"
@@ -27,33 +26,26 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-func (i *IOVector) cacheKey(path string, index int) (fscache.CacheKey, bool) {
-	entry := &i.Entries[index]
-	key := fscache.CacheKey{Path: path, Offset: entry.Offset, Sz: entry.Size}
+// An exact peer lookup already carries the writer's representation.
+func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
+	e := &i.Entries[index]
+	format := e.ToCacheData.Format
 	if i.peerCacheKeys != nil {
-		key.Representation = i.peerCacheKeys[index].CacheKey.Representation
-	} else if codec := entry.DecodeSharing.Codec; codec != "" && codec != CanonicalCacheCodec {
-		var ok bool
-		key.Representation, ok = entry.cacheRepresentation()
-		return key, ok
-	} else if entry.CacheRepresentation != "" {
-		key.Representation = entry.CacheRepresentation
-	} else {
-		key.Representation = codec
+		format = i.peerCacheKeys[index].CacheKey.Representation
+		if format == "" {
+			return fscache.CacheKey{}, false
+		}
+	} else if e.ToCacheData.Decode == nil {
+		if !cacheOnly {
+			// FileService.Read must fill the caller's byte or stream destination.
+			return fscache.CacheKey{}, false
+		}
+		if format == "" {
+			format = rawCacheFormat
+		}
 	}
-	return key, true
-}
-
-func (i *IOEntry) cacheRepresentation() (string, bool) {
-	d := &i.DecodeSharing
-	if len(d.Codec) > maxDecodeCodecBytes {
-		return "", false
-	}
-	size := i.CachedDataSize
-	if size == 0 {
-		size = i.Size
-	}
-	return fmt.Sprintf("%x/%x/%x/%s", size, d.Parameters[0], d.Parameters[1], d.Codec), true
+	return fscache.CacheKey{Path: path, Offset: e.Offset, Sz: e.Size, Representation: format},
+		format != "" && len(format) <= maxDecodeCodecBytes
 }
 
 func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {
@@ -63,14 +55,14 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 		LogEvent(ctx, str_set_cache_data_end)
 		metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
 	}()
-	if i.ToCacheData == nil {
+	if i.ToCacheData.Decode == nil {
 		return nil
 	}
 	if len(i.Data) == 0 {
 		return nil
 	}
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	cacheData, err := i.ToCacheData.Decode(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err
@@ -139,7 +131,12 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 	return nil
 }
 
-func CacheOriginalData(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (cacheData fscache.Data, err error) {
+const rawCacheFormat = "fileservice/raw"
+
+// CacheOriginalData preserves the physical bytes of the requested extent.
+var CacheOriginalData = CacheDataConstructor{Format: rawCacheFormat, Decode: cacheOriginalData}
+
+func cacheOriginalData(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (cacheData fscache.Data, err error) {
 	if len(data) == 0 {
 		data, err = io.ReadAll(r)
 		if err != nil {

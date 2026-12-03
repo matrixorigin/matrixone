@@ -65,6 +65,10 @@ func (r *RemoteCache) setAllocator(allocator CacheDataAllocator) {
 }
 
 func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
+	return r.readValues(ctx, vector, true)
+}
+
+func (r *RemoteCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) error {
 	if r.keyRouterFactory == nil {
 		return nil
 	}
@@ -100,7 +104,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 			continue
 		}
 
-		cacheKey, eligible := vector.cacheKey(path, i)
+		cacheKey, eligible := vector.cacheKey(path, i, cacheOnly)
 		if !eligible {
 			continue
 		}
@@ -134,8 +138,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 			defer cancel()
 			resp, err := r.client.SendMessage(ctx, target, req)
 			if err != nil || resp == nil {
-				// Do not return error here to read data from local storage.
-				return
+				return // A peer miss falls through to storage.
 			}
 			defer r.client.Release(resp)
 			if resp.GetCacheDataResponse.GetMatchedRepresentation() {
@@ -165,13 +168,13 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 						}
 
 						var data fscache.Data
-						if entry.ValidateCacheData == nil {
+						if entry.ToCacheData.Validate == nil {
 							data = NewBytes(cacheData.Data)
 						} else {
 							// The RPC response is released below. Give validated cache
 							// representations independent storage before sealing them.
 							owned := entry.allocatorForDecode(r.allocator).CopyToCacheData(ctx, cacheData.Data)
-							validated, validateErr := entry.ValidateCacheData(owned)
+							validated, validateErr := entry.ToCacheData.Validate(owned)
 							if validateErr != nil || validated == nil {
 								owned.Release()
 								continue
@@ -179,9 +182,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 							data = validated
 						}
 
-						entry.done = true
-						entry.CachedData = data
-						entry.fromCache = r
+						entry.CachedData, entry.fromCache, entry.done = data, r, true
 						numHit++
 					}
 					seen[idx] = struct{}{}

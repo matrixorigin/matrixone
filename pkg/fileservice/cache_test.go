@@ -42,11 +42,11 @@ func Test_readCache(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: "test/value", Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						cacheData := allocator.AllocateCacheData(ctx, 1)
 						cacheData.Bytes()[0] = 42
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 		}
@@ -65,9 +65,9 @@ func Test_readCache(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: "test/value", Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						return nil, context.DeadlineExceeded
-					},
+					}},
 				},
 			},
 		}
@@ -124,11 +124,11 @@ func Test_readCache2(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: "test/value", Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						cacheData := allocator.AllocateCacheData(ctx, 1)
 						cacheData.Bytes()[0] = 42
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 		}

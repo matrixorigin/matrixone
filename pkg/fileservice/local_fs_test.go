@@ -65,6 +65,10 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 				return v
 			}
 			require.NoError(t, fs.Read(ctx, read(0)))
+			if operation == "replace" {
+				// Failure while staging must leave the previously cached file intact.
+				require.Error(t, fs.Replace(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: 4, Data: []byte("bad")}}}))
+			}
 			hit := read(0)
 			require.NoError(t, fs.ReadCache(ctx, hit))
 			require.NotNil(t, hit.Entries[0].CachedData)
@@ -73,8 +77,8 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 			// Pause the old storage read in its converter, after reading the old
 			// bytes and before publishing anything to either cache.
 			inFlight := read(SkipMemoryCacheReads | SkipDiskCacheReads)
-			inFlight.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
-				old, err := CacheOriginalData(ctx, r, b, a)
+			inFlight.Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+				old, err := CacheOriginalData.Decode(ctx, r, b, a)
 				if err != nil {
 					return nil, err
 				}
@@ -518,14 +522,14 @@ func TestLocalFSWithIOVectorCache(t *testing.T) {
 		Entries: []IOEntry{
 			{
 				Size: 8,
-				ToCacheData: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					cacheData := allocator.AllocateCacheData(ctx, 8)
 					_, err := io.ReadFull(r, cacheData.Bytes())
 					if err != nil {
 						return nil, err
 					}
 					return cacheData, nil
-				},
+				}},
 			},
 		},
 	}
