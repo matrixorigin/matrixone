@@ -61,6 +61,7 @@ func newTxnTableWithItem(
 	tbl := &txnTable{
 		db:            db,
 		accountId:     item.AccountId,
+		owner:         item.Owner,
 		tableId:       item.Id,
 		version:       item.Version,
 		tableName:     item.Name,
@@ -1096,14 +1097,8 @@ func (tbl *txnTableDelegate) UpdateConstraint(
 	return tbl.origin.UpdateConstraint(ctx, c)
 }
 
-func (tbl *txnTableDelegate) TableRenameInTxn(
-	ctx context.Context,
-	constraint [][]byte,
-) error {
-	if tbl.combined.is {
-		return tbl.combined.tbl.TableRenameInTxn(ctx, constraint)
-	}
-	return tbl.origin.TableRenameInTxn(ctx, constraint)
+func (tbl *txnTableDelegate) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return tbl.origin.RenameAsReplacement(ctx, source)
 }
 
 func (tbl *txnTableDelegate) GetTableID(

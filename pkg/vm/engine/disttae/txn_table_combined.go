@@ -998,8 +998,8 @@ func (t *combinedTxnTable) AlterTable(ctx context.Context, c *engine.ConstraintD
 	return t.primary.AlterTable(ctx, c, reqs)
 }
 
-func (t *combinedTxnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	panic("not implemented")
+func (t *combinedTxnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return t.primary.RenameAsReplacement(ctx, source)
 }
 
 func (t *combinedTxnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {

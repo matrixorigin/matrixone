@@ -1684,6 +1684,23 @@ func validateAutoIncrEpochAdvance(current uint32, resets uint64) error {
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+	return tbl.alterTable(ctx, c, reqs, tbl.owner)
+}
+
+// RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
+func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	original, err := unwrapTxnTable(source)
+	if err != nil {
+		return err
+	}
+	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
+		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
+	}
+	req := api.NewRenameTableReq(tbl.db.databaseId, tbl.tableId, tbl.tableName, original.tableName)
+	return tbl.alterTable(ctx, nil, []*api.AlterTableReq{req}, original.owner)
+}
+
+func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
@@ -1700,6 +1717,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
+	oldOwner := tbl.owner
 	olddefs := tbl.defs
 	oldPart := tbl.partitioned
 	oldPartInfo := tbl.partition
@@ -1714,6 +1732,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	txn := tbl.getTxn()
 	restore := func() {
+		tbl.owner = oldOwner
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -1847,9 +1866,10 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	if err := tbl.db.createWithID(ctx, tbl.tableName, tbl.tableId, tbl.defs, !createdInTxn, tbl.extraInfo); err != nil {
+	if err := tbl.db.createWithID(ctx, tbl.tableName, tbl.tableId, owner, tbl.defs, !createdInTxn, tbl.extraInfo); err != nil {
 		return err
 	}
+	tbl.owner = owner
 	if createdInTxn {
 		// 3. adjust writes for the table
 		txn.Lock()
@@ -1858,17 +1878,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	}
 
 	return nil
-}
-
-func (tbl *txnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	if tbl.db.op.IsSnapOp() {
-		return moerr.NewInternalErrorNoCtx("cannot rename table in snapshot operation")
-	}
-	req := &api.AlterTableReq{}
-	if err := req.Unmarshal(constraint[0]); err != nil {
-		return err
-	}
-	return tbl.AlterTable(ctx, nil, []*api.AlterTableReq{req})
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {

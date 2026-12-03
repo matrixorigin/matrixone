@@ -320,7 +320,7 @@ func TestUnwrapTxnTable(t *testing.T) {
 
 	_, err = unwrapTxnTable(&mockRelation{})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "snapshot scan requires disttae relation")
+	require.Contains(t, err.Error(), "expected disttae relation")
 }
 
 func TestGetSnapshotScanSubmitPool(t *testing.T) {
@@ -443,7 +443,7 @@ func TestScanSnapshotWithCurrentRanges_EarlyValidation(t *testing.T) {
 			func(*batch.Batch) error { return nil },
 		)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "snapshot scan requires disttae relation")
+		require.Contains(t, err.Error(), "expected disttae relation")
 	})
 
 	t.Run("non disttae engine", func(t *testing.T) {

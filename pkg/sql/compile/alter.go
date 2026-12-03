@@ -40,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
@@ -1493,20 +1492,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	//-------------------------------------------------------------------------
-	// 8. rename temporary replica table into the original table(Table Id remains unchanged)
-	copyTblName := qry.CopyTableDef.Name
-	req := api.NewRenameTableReq(
-		newRel.GetDBID(c.proc.Ctx),
-		newRel.GetTableID(c.proc.Ctx),
-		copyTblName,
-		tblName,
-	)
-	binaryConstraint, err := req.Marshal()
-	if err != nil {
-		return err
-	}
-	constraint := [][]byte{binaryConstraint}
-	err = newRel.TableRenameInTxn(c.proc.Ctx, constraint)
+	// Publish the replica under the source table's name and owner.
+	err = newRel.RenameAsReplacement(c.proc.Ctx, originRel)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Rename copy tableName to origin tableName in for alter table",
 			zap.String("origin tableName", qry.GetTableDef().Name),
