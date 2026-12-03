@@ -348,8 +348,10 @@ on its own streams: it has at most one.
   exist.
 - The stopped upgrade from 4.2 (`docs/guides/upgrade-4.2-to-main.md`, "File-service
   configuration") lists these as steps: change a `concurrency` or `max-conns-per-host`
-  set from 1 to 7 to 0 or to 8 or more, drop `fix-missing`, and copy the disk cache
-  directory first if its old files are needed.
+  set from 1 to 7 to 0 or to 8 or more, drop `fix-missing`, copy the disk cache
+  directory first if its old files are needed, and make room on each CN for the
+  index-file cache (by default 8 GiB in `<disk-path>-index-file`, apart from
+  `disk-capacity`), which 4.2 does not have.
 - New setting: `object-storage-memory` (0 or at least 128 MiB). Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;

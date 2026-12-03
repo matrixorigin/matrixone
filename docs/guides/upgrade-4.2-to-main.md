@@ -135,6 +135,12 @@ before starting the new version:
 - Disk cache: the new version removes at startup every cache file not named as a range
   file, including the whole-object files 4.2 wrote, and the cache refills on use. Copy
   the cache directory before starting the new version if those files are needed.
+- Index-file cache: new in this version. On each CN, the SHARED file service with a disk
+  cache also keeps index files (HNSW, IVF, CAGRA, fulltext) in an index-file cache of its
+  own, apart from `disk-capacity`: by default up to 8 GiB in `<disk-path>-index-file`.
+  Make sure the CN's volume has room for both, or set `index-file-disk-capacity` (`"1B"`
+  disables the cache) and `index-file-disk-path` (a directory that does not overlap
+  `disk-path`) in that file service's cache configuration, or lower `disk-capacity`.
 
 ## Retry and resource limits
 
