@@ -17,6 +17,7 @@ package external
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -182,6 +183,85 @@ func TestReadFileOffsetNonStrictLineTerminators(t *testing.T) {
 				require.Equal(t, parseBoundaryRows(t, param, data[param.FileStartOff:]), got)
 			}
 		})
+	}
+}
+
+func TestReadFileOffsetClosesPartialCSVProbes(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, term := range []string{"\n", "||"} {
+			t.Run(fmt.Sprintf("strict=%v/term=%q", strict, term), func(t *testing.T) {
+				// Leave an unread tail beyond the parser's read-ahead in each probe.
+				const rows, readers = 12288, 4
+				payload := strings.Repeat("x", 120)
+				var content strings.Builder
+				for i := range rows {
+					fmt.Fprintf(&content, "%06d,%s%s", i, payload, term)
+				}
+				data := content.String()
+				var starts []int64
+				closed := 0
+				fs := boundaryTestFS{read: func(_ context.Context, v *fileservice.IOVector) error {
+					require.Equal(t, len(starts), closed, "close the previous probe before opening another")
+					require.Len(t, v.Entries, 1)
+					entry := v.Entries[0]
+					require.Equal(t, int64(-1), entry.Size)
+					require.True(t, v.Policy&fileservice.SkipAllCache == fileservice.SkipAllCache, "probe skips all caches")
+					require.NotNil(t, entry.ReadCloserForRead)
+					require.GreaterOrEqual(t, entry.Offset, int64(0))
+					require.Less(t, entry.Offset, int64(len(data)))
+					starts = append(starts, entry.Offset)
+					input := strings.NewReader(data[entry.Offset:])
+					*entry.ReadCloserForRead = boundaryTestReader{
+						Reader: input,
+						close: func() {
+							require.Positive(t, input.Len(), "a split probe must leave some data unread")
+							closed++
+						},
+					}
+					return nil
+				}}
+				ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
+				param := &tree.ExternParam{
+					ExParamConst: tree.ExParamConst{Filepath: "etl:/probe.csv", Format: tree.CSV, ScanType: tree.INFILE,
+						CompressType: tree.NOCOMPRESS, Tail: &tree.TailParameter{Lines: tree.NewLines("", term)}},
+					ExParam: tree.ExParam{Ctx: ctx, FileService: fs, Strict: strict},
+				}
+				offsets, err := ReadFileOffset(param, readers, int64(len(data)), nil)
+				require.NoError(t, err)
+				rowSize := int64(6 + 1 + len(payload) + len(term))
+				var wantOffsets, wantStarts []int64
+				start := int64(0)
+				for range readers - 1 {
+					next := start + int64(len(data))/readers
+					probe := start
+					if strict {
+						probe = next
+						next += rowSize
+					}
+					wantStarts = append(wantStarts, probe)
+					wantOffsets = append(wantOffsets, start, next)
+					start = next
+				}
+				require.Equal(t, wantStarts, starts)
+				require.Equal(t, readers-1, closed)
+				require.Equal(t, append(wantOffsets, start, -1), offsets)
+				id := 0
+				for i := 0; i < len(offsets); i += 2 {
+					end := offsets[i+1]
+					if end < 0 {
+						end = int64(len(data))
+					}
+					partition := strings.ReplaceAll(data[offsets[i]:end], term, "\n")
+					parsed, err := csv.NewReader(strings.NewReader(partition)).ReadAll()
+					require.NoError(t, err)
+					for _, row := range parsed {
+						require.Equal(t, []string{fmt.Sprintf("%06d", id), payload}, row)
+						id++
+					}
+				}
+				require.Equal(t, rows, id)
+			})
+		}
 	}
 }
 
