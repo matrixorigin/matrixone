@@ -201,7 +201,7 @@ func queryShardInfoRPC(
 	method pb.MethodType,
 	includeExpiredReplicaAddresses bool,
 	excludeHardDownReplicaAddresses bool,
-) (pb.ShardInfoQueryResult, bool, error) {
+) (result pb.ShardInfoQueryResult, found bool, resultErr error) {
 	respPool := &sync.Pool{}
 	respPool.New = func() interface{} {
 		return &RPCResponse{pool: respPool}
@@ -226,8 +226,19 @@ func queryShardInfoRPC(
 		return pb.ShardInfoQueryResult{}, false, err
 	}
 	defer func() {
-		if err := cc.Close(); err != nil {
-			logutil.Error("failed to close client", zap.Error(err))
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			if err := cc.Close(); err != nil {
+				logutil.Error("failed to close client", zap.Error(err))
+			}
+		}()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+		}
+		if resultErr != nil && ctx.Err() != nil {
+			resultErr = ctx.Err()
 		}
 	}()
 	ctx, span := trace.Debug(ctx, operation)

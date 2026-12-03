@@ -16,21 +16,44 @@ package logservice
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"math/big"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/fagongzi/goetty/v2"
 	"github.com/lni/dragonboat/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 )
 
 func TestNewClientDiscoveryHonorsContextCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tls  bool
+	}{
+		{name: "silent RPC"},
+		{name: "silent TLS handshake", tls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testNewClientDiscoveryCancellation(t, tc.tls)
+		})
+	}
+}
+
+func testNewClientDiscoveryCancellation(t *testing.T, useTLS bool) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	stop := make(chan struct{})
@@ -49,6 +72,12 @@ func TestNewClientDiscoveryHonorsContextCancellation(t *testing.T) {
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if useTLS {
+		ctx = SetBackendOptions(ctx, morpc.WithBackendGoettyOptions(goetty.WithSessionTLS(&tls.Config{
+			// The peer never sends a certificate; only handshake cancellation is tested.
+			InsecureSkipVerify: true,
+		})))
+	}
 	type result struct {
 		client Client
 		err    error
@@ -82,6 +111,71 @@ func TestNewClientDiscoveryHonorsContextCancellation(t *testing.T) {
 		require.Less(t, time.Since(start), 300*time.Millisecond)
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("discovery did not stop promptly after cancellation")
+	}
+}
+
+func TestShardDiscoveryDeadlineWhileConnectionCloses(t *testing.T) {
+	// Keep the transport's reconnect ahead of client teardown after the first
+	// connection closes, so the blocked cleanup is exercised deterministically.
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	certificate := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	stop := make(chan struct{})
+	serverDone := make(chan struct{})
+	reconnected := make(chan struct{}, 1)
+	defer func() {
+		close(stop)
+		_ = listener.Close()
+		<-serverDone
+	}()
+	go func() {
+		defer close(serverDone)
+		first, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		secure := tls.Server(first, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+		if secure.Handshake() != nil {
+			_ = secure.Close()
+			return
+		}
+		var request [1]byte
+		_, _ = secure.Read(request[:])
+		_ = secure.Close()
+		second, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer second.Close()
+		reconnected <- struct{}{}
+		<-stop
+	}()
+	ctx := SetBackendOptions(context.Background(), morpc.WithBackendGoettyOptions(goetty.WithSessionTLS(&tls.Config{
+		// The ephemeral server certificate is used only by this loopback test.
+		InsecureSkipVerify: true,
+	})))
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, _, err = getShardInfoWithContext(ctx, "", listener.Addr().String(), 1, true)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(started), 800*time.Millisecond)
+	select {
+	case <-reconnected:
+	default:
+		t.Fatal("the backend did not enter the stalled reconnect")
 	}
 }
 
