@@ -739,7 +739,7 @@ type Transaction struct {
 	pkCount              int
 
 	haveDDL             atomic.Bool
-	isCloneTxn          bool
+	isCloneTxn          atomic.Bool
 	loadFiles           map[int]map[string]struct{}
 	loadCleanupTimeout  time.Duration
 	isCCPRTxn           bool
@@ -752,8 +752,12 @@ type Transaction struct {
 }
 
 func (txn *Transaction) SetCloneTxn(snapshot int64) {
-	txn.isCloneTxn = true
+	txn.Lock()
+	defer txn.Unlock()
+	// AddTxn initializes the shared-file trees with a read-then-insert.
+	// Only one table operator may initialize them for this transaction.
 	txn.engine.cloneTxnCache.AddTxn(txn.op.Txn().ID, snapshot)
+	txn.isCloneTxn.Store(true)
 }
 
 // ProtectCloneFiles records pre-existing objects reused by a clone-like write.
@@ -1377,6 +1381,18 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 				// a < b
 				return 1
 			}
+			// A clone's row deletes address the imported source objects. Admit
+			// those objects before deletes, while retaining the usual rule that
+			// deletes precede newly inserted rows. Ordinary DML is unchanged.
+			if !aIsCatalog && txn.isCloneTxn.Load() && a.typ <= DELETE && b.typ <= DELETE {
+				aShared, bShared := a.cloneSourceObjects, b.cloneSourceObjects
+				if aShared != bShared {
+					if aShared {
+						return -1
+					}
+					return 1
+				}
+			}
 
 			// (!aIsCatalog && !bIsCatalog) or (aIsCatalog && bIsCatalog)
 			if a.typ == b.typ {
@@ -1426,7 +1442,7 @@ var gcFilesAfterAdmit func()
 func filterGCNamesLocked(
 	e *Engine, txn *Transaction, scope cloneGCScope, names []string,
 ) []string {
-	if !txn.isCloneTxn {
+	if !txn.isCloneTxn.Load() {
 		return names
 	}
 	return slices.DeleteFunc(names, func(name string) bool {
@@ -1457,7 +1473,7 @@ func filterGCNamesLocked(
 // deletes them — exactly the r21/r22 definite-orphan semantics they
 // keep through every retain and handoff path.
 func borrowsCommittedCloneShare(e *Engine, txn *Transaction, name string) bool {
-	if e == nil || !txn.isCloneTxn {
+	if e == nil || !txn.isCloneTxn.Load() {
 		return false
 	}
 	return e.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, name)
@@ -2026,6 +2042,11 @@ type Entry struct {
 
 	// blockName for s3 file
 	fileName string
+	// cloneSourceObjects freezes the source-attachment fact when its file entry
+	// is admitted. Later clones can share more names while another worker sorts
+	// writes; the comparator must not consult that changing cache. This is only
+	// transaction-local ordering metadata, never a wire or persisted field.
+	cloneSourceObjects bool
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// attrs names bat's columns, one name per vector. It is the entry's own
