@@ -44,12 +44,15 @@ type BatchRankSpec struct {
 
 // Holds the previously published view until the consumer returns. No witnesses persist across calls.
 type batchRankState struct {
-	limit     int
-	idx       []int64
-	out, view *batch.Batch
-	pool      *mpool.MPool
-	live      atomic.Int64
-	meta      *process.ExecutionTransientMemoryReservation
+	// Batches with no eliminations pay for a sort but save no downstream
+	// work. Retry at widening intervals; reset immediately on a useful sort.
+	delay, skip uint8
+	limit       int
+	idx         []int64
+	out, view   *batch.Batch
+	pool        *mpool.MPool
+	live        atomic.Int64
+	meta        *process.ExecutionTransientMemoryReservation
 }
 
 // A conservative allowance for vector/view headers and their validity metadata,
@@ -162,6 +165,10 @@ func (e *batchRankState) call(proc *process.Process, p *Partition) (result vm.Ca
 		len(b.Vecs) > (e.limit/4)/batchRankColumnAllowance(n) || b.HasSelection() || b.Recursive != 0 || len(b.ExtraBuf()) > 0 {
 		return r, nil
 	}
+	if e.skip > 0 {
+		e.skip--
+		return r, nil
+	}
 	group, order := p.batchRankComparators(b)
 	if group == nil {
 		return r, nil
@@ -188,8 +195,11 @@ func (e *batchRankState) call(proc *process.Process, p *Partition) (result vm.Ca
 	idx := e.idx[:n]
 	kept := rankBatchCandidates(idx, int(k), group, order)
 	if kept == n {
+		e.delay = uint8(min(255, 2*int(e.delay)+1))
+		e.skip = e.delay
 		return r, nil
 	}
+	e.skip, e.delay = 0, 0
 	if err, c := vm.CancelCheck(proc); c {
 		return vm.CancelResult, err
 	}
