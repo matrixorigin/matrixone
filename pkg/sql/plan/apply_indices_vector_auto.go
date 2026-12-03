@@ -33,10 +33,6 @@ func indexSearchAlias(ctx *BindContext, prefix string) string {
 }
 
 func (builder *QueryBuilder) adaptiveVectorReplaySafe(root int32) bool {
-	return builder.vectorReplaySafe(root, false)
-}
-
-func (builder *QueryBuilder) vectorReplaySafe(root int32, allowLiteralAssignmentOutput bool) bool {
 	visited := make(map[int32]struct{})
 	var safe func(int32) bool
 	safe = func(id int32) bool {
@@ -56,12 +52,8 @@ func (builder *QueryBuilder) vectorReplaySafe(root int32, allowLiteralAssignment
 			node.AggList, node.WinSpecList, node.TblFuncExprList,
 			node.BlockFilterList, node.FillVal, node.OnUpdateExprs,
 		}
-		for list, exprs := range exprLists {
+		for _, exprs := range exprLists {
 			for _, expr := range exprs {
-				if allowLiteralAssignmentOutput && id == root && node.NodeType == plan.Node_PROJECT &&
-					list == 0 && scalarVectorSafeAssignmentLiteral(expr) {
-					continue
-				}
 				if ContainsVolatileFunction(expr) {
 					return false
 				}

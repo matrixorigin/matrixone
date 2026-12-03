@@ -71,18 +71,29 @@ func TestIndexMaintenanceViewBindingDoesNotEvaluate(t *testing.T) {
 }
 
 func TestIndexMaintenanceViewBindingSkipsCatalogExpressionMigration(t *testing.T) {
-	compiler := NewMockCompilerContext(false, nil)
-	compiler.SetContext(defines.WithIndexMaintenanceViewBinding(t.Context()))
-	source := legacyFloatTable(t, "generated")
-	before := proto.Clone(source)
-	calls := 0
-	compiler.GetProcessFunc = func() *process.Process { calls++; return nil }
-	require.NoError(t, MigrateLegacyFloatStringTableDef(compiler, source))
-	require.Zero(t, calls)
-	require.True(t, proto.Equal(before, source))
-	require.NoError(t, MigrateLegacyCatalogTableDef(compiler.GetContext(), nil, source))
-	require.True(t, proto.Equal(before, source))
-	compiler.SetContext(t.Context())
-	require.ErrorContains(t, MigrateLegacyFloatStringTableDef(compiler, source), "requires a process")
-	require.Positive(t, calls)
+	for _, binding := range []struct {
+		name  string
+		scope func(context.Context) context.Context
+	}{
+		{"index maintenance", defines.WithIndexMaintenanceViewBinding},
+		{"authorization", defines.WithAuthorizationViewBinding},
+		{"publication", defines.WithPublicationViewBinding},
+	} {
+		t.Run(binding.name, func(t *testing.T) {
+			compiler := NewMockCompilerContext(false, nil)
+			compiler.SetContext(binding.scope(t.Context()))
+			source := legacyFloatTable(t, "generated")
+			before := proto.Clone(source)
+			calls := 0
+			compiler.GetProcessFunc = func() *process.Process { calls++; return nil }
+			require.NoError(t, MigrateLegacyFloatStringTableDef(compiler, source))
+			require.Zero(t, calls)
+			require.True(t, proto.Equal(before, source))
+			require.NoError(t, MigrateLegacyCatalogTableDef(compiler.GetContext(), nil, source))
+			require.True(t, proto.Equal(before, source))
+			compiler.SetContext(t.Context())
+			require.ErrorContains(t, MigrateLegacyFloatStringTableDef(compiler, source), "requires a process")
+			require.Positive(t, calls)
+		})
+	}
 }
