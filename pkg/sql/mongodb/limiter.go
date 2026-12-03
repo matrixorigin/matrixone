@@ -16,6 +16,8 @@ package mongodb
 import (
 	"context"
 	"sync"
+
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 type sourceLimitKey struct {
@@ -33,7 +35,7 @@ type SourceLimiter struct {
 
 type sourceSemaphore struct {
 	ch    chan struct{}
-	users int
+	users refs.LockedCount
 }
 
 func NewSourceLimiter(limit int) *SourceLimiter {
@@ -54,7 +56,7 @@ func (l *SourceLimiter) Acquire(ctx context.Context, accountID uint32, connectio
 		semaphore = &sourceSemaphore{ch: make(chan struct{}, l.limit)}
 		l.sources[key] = semaphore
 	}
-	semaphore.users++
+	semaphore.users.Retain()
 	l.mu.Unlock()
 	select {
 	case semaphore.ch <- struct{}{}:
@@ -71,8 +73,7 @@ func (l *SourceLimiter) release(key sourceLimitKey, semaphore *sourceSemaphore, 
 		<-semaphore.ch
 	}
 	l.mu.Lock()
-	semaphore.users--
-	if semaphore.users == 0 && len(semaphore.ch) == 0 && l.sources[key] == semaphore {
+	if semaphore.users.TryRelease() && len(semaphore.ch) == 0 && l.sources[key] == semaphore {
 		delete(l.sources, key)
 	}
 	l.mu.Unlock()

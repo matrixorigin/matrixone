@@ -887,7 +887,8 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
 	directIntegerLengths := directIntegerResultLengths(stmt.PrepareStmt, columns)
 	numColumns := len(columns)
-	if _, showColumns := stmt.PrepareStmt.(*tree.ShowColumns); showColumns {
+	switch stmt.PrepareStmt.(type) {
+	case *tree.ShowColumns, *tree.ShowCollation:
 		stmt.ColDefData, err = makeStatementColumnDefData(ctx, mp, stmt.PrepareStmt, columns)
 		if err != nil {
 			return err

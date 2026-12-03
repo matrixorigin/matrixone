@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -116,18 +117,18 @@ type Lru struct {
 // Partition which is able to spill/unspill.  Data must be fixed size when init
 type Partition struct {
 	proc        *process.Process
-	id          uint64    // id of the partition
-	nitem       uint64    // number of item in partition
-	used        uint64    // number of byte used in partition
-	capacity    uint64    // total capacity of the partition (fixed when init)
-	refcnt      uint64    // reference counter
-	spilled     bool      // partition spilled or not
-	spill_fpath string    // filepath of the spill file
-	dsize       uint64    // fixed data size of docvec []uint8
-	cpos        uint64    // current position for next item
-	data        []byte    // data in []byte
-	full        bool      // is partition full. If true, no more new item
-	last_update time.Time // last update time
+	id          uint64           // id of the partition
+	nitem       uint64           // number of item in partition
+	used        uint64           // number of byte used in partition
+	capacity    uint64           // total capacity of the partition (fixed when init)
+	refcnt      refs.LockedCount // reference counter
+	spilled     bool             // partition spilled or not
+	spill_fpath string           // filepath of the spill file
+	dsize       uint64           // fixed data size of docvec []uint8
+	cpos        uint64           // current position for next item
+	data        []byte           // data in []byte
+	full        bool             // is partition full. If true, no more new item
+	last_update time.Time        // last update time
 }
 
 // FixedBytePool
@@ -295,7 +296,7 @@ func (part *Partition) NewItem() (addr uint64, b []byte, err error) {
 	addr = GetPartitionAddr(part.id, part.cpos)
 	part.cpos += part.dsize
 	part.used += part.dsize
-	part.refcnt++
+	part.refcnt.Retain()
 	part.nitem++
 	part.last_update = time.Now()
 	if part.cpos+part.dsize > part.capacity {
@@ -329,9 +330,8 @@ func (part *Partition) FreeItem(offfset uint64) (uint64, error) {
 		return 0, moerr.NewInternalError(part.proc.Ctx, "FreeItem: refcnt = 0, double free")
 	}
 
-	part.refcnt--
 	ret := uint64(0)
-	if part.refcnt == 0 {
+	if part.refcnt.Release() {
 		// no more reference delete the data
 		if part.spilled {
 			// resident bytes already freed at Spill(); just remove the temp file.

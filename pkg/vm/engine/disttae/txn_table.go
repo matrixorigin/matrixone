@@ -57,7 +57,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -697,55 +696,48 @@ func (tbl *txnTable) MaxAndMinValuesUsePlannerColumns() bool {
 }
 
 func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
-	var (
-		err  error
-		part *logtailreplay.PartitionState
-	)
-	if part, err = tbl.getPartitionState(ctx); err != nil {
+	part, err := tbl.getPartitionState(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	var inited bool
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	cols := tableDef.GetCols()
 	dataLength := len(cols) - 1
 
 	tableVal := make([][2]any, dataLength)
 	tableTypes := make([]uint8, dataLength)
 	zms := make([]objectio.ZoneMap, dataLength)
 
-	var meta objectio.ObjectDataMeta
-	var objMeta objectio.ObjectMeta
 	fs, err := fileservice.Get[fileservice.FileService](
 		tbl.getTxn().proc.Base.FileService,
 		defines.SharedFileServiceName)
 	if err != nil {
 		return nil, nil, err
 	}
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
-		var err error
 		location := obj.Location()
-		if objMeta, err = objectio.FastLoadObjectMeta(objCtx, &location, false, fs); err != nil {
+		objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
-		meta = objMeta.MustDataMeta()
-		if inited {
-			for idx := range zms {
-				zm := meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap()
-				if !zm.IsInited() {
-					continue
-				}
+		meta := objMeta.MustDataMeta()
+		for idx := range zms {
+			col, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(cols[idx].Seqnum))
+			if err != nil {
+				return err
+			}
+			zm := col.ZoneMap()
+			if !inited || (zm.IsInited() && !zms[idx].IsInited()) {
+				zms[idx] = zm.Clone()
+				tableTypes[idx] = uint8(cols[idx].Typ.Id)
+			} else {
 				index.MergeZM(zms[idx], zm)
 			}
-		} else {
-			for idx := range zms {
-				zms[idx] = meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap().Clone()
-				tableTypes[idx] = uint8(cols[idx].Typ.Id)
-			}
-			inited = true
 		}
+		inited = true
 
 		return nil
 	}
@@ -778,7 +770,12 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	cols := tableDef.GetCols()
+	var readSpec *objectio.ColumnReadSpec
+	if !visitTombstone {
+		readSpec = objectio.NewColumnReadSpecFromTableDef(tableDef)
+	}
 	found := false
 	n := 0
 	for _, c := range cols {
@@ -807,7 +804,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
 		if err != nil {
@@ -820,7 +816,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 
 		location := obj.Location()
 		objName := location.Name().String()
-		if name == AllColumns && obj.StatsValid() {
+		if name == AllColumns && readSpec == nil && obj.StatsValid() {
 			// no need to load object meta
 			for _, col := range needCols {
 				infoList = append(infoList, &plan.MetadataScanInfo{
@@ -844,13 +840,14 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
 		meta := objMeta.MustDataMeta()
 		rowCnt := int64(meta.BlockHeader().Rows())
 
 		for _, col := range needCols {
-			colMeta := meta.MustGetColumn(uint16(col.Seqnum))
+			colMeta, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(col.Seqnum))
+			if err != nil {
+				return err
+			}
 			infoList = append(infoList, &plan.MetadataScanInfo{
 				ColName:      col.Name,
 				IsHidden:     col.Hidden,
@@ -878,14 +875,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		visitTombstone,
 	); err != nil {
 		return nil, err
-	}
-
-	var logStr string
-	for i, col := range needCols {
-		if i > 0 {
-			logStr += ", "
-		}
-		logStr += col.GetName()
 	}
 
 	return infoList, nil
@@ -1473,7 +1462,7 @@ func (tbl *txnTable) rangesOnePart(
 	if done, err = readutil.TryFastFilterBlocksWithZone(
 		ctx,
 		tbl.db.op.SnapshotTS(),
-		tbl.tableDef,
+		tableDef,
 		rangesParam,
 		state,
 		nil,
@@ -1547,6 +1536,25 @@ func (tbl *txnTable) rangesOnePart(
 	}
 
 	errCtx := errutil.ContextWithNoReport(ctx, true)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	matches := func(meta objectio.BlockHeaderMeta) (bool, error) {
+		var source objectio.ColumnMetaFetcher = meta
+		var fetcher *objectio.EvolvedColumnMetaFetcher
+		if readSpec != nil {
+			fetcher = readSpec.WrapColumnMetaFetcher(meta)
+			source = fetcher
+		}
+		for _, expr := range rangesParam.BlockFilters {
+			ok := colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, source, columnMap, zms, vecs)
+			if fetcher != nil && fetcher.Err() != nil {
+				return false, fetcher.Err()
+			}
+			if !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 
 	if err = ForeachSnapshotObjects(
 		tbl.db.op.SnapshotTS(),
@@ -1572,14 +1580,9 @@ func (tbl *txnTable) rangesOnePart(
 
 				// here we only eval expr on the object meta if it has more than one blocks
 				if meta.BlockCount() > 2 {
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(
-							errCtx, proc, expr, meta, columnMap, zms, vecs,
-						) {
-							skipObj = true
-							break
-						}
-					}
+					var ok bool
+					ok, err2 = matches(meta)
+					skipObj = !ok
 				}
 			}
 			if skipObj {
@@ -1601,13 +1604,11 @@ func (tbl *txnTable) rangesOnePart(
 				skipBlk := false
 
 				if auxIdCnt > 0 {
-					// eval filter expr on the block
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, blkMeta, columnMap, zms, vecs) {
-							skipBlk = true
-							break
-						}
+					var ok bool
+					if ok, err2 = matches(blkMeta); err2 != nil {
+						return false
 					}
+					skipBlk = !ok
 
 					// if the block is not needed, skip it
 					if skipBlk {
@@ -2143,11 +2144,17 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
 			rename := req.GetRenameTable()
-			structuredChecks := false
-			for _, check := range tbl.extraInfo.Checks {
-				structuredChecks = structuredChecks || check != nil
-			}
-			if !structuredChecks && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) {
+			if slices.ContainsFunc(tbl.extraInfo.Checks, func(c *plan.CheckDef) bool { return c != nil }) {
+				// The original CREATE can prove a released anonymous CHECK only
+				// while it still names this table. Persist that proof with the rename.
+				source := &plan.TableDef{
+					Name: tbl.tableName, DbName: tbl.db.databaseName,
+					Createsql: tbl.createSql, Checks: tbl.extraInfo.Checks,
+				}
+				source = plan2.RecoverGeneratedCheckOrdinals(ctx, source)
+				tbl.extraInfo.Checks = plan2.RenameTableCheckConstraintNames(ctx, source, rename.OldName, rename.NewName)
+				rename.Checks = api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
+			} else if tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel {
 				createSQL, err := plan2.RenameLegacyCheckConstraintNames(ctx, tbl.createSql, rename.OldName, rename.NewName)
 				if err != nil {
 					return err
@@ -2162,13 +2169,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
-			// Generated CHECK names (<table>_chk_<n>) follow the table they were
-			// generated for. Without this the renamed table keeps owning the old
-			// table's generated names, and recreating a table under the old name
-			// trips ER_CHECK_CONSTRAINT_DUP_NAME (3822).
-			tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(
-				tbl.extraInfo.Checks, rename.OldName, rename.NewName,
-			)
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
 			replaceDefReq = req
@@ -2519,6 +2519,8 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var deleteMask bitmap.Bitmap
 	deleteMask.Init(tbl.getTxn().proc.GetMPool())
 	defer deleteMask.Free()
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tbl.GetTableDef(ctx))
+	readCtx := objectio.WithColumnReadSpec(tbl.getTxn().proc.Ctx, readSpec)
 
 	defer func() {
 		// The rows batch is the rewrite's scratch — its surviving rows
@@ -2560,7 +2562,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 			rowsBat.CleanOnlyData()
 
 			if err = blockio.CopyBlockData(
-				tbl.getTxn().proc.Ctx,
+				readCtx,
 				blk.MetaLoc[:],
 				&deleteMask,
 				tbl.seqnums,
@@ -2678,7 +2680,7 @@ func (tbl *txnTable) Delete(
 
 	default:
 		panic(moerr.NewInternalErrorNoCtxf(
-			"Unsupport type for table delete %s", common.MoBatchToString(bat, 100)))
+			"Unsupport type for table delete %s", batch.MoBatchToString(bat, 100)))
 	}
 }
 
@@ -3273,6 +3275,13 @@ func (tbl *txnTable) PKPersistedBetween(
 	keys *vector.Vector,
 	checkTombstone bool,
 ) (changed bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if tbl.primarySeqnum < 0 {
+		// Without the physical key column, metadata cannot prove absence.
+		return true, nil
+	}
 	// A generated component of a composite primary key is not the stored
 	// primary-key vector. Keep the existing conservative policy until that
 	// caller can identify the component across the sharding boundary.
@@ -3333,7 +3342,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		return false, err
 	}
 	fs := tbl.getTxn().engine.fs
-	primaryIdx := tbl.primaryIdx
+	primarySeqnum := uint16(tbl.primarySeqnum)
 	// AnyIn/SubVecIn binary-search NULL-free vectors. Establish ordering
 	// before even the snapshot-only pruning, not just before row filtering.
 	if err := keys.InplaceSort(tbl.proc.Load().GetMPool()); err != nil {
@@ -3379,7 +3388,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		// reset bloom filter to nil for each object
 		meta = objMeta.MustDataMeta()
 
-		zm := meta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+		zm := meta.MustGetColumn(primarySeqnum).ZoneMap()
 		if pkCheckZoneMapUsable(zm, keys.GetType()) && !zm.AnyIn(keys) {
 			return
 		}
@@ -3398,7 +3407,7 @@ func (tbl *txnTable) PKPersistedBetween(
 			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 				var blockZM objectio.ZoneMap
 				if !blkMeta.IsEmpty() {
-					blockZM = blkMeta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+					blockZM = blkMeta.MustGetColumn(primarySeqnum).ZoneMap()
 				}
 				usableZM := pkCheckZoneMapUsable(blockZM, keys.GetType())
 				if usableZM && !blockZM.AnyIn(keys) {

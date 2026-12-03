@@ -55,8 +55,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -5023,11 +5021,7 @@ func builtInSin(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Sin(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Sin(v), false); err != nil {
 				return err
 			}
 		}
@@ -5045,7 +5039,7 @@ func builtInSinh(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				return err
 			}
 		} else {
-			sinValue, err := momath.Sinh(v)
+			sinValue, err := mathSinh(v)
 			if err != nil {
 				return err
 			}
@@ -5108,11 +5102,7 @@ func builtInCos(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Cos(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Cos(v), false); err != nil {
 				return err
 			}
 		}
@@ -5125,7 +5115,7 @@ func builtInCot(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		if v == 0 {
 			return 0, moerr.NewOutOfRangeNoCtxf("float64", "DOUBLE value is out of range in 'cot(0)'")
 		}
-		return momath.Cot(v)
+		return mathCot(v)
 	})
 }
 
@@ -5139,11 +5129,7 @@ func builtInTan(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Tan(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Tan(v), false); err != nil {
 				return err
 			}
 		}
@@ -5160,7 +5146,7 @@ func builtInExp(parameters []*vector.Vector, result vector.FunctionResultWrapper
 
 func builtInSqrt(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Sqrt(v)
+		return mathSqrt(v)
 	})
 }
 
@@ -5168,7 +5154,7 @@ func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result v
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(in []byte) (out []byte, err error) {
 		_in := types.BytesToArray[T](in)
 
-		_out, err := moarray.Sqrt(_in)
+		_out, err := arraySqrt(_in)
 		if err != nil {
 			return nil, err
 		}
@@ -5178,13 +5164,13 @@ func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result v
 
 func builtInACos(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Acos(v)
+		return mathAcos(v)
 	})
 }
 
 func builtInASin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Asin(v)
+		return mathAsin(v)
 	})
 }
 
@@ -5198,11 +5184,7 @@ func builtInATan(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				return err
 			}
 		} else {
-			sinValue, err := momath.Atan(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Atan(v), false); err != nil {
 				return err
 			}
 		}
@@ -5252,7 +5234,7 @@ func builtInLn(parameters []*vector.Vector, result vector.FunctionResultWrapper,
 	// are reported by the shared post-pass, which also keeps folded scalar
 	// calls from collapsing the per-row warning count (#30214).
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Ln(v)
+		return mathLn(v)
 	}); err != nil {
 		return err
 	}
@@ -5265,11 +5247,11 @@ func builtInLog(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		if v1 == 1 {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log base", 1)
 		}
-		tempV1, err := momath.Ln(v1)
+		tempV1, err := mathLn(v1)
 		if err != nil {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log input", "<= 0")
 		}
-		tempV2, err := momath.Ln(v2)
+		tempV2, err := mathLn(v2)
 		if err != nil {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log input", "<= 0")
 		}
@@ -5283,7 +5265,7 @@ func builtInLog(parameters []*vector.Vector, result vector.FunctionResultWrapper
 
 func builtInLog2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Log2(v)
+		return mathLog2(v)
 	}); err != nil {
 		return err
 	}
@@ -5293,7 +5275,7 @@ func builtInLog2(parameters []*vector.Vector, result vector.FunctionResultWrappe
 
 func builtInLog10(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Lg(v)
+		return mathLg(v)
 	}); err != nil {
 		return err
 	}

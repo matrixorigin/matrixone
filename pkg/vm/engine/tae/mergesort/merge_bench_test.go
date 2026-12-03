@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 )
 
@@ -35,17 +35,17 @@ func mergeBenchInput() ([]*batch.BatchWithDeletes, []uint32) {
 	kept := 0
 	for b := range bats {
 		bat := batch.NewBatchWithDeletes(0)
-		key := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
-		i64 := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
-		dec := vector.NewVec(types.New(types.T_decimal128, 38, 2), common.DefaultAllocator)
-		str := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+		key := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+		i64 := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+		dec := vector.NewVec(types.New(types.T_decimal128, 38, 2), engine.DefaultAllocator)
+		str := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
 		for r := 0; r < rows; r++ {
 			key.MustAppendValue(int64(r*batches+b), false)
 			i64.MustAppendValue(int64(r), false)
 			dec.MustAppendValue(types.Decimal128{B0_63: uint64(r)}, false)
 			str.MustAppendValue([]byte(fmt.Sprintf("payload-%08d-%d", r, b)), false)
 			if r%10 == 3 {
-				bat.Delete(r, common.DefaultAllocator)
+				bat.Delete(r, engine.DefaultAllocator)
 			} else {
 				kept++
 			}

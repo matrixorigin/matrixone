@@ -650,6 +650,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainBuilds = t.LocalDomainBuilds
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
+		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
@@ -809,7 +810,9 @@ func isAssertExpressionList(exprs []*plan.Expr) bool {
 	}
 	for _, expr := range exprs {
 		function := expr.GetF()
-		if function == nil || function.GetFunc().GetObjName() != "_check_constraint_assert" {
+		switch function.GetFunc().GetObjName() {
+		case "_check_constraint_assert", "_not_null_assert":
+		default:
 			return false
 		}
 	}

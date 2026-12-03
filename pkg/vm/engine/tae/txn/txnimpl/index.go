@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 var notFoundErr = moerr.NewNotFoundNoCtx()
@@ -59,7 +58,7 @@ func NewSimpleTableIndex() *simpleTableIndex {
 func DedupOp(attr string, col *vector.Vector, tree map[any]uint32) error {
 	for i := 0; i < col.Length(); i++ {
 		if _, ok := tree[vector.RowKeyView(col, i)]; ok {
-			entry := common.TypeStringValue(*col.GetType(), vector.GetAny(col, i, false), false)
+			entry := types.TypeStringValue(*col.GetType(), vector.GetAny(col, i, false), false)
 			return newDuplicateEntryWithLog(attr, entry, "txnimpl.DedupOp")
 		}
 	}
@@ -82,7 +81,7 @@ func InsertOp(
 		for i := start; i < start+count; i++ {
 			key := vector.RowKeyView(col, i)
 			if _, ok := set[key]; ok {
-				entry := common.TypeStringValue(*t, vector.GetAny(col, i, false), false)
+				entry := types.TypeStringValue(*t, vector.GetAny(col, i, false), false)
 				return newDuplicateEntryWithLog(attr, entry, "txnimpl.InsertOp.dedupInput")
 			}
 			set[key] = true
@@ -92,7 +91,7 @@ func InsertOp(
 	for i := start; i < start+count; i++ {
 		key := vector.RowKey(col, i)
 		if _, ok := tree[key]; ok {
-			entry := common.TypeStringValue(*t, vector.GetAny(col, i, false), false)
+			entry := types.TypeStringValue(*t, vector.GetAny(col, i, false), false)
 			return newDuplicateEntryWithLog(attr, entry, "txnimpl.InsertOp.tree")
 		}
 		tree[key] = fromRow

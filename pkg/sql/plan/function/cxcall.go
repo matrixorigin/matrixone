@@ -174,7 +174,7 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 // holds to.
 //
 // That domain is not the same for all four overloads. l2_distance is a float32-domain value for
-// every base type, including vecf64, so moarray.L2Distance rounds through float32 before checking:
+// every base type, including vecf64, so arrayL2Distance rounds through float32 before checking:
 // a float64 1e40 is finite but float32(1e40) is +Inf, and the scalar errors on it. The same is true
 // of l2_distance_sq on a float32 base, whose square is accumulated in float32. l2_distance_sq on
 // vecf64 is the one exception -- it returns the raw float64 square by design, as IVF's squared

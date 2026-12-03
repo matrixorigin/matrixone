@@ -299,7 +299,7 @@ jobs:
           # The producer is not a validation gate: populate only the cache
           # consumed by golangci-lint. PR SCA still runs molint, golangci-lint,
           # and the applicable complete/incremental license checks.
-          make static-check-golangci GOLANGCI_LINT_CONCURRENCY=1
+          GOMEMLIMIT="${GOMEMLIMIT:-5GiB}" make static-check-golangci GOLANGCI_LINT_CONCURRENCY=1
           cache_files="$(find "$GOLANGCI_LINT_CACHE" -type f -print | wc -l | tr -d ' ')"
           max_cache_files=200000
           if (( cache_files == 0 )); then

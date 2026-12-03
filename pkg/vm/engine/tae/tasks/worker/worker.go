@@ -22,10 +22,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	iops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 	iw "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/worker/base"
 )
+
+// workerSeq numbers the workers that are created without a name.
+var workerSeq atomic.Uint64
 
 type Cmd = uint8
 
@@ -114,7 +116,7 @@ func NewOpWorker(ctx context.Context, name string, args ...int) *OpWorker {
 		}
 	}
 	if name == "" {
-		name = fmt.Sprintf("[worker-%d]", common.NextGlobalSeqNum())
+		name = fmt.Sprintf("[worker-%d]", workerSeq.Add(1))
 	}
 	worker := &OpWorker{
 		Ctx:      ctx,

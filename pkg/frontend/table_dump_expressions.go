@@ -82,7 +82,7 @@ func preflightTableDumpBoundPayload(data []byte) error {
 			case 15:
 				checks++
 				child, nested = tableDumpWireCheck, true
-				if checks > 16_384 {
+				if checks > tableDumpMaxChecks {
 					return moerr.NewInvalidInputNoCtx("table dump has too many checks")
 				}
 			default:
@@ -217,45 +217,57 @@ func tableDumpRestoredExpressions(target *plan.TableDef, payload []byte, digest 
 }
 
 func tableDumpRestoredExpressionsWithCheckAliases(target *plan.TableDef, payload []byte, digest string, checkAliases map[string]string, releasedBindings bool) (*plan.TableDef, bool, error) {
+	restored, err := prepareTableDumpRestoredExpressions(target, payload, digest, checkAliases, releasedBindings)
+	return restored.definition, restored.changed, err
+}
+
+type tableDumpExpressionRestore struct {
+	definition   *plan.TableDef
+	bindingScope *plan.TableDef
+	changed      bool
+}
+
+func prepareTableDumpRestoredExpressions(target *plan.TableDef, payload []byte, digest string, checkAliases map[string]string, releasedBindings bool) (tableDumpExpressionRestore, error) {
 	if target == nil || len(payload) == 0 || len(payload) > tableDumpMaxManifest/2 {
-		return nil, false, moerr.NewInvalidInputNoCtx("invalid table dump expression metadata")
+		return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("invalid table dump expression metadata")
 	}
 	sum := sha256.Sum256(payload)
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), digest) {
-		return nil, false, moerr.NewInvalidInputNoCtx("table dump expression checksum does not match")
+		return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump expression checksum does not match")
 	}
 	if err := preflightTableDumpBoundPayload(payload); err != nil {
-		return nil, false, err
+		return tableDumpExpressionRestore{}, err
 	}
 	var bound plan.TableDef
 	if err := bound.Unmarshal(payload); err != nil {
-		return nil, false, moerr.NewInvalidInputNoCtxf("invalid table dump expression metadata: %v", err)
+		return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtxf("invalid table dump expression metadata: %v", err)
 	}
 	if len(bound.Cols) != len(target.Cols) || len(bound.Checks) != len(target.Checks) ||
 		!tableDumpHasBoundExpressions(&bound) {
-		return nil, false, moerr.NewInvalidInputNoCtxf("table dump expressions do not match target schema: cols %d/%d checks %d/%d", len(bound.Cols), len(target.Cols), len(bound.Checks), len(target.Checks))
+		return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtxf("table dump expressions do not match target schema: cols %d/%d checks %d/%d", len(bound.Cols), len(target.Cols), len(bound.Checks), len(target.Checks))
 	}
 	releasedCompositePK := releasedBindings && tableDumpNativeCompositePK(target)
 	replacement := sqlplan.DeepCopyTableDef(target, true)
+	bindingScope := target
 	changed := false
 	sourceByName := make(map[string]*plan.ColDef, len(bound.Cols))
 	for _, source := range bound.Cols {
 		if source == nil {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump contains a nil column")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump contains a nil column")
 		}
 		key := strings.ToLower(source.Name)
 		if _, exists := sourceByName[key]; exists {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump contains duplicate columns")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump contains duplicate columns")
 		}
 		sourceByName[key] = source
 	}
 	for i, dest := range target.Cols {
 		if dest == nil {
-			return nil, false, moerr.NewInvalidInputNoCtx("target table contains a nil column")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("target table contains a nil column")
 		}
 		source := sourceByName[strings.ToLower(dest.Name)]
 		if source == nil || !strings.EqualFold(source.Name, dest.Name) || source.Hidden != dest.Hidden {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump column does not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump column does not match target schema")
 		}
 		sourceType := source.Typ
 		if releasedCompositePK && dest.Name == catalog.CPrimaryKeyColName && dest.Hidden &&
@@ -264,18 +276,30 @@ func tableDumpRestoredExpressionsWithCheckAliases(target *plan.TableDef, payload
 			// other type attributes and the target's catalog metadata.
 			sourceType.Charset = dest.Typ.Charset
 		}
+		if tableDumpLegacyTextCollation(sourceType, dest.Typ) {
+			// The archived declaration used the released text tag. The
+			// replay DDL spells its bytewise collation explicitly. Use the
+			// original tag only to prove the archived expression tree.
+			if bindingScope == target {
+				bindingScope = sqlplan.CloneTableDefForPlan(target, true)
+			}
+			column := *dest
+			column.Typ.Charset = sourceType.Charset
+			bindingScope.Cols[i] = &column
+			sourceType.Charset = dest.Typ.Charset
+		}
 		if !sameTableDumpValueType(sourceType, dest.Typ) {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump column does not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump column does not match target schema")
 		}
 		sameDefault := sameTableDumpDefaultDeclaration(source.Default, dest.Default)
 		if !sameDefault && (!releasedBindings || !sameTableDumpNullDefault(source, dest)) {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump default does not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump default does not match target schema")
 		}
 		if !sameTableDumpOnUpdateDeclaration(source.OnUpdate, dest.OnUpdate) {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump on-update expression does not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump on-update expression does not match target schema")
 		}
 		if !sameTableDumpGeneratedDeclaration(source.GeneratedCol, dest.GeneratedCol) {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump generated expression does not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump generated expression does not match target schema")
 		}
 		if source.Default != nil && sameDefault {
 			changed = changed || !proto.Equal(source.Default, dest.Default)
@@ -293,31 +317,40 @@ func tableDumpRestoredExpressionsWithCheckAliases(target *plan.TableDef, payload
 	sourceChecks := make(map[string]*plan.CheckDef, len(bound.Checks))
 	for _, source := range bound.Checks {
 		if source == nil {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump contains a nil check")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump contains a nil check")
 		}
 		key := strings.ToLower(source.Name)
 		if _, exists := sourceChecks[key]; exists {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump contains duplicate checks")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump contains duplicate checks")
 		}
 		sourceChecks[key] = source
 	}
 	for i, dest := range target.Checks {
 		if dest == nil {
-			return nil, false, moerr.NewInvalidInputNoCtx("target table contains a nil check")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("target table contains a nil check")
 		}
 		key := strings.ToLower(dest.Name)
 		if alias := checkAliases[key]; alias != "" {
-			key = alias
+			key = strings.ToLower(alias)
 		}
 		source := sourceChecks[key]
 		if source == nil || source.OriginSql != dest.OriginSql {
-			return nil, false, moerr.NewInvalidInputNoCtx("table dump checks do not match target schema")
+			return tableDumpExpressionRestore{}, moerr.NewInvalidInputNoCtx("table dump checks do not match target schema")
 		}
 		delete(sourceChecks, key)
 		changed = changed || !proto.Equal(source.Check, dest.Check)
 		replacement.Checks[i].Check = source.Check
 	}
-	return replacement, changed, nil
+	return tableDumpExpressionRestore{definition: replacement, bindingScope: bindingScope, changed: changed}, nil
+}
+
+func tableDumpLegacyTextCollation(source, target plan.Type) bool {
+	switch types.T(source.Id) {
+	case types.T_char, types.T_varchar, types.T_text:
+		return source.Charset == uint32(types.CharsetLegacy) && target.Charset == uint32(types.CharsetUTF8MB4Bin)
+	default:
+		return false
+	}
 }
 
 func sameTableDumpValueType(a, b plan.Type) bool {

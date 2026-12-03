@@ -326,19 +326,7 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		return moerr.NewInvalidInputNoCtxf("IVF source primary key %q not found", pkName)
 	}
 	if r.generation == nil && r.ownedMembership == nil && r.req.HasMembershipFilter {
-		if !types.MembershipKeyTypeCompatible(r.req.MembershipFilter.Type().Oid, types.T(r.spec.SourceTableDef.Cols[pkPos].Typ.Id)) {
-			return moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
-		}
-		if docfilter.SupportsBitset(r.req.MembershipFilter.Type()) {
-			admission := docfilter.AdmissionForService(r.proc.GetService())
-			var data []byte
-			data, err = docfilter.BuildKeysWithMemoryAdmission(r.proc.Ctx, r.req.MembershipFilter, admission)
-			if err == nil {
-				r.ownedMembership, err = docfilter.NewWithMemoryAdmission(data, admission)
-			}
-		} else {
-			r.ownedMembership, err = docfilter.NewExactKeys(r.proc.Ctx, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ), docfilter.AdmissionForService(r.proc.GetService()))
-		}
+		r.ownedMembership, err = newPlanMembership(r.proc, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ))
 		if err != nil {
 			return err
 		}
@@ -553,7 +541,8 @@ func searchPlanReader[T types.RealNumbers](
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
 		cursor = &vectorindex.IvfSearchCursor{RankedCentroidIDs: r.generation.route}
-	} else if widen {
+	} else if widen || r.recordExplainDiagnostics {
+		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
@@ -665,6 +654,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 			RowLimit:     uint64(rowLimit),
 			OutputRows:   rows,
 			Exhausted:    cursor.Exhausted,
+			Partitioned:  r.req.Identity.PartitionCount > 1,
 		}))
 }
 

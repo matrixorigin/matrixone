@@ -18,9 +18,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -144,6 +146,20 @@ func TestEmbeddedSiriusBuildEntryFailsClosed(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, s.startEmbeddedSiriusRuntime(ctx), context.Canceled)
 	require.Nil(t, s.siriusRuntime)
+
+	// The Go config accepts a nonempty path. Failure to load that file in
+	// the native engine must reach CN startup before it publishes a runtime.
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(t.Name(), rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(t.Name(), rt) })
+	s.cfg = &Config{}
+	s.cfg.UUID = t.Name()
+	s.cfg.Sirius = SiriusConfig{Enabled: true, NativeConfigPath: filepath.Join(t.TempDir(), "missing.yaml")}
+	require.NoError(t, s.cfg.Sirius.validate())
+	require.Error(t, s.startSiriusRuntime(t.Context()))
+	require.Nil(t, s.siriusRuntime)
+	_, registered := rt.GetGlobalVariables(compile.SiriusRuntimeKey)
+	require.False(t, registered)
 }
 
 type embeddedLeaseRecorder struct {

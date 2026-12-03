@@ -24,10 +24,11 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"go.uber.org/zap"
 )
 
@@ -55,9 +56,9 @@ type Catalog struct {
 	*sync.RWMutex
 
 	usageMemo any
-	entries   map[uint64]*common.GenericDLNode[*DBEntry]
+	entries   map[uint64]*linkedlist.GenericDLNode[*DBEntry]
 	nameNodes map[string]*nodeList[*DBEntry]
-	link      *common.GenericSortedDList[*DBEntry]
+	link      *linkedlist.GenericSortedDList[*DBEntry]
 	nodesMu   sync.RWMutex
 	gcTS      types.TS
 
@@ -71,9 +72,9 @@ func MockCatalog(dataFactory DataFactory) *Catalog {
 	catalog := &Catalog{
 		RWMutex:     new(sync.RWMutex),
 		IDAllocator: NewIDAllocator(),
-		entries:     make(map[uint64]*common.GenericDLNode[*DBEntry]),
+		entries:     make(map[uint64]*linkedlist.GenericDLNode[*DBEntry]),
 		nameNodes:   make(map[string]*nodeList[*DBEntry]),
-		link:        common.NewGenericSortedDList((*DBEntry).Less),
+		link:        linkedlist.NewGenericSortedDList((*DBEntry).Less),
 		DataFactory: dataFactory,
 	}
 	catalog.InitSystemDB()
@@ -84,9 +85,9 @@ func OpenCatalog(usageMemo any, dataFactory DataFactory) (*Catalog, error) {
 	catalog := &Catalog{
 		RWMutex:     new(sync.RWMutex),
 		IDAllocator: NewIDAllocator(),
-		entries:     make(map[uint64]*common.GenericDLNode[*DBEntry]),
+		entries:     make(map[uint64]*linkedlist.GenericDLNode[*DBEntry]),
 		nameNodes:   make(map[string]*nodeList[*DBEntry]),
-		link:        common.NewGenericSortedDList((*DBEntry).Less),
+		link:        linkedlist.NewGenericSortedDList((*DBEntry).Less),
 		usageMemo:   usageMemo,
 		DataFactory: dataFactory,
 	}
@@ -228,7 +229,7 @@ func (catalog *Catalog) Close() error {
 	return nil
 }
 
-func (catalog *Catalog) GetItemNodeByIDLocked(id uint64) *common.GenericDLNode[*DBEntry] {
+func (catalog *Catalog) GetItemNodeByIDLocked(id uint64) *linkedlist.GenericDLNode[*DBEntry] {
 	return catalog.entries[id]
 }
 
@@ -398,17 +399,17 @@ func (catalog *Catalog) CreateDBEntryWithID(
 
 //#region - Utils for Catalog
 
-func (catalog *Catalog) MakeDBIt(reverse bool) *common.GenericSortedDListIt[*DBEntry] {
+func (catalog *Catalog) MakeDBIt(reverse bool) *linkedlist.GenericSortedDListIt[*DBEntry] {
 	catalog.RLock()
 	defer catalog.RUnlock()
-	return common.NewGenericSortedDListIt(catalog.RWMutex, catalog.link, reverse)
+	return linkedlist.NewGenericSortedDListIt(catalog.RWMutex, catalog.link, reverse)
 }
 
-func (catalog *Catalog) SimplePPString(level common.PPLevel) string {
+func (catalog *Catalog) SimplePPString(level model.PPLevel) string {
 	return catalog.PPString(level, 0, "")
 }
 
-func (catalog *Catalog) PPString(level common.PPLevel, depth int, prefix string) string {
+func (catalog *Catalog) PPString(level model.PPLevel, depth int, prefix string) string {
 	var w bytes.Buffer
 	cnt := 0
 	it := catalog.MakeDBIt(true)

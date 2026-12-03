@@ -21,7 +21,7 @@ import (
 
 	// "github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 )
 
@@ -41,7 +41,7 @@ type syncBase struct {
 	truncatedVersion int
 	syncing          uint64
 	synced           uint64
-	addrs            map[int]*common.ClosedIntervals //group-version-glsn range
+	addrs            map[int]*intervals.ClosedIntervals //group-version-glsn range
 	addrmu           sync.RWMutex
 	commitCond       sync.Cond
 }
@@ -49,7 +49,7 @@ type syncBase struct {
 func newSyncBase() *syncBase {
 	return &syncBase{
 		lsnmu:      sync.RWMutex{},
-		addrs:      make(map[int]*common.ClosedIntervals),
+		addrs:      make(map[int]*intervals.ClosedIntervals),
 		addrmu:     sync.RWMutex{},
 		ckpmu:      &sync.RWMutex{},
 		commitCond: *sync.NewCond(new(sync.Mutex)),
@@ -60,7 +60,7 @@ func (base *syncBase) GetVersionByGLSN(lsn uint64) (int, error) {
 	base.addrmu.RLock()
 	defer base.addrmu.RUnlock()
 	for ver, interval := range base.addrs {
-		if interval.Contains(*common.NewClosedIntervalsByInt(lsn)) {
+		if interval.Contains(*intervals.NewClosedIntervalsByInt(lsn)) {
 			return ver, nil
 		}
 	}
@@ -77,10 +77,10 @@ func (base *syncBase) OnEntryReceived(v *entry.Entry) error {
 	addr := v.Ctx.(*VFileAddress)
 	interval, ok := base.addrs[addr.Version]
 	if !ok {
-		interval = common.NewClosedIntervals()
+		interval = intervals.NewClosedIntervals()
 		base.addrs[addr.Version] = interval
 	}
-	interval.TryMerge(common.NewClosedIntervalsByInt(v.DSN))
+	interval.TryMerge(intervals.NewClosedIntervalsByInt(v.DSN))
 	return nil
 }
 

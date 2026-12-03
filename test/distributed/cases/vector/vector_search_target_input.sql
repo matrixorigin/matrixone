@@ -21,48 +21,56 @@ explain select id, l2_distance(v, '[1,1,1]') d from t_hnsw order by d limit 1;
 -- @regex("Vector Index Scan", false)
 explain select id, l2_distance(v, '[1,1,1]') d from t_ivf order by d, id limit 1;
 
-prepare p_ivf from 'select id, l2_distance(v, ?) d from t_ivf order by d limit 1';
+prepare p_ivf from 'select id, l2_distance(v, ?) d from t_ivf order by d limit ?';
 prepare p_hnsw from 'select id, l2_distance(v, ?) d from t_hnsw order by d limit 1';
 prepare p_scan from 'select id, l2_distance(v, ?) d from t_ivf order by d, id limit 1';
 
+set @k = 1;
 set @q = '[1,1,1]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 
 -- Malformed targets: one input error on every plan.
 set @q = '';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 set @q = 'abc';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 set @q = '[1,1';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 set @q = '[1,a,1]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 set @q = '[1,0]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 
 -- The same statements return the Top-K after an error.
 set @q = '[3,3,3]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
 
--- A NULL target: the index plans return no row, the scan plan a NULL distance.
+-- A NULL target makes all SQL distances NULL. Request all three tied IVF rows
+-- so the test does not assume which row LIMIT 1 would pick. The exact plan has
+-- an id tie-breaker; HNSW still uses its existing no-candidate behavior.
 set @q = null;
-execute p_ivf using @q;
+set @k = 3;
+execute p_ivf using @q, @k;
 execute p_hnsw using @q;
 execute p_scan using @q;
+
+set @q = '[2,2,2]';
+set @k = 1;
+execute p_ivf using @q, @k;
 
 deallocate prepare p_ivf;
 deallocate prepare p_hnsw;

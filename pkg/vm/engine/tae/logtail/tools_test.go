@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/stretchr/testify/require"
 )
@@ -29,10 +29,10 @@ func TestV9RollbackSentinelDoesNotReachTombstoneLogtail(t *testing.T) {
 	src := batch.NewBatchWithDeletes(4)
 	defer src.Close()
 
-	deletedRowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
-	primaryKeys := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
-	physicalRowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
-	commitTSs := vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
+	deletedRowIDs := vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator)
+	primaryKeys := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+	physicalRowIDs := vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator)
+	commitTSs := vector.NewVec(types.T_TS.ToType(), engine.DefaultAllocator)
 	var blockID types.Blockid
 	for row, key := range []int64{42, 7} {
 		deletedRowIDs.MustAppendValue(types.NewRowid(&blockID, uint32(row+10)), false)
