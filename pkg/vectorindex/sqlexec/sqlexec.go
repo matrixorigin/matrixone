@@ -169,6 +169,27 @@ func RunIvfExactSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.R
 	return runSQL(ctx, &scoped, sql, stmt)
 }
 
+// RunIvfScalarSearch executes the entries/source semijoin in the calling
+// statement's transaction. Only its scalar equality is a parameter.
+func RunIvfScalarSearch(sqlproc *SqlProcess, sql, value string) (executor.Result, error) {
+	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfExactSearch{}, true)
+	// A reader hint belongs to the native candidates, not the source relation.
+	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, []byte(nil))
+	scoped := *sqlproc
+	scoped.IvfMembershipFilter = nil
+	return runSQL(ctx, &scoped, sql, sqlproc.StatementOption().WithParams([]string{value}))
+}
+
+// RunIvfCandidateSearch uses the entries bitmap for reader pruning and allows
+// native score Top-K. The caller verifies the complete candidate certificate.
+func RunIvfCandidateSearch(sqlproc *SqlProcess, sql string, keys []byte) (executor.Result, error) {
+	ctx := context.WithValue(sqlproc.GetContext(), defines.IvfCandidateSearch{}, true)
+	ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, keys)
+	scoped := *sqlproc
+	scoped.IvfMembershipFilter = keys
+	return runSQL(ctx, &scoped, sql, scoped.StatementOption())
+}
+
 func runSQL(ctx context.Context, sqlproc *SqlProcess, sql string, stmt executor.StatementOption) (executor.Result, error) {
 	if sqlproc.Proc != nil {
 		proc := sqlproc.Proc

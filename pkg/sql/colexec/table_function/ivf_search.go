@@ -624,6 +624,12 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 		BucketExpandStep:        bucketExpandStep,
 		SearchCursor:            searchCursor,
 	}
+	if plan.BoundType(u.tblcfg.UpperBoundType) != plan.BoundType_UNBOUNDED {
+		// The search index is cached across statements; source equality, bound,
+		// and current table names must come from this invocation.
+		rt.CoveredL2Table = &u.tblcfg
+	}
+
 	sqlProc := sqlexec.NewSqlProcess(proc)
 	sqlProc.IndexReaderParam = u.indexReaderParam
 	sqlProc.RuntimeFilterSpecs = tf.RuntimeFilterSpecs
