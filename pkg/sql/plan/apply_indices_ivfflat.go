@@ -1362,10 +1362,8 @@ func (builder *QueryBuilder) buildAdaptiveIvfTop(
 		nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, autoCtx, false)
 }
 
-// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. The post
-// branch keeps autoCtx, so AUTO's adaptive nprobe and other resolved search
-// parameters survive; re-running prepare after changing RankOption to explicit POST
-// would collapse nprobe back to the session probe_limit.
+// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. Both AUTO
+// index branches keep the resolved probe budget after rewriting their rank modes.
 func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 	nodeID int32,
 	vecCtx *vectorSortContext,
@@ -1385,6 +1383,7 @@ func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 			if err != nil || prepared == nil {
 				return root, err
 			}
+			prepared.nProbe = autoCtx.nProbe
 			prepared.preserveSQLNulls = autoCtx.preserveSQLNulls
 			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
 		},
