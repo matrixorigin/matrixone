@@ -16,6 +16,7 @@ package cnservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	goruntime "runtime"
 	"runtime/debug"
@@ -28,8 +29,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -1076,7 +1079,8 @@ func Test_service_handleRunTask(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &service{}
+			s := &service{stopper: stopper.NewStopper(t.Name())}
+			t.Cleanup(s.stopper.Stop)
 			s.task.runner = tt.fields.runner
 			err := s.handleRunTask(tt.args.ctx, tt.args.req, tt.args.resp, nil)
 			require.Equal(t, tt.wantErr, err)
@@ -1084,6 +1088,115 @@ func Test_service_handleRunTask(t *testing.T) {
 				"handleRunTask(%v, %v, %v, %v)", tt.args.ctx, tt.args.req, tt.args.resp, nil)
 		})
 	}
+}
+
+func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ingress := mock_query.NewMockQueryService(ctrl)
+	autoIncrement := mock_incr.NewMockAutoIncrementService(ctrl)
+	s := &service{queryService: ingress, incrservice: autoIncrement}
+	var reload func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error
+	ingress.EXPECT().AddHandleFunc(query.CmdMethod_ReloadAutoIncrementCache, gomock.Any(), false).
+		Do(func(_ query.CmdMethod, handler func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error, _ bool) {
+			reload = handler
+		})
+	s.addQueryCommandHandler(query.CmdMethod_ReloadAutoIncrementCache, s.handleReloadAutoIncrementCache)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	autoIncrement.EXPECT().Reload(gomock.Any(), uint64(1)).DoAndReturn(func(ctx context.Context, _ uint64) error {
+		close(inFlight)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	request := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 1}}
+	reloadDone := make(chan error, 1)
+	go func() { reloadDone <- reload(ctx, request, &query.Response{}, nil) }()
+	select {
+	case <-inFlight:
+	case <-ctx.Done():
+		t.Fatal("reload was not admitted")
+	}
+
+	ingressClosed := make(chan struct{})
+	closeErr := errors.New("query ingress close failed")
+	ingress.EXPECT().Close().DoAndReturn(func() error {
+		close(ingressClosed)
+		return closeErr
+	})
+	closed := make(chan error, 1)
+	go func() { closed <- s.closeQueryService() }()
+	select {
+	case <-ingressClosed:
+	case <-ctx.Done():
+		t.Fatal("query ingress did not close")
+	}
+
+	late := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 2}}
+	require.True(t, moerr.IsMoErrCode(reload(ctx, late, &query.Response{}, nil), moerr.ErrServiceUnavailable))
+	select {
+	case <-closed:
+		t.Fatal("query service closed while reload was in flight")
+	default:
+	}
+	close(release)
+	select {
+	case err := <-reloadDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("reload did not finish")
+	}
+	select {
+	case err := <-closed:
+		require.ErrorIs(t, err, closeErr)
+	case <-ctx.Done():
+		t.Fatal("query service did not finish closing")
+	}
+}
+
+func TestRunTaskUsesCNStopper(t *testing.T) {
+	s := &service{stopper: stopper.NewStopper(t.Name())}
+	t.Cleanup(s.stopper.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	runner := mock_task.NewMockTaskRunner(gomock.NewController(t))
+	runner.EXPECT().GetExecutor(task.TaskCode_MetricStorageUsage).Return(taskservice.TaskExecutor(func(taskCtx context.Context, _ task.Task) error {
+		close(started)
+		defer close(stopped)
+		select {
+		case <-taskCtx.Done():
+			return taskCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})).Times(2)
+	s.task.runner = runner
+
+	request := &query.Request{RunTask: &query.RunTaskRequest{TaskCode: int32(task.TaskCode_MetricStorageUsage)}}
+	response := &query.Response{}
+	require.NoError(t, s.handleRunTask(ctx, request, response, nil))
+	require.Equal(t, "OK", response.RunTask.GetResult())
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("manual task did not start")
+	}
+
+	s.stopper.Stop()
+	require.NoError(t, ctx.Err())
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("CN stopper returned before the task exited")
+	}
+	require.True(t, moerr.IsMoErrCode(s.handleRunTask(ctx, request, &query.Response{}, nil), moerr.ErrServiceUnavailable))
 }
 
 func Test_service_handleMigrateConnFrom(t *testing.T) {

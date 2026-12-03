@@ -116,7 +116,7 @@ func NewService(
 	fileService fileservice.FileService,
 	gossipNode *gossip.Node,
 	options ...Option,
-) (Service, error) {
+) (_ Service, err error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -264,6 +264,11 @@ func NewService(
 	if err = srv.initMOServer(ctx, pu, srv.aicm); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			srv.cancelEngine()
+		}
+	}()
 
 	server, err := morpc.NewRPCServer(
 		"pipeline-server",
@@ -450,6 +455,7 @@ func (s *service) closeService() error {
 		s.stopper.Stop()
 
 		s.closeErr = closeCNServiceSteps(
+			s.closeQueryService,
 			s.stopFrontend,
 			s.closeBootstrapService,
 			// Frontend shutdown stops accepting interactive work, while stopTask
@@ -460,7 +466,6 @@ func (s *service) closeService() error {
 			s.closeMongoDBRuntime,
 			s.closePipelineAdmission,
 			s.server.Close,
-			s.stopRPCs,
 			s.waitPipelineHandlers,
 			func() error {
 				if storage, ok := s.storeEngine.(*disttae.Engine); ok {
@@ -469,7 +474,9 @@ func (s *service) closeService() error {
 				return nil
 			},
 			s.closeStatementObjects,
+			// Auto-increment can still commit and wait for logtail during Close.
 			s.closeIncrService,
+			s.stopRPCs,
 			s.closeTxnTraceService,
 			func() error {
 				// stop I/O pipeline
@@ -660,15 +667,13 @@ func (s *service) GetFinalVersion() string {
 
 func (s *service) stopFrontend() error {
 	defer logutil.LogClose(s.logger, "cnservice/frontend")()
-
-	err := s.serverShutdown(true)
-	if s.cancelMoServerFunc != nil {
-		s.cancelMoServerFunc()
-	}
-	return err
+	return s.mo.Stop()
 }
 
 func (s *service) stopRPCs() error {
+	if s.cancelEngine != nil {
+		s.cancelEngine()
+	}
 	var err error
 	if s._txnClient != nil {
 		err = errors.Join(err, s._txnClient.Close())
@@ -682,9 +687,6 @@ func (s *service) stopRPCs() error {
 	}
 	if s.lockService != nil {
 		err = errors.Join(err, s.lockService.Close())
-	}
-	if s.queryService != nil {
-		err = errors.Join(err, s.queryService.Close())
 	}
 	if s.queryClient != nil {
 		err = errors.Join(err, s.queryClient.Close())
@@ -789,33 +791,38 @@ func (s *service) handleRequest(
 }
 
 func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, aicm *defines.AutoIncrCacheManager) error {
-	var err error
 	logutil.Infof("Shutdown The Server With Ctrl+C | Ctrl+\\.")
-	cancelMoServerCtx, cancelMoServerFunc := context.WithCancel(ctx)
-	s.cancelMoServerFunc = cancelMoServerFunc
 
 	pu.FileService = s.fileService
 	pu.LockService = s.lockService
 
 	logutil.Info("Initialize the engine ...")
-	err = s.initEngine(ctx, cancelMoServerCtx, pu)
+	// The caller's context can be canceled to initiate CN shutdown. Honor it
+	// during initialization, then keep logtail alive until Close drains work.
+	engineCtx, cancelEngine := context.WithCancel(context.WithoutCancel(ctx))
+	stopStartupCancellation := context.AfterFunc(ctx, cancelEngine)
+	err := s.initEngine(engineCtx, pu)
+	if !stopStartupCancellation() {
+		err = errors.Join(err, ctx.Err())
+	}
 	if err != nil {
+		cancelEngine()
 		return err
 	}
+	s.cancelEngine = cancelEngine
 
-	s.createMOServer(cancelMoServerCtx, pu, aicm)
+	s.createMOServer(ctx, pu, aicm)
 	return nil
 }
 
 func (s *service) initEngine(
 	ctx context.Context,
-	cancelMoServerCtx context.Context,
 	pu *config.ParameterUnit,
 ) error {
 	switch s.cfg.Engine.Type {
 
 	case EngineDistributedTAE:
-		if err := s.initDistributedTAE(cancelMoServerCtx, pu); err != nil {
+		if err := s.initDistributedTAE(ctx, pu); err != nil {
 			return err
 		}
 
@@ -839,10 +846,6 @@ func (s *service) createMOServer(
 
 func (s *service) runMoServer() error {
 	return s.mo.Start()
-}
-
-func (s *service) serverShutdown(isgraceful bool) error {
-	return s.mo.Stop()
 }
 
 func (s *service) getHAKeeperClient() (client logservice.CNHAKeeperClient, err error) {

@@ -653,7 +653,7 @@ type service struct {
 		cli client.TxnClient,
 		aicm *defines.AutoIncrCacheManager,
 		messageAcquirer func() morpc.Message) error
-	cancelMoServerFunc     context.CancelFunc
+	cancelEngine           context.CancelFunc
 	mo                     frontend.Server
 	initHakeeperClientOnce sync.Once
 	_hakeeperClient        logservice.CNHAKeeperClient
@@ -679,7 +679,12 @@ type service struct {
 	// queryService is used to handle query request from other CN service.
 	queryService queryservice.QueryService
 	// queryClient is used to send query request to other CN services.
-	queryClient qclient.QueryClient
+	queryClient   qclient.QueryClient
+	queryHandlers struct {
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		closing bool
+	}
 	// udfService is used to handle non-sql udf
 	udfService       udf.Service
 	bootstrapMu      sync.RWMutex

@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/frontend/test/mock_incr"
 	"github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
@@ -181,6 +182,51 @@ func TestCloseCNServiceStepsAttemptsAllAndAggregatesErrors(t *testing.T) {
 	}, calls)
 }
 
+func TestServiceCloseDrainsAutoIncrementBeforeTxnRPC(t *testing.T) {
+	moruntime.RunTest(t.Name(), func(rt moruntime.Runtime) {
+		ctrl := gomock.NewController(t)
+		locks := mock_lock.NewMockLockService(ctrl)
+		locks.EXPECT().Close().Return(nil).Times(2)
+
+		waiter := client.NewTimestampWaiter(rt.Logger())
+		t.Cleanup(waiter.Close)
+		commitTS := timestamp.Timestamp{PhysicalTime: 1}
+		drainResult := make(chan error, 1)
+		allocationDrained := false
+		txnClient := mock_frontend.NewMockTxnClient(ctrl)
+		txnClient.EXPECT().Close().DoAndReturn(func() error {
+			if !allocationDrained {
+				return errors.New("transaction client closed before auto-increment drained")
+			}
+			return nil
+		})
+		autoIncrement := mock_incr.NewMockAutoIncrementService(ctrl)
+		autoIncrement.EXPECT().Close().Do(func() {
+			waiter.NotifyLatestCommitTS(commitTS)
+			allocationDrained = <-drainResult == nil
+		})
+		s := &service{
+			cfg:             &Config{UUID: t.Name()},
+			logger:          zap.NewNop(),
+			stopper:         stopper.NewStopper(t.Name()),
+			mo:              closeErrorMOServer{},
+			server:          closeOnlyRPCServer{},
+			lockService:     locks,
+			_txnClient:      txnClient,
+			timestampWaiter: waiter,
+			incrservice:     autoIncrement,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		go func() {
+			_, err := waiter.GetTimestamp(ctx, commitTS)
+			drainResult <- err
+		}()
+		require.NoError(t, s.Close())
+		require.True(t, allocationDrained, "auto-increment wait must complete before the waiter closes")
+	})
+}
+
 func TestServiceCloseDoesNotHangOnNeverReadyClusterAfterEarlyError(t *testing.T) {
 	moruntime.RunTest(
 		t.Name(),
@@ -194,16 +240,15 @@ func TestServiceCloseDoesNotHangOnNeverReadyClusterAfterEarlyError(t *testing.T)
 			ls := mock_lock.NewMockLockService(ctrl)
 			ls.EXPECT().Close().Return(nil).Times(2)
 			sv := &service{
-				cfg:                &Config{UUID: t.Name()},
-				logger:             zap.NewNop(),
-				stopper:            stopper.NewStopper("test-cn-close"),
-				bootstrapService:   &testBootService{},
-				mo:                 closeErrorMOServer{err: frontendErr},
-				cancelMoServerFunc: func() {},
-				_hakeeperClient:    hc,
-				moCluster:          moCluster,
-				server:             closeOnlyRPCServer{},
-				lockService:        ls,
+				cfg:              &Config{UUID: t.Name()},
+				logger:           zap.NewNop(),
+				stopper:          stopper.NewStopper("test-cn-close"),
+				bootstrapService: &testBootService{},
+				mo:               closeErrorMOServer{err: frontendErr},
+				_hakeeperClient:  hc,
+				moCluster:        moCluster,
+				server:           closeOnlyRPCServer{},
+				lockService:      ls,
 			}
 
 			done := make(chan error, 1)
@@ -524,15 +569,14 @@ func TestServiceStartBootstrapFailureCanBeRolledBack(t *testing.T) {
 			cfg := &Config{UUID: t.Name()}
 			cfg.Txn.Trace.BufferSize = 1
 			s := &service{
-				cfg:                cfg,
-				logger:             zap.NewNop(),
-				stopper:            stopper.NewStopper("test-bootstrap-failure"),
-				bootstrapService:   boot,
-				mo:                 &listeningMOServer{listener: listener},
-				cancelMoServerFunc: func() {},
-				server:             closeOnlyRPCServer{},
-				lockService:        ls,
-				_txnClient:         txn,
+				cfg:              cfg,
+				logger:           zap.NewNop(),
+				stopper:          stopper.NewStopper("test-bootstrap-failure"),
+				bootstrapService: boot,
+				mo:               &listeningMOServer{listener: listener},
+				server:           closeOnlyRPCServer{},
+				lockService:      ls,
+				_txnClient:       txn,
 			}
 			s.options.traceDataPath = t.TempDir()
 
@@ -663,12 +707,11 @@ func TestServiceCloseWaitsForTraceProducers(t *testing.T) {
 			finalEventSubmitted := make(chan struct{})
 			objectCloseCalls := 0
 			s := &service{
-				cfg:                &Config{UUID: t.Name()},
-				logger:             zap.NewNop(),
-				stopper:            stopper.NewStopper("test-trace-close-order"),
-				txnTraceService:    recordingTrace,
-				mo:                 closeErrorMOServer{},
-				cancelMoServerFunc: func() {},
+				cfg:             &Config{UUID: t.Name()},
+				logger:          zap.NewNop(),
+				stopper:         stopper.NewStopper("test-trace-close-order"),
+				txnTraceService: recordingTrace,
+				mo:              closeErrorMOServer{},
 				server: closeOnlyRPCServer{onClose: func() {
 					close(startFinalEvent)
 				}},
@@ -944,13 +987,12 @@ func TestServiceCloseCancelsAdmittedPipeline(t *testing.T) {
 		handlerExited := make(chan struct{})
 		var cancelCount atomic.Int32
 		s := &service{
-			cfg:                &Config{UUID: t.Name()},
-			logger:             zap.NewNop(),
-			stopper:            stopper.NewStopper("test-pipeline-cancel"),
-			mo:                 closeErrorMOServer{},
-			cancelMoServerFunc: func() {},
-			server:             closeOnlyRPCServer{},
-			lockService:        ls,
+			cfg:         &Config{UUID: t.Name()},
+			logger:      zap.NewNop(),
+			stopper:     stopper.NewStopper("test-pipeline-cancel"),
+			mo:          closeErrorMOServer{},
+			server:      closeOnlyRPCServer{},
+			lockService: ls,
 		}
 		s.requestHandler = func(
 			ctx context.Context,
