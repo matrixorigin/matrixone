@@ -23,6 +23,20 @@ type BackingSizer interface {
 	BackingSize(size uint64) (uint64, error)
 }
 
+type mmapCacheAllocator struct{ Allocator }
+
+func (a mmapCacheAllocator) Allocate(size uint64, hints Hints) ([]byte, Deallocator, error) {
+	return a.Allocator.Allocate(size, hints|compactCacheBacking)
+}
+
+func (a mmapCacheAllocator) BackingSize(size uint64) (uint64, error) {
+	backing, err := BackingSize(a.Allocator, size)
+	if err != nil {
+		return 0, err
+	}
+	return cacheMmapBackingSize(size, backing), nil
+}
+
 // BackingSize reports the allocator-backed size for a request. Allocators that
 // cannot state this contract are rejected instead of silently under-counting
 // cache capacity.

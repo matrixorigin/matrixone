@@ -226,6 +226,36 @@ func TestMmapReclaimAdmissionAndPoolReuse(t *testing.T) {
 	unmapMemory(data)
 }
 
+func TestCacheMmapDiscardsPreviouslyUsedTail(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux mmap discard")
+	}
+	const class = 256 << 10
+	const requested = (192 << 10) + 1
+	a := NewFixedSizeMmapAllocator(class)
+	full, release, err := a.Allocate(NoClear, class)
+	require.NoError(t, err)
+	addr := unsafe.SliceData(full)
+	full[0], full[class-1] = 17, 23
+	release.Deallocate()
+
+	func() {
+		cached, release, err := a.Allocate(NoClear|compactCacheBacking, requested)
+		require.NoError(t, err)
+		defer release.Deallocate()
+		require.True(t, unsafe.SliceData(cached) == addr)
+		require.Equal(t, cacheMmapBackingSize(requested, class), uint64(cap(cached)))
+		require.Less(t, cap(cached), class)
+		require.Equal(t, byte(17), cached[0])
+	}()
+
+	full, release, err = a.Allocate(NoClear|DoNotReuse, class)
+	require.NoError(t, err)
+	defer release.Deallocate()
+	require.True(t, unsafe.SliceData(full) == addr)
+	require.Equal(t, byte(0), full[class-1])
+}
+
 func TestMmapReclaimDiagnostics(t *testing.T) {
 	diagnostic := mmapReclaimDiagnostics()
 	if runtime.GOOS == "linux" {

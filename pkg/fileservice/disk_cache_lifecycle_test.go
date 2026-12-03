@@ -173,10 +173,12 @@ func TestDiskCacheIOEntryWaitIsBoundedDuringAsyncFinalize(t *testing.T) {
 	go func() { readDone <- cache.Read(context.Background(), vector) }()
 	select {
 	case err := <-readDone:
+		defer vector.Release()
 		require.NoError(t, err)
 	case <-time.After(diskCacheLifecycleTestTimeout):
 		unblock()
 		<-readDone
+		vector.Release()
 		t.Fatal("IOEntry cache read waited for async disk finalization")
 	}
 	require.False(t, vector.Entries[0].done)
@@ -459,7 +461,6 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 				release: make(chan struct{}),
 			}
 			releaseWriter := sync.OnceFunc(func() { close(writer.release) })
-			t.Cleanup(releaseWriter)
 			vector := &IOVector{
 				FilePath: "foo",
 				Entries: []IOEntry{
@@ -467,8 +468,21 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 					{Offset: 1, Size: 1},
 				},
 			}
-			readDone := make(chan error, 1)
-			go func() { readDone <- cache.Read(ctx, vector) }()
+			readDone := make(chan struct{})
+			var readErr error
+			go func() {
+				defer close(readDone)
+				readErr = cache.Read(ctx, vector)
+			}()
+			t.Cleanup(func() {
+				releaseWriter()
+				select {
+				case <-readDone:
+					vector.Release()
+				case <-time.After(diskCacheLifecycleTestTimeout):
+					t.Error("disk-cache reader did not finish during cleanup")
+				}
+			})
 
 			select {
 			case <-writer.started:
@@ -482,8 +496,8 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 
 			releaseWriter()
 			select {
-			case err := <-readDone:
-				require.NoError(t, err)
+			case <-readDone:
+				require.NoError(t, readErr)
 			case <-time.After(diskCacheLifecycleTestTimeout):
 				t.Fatal("disk-cache reader did not finish after eviction")
 			}

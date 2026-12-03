@@ -15,7 +15,10 @@
 package malloc
 
 import (
+	"os"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -122,13 +125,33 @@ func NewFixedSizeMmapAllocator(
 
 var _ FixedSizeAllocator = new(fixedSizeMmapAllocator)
 
+func cacheMmapBackingSize(size, class uint64) uint64 {
+	page := uint64(os.Getpagesize())
+	return min(class, (size+page-1)&^(page-1))
+}
+
 func (f *fixedSizeMmapAllocator) Allocate(hints Hints, clearSize uint64) (slice []byte, dec Deallocator, err error) {
+	backing := f.size
+	if hints&compactCacheBacking != 0 {
+		backing = cacheMmapBackingSize(clearSize, f.size)
+	}
 
 	select {
 
 	case ptr := <-f.buffer1:
 		// from buffer1
 		slice = unsafe.Slice((*byte)(ptr), f.size)
+		if backing < f.size {
+			// A previous use of this mapping may have touched its tail. Discard
+			// those pages before handing out a buffer with a smaller charge.
+			if err := unix.Madvise(slice[backing:], unix.MADV_DONTNEED); err != nil {
+				unmapMemory(slice)
+				slice, err = mmapMemory(int(f.size))
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 		if hints&NoClear == 0 {
 			clear(slice[:clearSize])
 		}
@@ -153,7 +176,7 @@ func (f *fixedSizeMmapAllocator) Allocate(hints Hints, clearSize uint64) (slice 
 
 	}
 
-	return slice, f.deallocatorPool.Get(fixedSizeMmapDeallocatorArgs{
+	return slice[:backing:backing], f.deallocatorPool.Get(fixedSizeMmapDeallocatorArgs{
 		ptr:    unsafe.Pointer(unsafe.SliceData(slice)),
 		length: f.size,
 	}), nil

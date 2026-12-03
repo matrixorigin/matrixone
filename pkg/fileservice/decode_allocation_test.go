@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,6 +98,46 @@ func TestLocalFSNoEvictScanRetainsFittingPrefix(t *testing.T) {
 		require.Equal(t, int64(2*backing), fs.memCache.cache.Used())
 		require.Equal(t, int64(2*backing), fs.memCache.backingBytes.Load())
 	}
+}
+
+func TestLocalFSCacheHoldsDecodedBlocksAcrossSizeClassBoundary(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux mmap compaction")
+	}
+	ctx := t.Context()
+	const block = 64 << 10
+	const capacity int64 = 3 * block
+	fs, err := NewLocalFS(ctx, "test", t.TempDir(), CacheConfig{
+		MemoryCapacity: ptrTo(toml.ByteSize(capacity)),
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+
+	for i, path := range []string{"hot-a", "hot-b", "scan"} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: int64(block + 1), Data: bytes.Repeat([]byte{byte(i + 1)}, block+1),
+		}}}))
+	}
+	read := func(path string, value byte, policy Policy) bool {
+		t.Helper()
+		v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
+			Size: int64(block + 1), ToCacheData: CacheOriginalData,
+		}}}
+		defer v.Release()
+		require.NoError(t, fs.Read(ctx, v))
+		require.Equal(t, bytes.Repeat([]byte{value}, block+1), v.Entries[0].CachedData.Bytes())
+		return v.Entries[0].WasFromCache()
+	}
+
+	read("hot-a", 1, 0)
+	read("hot-b", 2, 0)
+	const scan = MemoryCacheNoEvict | PinnedObjectLifetime
+	for range 2 {
+		require.False(t, read("scan", 3, scan))
+		require.True(t, read("hot-a", 1, 0))
+		require.True(t, read("hot-b", 2, 0))
+	}
+	require.LessOrEqual(t, fs.memCache.backingBytes.Load(), capacity)
 }
 
 func TestNoEvictAllocationCompetingReservations(t *testing.T) {
