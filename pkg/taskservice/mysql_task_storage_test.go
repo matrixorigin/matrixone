@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"go.uber.org/zap"
@@ -2036,6 +2037,16 @@ func cdcAdmissionLockResult() executor.Result {
 	return result.GetResult()
 }
 
+type cdcRegistrationTestTxn struct {
+	client.TxnOperator
+	rollbacks int
+}
+
+func (tx *cdcRegistrationTestTxn) Rollback(context.Context) error {
+	tx.rollbacks++
+	return nil
+}
+
 func TestAddCDCTaskTransaction(t *testing.T) {
 	ctx := context.Background()
 	dt := newCdcInfo(t)
@@ -2053,10 +2064,11 @@ func TestAddCDCTaskTransaction(t *testing.T) {
 		{name: "daemon insert error", expectedCalls: 3, wantErr: "injected failure"},
 		{name: "rows affected mismatch", expectedCalls: 3, wantErr: "add cdc task status failed"},
 		{name: "commit error", expectedCalls: 3, wantErr: "injected failure"},
-		{name: "callback panic", expectedCalls: 1, wantErr: "callback panic"},
+		{name: "callback panic", expectedCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
+			txnOp := &cdcRegistrationTestTxn{}
 			tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 				calls++
 				switch calls {
@@ -2088,7 +2100,7 @@ func TestAddCDCTaskTransaction(t *testing.T) {
 					t.Fatal("unexpected SQL in task registration")
 					return executor.Result{}, nil
 				}
-			}, nil)
+			}, txnOp)
 			storage := &mysqlTaskStorage{rt: cdcRegistrationRuntime(cdcRegistrationTestExecutor{
 				execTxn: func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
 					deadline, ok := ctx.Deadline()
@@ -2113,7 +2125,7 @@ func TestAddCDCTaskTransaction(t *testing.T) {
 					return nil
 				},
 			})}
-			n, err := storage.AddCDCTask(ctx, dt, func(_ context.Context, writer executor.TxnExecutor) (int, error) {
+			write := func(_ context.Context, writer executor.TxnExecutor) (int, error) {
 				require.Same(t, tx, writer)
 				if tc.name == "callback panic" {
 					panic("callback panic")
@@ -2121,7 +2133,17 @@ func TestAddCDCTaskTransaction(t *testing.T) {
 				result, err := writer.Exec(writeCoverage, executor.StatementOption{})
 				defer result.Close()
 				return int(result.AffectedRows), err
-			})
+			}
+			if tc.name == "callback panic" {
+				require.PanicsWithValue(t, "callback panic", func() {
+					_, _ = storage.AddCDCTask(ctx, dt, write)
+				})
+				require.Equal(t, 1, txnOp.rollbacks)
+				require.Equal(t, tc.expectedCalls, calls)
+				return
+			}
+			n, err := storage.AddCDCTask(ctx, dt, write)
+			require.Zero(t, txnOp.rollbacks)
 			require.Equal(t, tc.expectedCalls, calls)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
