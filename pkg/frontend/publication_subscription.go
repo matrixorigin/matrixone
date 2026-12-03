@@ -409,6 +409,9 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+		return err
+	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
@@ -475,6 +478,25 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	}
 
 	return
+}
+
+// Keep the recipient and physical source locks first. The shared admission
+// lock is held by the background transaction through the catalog write.
+func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) error {
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	if err := bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account),
+		catalog.SchemaEvolutionAdmissionSQL+" for share"); err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if !execResultArrayHasData(results) {
+		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+	}
+	return nil
 }
 
 func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublication) (err error) {
@@ -706,6 +728,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	// ALTER also writes the source fields when it inherits them from the
+	// previous publication, so it uses the same admission lock as CREATE.
+	if err = lockPublicationSchemaEvolution(databaseCtx, bh); err != nil {
+		return err
+	}
 	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
 		return
 	}

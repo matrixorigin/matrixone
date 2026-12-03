@@ -627,6 +627,8 @@ func Test_handleCreateCdc(t *testing.T) {
 
 	mock.ExpectQuery("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0").
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
+	mock.ExpectQuery(regexp.QuoteMeta(catalog.SchemaEvolutionAdmissionSQL + " for share")).
+		WillReturnRows(sqlmock.NewRows([]string{"rel_id"}).AddRow(1))
 	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
 	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
 
