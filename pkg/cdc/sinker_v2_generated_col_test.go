@@ -15,6 +15,7 @@
 package cdc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"testing"
@@ -360,4 +361,50 @@ func TestBuildInsertSQLSkipsDecodingDroppedGeneratedSlots(t *testing.T) {
 		require.Len(t, sqls, 1)
 		require.Equal(t, want("(7,70),(8,80)"), unpaddedSQL(sqls[0]))
 	})
+}
+
+// TestCDCStatementBuilderPKShapeByTargetContract pins the finding-1 repair:
+// the statement builder chooses ODKU vs REPLACE by the ADMITTED TARGET
+// contract at the key's visible ordinal, never by the source layout. A
+// stored source-generated primary key that is COPIED into an ordinary
+// writable target keeps the ordinary ODKU shape; only a matching generated
+// target (whose key slot is omitted and recomputed) routes to the existing
+// REPLACE policy; and a unique index keeps forcing REPLACE regardless.
+func TestCDCStatementBuilderPKShapeByTargetContract(t *testing.T) {
+	int32ID := int32(types.T_int32)
+	mkDef := func() *plan.TableDef {
+		return &plan.TableDef{
+			Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32ID}, Hidden: true},
+				{Name: "a", Typ: plan.Type{Id: int32ID}},
+				{Name: "g", Typ: plan.Type{Id: int32ID}, GeneratedCol: &plan.GeneratedCol{Expr: genSigPersistedAPlusOne(1), IsStored: true}},
+			},
+			Pkey:          &plan.PrimaryKeyDef{Names: []string{"g"}},
+			Name2ColIndex: map[string]int32{"id": 0, "a": 1, "g": 2},
+		}
+	}
+	// Source-visible ordinals: a -> 0, g -> 1.
+	ordinaryTarget := &CDCTargetGenerationContract{Copy: []bool{true, true}, ProjectionSensitive: true}
+	generatedTarget := &CDCTargetGenerationContract{Copy: []bool{true, false}, GeneratedOrdinals: []int32{1}, ProjectionSensitive: true}
+
+	b, err := NewCDCStatementBuilder("sink", "t", mkDef(), 1024, false, ordinaryTarget)
+	require.NoError(t, err)
+	require.Truef(t, bytes.HasPrefix(b.insertStem, []byte("INSERT INTO")),
+		"a copied source-generated key must keep the ordinary ODKU stem: %q", b.insertStem)
+	require.Containsf(t, string(b.insertSuffix), "ON DUPLICATE KEY UPDATE",
+		"a copied source-generated key must keep the ordinary ODKU suffix")
+
+	b2, err := NewCDCStatementBuilder("sink", "t", mkDef(), 1024, false, generatedTarget)
+	require.NoError(t, err)
+	require.Truef(t, bytes.HasPrefix(b2.insertStem, []byte("REPLACE INTO")),
+		"an omitted (target-recomputed) key must take the existing REPLACE stem: %q", b2.insertStem)
+	require.Equalf(t, []byte(";"), b2.insertSuffix, "the REPLACE shape carries no ODKU suffix")
+
+	// The pre-existing unique-index REPLACE logic is unchanged.
+	def := mkDef()
+	def.Indexes = []*plan.IndexDef{{Unique: true}}
+	b3, err := NewCDCStatementBuilder("sink", "t", def, 1024, false, ordinaryTarget)
+	require.NoError(t, err)
+	require.Truef(t, bytes.HasPrefix(b3.insertStem, []byte("REPLACE INTO")),
+		"a unique index keeps forcing the REPLACE shape")
 }

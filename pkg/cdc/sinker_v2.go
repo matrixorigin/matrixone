@@ -463,32 +463,14 @@ func createMysqlSinker2(
 	return sinker, nil
 }
 
-// CDCGeneratedExprFirstOrdinal returns the visibility ordinal of the first
-// source-generated column, or -1 when the mapping is entirely generated
-// free.
-func CDCGeneratedExprFirstOrdinal(visible []*plan.ColDef) int32 {
-	first := int32(-1)
-	for i, col := range visible {
-		if col != nil && col.GetGeneratedCol() != nil {
-			first = int32(i)
-			break
-		}
-	}
-	// int32(-1) may also encode "no generated column"; the loop keeps the
-	// first found ordinal below.
-	for i, col := range visible {
-		if col != nil && col.GetGeneratedCol() != nil {
-			return int32(i)
-		}
-	}
-	return first
-}
-
 // CopyDecodeSupported pins the typed conversions the row extractor and SQL
 // renderer provably complete for a replicated source value written into an
 // ordinary writable target column. Generated slots outside this set are
 // fenced at admission with their own error instead of failing mid-stream.
 func CopyDecodeSupported(t types.T) bool {
+	// typeswitch:partial T_decimal256, T_time and T_year stay fenced at
+	// admission: only conversions proven end-to-end by the CDC copy-decode
+	// oracles are admitted, and those three are not part of that proof.
 	switch t {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
@@ -496,6 +478,14 @@ func CopyDecodeSupported(t types.T) bool {
 		types.T_bool,
 		types.T_char, types.T_varchar, types.T_text,
 		types.T_date, types.T_datetime, types.T_timestamp:
+		return true
+	// The binary-string family is named explicitly: extractRowFromEveryVector
+	// decodes all of it through vec.GetBytesAt and convertColIntoSql renders
+	// it as a hexadecimal literal, so a generated payload of any of these
+	// types copies byte-exactly (proven by the NoFull VARBINARY fixture).
+	// Naming the whole family keeps a later binary type from hiding behind
+	// another entry here.
+	case types.T_binary, types.T_varbinary, types.T_blob:
 		return true
 	// The whole float family is named explicitly. The low-precision members
 	// complete the same proven pipeline the ordinary floats use: the row
@@ -699,7 +689,12 @@ func classifyCDCTargetGeneration(
 				info.SinkDbName, info.SinkTblName, i+1)
 		}
 	}
-	firstGenerated := CDCGeneratedExprFirstOrdinal(visible)
+	// The expression-safety predicate resolves each referenced ordinal's
+	// ACTUAL class from the same visible source layout the digest compares:
+	// ordinary replicated base columns only, at any visible position.
+	ordinaryAt := func(ordinal int32) bool {
+		return ordinal >= 0 && int(ordinal) < len(visible) && visible[ordinal].GetGeneratedCol() == nil
+	}
 	for i, col := range visible {
 		gen := col.GetGeneratedCol()
 		if contract.TargetClass[i] == CDCColumnOrdinary {
@@ -732,7 +727,7 @@ func classifyCDCTargetGeneration(
 				"CDC target %s.%s column %s generation kind differs from the source: pre-create an ordinary writable column instead",
 				info.SinkDbName, info.SinkTblName, col.GetOriginCaseName())
 		}
-		if !CDCGeneratedExprSafe(gen, firstGenerated, types.T(col.Typ.Id)) {
+		if !CDCGeneratedExprSafe(gen, ordinaryAt, types.T(col.Typ.Id)) {
 			return nil, moerr.NewNotSupportedf(ctx,
 				"CDC target %s.%s column %s has a session-context dependent generated expression that cannot be reproduced at the target: pre-create an ordinary writable column of the same type instead [%s]",
 				info.SinkDbName, info.SinkTblName, col.GetOriginCaseName(),
@@ -794,7 +789,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 				"WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
 			info.SinkDbName, info.SinkTblName)
 		if qErr != nil {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s generation layout revalidation failed: %v",
+			return fmt.Errorf("CDC target %s.%s generation layout revalidation failed: %w",
 				info.SinkDbName, info.SinkTblName, qErr)
 		}
 		width := len(info.GenerationContract.Copy)
@@ -841,7 +836,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 			err = closeErr
 		}
 		if err != nil {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s generation layout revalidation failed: %v",
+			return fmt.Errorf("CDC target %s.%s generation layout revalidation failed: %w",
 				info.SinkDbName, info.SinkTblName, err)
 		}
 		for i := 0; i < width; i++ {
@@ -857,7 +852,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 		"CALL mo_cdc_target_generation_signature('%s', '%s')",
 		escapeSQLString(info.SinkDbName), escapeSQLString(info.SinkTblName)))
 	if err != nil {
-		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s generation signature revalidation failed: %v",
+		return fmt.Errorf("CDC target %s.%s generation signature revalidation failed: %w",
 			info.SinkDbName, info.SinkTblName, err)
 	}
 	// Fixed-width, bounded state: no ordinal-driven growth. Every malformed
@@ -898,7 +893,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 		err = closeErr
 	}
 	if err != nil {
-		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s generation signature revalidation failed: %v",
+		return fmt.Errorf("CDC target %s.%s generation signature revalidation failed: %w",
 			info.SinkDbName, info.SinkTblName, err)
 	}
 	if columns != width {

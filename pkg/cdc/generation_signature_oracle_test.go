@@ -106,6 +106,35 @@ func genSigStrLit(v string, typ int32) *plan.Expr {
 	}
 }
 
+// genSigOrdinaryBelow is the actual-class predicate for a layout whose
+// ordinary replicated base columns are exactly the ordinals below the first
+// generated column: every ordinal at or past it is a generated slot.
+func genSigOrdinaryBelow(firstGenerated int32) func(int32) bool {
+	return func(ordinal int32) bool { return ordinal >= 0 && ordinal < firstGenerated }
+}
+
+// genSigOrdinaryAt is the actual-class predicate for a concrete visible
+// layout: exactly the listed ordinals are ordinary replicated base columns,
+// at any position - including ordinary columns declared AFTER the first
+// generated column (MatrixOne supports forward references to them).
+func genSigOrdinaryAt(ordinary ...int32) func(int32) bool {
+	return func(ordinal int32) bool {
+		for _, o := range ordinary {
+			if ordinal == o {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// genSigOrdinaryAll is the actual-class predicate for a generated-free
+// visible layout: every visible ordinal is an ordinary replicated base
+// column.
+func genSigOrdinaryAll() func(int32) bool {
+	return func(ordinal int32) bool { return ordinal >= 0 }
+}
+
 // genSigPersistedAPlusOne reproduces the persisted shape of int g AS (a+1).
 func genSigPersistedAPlusOne(aPos int32) *plan.Expr {
 	innerPlus := genSigFunc("+", int32(types.T_int64),
@@ -121,7 +150,7 @@ func TestCDCGeneratedExprSafePersistedShapes(t *testing.T) {
 	// Positive: persisted int arithmetic (a + 1)Stored real layout.
 	require.True(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(1), IsStored: true},
-		2, types.T_int32))
+		genSigOrdinaryBelow(2), types.T_int32))
 
 	// Positive: int multiply with the same persisted layout.
 	mul := genSigFunc("*", int64ID,
@@ -129,17 +158,17 @@ func TestCDCGeneratedExprSafePersistedShapes(t *testing.T) {
 		genSigI64(10))
 	require.True(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: genSigFunc("+", int64ID, mul, genSigI64(1)), IsStored: true},
-		2, types.T_int64))
+		genSigOrdinaryBelow(2), types.T_int64))
 
 	// Positive: constant WKT geometry constructor over a string literal.
 	geom := genSigFunc("st_geomfromtext", int32(types.T_geometry), genSigStrLit("POINT(1 2)", int32(types.T_varchar)))
 	require.True(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: geom, IsStored: true},
-		4, types.T_geometry))
+		genSigOrdinaryBelow(4), types.T_geometry))
 	geomSrid := genSigFunc("st_geomfromtext", int32(types.T_geometry), genSigStrLit("POINT(1 2)", int32(types.T_varchar)), genSigI64(0))
 	require.True(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: geomSrid, IsStored: true},
-		4, types.T_geometry))
+		genSigOrdinaryBelow(4), types.T_geometry))
 
 	// Negative: session-context functions are fenced regardless of casts:
 	// FROM_UNIXTIME reads the session time zone.
@@ -147,39 +176,63 @@ func TestCDCGeneratedExprSafePersistedShapes(t *testing.T) {
 	withDateCast := genSigCast(int32(types.T_date), fromUnix, genSigTargetType(int32(types.T_date)))
 	require.False(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: withDateCast, IsStored: true},
-		2, types.T_date))
+		genSigOrdinaryBelow(2), types.T_date))
 
 	// Negative: a cast with a non int-family result stays fenced (the typed
 	// DATE(TIMESTAMP) same-instant counterexample cannot slip through a cast).
 	tsToDate := genSigCast(int32(types.T_date), genSigColRef(0, int32(types.T_timestamp)), genSigTargetType(int32(types.T_date)))
 	require.False(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: tsToDate, IsStored: true},
-		2, types.T_date))
+		genSigOrdinaryBelow(2), types.T_date))
 
 	// Negative: date(VARCHAR) resolved overload - non int result cast.
 	charToDate := genSigCast(int32(types.T_date), genSigColRef(0, int32(types.T_varchar)), genSigTargetType(int32(types.T_date)))
 	require.False(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: charToDate, IsStored: true},
-		2, types.T_date))
+		genSigOrdinaryBelow(2), types.T_date))
 
 	// Negative: unknown function.
 	require.False(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: genSigFunc("some_future_fn", int32ID, genSigI64(1)), IsStored: true},
-		2, types.T_int32))
+		genSigOrdinaryBelow(2), types.T_int32))
 
-	// Negative: a reference at or below the first generated ordinal.
+	// Negative: a reference to a GENERATED column - the referenced ordinal
+	// is a generated slot, not an ordinary replicated base column, whatever
+	// position it sits at.
 	require.False(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(2), IsStored: true},
-		2, types.T_int32))
+		genSigOrdinaryBelow(2), types.T_int32))
 
 	// Negative: missing typed tree is never admitted.
-	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{}, 2, types.T_int32))
-	require.False(t, CDCGeneratedExprSafe(nil, 2, types.T_int32))
+	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{}, genSigOrdinaryBelow(2), types.T_int32))
+	require.False(t, CDCGeneratedExprSafe(nil, genSigOrdinaryBelow(2), types.T_int32))
+
+	// Positive (forward reference): a generated expression may reference an
+	// ordinary base column declared AFTER the first generated column - for
+	// example (id INT PRIMARY KEY, g INT AS (a+1) STORED, a INT): g sits at
+	// ordinal 1 and references the ordinary a at ordinal 2. The actual-class
+	// predicate admits it; the old position rule rejected it.
+	require.True(t, CDCGeneratedExprSafe(
+		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(2), IsStored: true},
+		genSigOrdinaryAt(0, 2), types.T_int32))
+
+	// Negative (forward control): the same forward position is rejected when
+	// the referenced column is itself generated - ordinary work is decided
+	// by the actual class, not by the position.
+	require.False(t, CDCGeneratedExprSafe(
+		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(2), IsStored: true},
+		genSigOrdinaryAt(0, 1), types.T_int32))
+
+	// Negative (unavailable control): a reference past the visible ordinal
+	// layout never resolves to an ordinary replicated column.
+	require.False(t, CDCGeneratedExprSafe(
+		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(5), IsStored: true},
+		genSigOrdinaryAt(0, 2), types.T_int32))
 
 	// Positive: a generated-free definition admits every visible ordinal.
 	require.True(t, CDCGeneratedExprSafe(
 		&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(1), IsStored: true},
-		-1, types.T_int32))
+		genSigOrdinaryAll(), types.T_int32))
 }
 
 func genSigVisible(defs ...*plan.ColDef) []*plan.ColDef {
@@ -434,7 +487,7 @@ func TestCDCColumnTypedDigestFailClosed(t *testing.T) {
 	digest, complete := CDCColumnTypedDigestFromColDef(deep, 1)
 	require.False(t, complete, "a too-deep tree must refuse the digest")
 	require.Zero(t, digest)
-	require.False(t, CDCGeneratedExprSafe(deep.GetGeneratedCol(), 2, types.T_int64),
+	require.False(t, CDCGeneratedExprSafe(deep.GetGeneratedCol(), genSigOrdinaryBelow(2), types.T_int64),
 		"a too-deep tree is never session-free-proven")
 }
 
@@ -594,11 +647,11 @@ func genSigBadCol() *plan.Expr {
 func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 	// Trusted int arithmetic over a base column still admits, including the
 	// persisted cast/marker wrappers.
-	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(0), IsStored: true}, -1, types.T_int32))
+	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: genSigPersistedAPlusOne(0), IsStored: true}, genSigOrdinaryAll(), types.T_int32))
 	// A nil generated column or a declared generated column without a typed
 	// tree is never silently admitted as safe.
-	require.False(t, CDCGeneratedExprSafe(nil, -1, types.T_int32))
-	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{IsStored: true}, -1, types.T_int32))
+	require.False(t, CDCGeneratedExprSafe(nil, genSigOrdinaryAll(), types.T_int32))
+	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{IsStored: true}, genSigOrdinaryAll(), types.T_int32))
 	// The depth bound rejects a chain the canonicalizer cannot render.
 	deep := genSigI64(1)
 	cur := deep
@@ -606,7 +659,7 @@ func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 		next := genSigCast(int32(types.T_int64), cur)
 		cur = next
 	}
-	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: cur, IsStored: true}, -1, types.T_int64))
+	require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: cur, IsStored: true}, genSigOrdinaryAll(), types.T_int64))
 
 	cases := []struct {
 		name      string
@@ -622,8 +675,8 @@ func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 		{"untrusted boolean literal", genSigBval(true), types.T_bool, -1, false},
 		{"marker with int family admits", genSigMarker(int32(types.T_int32)), types.T_int32, -1, true},
 		{"marker with non-int result rejects", genSigMarker(int32(types.T_float32)), types.T_float32, -1, false},
-		{"column below the first generated slot admits", genSigColRef(0, int32(types.T_int32)), types.T_int32, 2, true},
-		{"column at or above the first generated slot rejects", genSigColRef(2, int32(types.T_int32)), types.T_int32, 2, false},
+		{"column in an ordinary ordinal admits", genSigColRef(0, int32(types.T_int32)), types.T_int32, 2, true},
+		{"column in a generated ordinal rejects", genSigColRef(2, int32(types.T_int32)), types.T_int32, 2, false},
 		{"malformed column reference rejects", genSigBadCol(), types.T_int32, -1, false},
 		{"cast with int family admits", genSigCast(int32(types.T_int32), genSigColRef(0, int32(types.T_int32))), types.T_int32, -1, true},
 		{"cast with non-int result rejects", genSigCast(int32(types.T_float32), genSigColRef(0, int32(types.T_int32))), types.T_float32, -1, false},
@@ -639,16 +692,20 @@ func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: tc.expr, IsStored: true}, tc.firstGen, tc.resultTyp)
+			ordinaryAt := genSigOrdinaryAll()
+			if tc.firstGen >= 0 {
+				ordinaryAt = genSigOrdinaryBelow(tc.firstGen)
+			}
+			got := CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: tc.expr, IsStored: true}, ordinaryAt, tc.resultTyp)
 			require.Equal(t, tc.want, got)
 		})
 	}
 	// The geometry constructor family: string WKT over a geometry result
 	// admits with one or two literal arguments and rejects every drift.
 	geomOK1 := genSigFunc("st_geomfromtext", int32(types.T_geometry), genSigSval("POINT(1 2)"))
-	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: geomOK1, IsStored: true}, -1, types.T_geometry))
+	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: geomOK1, IsStored: true}, genSigOrdinaryAll(), types.T_geometry))
 	geomOK2 := genSigFunc("st_geomfromtext", int32(types.T_geometry), genSigSval("POINT(1 2)"), genSigI64(0))
-	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: geomOK2, IsStored: true}, -1, types.T_geometry))
+	require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: geomOK2, IsStored: true}, genSigOrdinaryAll(), types.T_geometry))
 	for _, tc := range []struct {
 		name  string
 		expr  *plan.Expr
@@ -661,7 +718,7 @@ func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 		{"untrusted srid argument rejects", genSigFunc("st_geomfromtext", int32(types.T_geometry), genSigSval("POINT(1 2)"), genSigDval(1.5)), types.T_geometry},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: tc.expr, IsStored: true}, -1, tc.reTyp))
+			require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: tc.expr, IsStored: true}, genSigOrdinaryAll(), tc.reTyp))
 		})
 	}
 
@@ -999,14 +1056,4 @@ func TestCDCSourceHasGeneratedColumn(t *testing.T) {
 		genSigOrdinary("id", int32(types.T_int32)),
 		genSigGeneratedStored("g", genSigPersistedAPlusOne(1), int32(types.T_int32)),
 	}))
-}
-
-// TestCDCGeneratedExprFirstOrdinal pins the first generated visible ordinal
-// helper on mixed layouts.
-func TestCDCGeneratedExprFirstOrdinal(t *testing.T) {
-	require.Equal(t, int32(-1), CDCGeneratedExprFirstOrdinal(genSigVisible(
-		genSigOrdinary("id", int32(types.T_int32)), genSigOrdinary("a", int32(types.T_int64)))))
-	gen := genSigGeneratedStored("g", genSigPersistedAPlusOne(1), int32(types.T_int32))
-	require.Equal(t, int32(1), CDCGeneratedExprFirstOrdinal(genSigVisible(
-		genSigOrdinary("id", int32(types.T_int32)), gen, genSigOrdinary("b", int32(types.T_int32)))))
 }
