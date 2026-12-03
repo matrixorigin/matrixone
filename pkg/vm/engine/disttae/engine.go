@@ -214,7 +214,7 @@ func New(
 }
 
 func (e *Engine) Close() error {
-	e.CloseMoTableStats()
+	e.CloseStats()
 	err := e.CloseLocalInsertObjects()
 	gcErr := e.CloseStatementObjects()
 	if e.gcPool != nil {
@@ -227,8 +227,13 @@ func (e *Engine) Close() error {
 	return errors.Join(err, gcErr)
 }
 
-func (e *Engine) CloseMoTableStats() {
+// CloseStats joins statistics work while logtail and transaction dependencies
+// are still available. CN calls it after draining its request and task owners.
+func (e *Engine) CloseStats() {
 	e.dynamicCtx.Close()
+	if e.globalStats != nil {
+		e.globalStats.Close()
+	}
 }
 
 // CloseLocalInsertObjects is called after the CN has drained its pipelines.

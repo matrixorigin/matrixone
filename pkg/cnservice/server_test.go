@@ -130,7 +130,7 @@ type statsDrainEngine struct {
 	release chan struct{}
 }
 
-func (e statsDrainEngine) CloseMoTableStats() {
+func (e statsDrainEngine) CloseStats() {
 	close(e.entered)
 	<-e.release
 }

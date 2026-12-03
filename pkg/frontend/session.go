@@ -908,37 +908,32 @@ func (ses *Session) Close() {
 	ses.mu.Unlock()
 
 	if len(tempTables) > 0 {
-		go func() {
-			// use a new context to clean up temp tables
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
+		// The background executor still uses this session for planning and
+		// temporary-table lookup. Finish it before releasing session resources.
+		ctx := context.WithoutCancel(ses.getCleanupContext())
+		if tenant := ses.GetTenantInfo(); tenant != nil {
+			ctx = defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+		}
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
 
-			_, _ = ExecuteFuncWithRecover(func() error {
-				// Use an independent background executor.
-				// We use a "minimal" session or just a way to run SQL.
-				// Here we can use the service's background executor if available,
-				// or just create one that doesn't depend on the closing session's pool.
-				// For now, to keep it simple and following the suggestion of "independent executor",
-				// we'll use GetBackgroundExec but we need to be careful.
-				// Actually, the suggestion implies we should not block Close.
-				// In MatrixOne, we can use the internal executor.
-
-				bh := ses.GetBackgroundExec(ctx)
-				defer bh.Close()
-				for _, tbl := range tempTables {
-					var dropSQL string
-					if tbl.dbName != "" {
-						dropSQL = fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", tbl.dbName, tbl.realName)
-					} else {
-						dropSQL = fmt.Sprintf("DROP TABLE IF EXISTS %s", tbl.realName)
-					}
-					if err := bh.Exec(ctx, dropSQL); err != nil {
-						logutil.Errorf("failed to drop temp table %s: %v", tbl.realName, err)
-					}
+		_, _ = ExecuteFuncWithRecover(func() error {
+			bh := ses.GetBackgroundExec(ctx)
+			defer bh.Close()
+			for _, tbl := range tempTables {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				return nil
-			})
-		}()
+				name := quoteIdentifierForSQL(tbl.realName)
+				if tbl.dbName != "" {
+					name = quoteIdentifierForSQL(tbl.dbName) + "." + name
+				}
+				if err := bh.Exec(ctx, "DROP TABLE IF EXISTS "+name); err != nil {
+					logutil.Errorf("failed to drop temp table %s: %v", tbl.realName, err)
+				}
+			}
+			return nil
+		})
 	}
 
 	if ses.proc != nil {

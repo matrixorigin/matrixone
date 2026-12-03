@@ -63,7 +63,7 @@ func TestMoTableStatsCloseDrainsSQL(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			e, executor := newShutdownStatsEngine(t, path == "initialization")
 			release := sync.OnceFunc(func() { close(executor.release) })
-			t.Cleanup(func() { release(); e.CloseMoTableStats() })
+			t.Cleanup(func() { release(); e.CloseStats() })
 			if path == "gama worker" {
 				require.NoError(t, e.dynamicCtx.gama.taskPool.Submit(func() {
 					e.dynamicCtx.gamaInsertNewTables(e.dynamicCtx.ctx, e.service, e)
@@ -75,8 +75,8 @@ func TestMoTableStatsCloseDrainsSQL(t *testing.T) {
 				t.Fatal("statistics SQL did not start")
 			}
 			closed := make(chan struct{}, 2)
-			go func() { e.CloseMoTableStats(); closed <- struct{}{} }()
-			go func() { e.CloseMoTableStats(); closed <- struct{}{} }()
+			go func() { e.CloseStats(); closed <- struct{}{} }()
+			go func() { e.CloseStats(); closed <- struct{}{} }()
 			select {
 			case <-executor.canceled:
 			case <-time.After(time.Second):
@@ -102,7 +102,7 @@ func TestMoTableStatsCloseDrainsSQL(t *testing.T) {
 
 func TestMoTableStatsCloseUnblocksAlphaQueue(t *testing.T) {
 	e, _ := newShutdownStatsEngine(t, false)
-	t.Cleanup(e.CloseMoTableStats)
+	t.Cleanup(e.CloseStats)
 	d := &e.dynamicCtx
 	d.tblQueue = make(chan tablePair)
 	d.beta.forbidden = true
@@ -113,7 +113,7 @@ func TestMoTableStatsCloseUnblocksAlphaQueue(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool { return d.alphaTaskPool.Running() > 0 }, time.Second, time.Millisecond)
 	closed := make(chan struct{})
-	go func() { e.CloseMoTableStats(); close(closed) }()
+	go func() { e.CloseStats(); close(closed) }()
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
@@ -135,7 +135,7 @@ func TestMoTableStatsAlphaRetainsFailedWork(t *testing.T) {
 	e.config.ieFactory = func() ie.InternalExecutor { return statsDispatchExecutor{err: want} }
 	e.config.moServerStateChecker = func() bool { return false }
 	require.NoError(t, initMoTableStatsConfig(t.Context(), e))
-	t.Cleanup(e.CloseMoTableStats)
+	t.Cleanup(e.CloseStats)
 	rows := []tablePair{{valid: false}, {valid: true, onlyUpdateTS: true}}
 	_, err := e.dynamicCtx.alphaTask(t.Context(), e.service, rows, "test")
 	require.ErrorIs(t, err, want)
@@ -162,7 +162,7 @@ func TestMoTableStatsControlObservesCancellation(t *testing.T) {
 
 func TestMoTableStatsAlphaReportsPoolSubmitFailure(t *testing.T) {
 	e, _ := newShutdownStatsEngine(t, false)
-	t.Cleanup(e.CloseMoTableStats)
+	t.Cleanup(e.CloseStats)
 	e.dynamicCtx.alphaTaskPool.Release()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

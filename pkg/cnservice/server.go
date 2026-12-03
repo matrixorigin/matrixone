@@ -268,7 +268,7 @@ func NewService(
 		if err != nil {
 			_ = srv.mo.Stop()
 			srv.cancelEngine()
-			srv.stopMoTableStats()
+			srv.stopEngineStats()
 		}
 	}()
 
@@ -462,11 +462,11 @@ func (s *service) closeService() error {
 			s.stopFrontend,
 			s.closeBootstrapService,
 			s.closeTaskHolder,
-			s.stopMoTableStats,
 			s.closeMongoDBRuntime,
 			s.closePipelineAdmission,
 			s.server.Close,
 			s.waitPipelineHandlers,
+			s.stopEngineStats,
 			func() error {
 				if storage, ok := s.storeEngine.(*disttae.Engine); ok {
 					return storage.CloseLocalInsertObjects()
@@ -507,9 +507,9 @@ func (s *service) closeService() error {
 	return s.closeErr
 }
 
-func (s *service) stopMoTableStats() error {
-	if storage, ok := s.storeEngine.(interface{ CloseMoTableStats() }); ok {
-		storage.CloseMoTableStats()
+func (s *service) stopEngineStats() error {
+	if storage, ok := s.storeEngine.(interface{ CloseStats() }); ok {
+		storage.CloseStats()
 	}
 	return nil
 }
@@ -814,7 +814,7 @@ func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, ai
 	}
 	if err != nil {
 		cancelEngine()
-		s.stopMoTableStats()
+		s.stopEngineStats()
 		return err
 	}
 	s.cancelEngine = cancelEngine

@@ -1176,3 +1176,72 @@ func TestSession_Cleanup(t *testing.T) {
 	ctx4 := rt.getCleanupContext()
 	assert.Equal(t, ses.txnHandler.txnCtx, ctx4)
 }
+
+type tempTableCloseExecutor struct {
+	BackgroundExec
+	entered chan<- string
+	release <-chan struct{}
+	closed  chan struct{}
+}
+
+func (e *tempTableCloseExecutor) Exec(_ context.Context, sql string) error {
+	e.entered <- sql
+	<-e.release
+	return nil
+}
+
+func (e *tempTableCloseExecutor) Close() { close(e.closed) }
+
+func TestSessionCloseJoinsTempTableCleanup(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	ses.AddTempTable("db1", "temp1", "__mo_tmp_test_db1_temp1")
+	entered, release, executorClosed := make(chan string, 1), make(chan struct{}), make(chan struct{})
+	executor := &tempTableCloseExecutor{entered: entered, release: release, closed: executorClosed}
+	stub := gostub.Stub(&NewBackgroundExec, func(_ context.Context, _ FeSession, _ ...*BackgroundExecOption) BackgroundExec {
+		return executor
+	})
+	defer stub.Reset()
+
+	closed := make(chan bool, 1)
+	go func() {
+		ses.Close()
+		select {
+		case <-executorClosed:
+			closed <- true
+		default:
+			closed <- false
+		}
+	}()
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+		select {
+		case <-executorClosed:
+		case <-time.After(5 * time.Second):
+			t.Error("temporary table executor did not close")
+		}
+	}()
+
+	select {
+	case sql := <-entered:
+		require.Contains(t, sql, "__mo_tmp_test_db1_temp1")
+	case <-time.After(5 * time.Second):
+		t.Fatal("temporary table cleanup did not start")
+	}
+
+	select {
+	case <-closed:
+		t.Fatal("Session.Close returned while temporary table cleanup was active")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	released = true
+	select {
+	case finished := <-closed:
+		require.True(t, finished, "session resources must outlive the cleanup executor")
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not finish closing")
+	}
+}

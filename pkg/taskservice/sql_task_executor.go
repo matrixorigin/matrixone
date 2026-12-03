@@ -139,7 +139,7 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 			if err == nil {
 				run.Status = SQLTaskStatusSuccess
 				if _, completeErr := e.finishRun(ctx, &run, nil, false); completeErr != nil {
-					return completeErr
+					return fmt.Errorf("finalize run record after SQL task statements completed: %w", completeErr)
 				}
 				return nil
 			}
@@ -240,11 +240,20 @@ func (e *SQLTaskExecutor) finishRun(ctx context.Context, run *SQLTaskRun, execEr
 	if timedOut {
 		run.Status = SQLTaskStatusTimeout
 	}
-	// The run has already been admitted. Give its terminal record a bounded
-	// chance to persist after cancellation, before the task owner is drained.
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	storage := e.taskService.GetStorage()
+	if ctx.Err() == nil {
+		affected, err := storage.CompleteSQLTaskRun(ctx, *run)
+		if canceled := ctx.Err(); err == nil || canceled == nil || !errors.Is(err, canceled) {
+			return affected, err
+		}
+	}
+
+	// The run has already been admitted. CompleteSQLTaskRun only updates a
+	// RUNNING record for this owner and attempt, so the cancellation path can
+	// finish a pending write safely even if its first response was lost.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return e.taskService.GetStorage().CompleteSQLTaskRun(finishCtx, *run)
+	return storage.CompleteSQLTaskRun(cleanupCtx, *run)
 }
 
 func toBool(value any) (bool, error) {

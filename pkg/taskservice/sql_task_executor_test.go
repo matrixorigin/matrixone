@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -671,4 +672,80 @@ func (r *fakeInternalExecResult) GetFloat64(context.Context, uint64, uint64) (fl
 
 func (r *fakeInternalExecResult) GetString(context.Context, uint64, uint64) (string, error) {
 	return "", nil
+}
+
+type taskCompletionStorage struct {
+	TaskStorage
+	complete func(context.Context, SQLTaskRun) (int, error)
+}
+
+func (s taskCompletionStorage) CompleteSQLTaskRun(ctx context.Context, run SQLTaskRun) (int, error) {
+	return s.complete(ctx, run)
+}
+
+func TestSQLTaskCompletionContext(t *testing.T) {
+	writeErr := errors.New("storage write failed")
+	for _, name := range []string{"caller budget", "cancellation during write", "storage failure"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			queue := NewMemTaskStorage().(*memTaskStorage)
+			calls, writes := 0, 0
+			storage := taskCompletionStorage{TaskStorage: queue, complete: func(writeCtx context.Context, run SQLTaskRun) (int, error) {
+				calls++
+				received, ok := writeCtx.Deadline()
+				require.True(t, ok)
+				if calls == 1 {
+					// Simulate a legal write that needs more than five seconds,
+					// without sleeping for its storage budget.
+					if received.Before(deadline.Add(-20 * time.Second)) {
+						return 0, context.DeadlineExceeded
+					}
+					require.Equal(t, deadline, received)
+					if name == "storage failure" {
+						return 0, writeErr
+					}
+					if name == "cancellation during write" {
+						cancel()
+						return 0, writeCtx.Err()
+					}
+				} else {
+					require.Equal(t, "cancellation during write", name)
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					require.NoError(t, writeCtx.Err())
+					require.LessOrEqual(t, time.Until(received), 5*time.Second)
+				}
+				writes++
+				return queue.CompleteSQLTaskRun(writeCtx, run)
+			}}
+			service := NewTaskService(runtime.DefaultRuntime(), storage)
+			t.Cleanup(func() { require.NoError(t, service.Close()) })
+			sqlTask := mustAddSQLTaskForExecutorTest(t, queue, func(task *SQLTask) {
+				task.GateCondition = ""
+				task.RetryLimit = 1
+			})
+			executorStub := &fakeInternalExecutor{}
+			executor := NewSQLTaskExecutor(func() ie.InternalExecutor { return executorStub }, service, "cn-test")
+			err := executor.ExecuteContext(ctx, newSQLTaskContextForTest(sqlTask, SQLTaskTriggerManual), true)
+			require.Len(t, executorStub.execSQLs, 1, "finalization must not replay task SQL")
+			runs := mustGetTestSQLTaskRun(t, queue, 1, WithTaskIDCond(EQ, sqlTask.TaskID))
+			if name == "storage failure" {
+				require.ErrorIs(t, err, writeErr)
+				require.Contains(t, err.Error(), "after SQL task statements completed")
+				require.Equal(t, 1, calls)
+				require.Zero(t, writes)
+				require.Equal(t, SQLTaskStatusRunning, runs[0].Status)
+				return
+			}
+			require.NoError(t, err)
+			expectedCalls := 1
+			if name == "cancellation during write" {
+				expectedCalls = 2
+			}
+			require.Equal(t, expectedCalls, calls)
+			require.Equal(t, 1, writes)
+			require.Equal(t, SQLTaskStatusSuccess, runs[0].Status)
+		})
+	}
 }
