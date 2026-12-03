@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -29,19 +30,25 @@ import (
 
 	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -1042,8 +1049,8 @@ func TestReserveConnAndClose(t *testing.T) {
 
 func TestSessionTempTableMap(t *testing.T) {
 	ses := &Session{
-		tempTables:    make(map[string]string),
-		tempTablesRev: make(map[string]string),
+		tempTables:    make(map[tempTableEntry]string),
+		tempTablesRev: make(map[string]tempTableEntry),
 	}
 
 	assert.Equal(t, uint64(0), ses.GetTempTableVersion())
@@ -1177,40 +1184,58 @@ func TestSession_Cleanup(t *testing.T) {
 	assert.Equal(t, ses.txnHandler.txnCtx, ctx4)
 }
 
-type tempTableCloseExecutor struct {
-	BackgroundExec
-	entered chan<- string
-	release <-chan struct{}
-	closed  chan struct{}
+type tempTableSQLExecutor struct {
+	executor.SQLExecutor
+	exec func(context.Context, string, executor.Options) (executor.Result, error)
 }
 
-func (e *tempTableCloseExecutor) Exec(_ context.Context, sql string) error {
-	e.entered <- sql
-	<-e.release
-	return nil
+func (e *tempTableSQLExecutor) Exec(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+	return e.exec(ctx, sql, opts)
 }
 
-func (e *tempTableCloseExecutor) Close() { close(e.closed) }
+func installTempTableSQLExecutor(t *testing.T, ses *Session, sqlExec *tempTableSQLExecutor) {
+	t.Helper()
+	rt := runtime.ServiceRuntime(ses.GetService())
+	previous, exists := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, sqlExec)
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.InternalSQLExecutor, sqlExec)
+		}
+	})
+}
 
 func TestSessionCloseJoinsTempTableCleanup(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	ses.AddTempTable("db1", "temp1", "__mo_tmp_test_db1_temp1")
-	entered, release, executorClosed := make(chan string, 1), make(chan struct{}), make(chan struct{})
-	executor := &tempTableCloseExecutor{entered: entered, release: release, closed: executorClosed}
-	stub := gostub.Stub(&NewBackgroundExec, func(_ context.Context, _ FeSession, _ ...*BackgroundExecOption) BackgroundExec {
-		return executor
-	})
-	defer stub.Reset()
+	ses.GetTxnHandler().txnCtxCancel()
 
-	closed := make(chan bool, 1)
+	resultPool := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(resultPool) })
+	resultBatch := batch.NewWithSize(1)
+	resultBatch.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	t.Cleanup(func() { resultBatch.Clean(resultPool) })
+	require.NoError(t, vector.AppendFixed(resultBatch.Vecs[0], int64(1), false, resultPool))
+	require.Positive(t, resultPool.CurrNB()+resultPool.OnHeapCurrNB())
+
+	type dropCall struct {
+		ctx context.Context
+		sql string
+	}
+	entered, release := make(chan dropCall, 1), make(chan struct{})
+	installTempTableSQLExecutor(t, ses, &tempTableSQLExecutor{
+		exec: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
+			entered <- dropCall{ctx: ctx, sql: sql}
+			<-release
+			return executor.Result{Mp: resultPool, Batches: []*batch.Batch{resultBatch}}, nil
+		},
+	})
+	closed := make(chan struct{})
 	go func() {
 		ses.Close()
-		select {
-		case <-executorClosed:
-			closed <- true
-		default:
-			closed <- false
-		}
+		close(closed)
 	}()
 	released := false
 	defer func() {
@@ -1218,15 +1243,19 @@ func TestSessionCloseJoinsTempTableCleanup(t *testing.T) {
 			close(release)
 		}
 		select {
-		case <-executorClosed:
+		case <-closed:
 		case <-time.After(5 * time.Second):
-			t.Error("temporary table executor did not close")
+			t.Error("session did not finish closing")
 		}
 	}()
 
 	select {
-	case sql := <-entered:
-		require.Contains(t, sql, "__mo_tmp_test_db1_temp1")
+	case call := <-entered:
+		require.Contains(t, call.sql, "__mo_tmp_test_db1_temp1")
+		require.NoError(t, call.ctx.Err(), "final cleanup owns a fresh budget")
+		deadline, ok := call.ctx.Deadline()
+		require.True(t, ok)
+		require.LessOrEqual(t, time.Until(deadline), time.Minute)
 	case <-time.After(5 * time.Second):
 		t.Fatal("temporary table cleanup did not start")
 	}
@@ -1239,9 +1268,98 @@ func TestSessionCloseJoinsTempTableCleanup(t *testing.T) {
 	close(release)
 	released = true
 	select {
-	case finished := <-closed:
-		require.True(t, finished, "session resources must outlive the cleanup executor")
+	case <-closed:
+		require.Zero(t, resultPool.CurrNB()+resultPool.OnHeapCurrNB(), "cleanup must release the SQL result")
+		require.Nil(t, ses.GetMemPool(), "session resources must be released after cleanup")
 	case <-time.After(5 * time.Second):
 		t.Fatal("session did not finish closing")
+	}
+}
+
+func TestResetTempTableCleanupKeepsOldOwnerUntilSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "healthy"},
+		{name: "caller cancellation", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newTestSession(t, gomock.NewController(t))
+			const db, alias, realName = "Case.Db", "Temp1", "__mo_tmp_test_Case.Db_Temp1"
+			ses.AddTempTable(db, alias, realName)
+			minCommit := timestamp.Timestamp{PhysicalTime: 42}
+			ses.lastCommitTS = minCommit
+			ses.rm = &RoutineManager{sessionManager: queryservice.NewSessionManager()}
+			manager := ses.rm.sessionManager
+			manager.AddSession(ses)
+
+			protocol := ses.GetResponser().MysqlRrWr()
+			protocol.SetStr(DBNAME, db)
+			routine := NewRoutine(t.Context(), protocol, &config.FrontendParameters{})
+			routine.setSession(ses)
+			ses.rt = routine
+			t.Cleanup(routine.cancelRoutineFunc)
+
+			budget, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancelCause(budget)
+			defer cancel(nil)
+			cause := errors.New("reset canceled by its caller")
+			deadline, _ := ctx.Deadline()
+			calls := 0
+			sqlExec := &tempTableSQLExecutor{
+				exec: func(dropCtx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+					calls++
+					require.Equal(t, "DROP TABLE IF EXISTS "+quoteIdentifierForSQL(db)+"."+quoteIdentifierForSQL(realName), sql)
+					dropDeadline, ok := dropCtx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, deadline, dropDeadline)
+					require.Equal(t, minCommit, opts.MinCommittedTS())
+					require.Equal(t, ses.GetTenantInfo().GetTenantID(), opts.AccountID())
+					require.True(t, opts.HasAccountID())
+					require.Zero(t, opts.LowerCaseTableNames())
+					if tc.cancel && calls == 1 {
+						cancel(cause)
+						return executor.Result{}, dropCtx.Err()
+					}
+					return executor.Result{}, nil
+				},
+			}
+			installTempTableSQLExecutor(t, ses, sqlExec)
+			t.Cleanup(func() {
+				current := routine.getSession()
+				if current != nil && current.GetMemPool() != nil {
+					sqlExec.exec = func(context.Context, string, executor.Options) (executor.Result, error) {
+						return executor.Result{}, nil
+					}
+					current.ReserveConn()
+					current.Close()
+				}
+			})
+
+			err := routine.resetSessionWithContext(ctx, "", &query.ResetSessionResponse{})
+			require.Equal(t, 1, calls)
+			if tc.cancel {
+				require.ErrorIs(t, err, cause)
+				require.Same(t, ses, routine.getSession())
+				require.Equal(t, db, protocol.GetStr(DBNAME))
+				require.Equal(t, []queryservice.Session{ses}, manager.GetAllSessions())
+				name, exists := ses.GetTempTable(db, alias)
+				require.True(t, exists)
+				require.Equal(t, realName, name)
+				require.NotNil(t, ses.GetMemPool())
+
+				err = routine.resetSessionWithContext(budget, "", &query.ResetSessionResponse{})
+				require.Equal(t, 2, calls, "the retained owner must retry the drop")
+			}
+			require.NoError(t, err)
+			current := routine.getSession()
+			require.NotSame(t, ses, current)
+			require.Equal(t, []queryservice.Session{current}, manager.GetAllSessions())
+			_, exists := current.GetTempTable(db, alias)
+			require.False(t, exists)
+			require.Nil(t, ses.GetMemPool())
+		})
 	}
 }
