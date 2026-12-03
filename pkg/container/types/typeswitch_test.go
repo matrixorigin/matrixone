@@ -114,7 +114,7 @@ func TestTypeSwitchFamilies(t *testing.T) {
 // typeSwitchFamilyMembers returns, per family, its members from the T constants of
 // types.go.
 func typeSwitchFamilyMembers(t *testing.T) map[string][]string {
-	f, err := parser.ParseFile(token.NewFileSet(), "types.go", nil, 0)
+	f, err := parser.ParseFile(token.NewFileSet(), "types.go", nil, parser.SkipObjectResolution)
 	require.NoError(t, err)
 	var consts []string
 	for _, d := range f.Decls {
@@ -167,7 +167,9 @@ func scanTypeSwitches(t *testing.T, root string, families map[string][]string) (
 		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		// The scan reads syntax and comments only; it never uses the parser's
+		// deprecated identifier resolution. Still parse every Go source file.
+		f, err := parser.ParseFile(fset, path, nil, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}
