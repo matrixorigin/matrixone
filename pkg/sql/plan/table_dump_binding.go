@@ -518,10 +518,11 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if item.kind == "generated" || item.kind == "check" {
 		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
 	}
-	if mode&tableDumpBindingReleasedRandomBytes != 0 {
-		bindCtx = function.WithReleasedRandomBytesForTableDump(bindCtx)
-		mode &^= tableDumpBindingReleasedRandomBytes
+	if mode&tableDumpBindingReleasedRandomBytes != 0 ||
+		item.kind == "check" && mode&tableDumpBindingReleasedBitCount == tableDumpBindingReleasedBitCount {
+		bindCtx = function.WithV42TableDumpBinding(bindCtx)
 	}
+	mode &^= tableDumpBindingReleasedRandomBytes
 	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)

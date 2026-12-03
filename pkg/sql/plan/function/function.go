@@ -689,7 +689,7 @@ func getFunctionByName(
 	}
 
 	check := f.checkArgumentTypesWidening(args, stringDomainModes)
-	releasedRandomBytes := r.fid == RANDOM_BYTES && ReleasedRandomBytesForTableDump(ctx)
+	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
 		check = fixedTypeMatch(f.Overloads[:2], args)

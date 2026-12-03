@@ -124,9 +124,8 @@ func releasedV1ColumnComparisonMatches(ctx context.Context, table *planpb.TableD
 		colSource, literalSource = literalSource, colSource
 		colArg, literalArg = literalArg, colArg
 	}
-	// Older binders could narrow a fitting constant to the column, while a
-	// newer binder can widen the column for the same comparison. Widening
-	// preserves order, equality and NULL for the entire integer domain.
+	// Each binding may choose a different integer domain. The column's
+	// implicit conversion must preserve every value and NULL.
 	comparisonType := colArg.Typ.Id
 	if colArg.GetCol() == nil {
 		colArg = releasedV1ImplicitCastInput(colArg)
@@ -139,7 +138,8 @@ func releasedV1ColumnComparisonMatches(ctx context.Context, table *planpb.TableD
 		return false
 	}
 	if types.T(col.Typ.Id).IsInteger() {
-		return literalArg.Typ.Id == comparisonType && releasedV1IntegerLiteralMatches(ctx, literalSource, literalArg, col.Typ)
+		return !isMediumIntPlanType(col.Typ) && literalArg.Typ.Id == comparisonType &&
+			releasedV1IntegerLiteralMatches(ctx, literalSource, literalArg)
 	}
 	literal, ok := literalSource.(*tree.NumVal)
 	return (id == function.EQUAL || id == function.NOT_EQUAL) && releasedV1BytewiseColumn(col, colArg) &&
@@ -178,11 +178,10 @@ func releasedV1BytewiseColumn(col *planpb.ColDef, arg *planpb.Expr) bool {
 		IsReleasedV1TableDumpBytewiseVarchar(arg.Typ) && !arg.Typ.PadSpace
 }
 
-// A comparison binder may cast the literal to the column type. Check the
-// cast target and prove the source token fits, including a signed literal's
-// unary operation. The original column domain bounds the literal even when
-// the comparison itself executes in a wider integer type.
-func releasedV1IntegerLiteralMatches(ctx context.Context, source tree.Expr, arg *planpb.Expr, target planpb.Type) bool {
+// The bound argument records the comparison domain. Verify the original
+// literal (including its sign) and that its conversion to this domain is exact.
+func releasedV1IntegerLiteralMatches(ctx context.Context, source tree.Expr, arg *planpb.Expr) bool {
+	domain := arg.Typ
 	token, ok := bareLiteralWithOptionalSign(source)
 	if !ok || (token.ValType != tree.P_int64 && token.ValType != tree.P_uint64) {
 		return false
@@ -205,20 +204,25 @@ func releasedV1IntegerLiteralMatches(ctx context.Context, source tree.Expr, arg 
 	if unary, ok := source.(*tree.UnaryExpr); ok {
 		op := "unary_plus"
 		if unary.Op == tree.UNARY_MINUS {
-			value, signed := literalSignedValue(literal.GetLit())
-			if !signed || value == math.MinInt64 {
-				return false
-			}
 			op = "unary_minus"
-			literal = makePlan2Int64ConstExprWithType(-value)
 		}
 		var err error
 		expected, err = BindFuncExprImplByPlanExpr(ctx, op, []*planpb.Expr{expected})
 		if err != nil {
 			return false
 		}
+		// Reuse the binder's canonical literal whenever it folds the sign.
+		if expected.GetLit() != nil {
+			literal = expected
+		} else if unary.Op == tree.UNARY_MINUS {
+			value, signed := literalSignedValue(literal.GetLit())
+			if !signed || value == math.MinInt64 {
+				return false
+			}
+			literal = makePlan2Int64ConstExprWithType(-value)
+		}
 	}
-	return sameTableDumpBoundExpression(arg, expected) && integerLiteralFitsAssignmentTarget(literal, target)
+	return sameTableDumpBoundExpression(arg, expected) && integerLiteralFitsAssignmentTarget(literal, domain)
 }
 
 func releasedV1ImplicitCastInput(expr *planpb.Expr) *planpb.Expr {

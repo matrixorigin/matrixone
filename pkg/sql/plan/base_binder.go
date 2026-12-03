@@ -9828,7 +9828,7 @@ func bindFuncExprImplByPlanExpr(
 						}
 						// v4.2 compared an integer expression to a column in the
 						// column's domain even when the expression could be wider.
-						return integerDomainFits(otherOid, colOid) || function.ReleasedRandomBytesForTableDump(ctx)
+						return integerDomainFits(otherOid, colOid) || function.V42TableDumpBinding(ctx)
 					}
 
 					if colOid.IsInteger() && otherOid.IsDecimal() {

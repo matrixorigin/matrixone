@@ -549,23 +549,39 @@ func TestLoadReleasedBitCountIntegerComparisons(t *testing.T) {
 	dir, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_integer_checks"))
 	require.NoError(t, err)
 	withBitCountDumpSession(t, "bit_count_integer_checks", func(s bitCountDumpSession) {
-		for _, tc := range []struct{ name, checksum string }{
-			{"integer_peers", "6610e2327c8f59e3e2b6583e17b3a6405db906c1d32f05e531b796b028847130"},
-			{"out_of_range", "92d0e054027140a363614c2afd0e3bdabfd4eba5ff71c874a5d45b38351458e8"},
+		for _, tc := range []struct {
+			name, checksum, rows string
+		}{
+			{name: "integer_peers", checksum: "6610e2327c8f59e3e2b6583e17b3a6405db906c1d32f05e531b796b028847130", rows: "3"},
+			{name: "out_of_range", checksum: "92d0e054027140a363614c2afd0e3bdabfd4eba5ff71c874a5d45b38351458e8", rows: "1"},
+			{name: "wide_peers", checksum: "1ba20d7ff8dc3970fa09ef6645f9c18d936ccae4823726018323eb32f73e86f2", rows: "3"},
+			{name: "mixed_uint64", checksum: "878aa58e7f44a80b58901037c98f88cf6b909e225eac59c554938b823d492ead"},
 		} {
 			path := filepath.Join(dir, tc.name)
 			manifest := readBitCountArchive(t, path, tc.checksum)
 			s.exec(manifest.CreateSQL)
 			load := fmt.Sprintf("load table %s from '%s' with release 'v4.2.9' checksum '%s'", tc.name, path, tc.checksum)
-			if tc.name == "out_of_range" {
+			if tc.rows == "" {
 				_, err := s.conn.ExecContext(s.ctx, load)
 				require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
-				s.scalar("select count(*) from out_of_range", "0")
+				s.scalar("select count(*) from "+tc.name, "0")
 				continue
 			}
 			s.exec(load)
+			s.scalar("select count(*) from "+tc.name, tc.rows)
 		}
-		s.scalar("select count(*) from integer_peers", "3")
+
+		// The archived SMALLINT predicate compares in BIGINT. Writes at both
+		// SMALLINT endpoints and a NULL preserve the released CHECK and count.
+		s.exec("insert into out_of_range(id,s,d) values (10,-32768,3.9),(11,32767,3.9),(12,null,null)")
+		s.scalar("select count(*) from out_of_range where id in (10,11) and b=1", "2")
+		s.scalar("select count(*) from out_of_range where id=12 and b is null", "1")
+		_, err := s.conn.ExecContext(s.ctx, "update out_of_range set d=2.9 where id=11")
+		require.ErrorContains(t, err, "constraint violation")
+		s.scalar("select count(*) from out_of_range where id=11 and d=3.9 and b=1", "1")
+
+		s.exec("insert into wide_peers(id,s,u,z,w,d) values (10,32767,65535,-9223372036854775808,18446744073709551615,3.9)")
+		s.scalar("select count(*) from wide_peers where id=10 and b=1 and w=18446744073709551615", "1")
 		s.exec("insert into integer_peers(id,s,u,d) values (10,-2,0,3.9),(11,2,18446744073709551615,3.9),(12,null,null,null)")
 		s.scalar("select count(*) from integer_peers where id in (10,11) and b=1", "2")
 		s.scalar("select count(*) from integer_peers where id=12 and b is null", "1")
