@@ -1225,8 +1225,10 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	scanTag := scanNode.BindingTags[0]
 	partType := scanNode.TableDef.Cols[partPos].Typ
 	ordinarySort := vecCtx.rankOption == nil
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
+	// Stored NULL vectors are not ANN candidates. Only relax the old
+	// restriction for a literal probe against the current source snapshot.
+	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
+	if nullableSource && (isAutoMode || vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
@@ -1252,6 +1254,14 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		lit := vecLitArg.GetLit()
 		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
+		}
+		// The reader checks width even on an empty or all-NULL source, where
+		// the relational expression need not evaluate a distance at all.
+		if nullableSource {
+			t := types.T(partType.Id)
+			if !t.IsArrayRelate() || partType.Width <= 0 || len(lit.GetVecVal()) != int(partType.Width)*t.ToType().GetArrayElementSize() {
+				return nil, nil
+			}
 		}
 	}
 
@@ -1283,7 +1293,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 
-	return &ivfIndexContext{
+	ivf := &ivfIndexContext{
 		vecCtx:          vecCtx,
 		metaDef:         metaDef,
 		idxDef:          idxDef,
@@ -1303,7 +1313,22 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		// Auto mode fields.
 		isAutoMode:      isAutoMode,
 		initialStrategy: mode,
-	}, nil
+	}
+	if nullableSource {
+		// Fetching an IVF candidate by SQL equality cannot distinguish signed zeros.
+		if types.T(pkType.Id).IsFloat() {
+			return nil, nil
+		}
+		// A lossy index score is a ranking key, not the SQL distance on the
+		// business row. Only expose a score we can convert to the source value.
+		if projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) {
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourceF32L2(ivf, async) {
+				return nil, err
+			}
+		}
+	}
+	return ivf, nil
 }
 
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
@@ -1367,12 +1392,17 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// IVF opens its internal tables by name in the current account.
+func ivfCanReadSourceByName(scan *plan.Node) bool {
+	ref := scan.ObjRef
+	return ref != nil && ref.SchemaName != "" && ref.SubscriptionName == "" && ref.PubInfo == nil &&
+		!IsSnapshotValid(ref.Snapshot) && !scan.TableDef.IsTemporary
+}
+
 // coveredIvfScalar describes a source equality that the entries query can
 // repeat in the statement transaction without changing its comparison.
 func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
-	ref := scan.ObjRef
-	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
-		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+	if !ivfCanReadSourceByName(scan) {
 		return nil
 	}
 	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
