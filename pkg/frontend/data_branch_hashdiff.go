@@ -165,7 +165,7 @@ func lcaProbeColumnLayout(
 		if _, ok := targetOnly[targetIdx]; ok {
 			continue
 		}
-		targetCol := dataBranchColumnDefByName(targetDef, name)
+		targetCol := catalog.FindColumnByName(targetDef, name)
 		if targetCol == nil {
 			return lcaProbeLayout{}, moerr.NewInternalErrorNoCtxf(
 				"DATA BRANCH target column %q is unavailable", name,
@@ -177,7 +177,7 @@ func lcaProbeColumnLayout(
 		)
 		if targetIdx < len(lcaColNames) && lcaColNames[targetIdx] != "" {
 			lcaAttrName = lcaColNames[targetIdx]
-			lcaCol = dataBranchColumnDefByName(lcaDef, lcaAttrName)
+			lcaCol = catalog.FindColumnByName(lcaDef, lcaAttrName)
 			if lcaCol == nil {
 				// The LCA relation may also be a current endpoint whose visible
 				// name changed after the LCA snapshot. Keep the validated
@@ -193,9 +193,9 @@ func lcaProbeColumnLayout(
 			}
 		}
 		if lcaCol == nil {
-			lcaCol = dataBranchColumnDefByLogicalName(lcaDef, targetCol)
+			lcaCol = catalog.FindLineageColumnByName(lcaDef, targetCol)
 		}
-		candidate := dataBranchColumnDefByName(lcaDef, targetCol.Name)
+		candidate := catalog.FindColumnByName(lcaDef, targetCol.Name)
 		if candidate != nil &&
 			isDataBranchDerivedCompositePKColumn(lcaDef, targetDef, candidate, targetCol) {
 			// A rebuilt composite-key column can reuse the former RowID's
@@ -2954,8 +2954,8 @@ func isDataBranchDerivedCompositePKColumn(
 		if !strings.EqualFold(sourceName, targetName) {
 			return false
 		}
-		sourcePart := dataBranchColumnDefByName(sourceDef, sourceName)
-		targetPart := dataBranchColumnDefByName(targetDef, targetName)
+		sourcePart := catalog.FindColumnByName(sourceDef, sourceName)
+		targetPart := catalog.FindColumnByName(targetDef, targetName)
 		if sourcePart == nil || targetPart == nil ||
 			sourcePart.Typ.Id != targetPart.Typ.Id ||
 			!dataBranchColumnTypeAttributesEqual(sourcePart.Typ, targetPart.Typ) ||

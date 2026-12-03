@@ -16,6 +16,7 @@ package logtailreplay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -399,7 +400,8 @@ type AObjectHandle struct {
 
 	// blockPlans caches block-level commit-ts overlap decisions for objects.
 	// It is only populated when checkpoint-range mode enables block pruning.
-	blockPlans map[string]*aobjBlockPlan
+	snapshotReadPolicy engine.SnapshotReadPolicy
+	blockPlans         map[string]*aobjBlockPlan
 }
 
 type aobjBlockPlan struct {
@@ -422,20 +424,38 @@ type aobjBlockPlan struct {
 	evaluableSamples []string
 }
 
+type commitTSBlockNotEvaluableError struct {
+	object string
+}
+
+func (e *commitTSBlockNotEvaluableError) Error() string {
+	return fmt.Sprintf("commit-ts block metadata is not evaluable for object %s", e.object)
+}
+
+// IsCommitTSBlockNotEvaluable reports that exact range replay cannot recover
+// row commit timestamps from a compacted TN object. Callers that require net
+// visible-state semantics may rebuild the range from its boundary snapshots.
+func IsCommitTSBlockNotEvaluable(err error) bool {
+	var target *commitTSBlockNotEvaluableError
+	return errors.As(err, &target)
+}
+
 func NewAObjectHandle(ctx context.Context, p *baseHandle, isTombstone bool, start, end types.TS, objects []*objectio.ObjectEntry, fs fileservice.FileService, mp *mpool.MPool) *AObjectHandle {
+	snapshotReadPolicy := engine.SnapshotReadPolicyFromContext(ctx)
 	handle := &AObjectHandle{
-		isTombstone: isTombstone,
-		start:       start,
-		end:         end,
-		objects:     objects,
-		fs:          fs,
-		mp:          mp,
-		p:           p,
-		cache:       make([]*batch.Batch, 0),
-		blks:        make([]types.Blockid, 0),
-		blockPlans:  make(map[string]*aobjBlockPlan),
+		snapshotReadPolicy: snapshotReadPolicy,
+		isTombstone:        isTombstone,
+		start:              start,
+		end:                end,
+		objects:            objects,
+		fs:                 fs,
+		mp:                 mp,
+		p:                  p,
+		cache:              make([]*batch.Batch, 0),
+		blks:               make([]types.Blockid, 0),
+		blockPlans:         make(map[string]*aobjBlockPlan),
 		coalesceReads: engine.PKFilterFromContext(ctx) != nil ||
-			engine.SnapshotReadPolicyFromContext(ctx) == engine.SnapshotReadPolicyVisibleState,
+			snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState,
 	}
 	return handle
 }
@@ -560,10 +580,11 @@ func (h *AObjectHandle) finishBlockPlanPrefetch(prefetch *aobjPlanPrefetch) {
 // shouldReadBlock decides whether one block may contain rows in [start, end].
 //
 // For checkpoint-range recovery of TN-created non-appendable objects, this
-// method uses commit-ts zonemap to skip irrelevant blocks. PK column zonemaps
-// can also prune persisted data and tombstone blocks. If strict commit-ts mode
-// is enabled and its zonemap is unavailable, it returns ErrFileNotFound so the
-// caller can fall back to exact visible-state reconstruction.
+// method uses commit-ts zonemap to skip irrelevant blocks. When strict replay
+// cannot determine commit timestamps, checkpoint consumers retain their
+// history-gap recovery signal. Visible-state consumers can distinguish the
+// missing metadata and reconstruct changes from their boundary snapshots.
+// PK column zonemaps can also prune persisted data and tombstone blocks.
 func (h *AObjectHandle) shouldReadBlock(
 	ctx context.Context,
 	obj *objectio.ObjectEntry,
@@ -606,6 +627,9 @@ func (h *AObjectHandle) shouldReadBlock(
 				zap.Strings("non-evaluable-samples", plan.nonEvaluableSamples),
 				zap.Strings("evaluable-samples", plan.evaluableSamples),
 			)
+			if h.snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState {
+				return false, &commitTSBlockNotEvaluableError{object: obj.ObjectName().String()}
+			}
 			return false, moerr.NewFileNotFoundNoCtx(obj.ObjectName().String())
 		}
 		return true, nil
