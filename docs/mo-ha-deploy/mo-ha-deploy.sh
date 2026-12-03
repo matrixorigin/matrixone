@@ -1215,12 +1215,11 @@ stage_teardown(){
 check_query(){ LC_ALL=C timeout -k 1 "$CHECK_QUERY_TIMEOUT" "$@"; }
 check_crm_prop(){
   local name="$1" expected="$2" mismatch="$3" value
-  if ! value="$(check_query crm_attribute --type crm_config --query --name "$name" 2>/dev/null |
-    sed -n 's/.*value=\(.*\)/\1/p' | tail -1)"; then
+  if ! value="$(check_query crm_attribute --type crm_config --query --name "$name" \
+    --default "$expected" --quiet 2>/dev/null)" || [ -z "$value" ]; then
     bad "$name 查询失败或超时"
     return
   fi
-  case "$value" in ""|"(null)"|unset) value="$expected" ;; esac
   if [ "$value" = "$expected" ]; then ok "$name=$value"; else "$mismatch" "$name=$value"; fi
 }
 
