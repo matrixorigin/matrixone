@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -55,6 +57,7 @@ type ivfIndexContext struct {
 	params          string
 	nThread         int64
 	nProbe          int64
+	probesAllLists  bool
 	pushdownEnabled bool
 	addNullRows     bool
 
@@ -1322,6 +1325,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		params:          idxDef.IndexAlgoParams,
 		nThread:         nThread.(int64),
 		nProbe:          nProbe,
+		probesAllLists:  totalLists > 0 && nProbe >= totalLists,
 		pushdownEnabled: (mode == "pre"),
 		addNullRows:     addNullRows,
 
@@ -1517,14 +1521,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if err != nil {
 		return nodeID, err
 	}
-	if distRange != nil {
-		// An exact WHERE bound needs the current source vector in its original precision.
-		// A quantized or asynchronously maintained entry can straddle that bound.
-		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		if asyncIndex || quantization.Exists() {
-			return nodeID, nil
-		}
-	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 	if err != nil {
 		return 0, err
@@ -1560,8 +1556,31 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
 		coveredBounds = distRange
 		coveredScalar = coveredIvfScalar(scanNode, filtersWithoutRange[0])
-		// The source or the covered entries search evaluates the original L2.
-		// A squared storage bound can reject a qualifying float32 distance.
+	}
+	// The explicit PRE producer below copies remainingFilters before ranking.
+	// If it enforces the complete source range, the reader must not round it again.
+	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
+		// PRE matches floating keys by numeric equality and reads current IVF
+		// entries. Keep the source sort when either can change row identity.
+		if types.T(ivfCtx.pkType.Id).IsFloat() || IsSnapshotValid(scanNode.ScanSnapshot) {
+			return nodeID, nil
+		}
+		// A projected ORDER BY slot is rewritten to the IVF score below. For
+		// VECF32 its square root can differ from the SQL L2 used by WHERE.
+		if childNode != nil {
+			return nodeID, nil
+		}
+		distRange = nil
+	} else if distRange != nil {
+		// An exact WHERE bound needs the current source vector in its original precision.
+		// A quantized or asynchronously maintained entry can straddle that bound.
+		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
+		if asyncIndex || quantization.Exists() {
+			return nodeID, nil
+		}
+	}
+	if coveredBounds != nil {
+		// Covered entries search applies the original L2 range before ranking.
 		distRange = nil
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
@@ -2139,6 +2158,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	projNode.Children[0] = sortByID
 
+	projectedScore := orderByScore[0].Expr
+	if ordinaryOrder && !useSourceDistance && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+		// Match the SQL distance only in the projection above the final sort.
+		// The unrounded score remains the key for both Top-K stages.
+		projectedScore = &plan.Expr{
+			Typ: makeSimplePlan2Type(types.T_float64),
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{
+					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
+					ObjName: "_ivf_f32_l2_score",
+				},
+				Args: []*plan.Expr{projectedScore},
+			}},
+		}
+	}
+
 	if canIndexOnly {
 		scanToTFMap := buildIvfScanToTableFuncMap(candidateTag, tableFuncIncludeColumns, scanNode)
 		if childNode != nil {
@@ -2146,7 +2181,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			projMap := make(map[[2]int32]*plan.Expr)
 			for i, proj := range childNode.ProjectList {
 				if i == int(sortIdx) {
-					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 					continue
 				}
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = replaceColumnsForExpr(DeepCopyExpr(proj), scanToTFMap)
@@ -2160,7 +2195,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projMap := make(map[[2]int32]*plan.Expr)
 		for i, proj := range childNode.ProjectList {
 			if i == int(sortIdx) {
-				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 			} else {
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = proj
 			}
@@ -2215,6 +2250,34 @@ func (builder *QueryBuilder) ivfCandidatesWithNulls(ctx *BindContext, scan, ivf 
 	rightID := builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{nullID}, BindingTags: []int32{rightTag}, ProjectList: right}, ctx)
 	builder.addNameByColRef(outTag, ivf.TableDef)
 	return builder.appendNode(&plan.Node{NodeType: plan.Node_UNION_ALL, Children: []int32{leftID, rightID}, BindingTags: []int32{outTag}, ProjectList: out}, ctx), outTag, nil
+}
+
+func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
+	if async || gpumode.GpuMode || ivf.origFuncName != metric.DistFn_L2Distance ||
+		types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	for _, arg := range ivf.vecCtx.distFnExpr.Args {
+		if types.T(arg.Typ.Id) != types.T_array_float32 {
+			return false
+		}
+	}
+	q, _ := sonic.GetFromString(ivf.params, catalog.Quantization)
+	if !q.Exists() {
+		return true
+	}
+	name, err := q.String()
+	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
+}
+
+func projectsIvfOrderScore(proj, child *plan.Node, order *plan.Expr) bool {
+	orderCol := order.GetCol()
+	if child == nil || orderCol == nil || orderCol.RelPos != child.BindingTags[0] {
+		return false
+	}
+	refs := make(map[[2]int32]int)
+	increaseRefCntForExprList(proj.ProjectList, 1, refs)
+	return refs[[2]int32{orderCol.RelPos, orderCol.ColPos}] != 0
 }
 
 func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type, pkName string) *plan.Expr {
@@ -2424,4 +2487,26 @@ func extractColRefs(expr *plan.Expr, tag int32, colRefCnt map[[2]int32]int) {
 			extractColRefs(sub, tag, colRefCnt)
 		}
 	}
+}
+
+// A PRE key producer can evaluate the original L2 predicate before LIMIT.
+// Reapplying it in a reader that ranks by squared L2 can lose keys at a
+// float32 rounding boundary. Keep the reader range when the producer only
+// enforces a scalar domain or the entries have different distance semantics.
+func (builder *QueryBuilder) ivfPreSourceOwnsL2Range(ivf *ivfIndexContext, filters []*plan.Expr, bounds *plan.DistRange, async bool) bool {
+	if bounds == nil || len(filters) == 0 || !ivf.pushdownEnabled || async || gpumode.GpuMode ||
+		ivf.vecCtx.rankOption.GetMode() != "pre" || ivf.vecCtx.hasMembership ||
+		ivf.origFuncName != metric.DistFn_L2Distance || types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
+		name, err := q.String()
+		// Explicit quantization previously kept a source sort. A partial
+		// probe can miss every qualifying key in an unprobed list.
+		if err != nil || !strings.EqualFold(name, "float32") || !ivf.probesAllLists {
+			return false
+		}
+	}
+	_, sourceRange := builder.getDistRangeFromFilters(filters, ivf.partPos, ivf.origFuncName, ivf.vecLitArg)
+	return proto.Equal(sourceRange, bounds)
 }
