@@ -214,17 +214,21 @@ func New(
 }
 
 func (e *Engine) Close() error {
+	e.CloseMoTableStats()
 	err := e.CloseLocalInsertObjects()
 	gcErr := e.CloseStatementObjects()
 	if e.gcPool != nil {
 		_ = e.gcPool.ReleaseTimeout(time.Second * 3)
 	}
 
-	e.dynamicCtx.Close()
 	e.cloneTxnCache = nil
 	e.ccprTxnCache = nil
 
 	return errors.Join(err, gcErr)
+}
+
+func (e *Engine) CloseMoTableStats() {
+	e.dynamicCtx.Close()
 }
 
 // CloseLocalInsertObjects is called after the CN has drained its pipelines.

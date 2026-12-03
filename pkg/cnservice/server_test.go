@@ -124,6 +124,68 @@ type statementObjectCloseEngine struct {
 	closeObjects func() error
 }
 
+type statsDrainEngine struct {
+	engine.Engine
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (e statsDrainEngine) CloseMoTableStats() {
+	close(e.entered)
+	<-e.release
+}
+
+func TestServiceCloseDrainsStatsBeforeTransactionDependencies(t *testing.T) {
+	moruntime.RunTest(t.Name(), func(rt moruntime.Runtime) {
+		ctrl := gomock.NewController(t)
+		locks := mock_lock.NewMockLockService(ctrl)
+		locks.EXPECT().Close().Return(nil).Times(2)
+		stats := statsDrainEngine{entered: make(chan struct{}), release: make(chan struct{})}
+		txnClient := mock_frontend.NewMockTxnClient(ctrl)
+		txnClient.EXPECT().Close().DoAndReturn(func() error {
+			select {
+			case <-stats.release:
+				return nil
+			default:
+				return errors.New("transaction client closed before statistics drained")
+			}
+		})
+		autoIncrement := mock_incr.NewMockAutoIncrementService(ctrl)
+		autoIncrement.EXPECT().Close().Do(func() {
+			select {
+			case <-stats.release:
+			default:
+				t.Error("auto-increment closed before statistics drained")
+			}
+		})
+		s := &service{
+			cfg: &Config{UUID: t.Name()}, logger: zap.NewNop(),
+			stopper: stopper.NewStopper(t.Name()), mo: closeErrorMOServer{},
+			server: closeOnlyRPCServer{}, lockService: locks, storeEngine: stats,
+			_txnClient: txnClient, incrservice: autoIncrement,
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		select {
+		case <-stats.entered:
+		case <-time.After(time.Second):
+			t.Fatal("statistics drain did not start")
+		}
+		select {
+		case <-closed:
+			t.Fatal("CN closed before statistics drained")
+		default:
+		}
+		close(stats.release)
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("CN did not finish closing")
+		}
+	})
+}
+
 func (e statementObjectCloseEngine) CloseStatementObjects() error { return e.closeObjects() }
 
 func TestCloseStatementObjectsForwardsFailureAndAllowsOtherEngines(t *testing.T) {

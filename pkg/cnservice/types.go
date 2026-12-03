@@ -684,6 +684,8 @@ type service struct {
 		mu      sync.Mutex
 		wg      sync.WaitGroup
 		closing bool
+		ctx     context.Context
+		cancel  context.CancelFunc
 	}
 	// udfService is used to handle non-sql udf
 	udfService       udf.Service

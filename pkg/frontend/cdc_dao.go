@@ -582,8 +582,7 @@ func (t *CDCDao) syncCommitTimestamp(ctx context.Context) error {
 		return nil
 	}
 
-	txnClient.SyncLatestCommitTS(maxCommitTS)
-	return nil
+	return txnClient.SyncLatestCommitTS(ctx, maxCommitTS)
 }
 
 var ForeachQueriedRow = func(

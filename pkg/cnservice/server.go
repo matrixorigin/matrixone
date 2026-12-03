@@ -266,7 +266,9 @@ func NewService(
 	}
 	defer func() {
 		if err != nil {
+			_ = srv.mo.Stop()
 			srv.cancelEngine()
+			srv.stopMoTableStats()
 		}
 	}()
 
@@ -452,17 +454,15 @@ func (s *service) closeService() error {
 	s.closeOnce.Do(func() {
 		defer logutil.LogClose(s.logger, "cnservice")()
 
-		s.stopper.Stop()
-
 		s.closeErr = closeCNServiceSteps(
+			// Signal both owners before joining either: their tasks may wait on
+			// each other. Task storage can use this CN's SQL frontend.
+			s.stopTaskOwners,
 			s.closeQueryService,
 			s.stopFrontend,
 			s.closeBootstrapService,
-			// Frontend shutdown stops accepting interactive work, while stopTask
-			// drains scheduled ingestion statements. Only after both producers have
-			// stopped may the MongoDB pool disconnect clients still leased by a
-			// MongoScan operator.
-			s.stopTask,
+			s.closeTaskHolder,
+			s.stopMoTableStats,
 			s.closeMongoDBRuntime,
 			s.closePipelineAdmission,
 			s.server.Close,
@@ -505,6 +505,13 @@ func (s *service) closeService() error {
 		)
 	})
 	return s.closeErr
+}
+
+func (s *service) stopMoTableStats() error {
+	if storage, ok := s.storeEngine.(interface{ CloseMoTableStats() }); ok {
+		storage.CloseMoTableStats()
+	}
+	return nil
 }
 
 func (s *service) closePipelineAdmission() error {
@@ -807,11 +814,14 @@ func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, ai
 	}
 	if err != nil {
 		cancelEngine()
+		s.stopMoTableStats()
 		return err
 	}
 	s.cancelEngine = cancelEngine
 
-	s.createMOServer(ctx, pu, aicm)
+	// The frontend must remain available while admitted tasks write their
+	// terminal records during shutdown, even after the startup caller cancels.
+	s.createMOServer(engineCtx, pu, aicm)
 	return nil
 }
 

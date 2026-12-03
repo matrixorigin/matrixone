@@ -64,10 +64,14 @@ func (s *service) initQueryService() error {
 		}
 	}
 
+	shutdown := s.queryShutdownContext()
+	rpcConfig := s.cfg.RPC
+	rpcConfig.CodecOptions = append(append([]morpc.CodecOption(nil), rpcConfig.CodecOptions...), morpc.WithCodecDecodeContext(shutdown))
 	var err error
 	s.queryService, err = queryservice.NewQueryService(s.cfg.UUID,
-		s.queryServiceListenAddr(), s.cfg.RPC)
+		s.queryServiceListenAddr(), rpcConfig)
 	if err != nil {
+		s.queryHandlers.cancel()
 		return err
 	}
 	s.initQueryCommandHandler()
@@ -122,6 +126,7 @@ func (s *service) addQueryCommandHandler(
 	method query.CmdMethod,
 	handler func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error,
 ) {
+	s.queryShutdownContext()
 	s.queryService.AddHandleFunc(method, func(ctx context.Context, req *query.Request, resp *query.Response, buf *morpc.Buffer) error {
 		s.queryHandlers.mu.Lock()
 		if s.queryHandlers.closing {
@@ -135,9 +140,21 @@ func (s *service) addQueryCommandHandler(
 	}, false)
 }
 
+func (s *service) queryShutdownContext() context.Context {
+	s.queryHandlers.mu.Lock()
+	defer s.queryHandlers.mu.Unlock()
+	if s.queryHandlers.ctx == nil {
+		s.queryHandlers.ctx, s.queryHandlers.cancel = context.WithCancel(context.Background())
+	}
+	return s.queryHandlers.ctx
+}
+
 func (s *service) closeQueryService() error {
 	s.queryHandlers.mu.Lock()
 	s.queryHandlers.closing = true
+	if s.queryHandlers.cancel != nil {
+		s.queryHandlers.cancel()
+	}
 	s.queryHandlers.mu.Unlock()
 
 	var err error
@@ -206,7 +223,10 @@ func (s *service) handleFaultInjection(ctx context.Context, req *query.Request, 
 
 func (s *service) handleMoTableStats(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
 	e := s.storeEngine.(*disttae.Engine)
-	ret := e.HandleMoTableStatsCtl(req.CtlMoTableStatsRequest.Cmd)
+	ret, err := e.HandleMoTableStatsCtl(ctx, req.CtlMoTableStatsRequest.Cmd)
+	if err != nil {
+		return err
+	}
 	resp.CtlMoTableStatsResponse = query.CtlMoTableStatsResponse{
 		Resp: ret,
 	}
@@ -389,8 +409,7 @@ func (s *service) handleGetTxnInfo(ctx context.Context, req *query.Request, resp
 }
 
 func (s *service) handleSyncCommit(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {
-	s._txnClient.SyncLatestCommitTS(req.SycnCommit.LatestCommitTS)
-	return nil
+	return s._txnClient.SyncLatestCommitTS(ctx, req.SycnCommit.LatestCommitTS)
 }
 
 func (s *service) handleGetMinTimestamp(ctx context.Context, req *query.Request, resp *query.Response, _ *morpc.Buffer) error {

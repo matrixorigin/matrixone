@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -1105,19 +1106,18 @@ func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	inFlight := make(chan struct{})
+	canceled := make(chan struct{})
 	release := make(chan struct{})
 	autoIncrement.EXPECT().Reload(gomock.Any(), uint64(1)).DoAndReturn(func(ctx context.Context, _ uint64) error {
 		close(inFlight)
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return ctx.Err()
 	})
 	request := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 1}}
 	reloadDone := make(chan error, 1)
-	go func() { reloadDone <- reload(ctx, request, &query.Response{}, nil) }()
+	go func() { reloadDone <- reload(s.queryShutdownContext(), request, &query.Response{}, nil) }()
 	select {
 	case <-inFlight:
 	case <-ctx.Done():
@@ -1137,6 +1137,11 @@ func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("query ingress did not close")
 	}
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("admitted query was not canceled")
+	}
 
 	late := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 2}}
 	require.True(t, moerr.IsMoErrCode(reload(ctx, late, &query.Response{}, nil), moerr.ErrServiceUnavailable))
@@ -1148,7 +1153,7 @@ func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
 	close(release)
 	select {
 	case err := <-reloadDone:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-ctx.Done():
 		t.Fatal("reload did not finish")
 	}
@@ -1157,6 +1162,63 @@ func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
 		require.ErrorIs(t, err, closeErr)
 	case <-ctx.Done():
 		t.Fatal("query service did not finish closing")
+	}
+}
+
+func TestSyncCommitWaitStopsOnCallerOrQueryShutdown(t *testing.T) {
+	for _, stop := range []string{"caller", "shutdown"} {
+		t.Run(stop, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ingress := mock_query.NewMockQueryService(ctrl)
+			txn := mock_frontend.NewMockTxnClient(ctrl)
+			s := &service{queryService: ingress, _txnClient: txn}
+			var handler func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error
+			ingress.EXPECT().AddHandleFunc(query.CmdMethod_SyncCommit, gomock.Any(), false).
+				Do(func(_ query.CmdMethod, fn func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error, _ bool) {
+					handler = fn
+				})
+			s.addQueryCommandHandler(query.CmdMethod_SyncCommit, s.handleSyncCommit)
+			started, stopped := make(chan struct{}), make(chan struct{})
+			ts := timestamp.Timestamp{PhysicalTime: 100}
+			txn.EXPECT().SyncLatestCommitTS(gomock.Any(), ts).DoAndReturn(func(ctx context.Context, _ timestamp.Timestamp) error {
+				close(started)
+				<-ctx.Done()
+				close(stopped)
+				return ctx.Err()
+			})
+			ctx, cancel := context.WithCancel(s.queryShutdownContext())
+			defer cancel()
+			req := &query.Request{SycnCommit: &query.SyncCommitRequest{LatestCommitTS: ts}}
+			result := make(chan error, 1)
+			go func() { result <- handler(ctx, req, &query.Response{}, nil) }()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("sync commit did not enter the timestamp wait")
+			}
+			ingress.EXPECT().Close().DoAndReturn(func() error {
+				select {
+				case <-stopped:
+					return nil
+				case <-time.After(time.Second):
+					return errors.New("query transport closed before its handler stopped")
+				}
+			})
+			if stop == "caller" {
+				cancel()
+				select {
+				case err := <-result:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(time.Second):
+					t.Fatal("sync commit ignored caller cancellation")
+				}
+			}
+			require.NoError(t, s.closeQueryService())
+			if stop == "shutdown" {
+				require.ErrorIs(t, <-result, context.Canceled)
+			}
+			require.True(t, moerr.IsMoErrCode(handler(context.Background(), req, &query.Response{}, nil), moerr.ErrServiceUnavailable))
+		})
 	}
 }
 

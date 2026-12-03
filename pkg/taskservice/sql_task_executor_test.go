@@ -534,6 +534,43 @@ type finishRunFailingTaskStorage struct {
 	completeCalls int
 }
 
+type cancellationCheckingTaskStorage struct {
+	TaskStorage
+	finalized bool
+}
+
+func (s *cancellationCheckingTaskStorage) CompleteSQLTaskRun(ctx context.Context, run SQLTaskRun) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return 0, moerr.NewInternalErrorNoCtx("missing finalization deadline")
+	}
+	s.finalized = true
+	return s.TaskStorage.CompleteSQLTaskRun(ctx, run)
+}
+
+func TestSQLTaskCancellationFinalizesRun(t *testing.T) {
+	store := NewMemTaskStorage().(*memTaskStorage)
+	storage := &cancellationCheckingTaskStorage{TaskStorage: store}
+	ts := NewTaskService(runtime.DefaultRuntime(), storage)
+	defer func() { require.NoError(t, ts.Close()) }()
+	sqlTask := mustAddSQLTaskForExecutorTest(t, store, func(task *SQLTask) { task.GateCondition = "" })
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeInternalExecutor{execHook: func(context.Context, string, ie.SessionOverrideOptions) error {
+		cancel()
+		return context.Canceled
+	}}
+	executor := NewSQLTaskExecutor(func() ie.InternalExecutor { return fake }, ts, "cn-test")
+	err := executor.ExecuteContext(ctx, newSQLTaskContextForTest(sqlTask, SQLTaskTriggerManual), true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, storage.finalized)
+	runs, err := store.QuerySQLTaskRun(context.Background(), WithTaskIDCond(EQ, sqlTask.TaskID))
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, SQLTaskStatusFailed, runs[0].Status)
+}
+
 func (s *finishRunFailingTaskStorage) CompleteSQLTaskRun(context.Context, SQLTaskRun) (int, error) {
 	s.completeCalls++
 	return 0, moerr.NewInternalErrorNoCtx("finish failed")

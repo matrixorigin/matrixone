@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -90,6 +91,12 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 
 	var lastErr error
 	for attempt := 1; attempt <= sqlTask.RetryLimit+1; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
 		run := SQLTaskRun{
 			TaskID:        sqlTask.TaskID,
 			TaskName:      sqlTask.TaskName,
@@ -137,7 +144,7 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 				return nil
 			}
 
-			timedOut := ctx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")
+			timedOut := errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")
 			if timedOut {
 				run.Status = SQLTaskStatusTimeout
 			} else {
@@ -233,7 +240,11 @@ func (e *SQLTaskExecutor) finishRun(ctx context.Context, run *SQLTaskRun, execEr
 	if timedOut {
 		run.Status = SQLTaskStatusTimeout
 	}
-	return e.taskService.GetStorage().CompleteSQLTaskRun(ctx, *run)
+	// The run has already been admitted. Give its terminal record a bounded
+	// chance to persist after cancellation, before the task owner is drained.
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return e.taskService.GetStorage().CompleteSQLTaskRun(finishCtx, *run)
 }
 
 func toBool(value any) (bool, error) {

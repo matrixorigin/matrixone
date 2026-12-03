@@ -960,21 +960,20 @@ func (client *txnClient) GetLatestCommitTS() timestamp.Timestamp {
 	return client.adjustTimestamp(timestamp.Timestamp{})
 }
 
-func (client *txnClient) SyncLatestCommitTS(ts timestamp.Timestamp) {
-	client.updateLastCommitTS(context.TODO(), nil, TxnEvent{Txn: txn.TxnMeta{CommitTS: ts}}, nil)
+func (client *txnClient) SyncLatestCommitTS(ctx context.Context, ts timestamp.Timestamp) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client.updateLastCommitTS(ctx, nil, TxnEvent{Txn: txn.TxnMeta{CommitTS: ts}}, nil)
 	if client.timestampWaiter != nil {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), time.Minute*5, moerr.CauseSyncLatestCommitT)
+		ctx, cancel := context.WithTimeoutCause(ctx, time.Minute*5, moerr.CauseSyncLatestCommitT)
 		defer cancel()
-		for {
-			_, err := client.timestampWaiter.GetTimestamp(ctx, ts)
-			if err == nil {
-				break
-			}
-			err = moerr.AttachCause(ctx, err)
-			client.logger.Fatal("wait latest commit ts failed", zap.Error(err))
+		if _, err := client.WaitLogTailAppliedAt(ctx, ts); err != nil {
+			return moerr.AttachCause(ctx, err)
 		}
 	}
 	client.atomic.forceSyncCommitTimes.Add(1)
+	return nil
 }
 
 func (client *txnClient) GetSyncLatestCommitTSTimes() uint64 {

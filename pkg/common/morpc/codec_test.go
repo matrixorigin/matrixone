@@ -202,6 +202,32 @@ func TestCodecRejectsTruncatedInternalMessageBody(t *testing.T) {
 	}
 }
 
+func TestDecodeContextUsesServerLifetimeAndWireDeadline(t *testing.T) {
+	requestCtx, cancelRequest := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelRequest()
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	defer cancelServer()
+	encoder := NewMessageCodec("", func() Message { return &codecBodyMessage{} })
+	decoder := NewMessageCodec("", func() Message { return &codecBodyMessage{} }, WithCodecDecodeContext(serverCtx))
+	wire := buf.NewByteBuf(32)
+	require.NoError(t, encoder.Encode(RPCMessage{Ctx: requestCtx, Message: &codecBodyMessage{id: 1}}, wire, nil))
+	value, ok, err := decoder.Decode(wire)
+	require.NoError(t, err)
+	require.True(t, ok)
+	request := value.(RPCMessage)
+	defer request.Cancel()
+	deadline, ok := request.Ctx.Deadline()
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(time.Minute), deadline, time.Second)
+	cancelServer()
+	select {
+	case <-request.Ctx.Done():
+		require.ErrorIs(t, request.Ctx.Err(), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("decoded request did not stop with its server")
+	}
+}
+
 func TestCodecRejectsOversizedDecompressedBody(t *testing.T) {
 	const maxBodySize = 1024
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
