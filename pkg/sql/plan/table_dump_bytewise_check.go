@@ -83,6 +83,14 @@ func releasedV1BytewiseCheckMatches(
 		return args != nil && releasedV1BytewiseCheckMatches(table, e.Expr, args[0], native)
 	case *tree.ComparisonExpr:
 		return releasedV1BytewiseComparisonMatches(table, e, bound)
+	case *tree.IsNullExpr:
+		return releasedV1BytewiseNullTestMatches(table, e.Expr, bound, function.ISNULL)
+	case *tree.IsNotNullExpr:
+		return releasedV1BytewiseNullTestMatches(table, e.Expr, bound, function.ISNOTNULL)
+	case *tree.IsUnknownExpr:
+		return releasedV1BytewiseNullTestMatches(table, e.Expr, bound, function.ISNULL)
+	case *tree.IsNotUnknownExpr:
+		return releasedV1BytewiseNullTestMatches(table, e.Expr, bound, function.ISNOTNULL)
 	default:
 		return false
 	}
@@ -114,8 +122,22 @@ func releasedV1BytewiseComparisonMatches(table *planpb.TableDef, ast *tree.Compa
 		colSource, literalSource = literalSource, colSource
 		colArg, literalArg = literalArg, colArg
 	}
-	name, ok := colSource.(*tree.UnresolvedName)
-	if !ok || name.Star || name.NumParts != 1 {
+	if !releasedV1BytewiseColumnMatches(table, colSource, colArg) {
+		return false
+	}
+	literal, ok := literalSource.(*tree.NumVal)
+	return ok && literal.ValType == tree.P_char && releasedV1BytewiseLiteralMatches(literalArg, literal.String())
+}
+
+func releasedV1BytewiseNullTestMatches(table *planpb.TableDef, source tree.Expr, bound *planpb.Expr, id int32) bool {
+	// Both released and current overload zero read only the null bitmap.
+	args := releasedV1CheckOverloadArgs(bound, id, 1)
+	return args != nil && releasedV1BytewiseColumnMatches(table, source, args[0])
+}
+
+func releasedV1BytewiseColumnMatches(table *planpb.TableDef, source tree.Expr, colArg *planpb.Expr) bool {
+	name, ok := unwrapParenExpr(source).(*tree.UnresolvedName)
+	if !ok || colArg == nil || name.Star || name.NumParts != 1 {
 		return false
 	}
 	ref := colArg.GetCol()
@@ -129,8 +151,7 @@ func releasedV1BytewiseComparisonMatches(table *planpb.TableDef, ast *tree.Compa
 		colArg.Typ.Charset != col.Typ.Charset || colArg.Typ.Width != col.Typ.Width {
 		return false
 	}
-	literal, ok := literalSource.(*tree.NumVal)
-	return ok && literal.ValType == tree.P_char && releasedV1BytewiseLiteralMatches(literalArg, literal.String())
+	return true
 }
 
 func releasedV1BytewiseLiteralMatches(expr *planpb.Expr, text string) bool {

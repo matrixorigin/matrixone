@@ -475,6 +475,67 @@ func TestLoadReleasedBitCountBytewiseArchives(t *testing.T) {
 	})
 }
 
+func TestLoadReleasedBitCountBytewiseNullChecks(t *testing.T) {
+	fixtures, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_bytewise"))
+	require.NoError(t, err)
+	cases := []struct {
+		name, checksum, want, refusal string
+	}{
+		{name: "text_null", checksum: "97be54d010c37aa81b22545ceea0b5b5133dc09628dda5b66b35a99164e1d27b", want: "2"},
+		{name: "text_not_null", checksum: "e2c2d09493e3a10a87b6a45cb7ae45b9969bd061a1ec538ba588e1e8853aec1f", want: "2"},
+		{name: "reported_text_null", checksum: "1a90a0844a26a17e28e733569529c58e8f5dec499f7d906e4bb51b8f5f4c5437", want: "2"},
+		{name: "compound_text_null", checksum: "56595ceef1b563234ba7bbc10f71c015d49c86dd0c0d7c055c4a7c656ff044f6", want: "4"},
+		{name: "text_null_aliases", checksum: "67662c44b3a177313e0ee9061e9ca47684b8fa0ccdbb9cc2acbf6b94e46e907f", refusal: "legacy table dump cannot verify persisted expression bindings"},
+		{name: "null_with_cast", checksum: "d027f7b600e1381975fa41f6773963644b0952cc38c8c06862483317e2f1f275", refusal: "requires a collation-independent schema"},
+		{name: "null_with_function", checksum: "f26d327270730e772d605c67b8e94cb0caf95913890e4fe2d00c4bd172b78031", refusal: "requires a collation-independent schema"},
+		{name: "text_null_alias_ops", checksum: "c16dbb86ccfd0d9ee90bbd01b88f0a27cf33c9ce92080ff4956be82594fafad3", want: "2"},
+	}
+
+	withBitCountDumpSession(t, "bit_count_bytewise_null_checks", func(s bitCountDumpSession) {
+		for _, tc := range cases {
+			archive := filepath.Join(fixtures, tc.name)
+			manifest := readBitCountArchive(t, archive, tc.checksum)
+			s.exec(manifest.CreateSQL + " COLLATE=utf8mb4_bin")
+			load := fmt.Sprintf("load table %s from '%s' with release 'v4.2.8' checksum '%s'", tc.name, archive, tc.checksum)
+			_, err := s.conn.ExecContext(s.ctx, load)
+			if tc.refusal != "" {
+				require.ErrorContains(t, err, tc.refusal)
+				s.scalar("select count(*) from "+tc.name, "0")
+				continue
+			}
+			require.NoError(t, err, load)
+			s.scalar("select count(*) from "+tc.name, tc.want)
+		}
+
+		s.exec("insert into text_null(id,d,payload) values (10,-0.6,null)")
+		s.scalar("select b from text_null where id=10 and payload is null", "64")
+		_, err := s.conn.ExecContext(s.ctx, "insert into text_null(id,d,payload) values (11,3.9,'present')")
+		require.ErrorContains(t, err, "constraint violation")
+
+		s.exec("insert into text_not_null(id,d,payload) values (10,3.9,'')")
+		s.scalar("select b from text_not_null where id=10 and payload=''", "1")
+		_, err = s.conn.ExecContext(s.ctx, "insert into text_not_null(id,d,payload) values (11,3.9,null)")
+		require.ErrorContains(t, err, "constraint violation")
+
+		s.exec("insert into reported_text_null(id,d,payload) values (10,3.9,'FORBIDDEN'),(11,-0.6,null)")
+		s.scalar("select b from reported_text_null where id=11 and payload is null", "64")
+		_, err = s.conn.ExecContext(s.ctx, "insert into reported_text_null(id,d,payload) values (12,3.9,'forbidden')")
+		require.ErrorContains(t, err, "constraint violation")
+
+		s.exec("insert into compound_text_null(id,d,payload) values (10,3.9,'ok'),(11,-0.6,null)")
+		s.scalar("select b from compound_text_null where id=10", "1")
+		s.scalar("select b from compound_text_null where id=11", "64")
+		_, err = s.conn.ExecContext(s.ctx, "insert into compound_text_null(id,d,payload) values (12,-0.6,'ok')")
+		require.ErrorContains(t, err, "constraint violation")
+
+		s.exec("insert into text_null_alias_ops(id,d,payload) values (10,3.9,'ok'),(11,-0.6,null)")
+		s.scalar("select b from text_null_alias_ops where id=10", "1")
+		s.scalar("select b from text_null_alias_ops where id=11", "64")
+		_, err = s.conn.ExecContext(s.ctx, "insert into text_null_alias_ops(id,d,payload) values (12,-0.6,'ok')")
+		require.ErrorContains(t, err, "constraint violation")
+	})
+}
+
 func TestLoadV428BitCountCheckArchive(t *testing.T) {
 	const checksum = "3f94f1bba745eb421a471bf33c31829c9c58800b323a92adec0e1e8d269a0b6c"
 	archive, err := filepath.Abs(filepath.Join("testdata", "bit_count_v428_check_index", "check"))
