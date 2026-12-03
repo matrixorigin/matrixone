@@ -17,6 +17,7 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"testing/iotest"
 
@@ -61,6 +62,17 @@ func TestIOEntriesReader(t *testing.T) {
 	}
 	assert.Nil(t, iotest.TestReader(newIOEntriesReader(ctx, entries), []byte("abc")))
 
+}
+
+func TestReadToWriterPreservesFinalSourceError(t *testing.T) {
+	sentinel := errors.New("invalid source checksum")
+	var out bytes.Buffer
+	e := IOEntry{Size: 3, WriterForRead: &out, ToCacheData: exactReadTestDecoder(3)}
+	src := readerFunc(func(p []byte) (int, error) { return copy(p, "abc"), sentinel })
+	err := e.readToWriter(t.Context(), src, DefaultCacheDataAllocator(), "object")
+	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, "abc", out.String())
+	assert.Nil(t, e.CachedData)
 }
 
 func TestIOEntryString(t *testing.T) {

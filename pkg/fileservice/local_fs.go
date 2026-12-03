@@ -719,8 +719,9 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if err != nil {
 					return err
 				}
-				entry.Data = data
-				entry.Size = int64(len(data))
+				if err = entry.readFromBytes(ctx, data, l); err != nil {
+					return err
+				}
 
 			} else {
 				if cap(entry.Data) < int(entry.Size) {
@@ -740,10 +741,9 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if int64(n) != dataEntry.Size {
 					return moerr.NewUnexpectedEOFNoCtx(path.File)
 				}
-			}
-
-			if err = dataEntry.setCachedData(ctx, dataEntry.Data, l); err != nil {
-				return err
+				if err = dataEntry.setCachedData(ctx, dataEntry.Data, l); err != nil {
+					return err
+				}
 			}
 			fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
 

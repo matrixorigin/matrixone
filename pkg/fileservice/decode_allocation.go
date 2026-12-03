@@ -114,19 +114,19 @@ func (i *IOEntry) allocatorForDecode(fallback CacheDataAllocator) CacheDataAlloc
 
 // A late scan may reuse shared data only while its caller pins a write-once
 // object. Otherwise go straight to storage and keep the decode transient.
-func (v *IOVector) prepareFileRead(memory *MemCache) (storageOnly bool) {
-	policy := v.Policy
+func (i *IOVector) prepareFileRead(memory *MemCache) (storageOnly bool) {
+	policy := i.Policy
 	storageOnly = policy&(MemoryCacheNoEvict|PinnedObjectLifetime) == MemoryCacheNoEvict
 	if storageOnly {
 		policy |= SkipMemoryCacheWrites
 	}
-	v.prepareDecodeAllocation(memory, policy)
+	i.prepareDecodeAllocation(memory, policy)
 	return storageOnly
 }
 
-func (v *IOVector) prepareDecodeAllocation(memory *MemCache, policy Policy) {
-	for idx := range v.Entries {
-		entry := &v.Entries[idx]
+func (i *IOVector) prepareDecodeAllocation(memory *MemCache, policy Policy) {
+	for idx := range i.Entries {
+		entry := &i.Entries[idx]
 		entry.decodeAllocator = nil
 		if memory == nil || entry.done || entry.ToCacheData.Decode == nil {
 			continue

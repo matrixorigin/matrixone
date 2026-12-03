@@ -233,30 +233,12 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 			continue
 		}
 
-		if entry.Size == 0 {
-			return moerr.NewEmptyRangeNoCtx(path.File)
+		data, err := entry.sliceExtent(fsEntry.Data, 0, path.File)
+		if err != nil {
+			return err
 		}
-		if entry.Size < 0 {
-			entry.Size = int64(len(fsEntry.Data)) - entry.Offset
-		}
-		if entry.Size > int64(len(fsEntry.Data)) {
-			return moerr.NewUnexpectedEOFNoCtx(path.File)
-		}
-		data := fsEntry.Data[entry.Offset : entry.Offset+entry.Size]
-
-		if entry.WriterForRead == nil && entry.ReadCloserForRead == nil {
-			if int64(len(entry.Data)) < entry.Size || entry.Size < 0 {
-				entry.Data = data
-				if entry.Size < 0 {
-					entry.Size = int64(len(data))
-				}
-			} else {
-				copy(entry.Data, data)
-			}
-		}
-
-		if err := entry.deliverReadBytes(ctx, data, DefaultCacheDataAllocator()); err != nil {
-			return unwrapReadDestinationError(err)
+		if err := entry.readFromBytes(ctx, data, DefaultCacheDataAllocator()); err != nil {
+			return err
 		}
 
 		vector.Entries[i] = entry

@@ -669,10 +669,9 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 	}
 }
 
-// The same three-column request exercises each helper that copies IOEntry
-// values. Hold the first result to make overlap deterministic without sleeps.
+// Hold the first three-column result while a second read uses storage or a disk fill.
 func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
-	for _, path := range []string{"range", "stream", "individual"} {
+	for _, path := range []string{"range", "stream"} {
 		t.Run(path, func(t *testing.T) {
 			ctx := t.Context()
 			fs := newSelectedDecodeFS(t, path == "stream")
@@ -698,21 +697,10 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 					}
 					read := func(v *IOVector) {
 						original := reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer()
-						if path == "individual" {
-							scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(v, nil)
-							require.NoError(t, err)
-							require.NotNil(t, scope)
-							require.Nil(t, ticket)
-							require.False(t, attempted)
-							err = fs.readEntriesIndividually(ctx, v)
-							scope.finish()
-							require.NoError(t, err)
-						} else {
-							if path == "stream" {
-								require.True(t, fs.shouldStreamFullObjectToDiskCache(v))
-							}
-							require.NoError(t, fs.Read(ctx, v))
+						if path == "stream" {
+							require.True(t, fs.shouldStreamFullObjectToDiskCache(v))
 						}
+						require.NoError(t, fs.Read(ctx, v))
 						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer())
 					}
 					first, second := makeVector(), makeVector()
@@ -721,9 +709,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 					beforeRejections := admission.rejected.Load()
 					read(&first)
 					read(&second)
-					if path != "individual" {
-						require.Greater(t, admission.rejected.Load(), beforeRejections)
-					}
+					require.Greater(t, admission.rejected.Load(), beforeRejections)
 					owner := first.Entries[selected].CachedData
 					for i := range first.Entries {
 						require.Equal(t, []byte("abcdefghi")[3*i:3*i+3], second.Entries[i].CachedData.Bytes())

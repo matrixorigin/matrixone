@@ -1347,6 +1347,7 @@ func TestS3FSFullObjectDiskCacheFillDoesNotReturnWholeObjectDataWithCachedData(t
 				Size:        int64(len(data)),
 				ToCacheData: CacheOriginalData,
 			},
+			{Offset: 1, Size: 3, Data: []byte("????????"), ToCacheData: CacheOriginalData},
 		},
 	}
 	err = fs.Read(ctx, vec)
@@ -1356,6 +1357,8 @@ func TestS3FSFullObjectDiskCacheFillDoesNotReturnWholeObjectDataWithCachedData(t
 		assert.Equal(t, data, vec.Entries[0].CachedData.Bytes())
 	}
 	assert.Nil(t, vec.Entries[0].Data)
+	require.Equal(t, data[1:4], vec.Entries[1].Data)
+	require.Equal(t, data[1:4], vec.Entries[1].CachedData.Bytes())
 	assert.Equal(t, int64(1), pcSet.FileService.S3.Get.Load())
 	vec.Release()
 }
@@ -1800,6 +1803,107 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 	require.NoError(t, fs.Read(ctx, late))
 	defer late.Release()
 	require.Equal(t, reads, storage.readRanges()[len(reads):], "an unpinned read also fetches only the two requested bytes")
+}
+
+func TestS3FSSparseReadRanges(t *testing.T) {
+	const far = 9 << 20
+	root := t.TempDir()
+	fs := newReadContractFS(t, "S3", root, false).(*S3FS)
+	// A sparse object keeps the fixture small and makes the far byte distinct.
+	file, err := os.Create(path.Join(root, "object"))
+	require.NoError(t, err)
+	prefix := make([]byte, 127)
+	for i := range prefix {
+		prefix[i] = byte(i + 1)
+	}
+	_, err = file.Write(prefix)
+	require.NoError(t, err)
+	_, err = file.WriteAt([]byte{0xfe}, far)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	storage := fs.storage
+
+	for _, tc := range []struct {
+		name      string
+		n, stride int
+		wantBytes int64
+		policy    Policy
+	}{
+		{"adjacent", 127, 1, 128, MemoryCacheNoEvict},
+		{"many small gaps and one distant byte", 10, 2, 20, SkipAllCache},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meter := &cacheFillReadMeter{ObjectStorage: storage}
+			fs.storage = meter
+			var out bytes.Buffer
+			var reader io.ReadCloser
+			v := IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{
+				{Offset: far, Size: 1, WriterForRead: &out},
+			}}
+			for i := tc.n - 1; i >= 0; i-- {
+				v.Entries = append(v.Entries, IOEntry{Offset: int64(i * tc.stride), Size: 1})
+			}
+			v.Entries = append(v.Entries, IOEntry{Size: 2}, IOEntry{Size: 2, WriterForRead: &out, ReadCloserForRead: &reader, ToCacheData: CacheOriginalData})
+			defer v.Release()
+			require.NoError(t, fs.Read(t.Context(), &v))
+			for _, e := range v.Entries[1 : len(v.Entries)-1] {
+				require.Equal(t, prefix[e.Offset:e.Offset+e.Size], e.Data)
+			}
+			require.Equal(t, []byte{0xfe, 1, 2}, out.Bytes(), "write in caller order")
+			require.NotNil(t, reader)
+			b, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.NoError(t, reader.Close())
+			require.Equal(t, prefix[:2], b)
+			require.Equal(t, b, v.Entries[len(v.Entries)-1].CachedData.Bytes())
+			require.Equal(t, 2, meter.opens)
+			require.Equal(t, meter.opens, meter.closes)
+			require.Equal(t, tc.wantBytes, meter.bytes.Load())
+		})
+	}
+	t.Run("independent reader remains lazy", func(t *testing.T) {
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		var reader io.ReadCloser
+		v := IOVector{FilePath: "object", Policy: MemoryCacheNoEvict, Entries: []IOEntry{
+			{Size: 1 << 20, ReadCloserForRead: &reader}, {Offset: 1 << 20, Size: 1}, {Offset: far, Size: 1},
+		}}
+		defer v.Release()
+		require.NoError(t, fs.Read(t.Context(), &v))
+		require.NotNil(t, reader)
+		defer reader.Close()
+		require.EqualValues(t, 2, meter.bytes.Load(), "only the two buffered bytes should have been consumed")
+		var b [3]byte
+		_, err := io.ReadFull(reader, b[:])
+		require.NoError(t, err)
+		require.Equal(t, prefix[:3], b[:])
+	})
+	t.Run("bound requests and skip the largest hole", func(t *testing.T) {
+		f, err := os.OpenFile(path.Join(root, "object"), os.O_WRONLY, 0)
+		require.NoError(t, err)
+		v := IOVector{FilePath: "object", Policy: MemoryCacheNoEvict}
+		for i := range 10 {
+			offset := int64(i * far)
+			if i == 9 {
+				offset = 128 << 20
+			}
+			_, err := f.WriteAt([]byte{byte(i + 1)}, offset)
+			require.NoError(t, err)
+			v.Entries = append(v.Entries, IOEntry{Offset: offset, Size: 1})
+		}
+		require.NoError(t, f.Close())
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		defer v.Release()
+		require.NoError(t, fs.Read(t.Context(), &v))
+		for i := range v.Entries {
+			require.Equal(t, []byte{byte(i + 1)}, v.Entries[i].Data)
+		}
+		require.Equal(t, 8, meter.opens)
+		require.Equal(t, meter.opens, meter.closes)
+		require.EqualValues(t, 2*(far-1)+10, meter.bytes.Load(), "only two small gaps must be crossed")
+	})
+
 }
 
 func TestS3FSCacheFillDoesNotWaitForNonProducingLeader(t *testing.T) {

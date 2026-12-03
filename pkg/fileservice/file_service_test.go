@@ -117,6 +117,16 @@ func TestFileServiceLateReadObservesDeletionByAnotherInstance(t *testing.T) {
 	}
 }
 
+func exactReadTestDecoder(size int) CacheDataConstructor {
+	return CacheDataConstructor{Decode: func(ctx context.Context, r io.Reader, _ []byte, a CacheDataAllocator) (fscache.Data, error) {
+		b := make([]byte, size)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		return a.CopyToCacheData(ctx, b), nil
+	}}
+}
+
 // A named decoder returns different bytes from the raw extent. Prime it first,
 // then check each caller destination whether the bytes come from disk or storage.
 func TestFileServiceReadDestinations(t *testing.T) {
@@ -144,15 +154,19 @@ func TestFileServiceReadDestinations(t *testing.T) {
 				}
 				return v, err
 			}
-			_, err := read(0, IOEntry{})
+			// A cold mixed read must not publish the buffer tail to the next caller.
+			_, err := read(SkipDiskCache, IOEntry{Data: []byte("???????????")})
 			require.NoError(t, err)
+			value, err := read(SkipDiskCache, IOEntry{})
+			require.NoError(t, err)
+			require.Equal(t, "PAYLOAD", string(value.Entries[0].CachedData.Bytes()))
 			for _, policy := range []Policy{0, SkipDiskCache} {
 				t.Run(fmt.Sprintf("policy-%d", policy), func(t *testing.T) {
-					buf := make([]byte, len(raw))
+					buf := []byte("???????????")
 					v, err := read(policy, IOEntry{Data: buf})
 					require.NoError(t, err)
-					require.Equal(t, raw, string(buf))
-					require.NotNil(t, v.Entries[0].CachedData)
+					require.Equal(t, raw+"????", string(buf))
+					require.Equal(t, raw, string(v.Entries[0].Data))
 					require.Equal(t, "PAYLOAD", string(v.Entries[0].CachedData.Bytes()))
 
 					v, err = read(policy, IOEntry{Data: make([]byte, 0, 1)})
@@ -178,12 +192,26 @@ func TestFileServiceReadDestinations(t *testing.T) {
 					require.Equal(t, "PAYLOAD", string(v.Entries[0].CachedData.Bytes()))
 				})
 			}
-			t.Run("partial writer failure", func(t *testing.T) {
+			t.Run("read to end into a reused buffer", func(t *testing.T) {
+				buf := []byte("????????")
+				v := &IOVector{FilePath: "obj", Policy: SkipAllCache, Entries: []IOEntry{{Offset: 2, Size: -1, Data: buf, ToCacheData: decode}}}
+				defer v.Release()
+				require.NoError(t, fs.Read(ctx, v))
+				require.Equal(t, "yload???", string(buf))
+				require.Equal(t, "yload", string(v.Entries[0].Data))
+				require.Equal(t, "YLOAD", string(v.Entries[0].CachedData.Bytes()))
+			})
+			t.Run("writer failure", func(t *testing.T) {
 				for _, policy := range []Policy{0, SkipDiskCache} {
-					w := &replayPartialErrorWriter{err: context.DeadlineExceeded}
-					_, err := read(policy, IOEntry{WriterForRead: struct{ io.Writer }{w}})
-					require.Equal(t, w.err, err)
-					require.Equal(t, "pay", w.String(), "a sink that accepted bytes must not be retried")
+					for _, accepted := range []int{3, len(raw)} {
+						w := &failingWriter{limit: accepted, err: context.DeadlineExceeded}
+						v := &IOVector{FilePath: "obj", Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{{Size: int64(len(raw)), WriterForRead: w, ToCacheData: exactReadTestDecoder(len(raw))}}}
+						err := fs.Read(ctx, v)
+						t.Cleanup(v.ReleaseReadResultOnError)
+						require.Equal(t, w.err, err)
+						require.Equal(t, raw[:accepted], w.received.String())
+						require.Nil(t, v.Entries[0].CachedData)
+					}
 				}
 			})
 			t.Run("multiple entries and destinations", func(t *testing.T) {

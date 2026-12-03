@@ -165,7 +165,7 @@ func (i *IOVector) ioMergeKey() IOMergeKey {
 		Path:   i.FilePath,
 		Policy: i.Policy,
 	}
-	min, max, readFull := i.readRange()
+	min, max, readFull := i.readRange(true)
 	if readFull {
 		key.FullObject = true
 		return key

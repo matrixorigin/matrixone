@@ -69,77 +69,51 @@ func (i *IOVector) ReleaseReadResultOnError() {
 	}
 }
 
-func (i *IOVector) readRange() (min *int64, max *int64, readFull bool) {
-	readFull = i.Policy.CacheFullFile() &&
-		!i.Policy.Any(SkipDiskCache)
-
-	if readFull {
-		// full range
-		min = ptrTo[int64](0)
-		max = (*int64)(nil)
-
-	} else {
-		// minimal range
-		min, max = i.readMinimalRange()
+func (i *IOVector) readRange(allowFullFile bool) (start, end *int64, fullFile bool) {
+	if allowFullFile && i.Policy.CacheFullFile() && !i.Policy.Any(SkipDiskCache) {
+		return ptrTo[int64](0), nil, true
 	}
-
-	return
+	start, end = i.readMinimalRange()
+	return start, end, false
 }
 
-func (i *IOVector) readMinimalRange() (min *int64, max *int64) {
-	min = ptrTo(int64(math.MaxInt))
-	max = ptrTo(int64(0))
-	for _, entry := range i.Entries {
-		if entry.done {
+func (i *IOVector) readMinimalRange() (*int64, *int64) {
+	start, end := int64(math.MaxInt64), int64(0)
+	var toEOF bool
+	for idx := range i.Entries {
+		e := &i.Entries[idx]
+		if e.done {
 			continue
 		}
-		if entry.Offset < *min {
-			min = &entry.Offset
-		}
-		if entry.Size < 0 {
-			max = nil
-		}
-		if max != nil {
-			if end := entry.Offset + entry.Size; end > *max {
-				max = &end
-			}
+		start = min(start, e.Offset)
+		if e.Size < 0 {
+			toEOF = true
+		} else {
+			end = max(end, e.Offset+e.Size)
 		}
 	}
-	return
+	if toEOF {
+		return &start, nil
+	}
+	return &start, &end
 }
 
-// expensiveMinimalRangeRead reports whether collapsing the unfinished entries
-// into one range would fetch substantially more data than the caller requested.
-// Unknown or invalid ranges keep the existing fallback behavior.
-func (i *IOVector) expensiveMinimalRangeRead() (logicalBytes, spanBytes int64, expensive bool) {
-	minOffset := int64(math.MaxInt64)
-	maxEnd := int64(0)
-	n := 0
-	for _, entry := range i.Entries {
-		if entry.done {
+// Only a large, bounded window needs a second pass over requested sizes.
+func (i *IOVector) expensiveReadSpan(start, end *int64) (requested int64, expensive bool) {
+	if len(i.Entries) < 2 || end == nil || *start < 0 || *end-*start <= minExpensiveRangeReadSpan {
+		return 0, false
+	}
+	for idx := range i.Entries {
+		e := &i.Entries[idx]
+		if e.done {
 			continue
 		}
-		if entry.Offset < 0 || entry.Size <= 0 || entry.Offset > math.MaxInt64-entry.Size {
-			return 0, 0, false
+		if e.Size <= 0 || e.Offset > math.MaxInt64-e.Size || e.Size > math.MaxInt64/maxMinimalRangeReadAmplification-requested {
+			return 0, false
 		}
-		if logicalBytes > math.MaxInt64-entry.Size {
-			return 0, 0, false
-		}
-		n++
-		logicalBytes += entry.Size
-		minOffset = min(minOffset, entry.Offset)
-		maxEnd = max(maxEnd, entry.Offset+entry.Size)
+		requested += e.Size
 	}
-	if n < 2 || minOffset == math.MaxInt64 || maxEnd < minOffset {
-		return logicalBytes, 0, false
-	}
-	spanBytes = maxEnd - minOffset
-	if spanBytes <= minExpensiveRangeReadSpan ||
-		logicalBytes > math.MaxInt64/maxMinimalRangeReadAmplification {
-		return logicalBytes, spanBytes, false
-	}
-	return logicalBytes, spanBytes,
-		spanBytes > logicalBytes*maxMinimalRangeReadAmplification
+	return requested, *end-*start > requested*maxMinimalRangeReadAmplification
 }
 
 func (i *IOVector) size() *int64 {

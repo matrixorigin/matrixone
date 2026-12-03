@@ -233,16 +233,15 @@ func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry)
 		if err != nil {
 			return err
 		}
-		e.Data, e.Size = data, int64(len(data))
+		return e.readFromBytes(ctx, data, a)
+	}
+	if cap(e.Data) < int(e.Size) {
+		e.Data = make([]byte, e.Size)
 	} else {
-		if cap(e.Data) < int(e.Size) {
-			e.Data = make([]byte, e.Size)
-		} else {
-			e.Data = e.Data[:e.Size]
-		}
-		if _, err := io.ReadFull(readRange(), e.Data); err != nil {
-			return err
-		}
+		e.Data = e.Data[:e.Size]
+	}
+	if _, err := io.ReadFull(readRange(), e.Data); err != nil {
+		return err
 	}
 	return e.setCachedData(ctx, e.Data, a)
 }

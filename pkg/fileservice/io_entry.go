@@ -29,7 +29,11 @@ import (
 )
 
 func (i *IOEntry) wantsRawOutput() bool {
-	return i.Data != nil || i.WriterForRead != nil || i.ReadCloserForRead != nil
+	return i.Data != nil || i.hasStreamDestination()
+}
+
+func (i *IOEntry) hasStreamDestination() bool {
+	return i.WriterForRead != nil || i.ReadCloserForRead != nil
 }
 
 // An exact peer lookup already carries the writer's representation.
@@ -91,7 +95,9 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 	}
 	if w := i.WriterForRead; w != nil {
 		LogEvent(ctx, str_WriterForRead_Write_begin)
+		started := time.Now()
 		n, err := w.Write(data)
+		metric.FSReadDurationWriteToWriter.Observe(time.Since(started).Seconds())
 		LogEvent(ctx, str_WriterForRead_Write_end)
 		if err == nil && n != len(data) {
 			err = io.ErrShortWrite
@@ -108,6 +114,44 @@ func (i *IOEntry) deliverReadBytes(ctx context.Context, data []byte, allocator C
 		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(data))
 	}
 	return nil
+}
+
+// readFromBytes borrows an exact extent already materialized by storage.
+func (i *IOEntry) readFromBytes(ctx context.Context, data []byte, allocator CacheDataAllocator) error {
+	if err := i.deliverReadBytes(ctx, data, allocator); err != nil {
+		return unwrapReadDestinationError(err)
+	}
+	if !i.hasStreamDestination() {
+		if cap(i.Data) >= len(data) {
+			i.Data = append(i.Data[:0], data...)
+		} else {
+			i.Data = data[:len(data):len(data)]
+		}
+	}
+	if i.Size < 0 {
+		i.Size = int64(len(data))
+	}
+	return nil
+}
+
+// fileOffset is the file position of the first byte of data.
+func (i *IOEntry) sliceExtent(data []byte, fileOffset int64, file string) ([]byte, error) {
+	if i.Size == 0 {
+		return nil, moerr.NewEmptyRangeNoCtx(file)
+	}
+	start := i.Offset - fileOffset
+	end := int64(len(data))
+	if i.Size < 0 {
+		if start < 0 || start >= end {
+			return nil, moerr.NewEmptyRangeNoCtx(file)
+		}
+	} else {
+		if start < 0 || start > end || i.Size > end-start {
+			return nil, moerr.NewUnexpectedEOFNoCtx(file)
+		}
+		end = start + i.Size
+	}
+	return data[start:end:end], nil
 }
 
 // Cache backends may retry source or conversion failures. A caller's writer
@@ -127,20 +171,29 @@ func unwrapReadDestinationError(err error) error {
 // delivered, including when the requested range extends to EOF.
 func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) error {
 	if i.ToCacheData.Decode != nil {
-		r = io.TeeReader(r, i.WriterForRead)
-		if i.Size < 0 {
-			return i.decode(ctx, r, nil, allocator)
+		src := &errorRecordingReader{Reader: r}
+		r = src
+		limited := &io.LimitedReader{R: src, N: i.Size}
+		if i.Size >= 0 {
+			r = limited
 		}
-		limited := &io.LimitedReader{R: r, N: i.Size}
-		if err := i.decode(ctx, limited, nil, allocator); err != nil {
-			return err
+		dst := &errorRecordingWriter{Writer: i.WriterForRead}
+		err := i.decode(ctx, io.TeeReader(r, dst), nil, allocator)
+		// A decoder using io.ReadFull can consume the last byte and discard
+		// the error returned by the destination on that same write.
+		switch {
+		case dst.err != nil:
+			err = dst.err
+		case src.err != nil:
+			err = src.err
+		case err == nil && i.Size >= 0 && limited.N != 0:
+			err = moerr.NewUnexpectedEOFNoCtx(path)
 		}
-		if limited.N != 0 {
+		if err != nil && i.CachedData != nil {
 			i.CachedData.Release()
 			i.CachedData = nil
-			return moerr.NewUnexpectedEOFNoCtx(path)
 		}
-		return nil
+		return err
 	}
 	var buf []byte
 	put := ioBufferPool.Get(&buf)

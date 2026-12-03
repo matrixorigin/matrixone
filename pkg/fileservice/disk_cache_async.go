@@ -173,22 +173,6 @@ type diskCacheSourceError struct {
 func (e *diskCacheSourceError) Error() string { return e.err.Error() }
 func (e *diskCacheSourceError) Unwrap() error { return e.err }
 
-type diskCacheDestinationWriter struct {
-	io.Writer
-	err error
-}
-
-func (w *diskCacheDestinationWriter) Write(p []byte) (int, error) {
-	n, err := w.Writer.Write(p)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		w.err = err
-	}
-	return n, err
-}
-
 // Each async full-file writer spends its admission's disk reservation before
 // writing. If the source outgrows the budget, keep consuming it: a streaming
 // Read captures the caller's entries as it goes and must still see source errors.
@@ -271,19 +255,6 @@ func (d *DiskCache) sourceError(ctx context.Context, path string, err error) err
 			zap.Error(err), zap.String("path", path))
 	}
 	return &diskCacheSourceError{err: err}
-}
-
-type diskCacheSourceReader struct {
-	io.Reader
-	err error
-}
-
-func (r *diskCacheSourceReader) Read(buf []byte) (int, error) {
-	n, err := r.Reader.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.err = err
-	}
-	return n, err
 }
 
 func (d *DiskCache) initAsyncUpdates() {

@@ -888,13 +888,15 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	// Replay readers can write directly from the caller's input. Track the
 	// destination separately so cache write failures remain optional.
 	if wt, ok := from.(io.WriterTo); ok {
-		dest := &diskCacheDestinationWriter{Writer: dst}
+		dest := &errorRecordingWriter{Writer: dst}
 		_, err = wt.WriteTo(dest)
-		if err != nil && dest.err == nil {
+		if dest.err != nil {
+			err = dest.err
+		} else if err != nil {
 			return false, d.sourceError(ctx, diskPath, err)
 		}
 	} else {
-		source := &diskCacheSourceReader{Reader: from}
+		source := &errorRecordingReader{Reader: from}
 		var buf []byte
 		put := ioBufferPool.Get(&buf)
 		defer put.Put()
