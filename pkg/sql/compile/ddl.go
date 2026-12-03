@@ -3961,8 +3961,9 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	}
 
 	if c.alterCopyLineageReplacement {
-		// The successor and its retention snapshot are already in this
-		// transaction. Its live edge retains every ancestor of this source.
+		// Scoped COPY retires its exact source row. An active historical
+		// component already has its successor, and ordinary compaction
+		// handles expired owners independently of the replacement.
 		if err = c.markBranchTablesDeleted(strconv.FormatUint(tblID, 10)); err != nil {
 			return err
 		}

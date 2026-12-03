@@ -204,10 +204,18 @@ func (l *LockMeta) lockMetaRows(e engine.Engine, proc *process.Process, rel engi
 		return err
 	}
 	service := proc.GetLockService()
-	if !exactRows || keys.Length() < 2 || service == nil {
+	if keys.Length() < 2 || service == nil {
 		return lockKeys(keys)
 	}
-	limit := max(1, int(service.GetConfig().MaxLockRowCount))
+	cfg := service.GetConfig()
+	limit := keys.Length()
+	if exactRows {
+		limit = max(1, int(cfg.MaxLockRowCount))
+	} else if cfg.EnableRemoteLocalProxy {
+		// The shared-lock proxy accepts a single row. These metadata
+		// keys are already ordered by database and table name.
+		limit = 1
+	}
 	if keys.Length() <= limit {
 		return lockKeys(keys)
 	}

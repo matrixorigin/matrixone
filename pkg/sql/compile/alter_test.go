@@ -1539,6 +1539,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			require.NoError(t, c.compactExpiredAlterDataBranchLineage(now))
 			want := []string{metadataSQL, edgeSQL, snapshotSQL, pitrSQL}
 			if tc.wantDeletes {
+				want = append(want, databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}))
 				want = append(want, tc.wantSQLSuffix...)
 			}
 			require.Equal(t, want, spyExec.executedSQLs)
@@ -1584,6 +1585,7 @@ func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
 		alterDataBranchLineageEdgeSQL(),
 		alterDataBranchSnapshotSourceSQL(),
 		alterDataBranchPitrSourceSQL(),
+		databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}),
 		"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
 		"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%')",
 	}, executed)
