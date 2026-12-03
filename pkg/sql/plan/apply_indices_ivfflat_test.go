@@ -36,6 +36,27 @@ import (
 // Tests for prepareIvfIndexContext
 // ============================================================================
 
+func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
+	const query = "select id from equi_chunks%s order by l2_distance(v,%s) limit 2%s"
+	for _, tc := range []struct {
+		name, source, probe, hint string
+		indexed                   bool
+	}{
+		{"literal", "", "'[0,0]'", "", true},
+		{"force", "", "'[0,0]'", " by rank with option 'mode=force'", false},
+		{"null_probe", "", "cast(null as vecf32(2))", "", false},
+		{"wrong_width", "", "'[0,0,0]'", "", false},
+		{"historical", " {MO_TS = 1}", "'[0,0]'", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.source, tc.probe, tc.hint), false, false, func(ctx *customMockCompilerContext) {
+				ctx.tables["equi_chunks"].Cols[1].Typ.NotNullable = false
+			})
+			require.Equal(t, tc.indexed, len(equiVectorSearchNodes(q)) != 0)
+		})
+	}
+}
+
 func makeConsistentIvfMultiTableIndexForTest(indexName, idxAlgoParams string, parts []string) *MultiTableIndex {
 	clonedParts := append([]string(nil), parts...)
 	return &MultiTableIndex{
