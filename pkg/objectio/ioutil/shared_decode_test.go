@@ -51,9 +51,9 @@ type coordinatedTopNFS struct {
 }
 
 func (f *coordinatedTopNFS) Read(ctx context.Context, v *fileservice.IOVector) error {
-	selected := len(v.Entries) == 1 && v.Entries[0].DecodeSharing.Codec != ""
+	selected := len(v.Entries) == 1 && v.Entries[0].ShareDecoded
 	if selected && f.disableSharing {
-		v.Entries[0].DecodeSharing = fileservice.DecodeSharing{}
+		v.Entries[0].ShareDecoded = false
 	}
 	var beforeDisk, beforeS3 int64
 	if selected && f.counters != nil {

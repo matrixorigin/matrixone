@@ -136,9 +136,11 @@ insert into t4 values(6, "[13,13,0,0]", "6");
 insert into t4 values(7, "[111,111,111,0]", "7");
 insert into t4 values(8, "[112,112,112,0]", "8");
 insert into t4 values(9, NULL, "9");
+-- The unindexed sort includes the NULL distance.
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 3;
 
 create index idx4 using ivfflat on t4(b) lists=3 op_type "vector_l2_ops";
+-- With one probed list, ordinary ANN can return fewer than LIMIT rows.
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 
 insert into t4 values(10, "[114,114,114,0]", "10");
