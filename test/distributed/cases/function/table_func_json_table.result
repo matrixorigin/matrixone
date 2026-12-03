@@ -116,10 +116,19 @@ select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n 
 6  ¦  null
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
 not supported: JSON_TABLE reversed policies require parse-time diagnostics
-create view jt_values_view as select * from json_table('[1]', '$[*]' columns(n int path '$')) jt;
-select n from jt_values_view;
+create view jt_values_view as select * from json_table('[1]', '$[*]' columns(`a-b` int path '$')) jt;
+select `a-b` as n from jt_values_view;
 ➤ n[4,32,0]  𝄀
 1
+set @jt_replay_sql=(select concat('create view jt_values_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_values_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select `a-b` as n from jt_values_replay;
+➤ n[4,32,0]  𝄀
+1
+drop view jt_values_replay;
+set @jt_replay_sql=null;
 select jt.n from json_table('[{}]', '$[*]' columns(n int path '$.n' default '7' on empty)) jt;
 ➤ n[4,32,0]  𝄀
 7

@@ -52,8 +52,16 @@ select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n 
 insert into jt_sources values(5,concat('[',repeat('null,',8192),'5]')),(6,concat('[',repeat('null,',8192),'null]'));
 select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id where t.id>=5 order by t.id;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
-create view jt_values_view as select * from json_table('[1]', '$[*]' columns(n int path '$')) jt;
-select n from jt_values_view;
+-- Quoted column names survive star expansion and replay of the exported definition.
+create view jt_values_view as select * from json_table('[1]', '$[*]' columns(`a-b` int path '$')) jt;
+select `a-b` as n from jt_values_view;
+set @jt_replay_sql=(select concat('create view jt_values_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_values_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select `a-b` as n from jt_values_replay;
+drop view jt_values_replay;
+set @jt_replay_sql=null;
 -- Default admission cannot depend on whether a source row will be emitted.
 select jt.n from json_table('[{}]', '$[*]' columns(n int path '$.n' default '7' on empty)) jt;
 select jt.n from json_table('["bad"]', '$[*]' columns(n int path '$' default '8' on error)) jt;

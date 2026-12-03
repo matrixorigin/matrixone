@@ -176,6 +176,28 @@ func TestJSONTableFormatRoundTripSQLModes(t *testing.T) {
 	}
 }
 
+func TestJSONTableFormatQuotedColumnNames(t *testing.T) {
+	const sql = "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS(`a-b` INT PATH '$', " +
+		"`row``num` FOR ORDINALITY, NESTED PATH '$' COLUMNS(`select` INT EXISTS PATH '$'))) jt"
+	stmt, err := ParseOneWithSQLMode(t.Context(), sql, 1, "")
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	for _, opts := range [][]tree.FmtCtxOption{
+		{tree.WithViewDefinition()},
+		{tree.WithQuoteIdentifier(), tree.WithModeIndependentStringLiterals()},
+	} {
+		formatted := tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+		reparsed, err := ParseOneWithSQLMode(t.Context(), formatted, 1, "")
+		require.NoError(t, err, "reparse %q", formatted)
+		columns := jsonTableSpec(t, reparsed).Columns
+		require.Equal(t, "a-b", columns[0].Name)
+		require.Equal(t, "row`num", columns[1].Name)
+		require.Equal(t, "select", columns[2].Children[0].Name)
+		reparsed.Free()
+	}
+}
+
 func TestJSONTableRejectsDuplicatePolicies(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(n INT PATH '$' NULL ON EMPTY ERROR ON EMPTY)) jt`,
