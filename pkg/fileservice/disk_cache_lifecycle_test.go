@@ -1631,3 +1631,78 @@ func TestDeleteQueuesRemovalsAndWriteClears(t *testing.T) {
 		})
 	}
 }
+
+// With the removal queue full, canceled deletes of index entries whose earlier deletes are
+// still waiting to submit, and that have no publication in flight, share one sweep: the
+// queue stays within its bound plus the sweep after every caller returned.
+func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
+	ctx := context.Background()
+	fs, _, _ := newIndexObjectFS(t, true)
+	c := fs.indexFileCache
+	p := &c.disk.pub
+	p.jobs = make(chan *publication, 1)
+	held, release := holdPublisher(t, c.disk)
+	defer release()
+	put := func(name string) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.Put(ctx, name, indexCacheEntry([]byte("data")))
+			result <- err
+		}()
+		return result
+	}
+	firstPut := put("blocker")
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publisher did not reach the gate")
+	}
+	secondPut := put("queued")
+	require.Eventually(t, func() bool { return len(p.jobs) == 1 }, 5*time.Second, time.Millisecond)
+	filler := make([]string, publisherQueueSize)
+	for i := range filler {
+		filler[i] = fmt.Sprintf("filler-%d", i)
+	}
+	require.NoError(t, fs.deleteIndexObjects(ctx, filler))
+
+	const n = 12
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	waiters := make(chan error, n)
+	for i := range n {
+		name := fmt.Sprintf("target-%d", i)
+		go func() { waiters <- c.Delete(waitCtx, name) }()
+	}
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for i := range n {
+			path, err := c.disk.pathForDir(fmt.Sprintf("target-%d", i))
+			if err != nil || len(p.mu.inJobs[path]) == 0 {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "first deletes are waiting to submit")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for i := range n {
+		require.ErrorIs(t, c.Delete(canceled, fmt.Sprintf("target-%d", i)), context.Canceled)
+	}
+	// Let every waiting delete return while the publisher is still held. The
+	// retained queue must stay bounded after its callers have gone away.
+	cancelWait()
+	for range n {
+		require.ErrorIs(t, <-waiters, context.Canceled)
+	}
+	p.mu.Lock()
+	queued := p.mu.queued.Len()
+	p.mu.Unlock()
+	// Clean up before asserting so failures never leave a gated publisher behind.
+	release()
+	require.NoError(t, <-firstPut)
+	require.NoError(t, <-secondPut)
+	p.flush(ctx)
+	require.LessOrEqual(t, queued, publisherQueueSize+1,
+		"without publications of these entries, canceled deletes must share one sweep")
+}

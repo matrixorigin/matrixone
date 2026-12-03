@@ -7501,3 +7501,141 @@ func TestStreamedEntrySetsCachedData(t *testing.T) {
 		})
 	}
 }
+
+// serverProbeStorage counts the calls that reach the object storage server and fails them
+// when fail is set; with gate set, a read waits for it to close.
+type serverProbeStorage struct {
+	ObjectStorage
+	calls atomic.Int64
+	fail  bool
+	gate  chan struct{}
+	in    chan struct{}
+}
+
+func (p *serverProbeStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
+	p.calls.Add(1)
+	if p.gate != nil {
+		select {
+		case p.in <- struct{}{}:
+		default:
+		}
+		select {
+		case <-p.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if p.fail {
+		return nil, moerr.NewInternalErrorNoCtxf("server read of %s", key)
+	}
+	return p.ObjectStorage.Read(ctx, key, min, max)
+}
+
+func (p *serverProbeStorage) Stat(ctx context.Context, key string) (int64, error) {
+	p.calls.Add(1)
+	if p.fail {
+		return 0, moerr.NewInternalErrorNoCtxf("server stat of %s", key)
+	}
+	return p.ObjectStorage.Stat(ctx, key)
+}
+
+// A stream reads object storage only through the stream storage: under every policy, a
+// stream entry of a read the caches do not serve makes no request of the object storage
+// server, and does not wait for a read of the same object the server holds.
+func TestStreamsStayOutsideTheServer(t *testing.T) {
+	ctx := context.Background()
+	newFS := func(t *testing.T) (*S3FS, []byte) {
+		fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+			CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](8 << 20), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
+				DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { fs.Close(ctx) })
+		data := make([]byte, 1<<20)
+		for i := range data {
+			data[i] = byte(i % 251)
+		}
+		return fs, data
+	}
+	policies := []Policy{0, SkipAllCache, SkipDiskCache, SkipMemoryCache, SkipFullFilePreloads,
+		ColumnPrefetch, ExactRead, IndexFileObject, ExactColumnsRead}
+	const off = 1000
+
+	t.Run("no request", func(t *testing.T) {
+		fs, data := newFS(t)
+		type read struct {
+			name   string
+			policy Policy
+			size   int64
+			cache  bool
+			closer bool
+		}
+		reads := make([]read, 0, 6*len(policies))
+		for _, p := range policies {
+			for _, size := range []int64{-1, 4096} {
+				for _, k := range []struct{ cache, closer bool }{{false, true}, {false, false}, {true, false}} {
+					r := read{fmt.Sprintf("p%d-s%d-c%v-r%v", p, size+1, k.cache, k.closer), p, size, k.cache, k.closer}
+					reads = append(reads, r)
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: r.name, Policy: SkipAllCache,
+						Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+				}
+			}
+		}
+		probe := &serverProbeStorage{ObjectStorage: fs.server.raw, fail: true}
+		fs.server.raw = probe
+		for _, r := range reads {
+			var w bytes.Buffer
+			var rc io.ReadCloser
+			e := IOEntry{Offset: off, Size: r.size, WriterForRead: &w}
+			if r.closer {
+				e = IOEntry{Offset: off, Size: r.size, ReadCloserForRead: &rc}
+			}
+			if r.cache {
+				e.ToCacheData = CacheOriginalData
+			}
+			v := IOVector{FilePath: r.name, Policy: r.policy, Entries: []IOEntry{e}}
+			require.NoError(t, fs.Read(ctx, &v), r.name)
+			if rc != nil {
+				got, err := io.ReadAll(rc)
+				require.NoError(t, err)
+				require.NoError(t, rc.Close())
+				w.Write(got)
+			}
+			want := data[off:]
+			if r.size > 0 {
+				want = data[off : off+r.size]
+			}
+			require.Equal(t, want, w.Bytes(), r.name)
+			v.Release()
+		}
+		require.Zero(t, probe.calls.Load())
+	})
+
+	t.Run("no wait for a merged read", func(t *testing.T) {
+		for _, p := range []Policy{0, SkipFullFilePreloads, ColumnPrefetch, ExactRead} {
+			fs, data := newFS(t)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "obj", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			gate := make(chan struct{})
+			probe := &serverProbeStorage{ObjectStorage: fs.server.raw, gate: gate, in: make(chan struct{}, 1)}
+			fs.server.raw = probe
+			held := make(chan error, 1)
+			go func() {
+				v := IOVector{FilePath: "obj", Policy: p,
+					Entries: []IOEntry{{Offset: off, Size: 4096, ToCacheData: CacheOriginalData}}}
+				held <- fs.Read(ctx, &v)
+				v.Release()
+			}()
+			<-probe.in
+			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			var w bytes.Buffer
+			v := IOVector{FilePath: "obj", Policy: p, Entries: []IOEntry{{Offset: off, Size: 4096, WriterForRead: &w}}}
+			err := fs.Read(sctx, &v)
+			cancel()
+			close(gate)
+			require.NoError(t, <-held)
+			require.NoError(t, err, "policy %d: the stream waited for a read the server holds", p)
+			require.Equal(t, data[off:off+4096], w.Bytes())
+			v.Release()
+		}
+	})
+}

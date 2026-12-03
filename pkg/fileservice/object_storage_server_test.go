@@ -563,6 +563,60 @@ func TestWriteWithoutPartsStreams(t *testing.T) {
 	read.Release()
 }
 
+// Streamed writes to object storage without multipart upload hold no room of the server:
+// writes whose readers read the same file service finish while they hold every room's
+// worth of writes.
+func TestWritesWithoutPartsHoldNoRoom(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+		DisabledCacheConfig, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	src := bytes.Repeat([]byte{5}, 4096)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "src", Entries: []IOEntry{{Size: int64(len(src)), Data: src}}}))
+	const room = 2
+	fs.server = newObjectStorageServer(struct{ ObjectStorage }{fs.server.raw}, room)
+	// writing is done once every write reads its reader.
+	var writing sync.WaitGroup
+	writing.Add(room)
+	var wg sync.WaitGroup
+	errs := make([]error, room)
+	for i := range room {
+		pr, pw := io.Pipe()
+		var once sync.Once
+		r := readerFunc(func(b []byte) (int, error) {
+			once.Do(writing.Done)
+			return pr.Read(b)
+		})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs[i] = fs.Write(ctx, IOVector{FilePath: fmt.Sprintf("dst-%d", i),
+				Entries: []IOEntry{{Size: -1, ReaderForWrite: r}}})
+		}()
+		go func() {
+			defer wg.Done()
+			writing.Wait()
+			read := &IOVector{FilePath: "src", Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(len(src))}}}
+			err := fs.Read(ctx, read)
+			if err == nil {
+				_, err = pw.Write(read.Entries[0].Data)
+				read.Release()
+			}
+			pw.CloseWithError(err)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		require.NoError(t, err)
+		read := &IOVector{FilePath: fmt.Sprintf("dst-%d", i), Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(len(src))}}}
+		require.NoError(t, fs.Read(ctx, read))
+		require.Equal(t, src, read.Entries[0].Data)
+		read.Release()
+	}
+}
+
 // partsOnDisk is object storage that reads from its ObjectStorage and writes objects in
 // parts into it.
 type partsOnDisk struct {

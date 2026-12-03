@@ -129,7 +129,10 @@ type publisher struct {
 		// inJobs holds, by object, the seq of each publication being submitted to jobs or
 		// in it, in ascending order.
 		inJobs map[string][]uint64
-		seq    uint64
+		// publishing counts, by object, the publications that are not removals among
+		// those of inJobs.
+		publishing map[string]int
+		seq        uint64
 	}
 }
 
@@ -182,6 +185,7 @@ func (p *publisher) init(d *DiskCache) {
 	p.mu.taken = make(map[string][]*publication)
 	p.mu.waiting = make(map[queuedJob]*publication)
 	p.mu.inJobs = make(map[string][]uint64)
+	p.mu.publishing = make(map[string]int)
 	p.mu.finished = make(chan struct{})
 	p.taking = make(chan struct{}, 1)
 	p.taking <- struct{}{}
@@ -318,6 +322,9 @@ func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 	p.mu.seq++
 	pub.seq = p.mu.seq
 	p.mu.inJobs[pub.object] = append(p.mu.inJobs[pub.object], pub.seq)
+	if !pub.removal {
+		p.mu.publishing[pub.object]++
+	}
 	p.mu.Unlock()
 	select {
 	case p.jobs <- pub:
@@ -376,6 +383,11 @@ func (p *publisher) leftJobs(pub *publication) {
 		delete(p.mu.inJobs, pub.object)
 	} else {
 		p.mu.inJobs[pub.object] = seqs
+	}
+	if !pub.removal {
+		if p.mu.publishing[pub.object]--; p.mu.publishing[pub.object] == 0 {
+			delete(p.mu.publishing, pub.object)
+		}
 	}
 	queued := p.mu.queued.Len() > 0
 	p.mu.Unlock()
@@ -585,7 +597,7 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 // publishingLocked reports whether a publication of object is submitted to jobs, in it,
 // or taken and not done.
 func (p *publisher) publishingLocked(object string) bool {
-	if len(p.mu.inJobs[object]) > 0 {
+	if p.mu.publishing[object] > 0 {
 		return true
 	}
 	for _, q := range p.mu.taken[object] {

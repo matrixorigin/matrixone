@@ -899,8 +899,9 @@ func entriesBody(entries []IOEntry) io.ReaderAt {
 // in memory and sent as they are, otherwise the size bytes of r, or all when size is nil.
 // Object storage that writes in parts gets each part of r read before its request, at
 // once when parallel is set; the disk object storage gets the bytes staged in its own
-// temporary file and published by one request; other object storage gets r read by one
-// request, which stages it as that object storage does.
+// temporary file and published by one request; other object storage gets r written as a
+// stream, under a slot of openStreams and outside the server, staged as that object
+// storage does.
 func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io.ReaderAt, size *int64, expire *time.Time, parallel bool) error {
 	concurrency := 1
 	if parallel {
@@ -931,8 +932,11 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 		_, err := s.server.Do(ctx, putRequest{key: key, body: body, size: *size, expire: expire})
 		return err
 	}
-	_, err := s.server.Do(ctx, streamPutRequest{key: key, r: r, size: size, expire: expire})
-	return err
+	if err := openStreams.acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer openStreams.release(1)
+	return s.streams.Write(ctx, key, r, size, expire)
 }
 
 // preferMinimalReadOnMiss reports whether a read of vector under ctx that the caches do
@@ -1282,9 +1286,9 @@ read_disk_cache:
 	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead && vector.sparse() {
 		forcePerEntryRangeRead = true
 	}
-	// An exact read takes the bytes fills of its cache read from them, so it waits for no
-	// merged read.
-	if forcePerEntryRangeRead || forceMinimalRangeRead || src.flights {
+	// An exact read takes the bytes fills of its cache read from them, and a stream reads
+	// its own bytes outside the server, so neither waits for a merged read.
+	if forcePerEntryRangeRead || forceMinimalRangeRead || src.flights || vector.streams() {
 		goto read_s3
 	}
 	if mayReadMemoryCache || mayReadDiskCache {

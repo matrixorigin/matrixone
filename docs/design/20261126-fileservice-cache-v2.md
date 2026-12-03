@@ -134,7 +134,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   data — read a range into a buffer or a fill's file, write bytes or a part, multipart
   create/complete/abort, list a page, stat, delete, copy — never a function. No other code
   reaches object storage, except the bucket validation at construction and streams (see
-  "Streams").
+  "Streams"), which include the writes of a caller's reader to object storage without
+  multipart upload.
 - **Nothing else runs while a request holds room.** No caller code, file, registry, path,
   eviction or publisher work runs inside `Do`; only bytes move and a fill's progress is
   noted.
@@ -191,14 +192,15 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 |---|---|
 | reads a stream | reads the body of the stream's own request, outside the server (see "Streams") |
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
-| supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it; object storage without multipart upload (HDFS) reads the caller inside its one request |
+| supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it; to object storage without multipart upload (HDFS), it is written as a stream, outside the server |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
-- **A write to object storage without multipart upload streams (decision, 2026-12-03).**
-  HDFS writes no parts, so a write whose bytes come from the caller's reader is one
-  request that reads the reader and stages the bytes in an HDFS temporary file, as on
-  main. It holds one room of its server while the caller supplies the bytes. Staging
-  them on the local disk first would need room on the node for the whole write.
+- **A write to object storage without multipart upload is a stream (decision,
+  2026-12-03).** HDFS writes no parts, so a write whose bytes come from the caller's
+  reader is written through the stream storage, outside the server, under a slot of the
+  open stream limit, and staged in an HDFS temporary file, as on main. It holds no room:
+  its caller may read the same file service to supply the bytes. Staging them on the
+  local disk first would need room on the node for the whole write.
 
 ### Streams (decision, 2026-12-02)
 
@@ -215,7 +217,9 @@ snapshots, `load_file` and datalinks, legacy column replay.
   sized to the open stream limit. Only the pool is apart:
   the credentials and the rest of the client are the server's, set up once per file
   service. A stream never goes through the server, never waits for its room, and its
-  connections do not count toward `max-conns-per-host` or `concurrency`.
+  connections do not count toward `max-conns-per-host` or `concurrency`. Under every
+  policy, a read with a stream entry joins no merged read and no prefetch object, so it
+  never waits for a request of the server either.
 - **A stream is one request, as on main.** A stream that reads object storage is one
   request of its range whose body the caller reads: no parts, no read-ahead, no buffers of
   its own and no memory budget. Its retries, and the object version a retry reads, are
@@ -316,7 +320,7 @@ snapshots, `load_file` and datalinks, legacy column replay.
 - Nothing waits for a server's memory. No server calls another.
 - The only wait of a stream is at its open, for a slot, before it holds anything; an open
   stream waits for nothing of the server. Slots are freed by the callers of streams, as
-  they read them to the end or close them.
+  they read them to the end or close them, and by a stream write when it ends.
 
 So nothing waits in a cycle, unless a caller holds as many unread streams as the limit
 while it opens another: that open waits until other callers end or close theirs, or its
@@ -344,8 +348,8 @@ on its own streams: it has at most one.
   exist.
 - The stopped upgrade from 4.2 (`docs/guides/upgrade-4.2-to-main.md`, "File-service
   configuration") lists these as steps: change a `concurrency` or `max-conns-per-host`
-  from 1 to 7, drop `fix-missing`, and copy the disk cache directory first if its old
-  files are needed.
+  set from 1 to 7 to 0 or to 8 or more, drop `fix-missing`, and copy the disk cache
+  directory first if its old files are needed.
 - New setting: `object-storage-memory` (0 or at least 128 MiB). Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
