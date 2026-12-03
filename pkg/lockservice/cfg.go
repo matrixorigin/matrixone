@@ -39,6 +39,8 @@ type Config struct {
 	ServiceID string `toml:"-"`
 	// RPC rpc config
 	RPC morpc.Config `toml:"-"`
+	// ServerOptions configures the lock RPC server in embedded clusters.
+	ServerOptions []ServerOption `toml:"-"`
 	// TxnIterFunc used to iterate all active transactions in current cn
 	TxnIterFunc func(func([]byte) bool) `toml:"-"`
 	// disconnectAfterRead for testing

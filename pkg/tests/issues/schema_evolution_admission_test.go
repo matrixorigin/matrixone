@@ -15,24 +15,192 @@
 package issues
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
+	require.NoError(t, embed.CloseBaseClusterTests())
+	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
+	type unlockFault struct {
+		txnID   []byte
+		seen    chan struct{}
+		blocked atomic.Bool
+	}
+	var fault atomic.Pointer[unlockFault]
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(t.Context()),
+		embed.WithPreStart(func(svc embed.ServiceOperator) {
+			if svc.ServiceType() != metadata.ServiceType_CN {
+				return
+			}
+			svc.Adjust(func(cfg *embed.ServiceConfig) {
+				cfg.CN.LockService.ServerOptions = []lockservice.ServerOption{
+					lockservice.WithServerMessageFilter(func(req *lockpb.Request) bool {
+						f := fault.Load()
+						if f == nil || !f.blocked.Load() {
+							return true
+						}
+						if (req.Method == lockpb.Method_Unlock && bytes.Equal(f.txnID, req.Unlock.TxnID)) ||
+							(req.Method == lockpb.Method_BatchUnlock && bytes.Equal(f.txnID, req.BatchUnlock.TxnID)) {
+							select {
+							case f.seen <- struct{}{}:
+							default:
+							}
+							return false
+						}
+						return true
+					}),
+				}
+			})
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		fault.Store(nil)
+		require.NoError(t, cluster.Close())
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+
+	cn0, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	cn1, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	cn0SQL := cn0.RawService().(cnservice.Service).GetSQLExecutor()
+	options := executor.Options{}.WithAccountID(catalog.System_Account).
+		WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC)
+	probeLock := func(ctx context.Context, exec executor.SQLExecutor) error {
+		return exec.ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+			res, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for update", executor.StatementOption{})
+			if err == nil {
+				defer res.Close()
+				if len(res.Batches) == 0 || res.Batches[0].RowCount() == 0 {
+					return errors.New("missing admission row")
+				}
+			}
+			return err
+		}, options)
+	}
+	require.NoError(t, probeLock(ctx, cn0SQL))
+	ls0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+	ls1 := lockservice.GetLockServiceByServiceID(cn1.ServiceID())
+	bind, err := ls0.GetLockTableBind(0, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	owner, origin := cn0, cn1
+	if bind.ServiceID == ls1.GetServiceID() {
+		owner, origin = cn1, cn0
+	} else {
+		require.Equal(t, ls0.GetServiceID(), bind.ServiceID)
+	}
+	ownerSQL := owner.RawService().(cnservice.Service).GetSQLExecutor()
+	originService := origin.RawService().(cnservice.Service)
+	readyCtx, stopReady := context.WithTimeout(ctx, 30*time.Second)
+	defer stopReady()
+	require.NoError(t, testutil.WaitTaskServiceReady(readyCtx, originService, 20*time.Millisecond))
+	ts, ok := originService.GetTaskService()
+	require.True(t, ok)
+
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", owner.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	defer db.Close()
+	for _, name := range []string{"recover", "shutdown"} {
+		t.Run(name, func(t *testing.T) {
+			taskID := uuid.NewString()
+			f := &unlockFault{seen: make(chan struct{}, 1)}
+			registerCtx, stopRegister := context.WithCancel(ctx)
+			defer stopRegister()
+			defer fault.Store(nil)
+			done := make(chan error, 1)
+			go func() {
+				_, err := ts.AddCDCTask(registerCtx, task.TaskMetadata{ID: taskID},
+					&task.Details{Account: "sys", Details: &task.Details_CreateCdc{
+						CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: taskID},
+					}},
+					func(_ context.Context, tx executor.TxnExecutor) (int, error) {
+						result, err := tx.Exec(fmt.Sprintf("insert into mo_catalog.mo_cdc_task (account_id,task_id,task_name,source_uri,sink_uri,tables,state) values (0,'%s','%s','source','sink','db.table','paused')", taskID, taskID), executor.StatementOption{})
+						if err != nil {
+							return 0, err
+						}
+						defer result.Close()
+						f.txnID = slices.Clone(tx.Txn().Txn().ID)
+						f.blocked.Store(true)
+						fault.Store(f)
+						// A mismatched count forces rollback after the daemon insert.
+						return int(result.AffectedRows) - 1, nil
+					})
+				done <- err
+			}()
+			select {
+			case <-f.seen:
+				stopRegister()
+			case err := <-done:
+				t.Fatalf("registration ended before remote unlock: %v", err)
+			case <-time.After(8 * time.Second):
+				t.Fatal("registration did not reach remote unlock")
+			}
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "add cdc task status failed")
+			case <-time.After(2 * time.Second):
+				t.Fatal("canceled CDC registration waited for an unresponsive lock owner")
+			}
+			var covered, registered int
+			require.NoError(t, db.QueryRowContext(ctx, "select "+
+				"(select count(*) from mo_catalog.mo_cdc_task where task_id = ?), "+
+				"(select count(*) from mo_task.sys_daemon_task where task_metadata_id = ?)",
+				taskID, taskID).Scan(&covered, &registered))
+			require.Zero(t, covered)
+			require.Zero(t, registered)
+			if name == "shutdown" {
+				closed := make(chan error, 1)
+				go func() { closed <- origin.Close() }()
+				select {
+				case err := <-closed:
+					require.NoError(t, err)
+				case <-time.After(12 * time.Second):
+					t.Fatal("CN shutdown waited for the unresponsive lock owner")
+				}
+				return
+			}
+
+			lockCtx, stopLock := context.WithTimeout(ctx, 15*time.Second)
+			defer stopLock()
+			acquired := make(chan error, 1)
+			go func() { acquired <- probeLock(lockCtx, ownerSQL) }()
+			require.Eventually(t, func() bool {
+				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+			}, 3*time.Second, 10*time.Millisecond)
+			f.blocked.Store(false)
+			select {
+			case err := <-acquired:
+				require.NoError(t, err)
+			case <-lockCtx.Done():
+				t.Fatal("exclusive admission did not recover after remote unlock resumed")
+			}
+		})
+	}
+}
 
 func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
