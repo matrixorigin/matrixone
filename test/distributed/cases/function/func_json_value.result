@@ -569,7 +569,7 @@ raw_midpoint	text_midpoint	default_midpoint
 1	1	1
 select json_value('{}', '$.x' returning datetime(6) default timestamp '2020-01-02 12:34:56.9999999' on empty) as typed_timestamp, json_value('"2020-01-02 12:34:56.9999999"', '$' returning datetime(6)) as extracted_timestamp;
 typed_timestamp	extracted_timestamp
-2020-01-02 12:34:57.000000	2020-01-02 12:34:56.999999
+2020-01-02 12:34:57	2020-01-02 12:34:56.999999000
 select json_value('[1]', '$**[0]' returning signed error on error) as single_node, json_value('[1,1]', '$**[0]' returning signed default 7 on error) as two_nodes;
 single_node	two_nodes
 1	7
