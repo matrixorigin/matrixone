@@ -93,7 +93,7 @@ deep tracing, not awareness of in-scope changes that can interact with it.
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [references/executable-probes.md](references/executable-probes.md) |
 | Production behavior or changed/added/removed/merged/optimized UT/BVT | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
 | Planner/explain/rewrite correctness or a credible overfit in product behavior | [../mo-dev/references/counterexample-testing.md](../mo-dev/references/counterexample-testing.md) |
-| Shared ID or overload allocation, catalog layout or migration, restore, wire framing, changed format or meaning of persisted or external data (including dependency changes), a released capability at risk, or release-line reconciliation | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
+| Release cut, changed cross-release IDs or overloads, catalog layout or migration, changed meaning or availability of released data, backups, SQL or external protocols, RPC framing change, or a new old-peer gate | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
 | Index algorithm dispatch/plugin/registry/ISCP paths | [../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change](../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change) |
 
 ## Single-pass execution
