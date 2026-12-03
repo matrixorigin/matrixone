@@ -179,6 +179,21 @@ insert into t_odku_ft2 values (3, 'gamma delta') on duplicate key update body = 
 select id from t_odku_ft2 where match(body) against('gamma') order by id;
 drop table if exists t_odku_ft2;
 
+-- The async index leaves a single consumer of the resolved row image.
+-- Update only val on existing rows and insert a new row in the same statement.
+drop table if exists t_odku_ft_async;
+create table t_odku_ft_async(
+  id bigint primary key,
+  body text,
+  val bigint,
+  fulltext ftidx(body) async
+);
+insert into t_odku_ft_async values (1, 'old first', 100), (2, 'old second', 200), (3, 'untouched', 300);
+insert into t_odku_ft_async values (2, 'new second', 22), (4, 'new fourth', 44), (1, 'new first', 11)
+  on duplicate key update val = val + values(val);
+select id, body, val from t_odku_ft_async order by id;
+drop table if exists t_odku_ft_async;
+
 -- ============================================================
 -- Part 7: table carrying an irregular (ivfflat vector) index
 -- Index maintenance upserts a version counter into the index metadata table via

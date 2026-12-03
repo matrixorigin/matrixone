@@ -123,3 +123,109 @@ func TestReduceSinkScanKeepsFKMarkJoinInputs(t *testing.T) {
 	require.Equal(t, []int32{2, 3}, q.Nodes[4].Children)
 	require.Equal(t, []int32{0}, q.Nodes[2].SourceStep)
 }
+
+func TestReduceSinkScanPreservesProjection(t *testing.T) {
+	inputType := Type{Id: int32(types.T_decimal64), Width: 18}
+	for _, tc := range []struct {
+		name            string
+		columns         []int32
+		want            []types.Decimal64
+		projectionScale int32
+		direct          bool
+	}{
+		{name: "empty", want: []types.Decimal64{101, 202, 303}, direct: true},
+		{name: "identity", columns: []int32{0, 1, 2}, want: []types.Decimal64{101, 202, 303}, direct: true},
+		{name: "prefix", columns: []int32{0, 1}, want: []types.Decimal64{101, 202}},
+		{name: "skip middle", columns: []int32{0, 2}, want: []types.Decimal64{101, 303}},
+		{name: "reorder", columns: []int32{2, 1, 0}, want: []types.Decimal64{303, 202, 101}},
+		{name: "duplicate", columns: []int32{0, 0, 2}, want: []types.Decimal64{101, 101, 303}},
+		{name: "different scale", columns: []int32{0, 1, 2}, want: []types.Decimal64{101, 202, 303}, projectionScale: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projectType := inputType
+			projectType.Scale = tc.projectionScale
+			project := make([]*Expr, len(tc.columns))
+			for i, col := range tc.columns {
+				project[i] = GetColExpr(projectType, 0, col)
+			}
+			input := []*Expr{
+				GetColExpr(inputType, 0, 0), GetColExpr(inputType, 0, 1), GetColExpr(inputType, 0, 2),
+			}
+			q := &Query{
+				Nodes: []*Node{
+					{NodeType: plan.Node_VALUE_SCAN, ProjectList: input},
+					// The sink's metadata is narrower than the batch it sends.
+					{NodeType: plan.Node_SINK, Children: []int32{0}, ProjectList: input[:2]},
+					{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: project},
+					{NodeType: plan.Node_MULTI_UPDATE, Children: []int32{2}},
+				},
+				Steps: []int32{1, 3},
+			}
+
+			reduceSinkSinkScanNodes(q)
+			require.Equal(t, []int32{3}, q.Steps)
+			child := q.Nodes[3].Children[0]
+			if tc.direct {
+				require.Zero(t, child)
+			} else {
+				require.Equal(t, int32(2), child)
+				require.Equal(t, plan.Node_PROJECT, q.Nodes[child].NodeType)
+				require.Equal(t, []int32{0}, q.Nodes[child].Children)
+				require.Empty(t, q.Nodes[child].SourceStep)
+			}
+
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			rows := batch.NewWithSize(3)
+			defer rows.Clean(proc.Mp())
+			for i, value := range []types.Decimal64{101, 202, 303} {
+				rows.Vecs[i] = vector.NewVec(types.New(types.T_decimal64, inputType.Width, inputType.Scale))
+				require.NoError(t, vector.AppendFixed(rows.Vecs[i], value, false, proc.Mp()))
+			}
+			rows.SetRowCount(1)
+			output := q.Nodes[child].ProjectList
+			require.Len(t, output, len(tc.want))
+			for i, expr := range output {
+				require.Equal(t, tc.projectionScale, expr.Typ.Scale)
+				vec, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{rows})
+				require.NoError(t, err)
+				defer free()
+				require.Equal(t, []types.Decimal64{tc.want[i]}, vector.MustFixedColNoTypeCheck[types.Decimal64](vec))
+			}
+		})
+	}
+}
+
+func TestReduceSinkScanMergesChainAndRenumbersRemainingStep(t *testing.T) {
+	intType := Type{Id: int32(types.T_int64)}
+	input := []*Expr{GetColExpr(intType, 0, 0), GetColExpr(intType, 0, 1)}
+	crop := []*Expr{GetColExpr(intType, 0, 1)}
+	q := &Query{
+		Nodes: []*Node{
+			{NodeType: plan.Node_VALUE_SCAN, ProjectList: input},
+			{NodeType: plan.Node_SINK, Children: []int32{0}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: input},
+			{NodeType: plan.Node_SINK, Children: []int32{2}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{1}, ProjectList: crop},
+			{NodeType: plan.Node_SINK, Children: []int32{4}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{2}},
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{2}},
+			{NodeType: plan.Node_FILTER, Children: []int32{6}},
+			{NodeType: plan.Node_FILTER, Children: []int32{7}},
+			{NodeType: plan.Node_JOIN, Children: []int32{8, 9}},
+		},
+		Steps: []int32{1, 3, 5, 10},
+	}
+
+	reduceSinkSinkScanNodes(q)
+	require.Equal(t, []int32{5, 10}, q.Steps)
+	require.Equal(t, []int32{4}, q.Nodes[5].Children)
+	require.Equal(t, plan.Node_PROJECT, q.Nodes[4].NodeType)
+	require.Equal(t, []int32{0}, q.Nodes[4].Children)
+	require.Empty(t, q.Nodes[4].SourceStep)
+	require.Same(t, crop[0], q.Nodes[4].ProjectList[0])
+	for _, nodeID := range []int32{6, 7} {
+		require.Equal(t, plan.Node_SINK_SCAN, q.Nodes[nodeID].NodeType)
+		require.Equal(t, []int32{0}, q.Nodes[nodeID].SourceStep)
+	}
+}
