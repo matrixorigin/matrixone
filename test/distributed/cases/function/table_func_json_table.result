@@ -263,6 +263,42 @@ select hex(v) as encoded from jt_comment_literal;
 ➤ encoded[12,160,0]  𝄀
 612F2A6B6565702A2F62
 drop view jt_comment_literal;
+drop snapshot if exists jt_view_replay_snap;
+drop database if exists jt_view_replay_src;
+drop database if exists jt_view_replay_copy;
+create database jt_view_replay_src;
+create table jt_view_replay_src.t(id int primary key);
+insert into jt_view_replay_src.t values (1);
+set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
+create view jt_view_replay_src.v as select jt.v from jt_view_replay_src.t, json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b"' on empty)) jt;
+set sql_mode='';
+select hex(v) as encoded from jt_view_replay_src.v;
+➤ encoded[12,160,0]  𝄀
+615C62
+create database jt_view_replay_copy clone jt_view_replay_src;
+select hex(v) as encoded from jt_view_replay_copy.v;
+➤ encoded[12,160,0]  𝄀
+615C62
+create snapshot jt_view_replay_snap for database jt_view_replay_src;
+drop view jt_view_replay_src.v;
+restore database sys.jt_view_replay_src{snapshot="jt_view_replay_snap"};
+select hex(v) as encoded from jt_view_replay_src.v;
+➤ encoded[12,160,0]  𝄀
+615C62
+set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
+set @jt_replay_sql=(select concat('create view jt_restored_replay as ',view_definition) from information_schema.views where table_schema='jt_view_replay_src' and table_name='v');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select hex(v) as encoded from jt_restored_replay;
+➤ encoded[12,160,0]  𝄀
+615C62
+drop view jt_restored_replay;
+set @jt_replay_sql=null;
+set sql_mode='';
+drop snapshot jt_view_replay_snap;
+drop database jt_view_replay_copy;
+drop database jt_view_replay_src;
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;
 ➤ n[4,32,0]  𝄀

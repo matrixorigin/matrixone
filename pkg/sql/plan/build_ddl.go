@@ -415,8 +415,8 @@ func genViewTableDef(
 
 	// Check alter and change the viewsql.
 	rootSQL := ctx.GetRootSql()
-	parserSQLMode := parserSQLModeFromContext(ctx)
-	viewSql := cleanHint(rootSQL, *parserSQLMode)
+	parserSQLMode := viewDefinitionSQLMode(ctx)
+	viewSql := cleanHint(rootSQL, parserSQLMode)
 	if len(viewSql) != 0 {
 		if viewSql[0] == 'A' {
 			viewSql = strings.Replace(viewSql, "ALTER", "CREATE", 1)
@@ -427,7 +427,7 @@ func genViewTableDef(
 	}
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
-	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists); stableSelect != nil {
+	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
 		// Keep the bound, expanded SELECT for the parser-derived definition even
 		// when rootSQL contains additional statements and cannot be rewritten as a
 		// single CREATE VIEW statement. The legacy Stmt field still retains the
@@ -458,10 +458,10 @@ func genViewTableDef(
 		// Definition must be generated from the same star-expanded SELECT that is
 		// persisted in Stmt. Formatting the original AST would let metadata replay
 		// a later schema's columns even though the View itself remains frozen.
-		Definition:              formatViewSQL(definitionStmt, *parserSQLMode, tree.WithViewDefinition()),
+		Definition:              formatViewSQL(definitionStmt, parserSQLMode, tree.WithViewDefinition()),
 		CheckOption:             strings.ToUpper(checkOption),
 		DefaultDatabase:         ctx.DefaultDatabase(),
-		SQLMode:                 parserSQLMode,
+		SQLMode:                 &parserSQLMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
@@ -495,13 +495,21 @@ func genViewTableDef(
 	return &tableDef, nil
 }
 
+func viewDefinitionSQLMode(ctx CompilerContext) string {
+	// Reformat replayed SQL with the same mode used to parse it.
+	if replay, ok := ctx.(*viewRegenerationContext); ok {
+		return replay.parserSQLMode
+	}
+	return *parserSQLModeFromContext(ctx)
+}
+
 func stableViewSQLWithExpandedStars(
 	ctx CompilerContext,
 	stmt *tree.Select,
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 ) (string, bool) {
-	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists)
+	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx))
 	return stableSQL, rewritten
 }
 
@@ -510,6 +518,7 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	stmt *tree.Select,
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
+	parserSQLMode string,
 ) (string, *tree.Select, bool) {
 	// SAMPLE(*) expands to a sampling operator during binding. The rewriter
 	// leaves that query block intact while still stabilizing ordinary stars in
@@ -523,10 +532,6 @@ func stableViewSQLWithExpandedStarsAndSelect(
 		return viewSql, nil, false
 	}
 
-	parserSQLMode := ""
-	if sqlMode := parserSQLModeFromContext(ctx); sqlMode != nil {
-		parserSQLMode = *sqlMode
-	}
 	stmts, err := mysql.ParseWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
 	if err != nil {
 		return viewSql, stableSelect, false

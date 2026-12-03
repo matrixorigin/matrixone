@@ -178,10 +178,10 @@ func TestJSONTableIndependentLeftJoin(t *testing.T) {
 
 func TestJSONTableViewStoredLiterals(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, escapedBackslash string
+		name, mode, escapedBackslash, replaySessionMode string
 	}{
-		{"default", "", `\\\\`},
-		{"no_backslash_escapes", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", `\\`},
+		{"default", "", `\\\\`, "NO_BACKSLASH_ESCAPES"},
+		{"no_backslash_escapes", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", `\\`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const rootPath = `$."a\\b'c"`
@@ -206,10 +206,8 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 			defer parsed.free()
 			require.Nil(t, parsed.data.RequiredProtocolVersion)
 
-			exported, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, parsed.data.Definition, 1, tc.mode)
-			require.NoError(t, err)
-			defer exported.Free()
-			for _, selectStmt := range []*tree.Select{parsed.selectStmt, exported.(*tree.Select)} {
+			checkLiterals := func(selectStmt *tree.Select) {
+				t.Helper()
 				clause := selectStmt.Select.(*tree.SelectClause)
 				require.NotContains(t, tree.String(clause.Exprs[0].Expr, dialect.MYSQL), "*")
 				from := clause.From.Tables[0].(*tree.JoinTableExpr)
@@ -217,6 +215,30 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 				spec := aliased.Expr.(*tree.TableFunction).JSONTable
 				require.Equal(t, rootPath, spec.Path)
 				require.Equal(t, defaultJSON, spec.Columns[0].OnEmpty.Default)
+			}
+			checkLiterals(parsed.selectStmt)
+
+			ctx.SetSqlModeOverride(tc.replaySessionMode)
+			regenerated, err := RegenerateViewDefinition(ctx, persisted)
+			require.NoError(t, err)
+
+			ctx.SetContext(WithRestoredViewDefinition(t.Context(), ctx.DefaultDatabase(), "v", persisted, authored))
+			restored, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+
+			for _, def := range []string{
+				persisted,
+				regenerated.TableDef.GetViewSql().GetView(),
+				restored.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView(),
+			} {
+				var view ViewData
+				require.NoError(t, json.Unmarshal([]byte(def), &view))
+				require.NotNil(t, view.SQLMode)
+				require.Equal(t, tc.mode, *view.SQLMode)
+				exported, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, view.Definition, 1, tc.mode)
+				require.NoError(t, err)
+				defer exported.Free()
+				checkLiterals(exported.(*tree.Select))
 			}
 		})
 	}
