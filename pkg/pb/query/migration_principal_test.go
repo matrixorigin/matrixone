@@ -15,12 +15,13 @@
 package query
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestMigrationPrincipalWirePresence(t *testing.T) {
-	for _, principal := range []*MigrateSessionPrincipal{nil, {}, {AccountID: 7, UserID: 8}} {
+	for _, principal := range []*MigrateSessionPrincipal{nil, {}, {AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader"}} {
 		from := &MigrateConnFromResponse{Principal: principal}
 		b, err := from.Marshal()
 		require.NoError(t, err)

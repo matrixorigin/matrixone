@@ -27,6 +27,18 @@ type legacyUnixTimestampDatetimeContextKey struct{}
 
 type legacyPowerContextKey struct{}
 
+type releasedRandomBytesContextKey struct{}
+
+// WithReleasedRandomBytesForTableDump selects the v4.2 argument and result
+// types while verifying a persisted expression against its original SQL.
+func WithReleasedRandomBytesForTableDump(ctx context.Context) context.Context {
+	return context.WithValue(ctx, releasedRandomBytesContextKey{}, true)
+}
+
+func ReleasedRandomBytesForTableDump(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(releasedRandomBytesContextKey{}) != nil
+}
+
 // WithLegacyPowerForTableDump selects the released POW and decimal literal
 // bindings only while verifying an expression's SQL origin in DUMP/LOAD.
 func WithLegacyPowerForTableDump(ctx context.Context) context.Context {

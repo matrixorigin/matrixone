@@ -2361,25 +2361,25 @@ func TestComposeCheckNamesAcrossAlterActions(t *testing.T) {
 
 	// No rename-table action: the set is untouched.
 	qry := &plan2.AlterTable{}
-	require.Same(t, checks[0], composeCheckNamesAcrossAlterActions(qry, checks)[0])
+	require.Same(t, checks[0], composeCheckNamesAcrossAlterActions(t.Context(), qry, checks)[0])
 
 	// A rename-table action in the same ALTER composes the move into the set.
 	qry = &plan2.AlterTable{Actions: []*plan2.AlterTable_Action{
 		{Action: &plan2.AlterTable_Action_AlterName{AlterName: &plan2.AlterTableName{OldName: "t", NewName: "u"}}},
 		{Action: &plan2.AlterTable_Action_AlterRenameColumn{AlterRenameColumn: &plan2.AlterRenameColumn{OldName: "a", NewName: "b"}}},
 	}}
-	composed := composeCheckNamesAcrossAlterActions(qry, checks)
+	composed := composeCheckNamesAcrossAlterActions(t.Context(), qry, checks)
 	require.Equal(t, "u_chk_1", composed[0].Name)
 	require.Equal(t, "explicit_ck", composed[1].Name)
 
 	// Chained rename-table actions compose in order.
 	qry.Actions = append(qry.Actions,
 		&plan2.AlterTable_Action{Action: &plan2.AlterTable_Action_AlterName{AlterName: &plan2.AlterTableName{OldName: "u", NewName: "v"}}})
-	composed = composeCheckNamesAcrossAlterActions(qry, checks)
+	composed = composeCheckNamesAcrossAlterActions(t.Context(), qry, checks)
 	require.Equal(t, "v_chk_1", composed[0].Name)
 
 	// Empty input stays empty.
-	require.Empty(t, composeCheckNamesAcrossAlterActions(qry, nil))
+	require.Empty(t, composeCheckNamesAcrossAlterActions(t.Context(), qry, nil))
 }
 
 func TestLockDroppedRelation(t *testing.T) {

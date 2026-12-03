@@ -109,7 +109,7 @@ func TestCRC32LegacyCheckCopyReplay(t *testing.T) {
 			ctx := WithPersistedDDLReplay(mock.ctxt.GetContext(), original, target)
 			mock.ctxt.SetContext(ctx)
 			created := &planpb.TableDef{Name: target.Name, Cols: target.Cols}
-			err = appendCheckDef(&mock.ctxt, created, "ck", nil, -1)
+			err = appendCheckDef(&mock.ctxt, created, "ck", nil, -1, 0)
 			if tc.name == "changed_input_type" {
 				require.ErrorContains(t, err, "explicit table rebuild")
 				require.Empty(t, created.Checks)

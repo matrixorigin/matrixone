@@ -838,10 +838,8 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	if tenant == nil || resp == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	resp.Principal = &query.MigrateSessionPrincipal{
-		AccountID: tenant.GetTenantID(),
-		UserID:    tenant.GetUserID(),
-	}
+	principal := tenant.migrationPrincipal()
+	resp.Principal = &principal
 	if !lastInsertIDMigrationSupported {
 		// A legacy Proxy cannot forward the value or prove that a zero is
 		// authoritative. Keep the source session on this CN instead of allowing

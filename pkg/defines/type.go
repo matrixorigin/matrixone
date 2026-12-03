@@ -300,6 +300,13 @@ func AttachDDLOwnerRoleIDProvider(ctx context.Context, provider DDLOwnerRoleIDPr
 // EngineKey use EngineKey{} to get engine from Context
 type EngineKey struct{}
 
+// TableIdentity is the catalog identity inherited by a physical replacement of a table.
+// LogicalID is nonzero for an existing table. OwnerRoleID may be zero.
+type TableIdentity struct {
+	LogicalID   uint64
+	OwnerRoleID uint32
+}
+
 // SqlKey use SqlKey{} to get string value from Context
 type SqlKey struct{}
 type DatTypKey struct{}

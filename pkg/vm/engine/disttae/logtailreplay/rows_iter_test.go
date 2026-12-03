@@ -34,6 +34,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+func TestPrefixStopsAtFirstOutsideKey(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		idx := btree.NewBTreeG((*PrimaryIndexEntry).Less)
+		for _, entry := range []*PrimaryIndexEntry{
+			{Bytes: []byte("aa1"), Deleted: !deleted},
+			{Bytes: []byte("aa2"), Deleted: deleted},
+			{Bytes: []byte("ab"), Deleted: !deleted},
+			{Bytes: []byte("ac"), Deleted: deleted},
+		} {
+			idx.Set(entry)
+		}
+		iter := primaryKeyIter{iter: idx.Iter()}
+		iter.specHint.isDelIter = deleted
+		spec := Prefix([]byte("aa"))
+		require.True(t, spec.Move(&iter))
+		require.Equal(t, "aa2", string(iter.iter.Item().Bytes))
+		require.False(t, spec.Move(&iter))
+		require.Equal(t, "ab", string(iter.iter.Item().Bytes))
+		iter.iter.Release()
+	}
+}
+
 func TestPartitionStateRowsIter(t *testing.T) {
 	state := NewPartitionState("", false, 42, false)
 	ctx := context.Background()

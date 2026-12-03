@@ -59,6 +59,12 @@ function inventory(text) {
   return records;
 }
 
+// The optools Go tests exercise these shell scripts. The SCA Make recipes
+// and analyzers do not source them. Keep other build/CI scripts on full SCA.
+const raceRunnerScripts = new Set([
+  'optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_process.bash', 'optools/ut_link_gate.sh',
+]);
+
 function goChanges(files, report = () => {}) {
   if (!files?.length) { report('no verified changed inputs'); return null; }
   const changed = [];
@@ -66,6 +72,9 @@ function goChanges(files, report = () => {}) {
     if (file.status === 'T') { report(`file type changed: ${JSON.stringify(file.filename.slice(0, 200))}`); return null; }
     if (/^pkg\/.*\.go$/.test(file.filename) &&
         !/(^|\/)(testdata|fixtures)\//i.test(file.filename)) {
+      changed.push(file.filename);
+    } else if (/^optools\/[^/]+_test\.go$/.test(file.filename) ||
+               (file.status === 'M' && raceRunnerScripts.has(file.filename))) {
       changed.push(file.filename);
     } else if (!['docs', 'bvt'].includes(category(file.filename))) {
       report(`input requires full analysis: ${JSON.stringify(file.filename.slice(0, 200))}`);

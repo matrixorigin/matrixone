@@ -5103,6 +5103,7 @@ func (txn *Transaction) getCachedTableByKey(
 
 		catalogCache := txn.engine.GetLatestCatalogCache()
 		tblKey := &cache.TableChangeQuery{
+			Owner:      &tbl.origin.owner,
 			AccountId:  k.accountId,
 			DatabaseId: k.databaseId,
 			Name:       k.name,

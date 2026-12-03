@@ -359,9 +359,8 @@ func (s *storage) Create(
 
 func (s *storage) Redefine(
 	ctx context.Context,
-	def *plan.TableDef,
+	tableID uint64,
 	options *tree.PartitionOption,
-	metadata partition.PartitionMetadata,
 	txnOp client.TxnOperator,
 ) error {
 	accountID, err := defines.GetAccountId(ctx)
@@ -373,21 +372,35 @@ func (s *storage) Redefine(
 		WithTxn(txnOp).
 		WithAccountID(accountID)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, tableID))
 		opts = opts.WithDisableIncrStatement()
 	}
 
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			v, _ := parsers.ParseOne(
+			_, _, source, err := s.eng.GetRelationById(ctx, txn.Txn(), tableID)
+			if err != nil {
+				return err
+			}
+			def := source.GetTableDef(ctx)
+			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
+			v, err := parsers.ParseOne(
 				ctx,
 				dialect.MYSQL,
 				def.Createsql,
 				1,
 			)
+			if err != nil {
+				return err
+			}
+			defer v.Free()
+			stmt, ok := v.(*tree.CreateTable)
+			if !ok {
+				return moerr.NewInternalError(ctx, "expected CREATE TABLE for partition redefinition")
+			}
 			tmp := uuid.NewString()
-			stmt := v.(*tree.CreateTable)
+			oldOptions := stmt.PartitionOption
 			stmt.PartitionOption = options
 			table := stmt.Table
 			stmt.Table = *tree.NewTableName(
@@ -401,6 +414,7 @@ func (s *storage) Redefine(
 				tree.WithQuoteIdentifier(),
 				tree.WithSingleQuoteString(),
 			)
+			stmt.PartitionOption = oldOptions
 
 			// 1. create a temporary table. The staged definition carries the
 			// parent's CHECK names and replaces the parent below, so it is an
@@ -408,7 +422,7 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				executor.StatementOption{}.WithTrustedCheckConstraintNames(),
+				replacement.WithTrustedCheckConstraintNames(),
 			)
 			if err != nil {
 				return err
@@ -433,7 +447,7 @@ func (s *storage) Redefine(
 			sql = fmt.Sprintf("drop table `%s`", def.Name)
 			rs, err = txn.Exec(
 				sql,
-				executor.StatementOption{},
+				replacement,
 			)
 			if err != nil {
 				return err

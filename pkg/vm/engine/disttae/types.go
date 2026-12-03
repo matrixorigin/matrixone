@@ -2187,6 +2187,7 @@ type txnTable struct {
 	sync.Mutex
 
 	accountId uint32
+	owner     uint32
 	tableId   uint64
 	version   uint32
 	tableName string

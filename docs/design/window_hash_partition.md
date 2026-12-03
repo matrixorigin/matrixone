@@ -383,3 +383,20 @@ scratch; benchmark evidence records peak bytes and fallback activation.
 - Default-enable decision: automatic HASH selection is disabled by default.
   `SORT` remains the session default; `COST` and `HASH` are explicit controls
   until the required acceptance matrix receives independent design approval.
+
+## Sharing ordered value windows
+
+Adjacent ordinary windows with identical partition keys, order and ROWS frame
+can evaluate LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE over the same
+complete, sorted partition. The existing post-remap fusion rule checks input
+provenance, filter and limit barriers and remaps each output independently.
+All slots see the same row permutation, including peers and spilled runs.
+SQL leaves the order within a peer group unspecified.
+
+Value arguments can be columns, literals or lossless integer column casts.
+Offsets and defaults must be bound literals. Offsets must fit the executor's nonnegative signed range, and NTH
+requires a positive position. A partition key can also be an integer remainder
+by a positive literal. These restrictions keep the removed evaluation from
+hiding data-dependent errors or changing the number of volatile calls. Dynamic
+arguments and unmatched layouts retain their original plan. The surviving
+Partition owns the existing SORT/HASH decision, memory budget and distribution.

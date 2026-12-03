@@ -686,10 +686,13 @@ message MigrateConnFromRequest {
   bool PreparedStatementProtocolSupported = 6;
 }
 
-// Presence distinguishes authenticated zero IDs from absent identity proof.
+// Authenticated IDs can be zero. A principal includes the active role name.
 message MigrateSessionPrincipal {
   uint32 AccountID = 1;
   uint32 UserID = 2;
+  uint32 PrimaryRoleID = 3;
+  reserved 4; // The 4.2 role snapshot uses this tag for secondary roles.
+  string PrimaryRoleName = 5;
 }
 
 message MigrateConnFromResponse {

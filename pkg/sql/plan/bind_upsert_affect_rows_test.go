@@ -278,9 +278,11 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		p, err := runOneStmt(m, t,
 			"insert into constraint_test.emp(empno, ename, job, deptno) values (1, 'A', 'B', 1) on duplicate key update sal = sal")
 		require.NoError(t, err)
-		require.False(t, odkuDedupCtx(t, p).EmitActionRows)
-		require.True(t, hasGuardedConstraintAssert(p, "_check_constraint_assert"),
-			"an unrelated CHECK applies to new inserts but not an existing update row")
+		ctx := odkuDedupCtx(t, p)
+		require.False(t, ctx.EmitActionRows)
+		require.Empty(t, ctx.UpdateRowChecks)
+		require.True(t, hasConstraintAssert(p, "_check_constraint_assert"),
+			"an unaffected CHECK still applies to the offered row")
 	})
 
 	t.Run("ODKU action checks remain independent when FK checks are disabled", func(t *testing.T) {
@@ -309,8 +311,9 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 					"on duplicate key update deptno = values(deptno)")
 			require.NoError(t, err)
 			ctx := odkuDedupCtx(t, p)
-			require.True(t, ctx.EmitActionRows,
-				"CHECK still requires the ordered action stream")
+			require.False(t, ctx.EmitActionRows,
+				"checking each duplicate during replay does not require emitting every action")
+			require.Len(t, ctx.UpdateRowChecks, 1)
 			require.Empty(t, ctx.ForeignKeyChecks,
 				"disabled FK checks must not consume unmaterialized eligibility columns")
 			require.True(t, hasConstraintAssert(p, "_check_constraint_assert"),

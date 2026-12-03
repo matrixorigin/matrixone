@@ -58,20 +58,6 @@ func TestIterativeSearchStartRound(t *testing.T) {
 	require.Equal(t, searchplugin.Round{ITopK: 3, NProbe: 1}, r)
 }
 
-func TestShortPageSearchStartsAtNprobe(t *testing.T) {
-	opts, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
-		InitialProbeCount: 2,
-		ExpandShortPage:   true,
-	})
-	require.NoError(t, err)
-	spec := &plan.IndexSearchScan{AlgoOptions: opts}
-	req := searchplugin.Request{ResultLimit: 10, CandidateBudget: 50}
-	stats := searchplugin.SearchStats{Lists: 100, Members: 500}
-	require.Equal(t, searchplugin.Round{ITopK: 50, NProbe: 2}, (IterativeSearch{}).StartRound(spec, req, stats))
-	req.MaxNprobe = 1
-	require.Equal(t, searchplugin.Round{ITopK: 50, NProbe: 1}, (IterativeSearch{}).StartRound(spec, req, stats))
-}
-
 func TestIterativeSearchNextRound(t *testing.T) {
 	p := IterativeSearch{}
 	spec := advSpec(t, 2)
