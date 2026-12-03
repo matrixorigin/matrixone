@@ -29,7 +29,7 @@ import (
 )
 
 func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
-	for _, mode := range []string{"selective", "all-match", "overlapping"} {
+	for _, mode := range []string{"selective", "all-match", "overlapping", "reversal", "child reversal"} {
 		t.Run(mode, func(t *testing.T) {
 			typ := types.T_int32.ToType()
 			ts := []types.Type{typ, typ, typ}
@@ -41,7 +41,7 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 			var in []*batch.Batch
 			var want, got []int32
 			for n := range 4 {
-				const rows = hashmap.UnitLimit*3 + 13
+				const rows = hashmap.UnitLimit*6 + 13
 				var a, b, id [rows]int32
 				var nulls []uint64
 				for i := range rows {
@@ -59,6 +59,23 @@ func TestAdjacentUniqueLookupsUseObservedHits(t *testing.T) {
 						}
 					}
 					id[i] = int32(n*rows + i)
+					if mode == "reversal" && n > 0 {
+						if i < hashmap.UnitLimit {
+							a[i], b[i] = 0, 99 // child alone hits
+						} else {
+							a[i], b[i] = 301, 0 // parent alone hits
+						}
+					}
+					if mode == "child reversal" && n > 0 {
+						b[i] = 99
+						if i%4 == 0 {
+							b[i] = 0
+						}
+						a[i] = 0
+						if i >= hashmap.UnitLimit {
+							a[i] = 301
+						}
+					}
 					if i%17 == 0 {
 						nulls = append(nulls, uint64(i))
 					} else if a[i] < 300 && b[i] < 7 {
