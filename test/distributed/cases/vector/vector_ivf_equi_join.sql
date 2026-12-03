@@ -115,6 +115,7 @@ explain select a.id from nullable_chunks a join documents b on a.document_id=b.d
     order by l2_distance(a.v,'[0,0]') limit 2;
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
     order by l2_distance(a.v,'[0,0]') limit 2;
+-- BY RANK 查询从不返回向量为 NULL 的行。
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
     order by l2_distance(a.v,'[0,0]') limit 2 by rank with option 'mode=force';
 -- @regex("Vector Index Scan",true)

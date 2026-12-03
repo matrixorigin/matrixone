@@ -789,7 +789,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// Both post mode and membership pre mode can discard vector candidates
 	// after the bounded index search. Give either path the same tapered
 	// candidate budget while preserving the semantic outer LIMIT.
-	postFilterOverFetch := len(remainingFilters) > 0
+	postFilterOverFetch := len(decisionFilters) > 0
 
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on

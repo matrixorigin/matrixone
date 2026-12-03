@@ -165,7 +165,13 @@ func TestRankedAutoRejectsNullVectorsInEveryBranch(t *testing.T) {
 	require.NotNil(t, adaptive)
 	require.Len(t, adaptive.Children, 3)
 	for _, child := range adaptive.Children {
-		requireEveryScanRejects(t, notNullColumns(query, child), "v")
+		// The row-fetch scan rejects NULL vectors; a PRE membership producer does not
+		// read the vector column.
+		scans := notNullColumns(query, child)
+		require.Contains(t, scans[0], "v")
+		for _, cols := range scans[1:] {
+			require.NotContains(t, cols, "v")
+		}
 	}
 }
 

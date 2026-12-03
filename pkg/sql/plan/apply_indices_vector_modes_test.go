@@ -257,9 +257,8 @@ func TestCagraFilterPushdownByMode(t *testing.T) {
 				require.True(t, search.RuntimeFilterProbeList[0].UseMembershipFilter)
 				producer := findNodeUnder(query, semi.Children[1], plan.Node_TABLE_SCAN)
 				require.NotNil(t, producer)
-				// distance range predicates move to the search node, not the producer,
-				// which also rejects NULL vectors
-				want := 1
+				// distance range predicates move to the search node, not the producer
+				want := 0
 				for _, term := range strings.Split(tc.filter, " and ") {
 					if !strings.HasPrefix(term, "l2_distance") {
 						want++

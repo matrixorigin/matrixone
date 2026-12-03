@@ -272,8 +272,8 @@ n0
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 order by l2_distance(a.v,'[0,0]') limit 2 by rank with option 'mode=force';
 ➤ id[12,32,0]  𝄀
-n0  𝄀
-n0
+n1  𝄀
+n1
 explain select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 where a.v is not null order by l2_distance(a.v,'[0,0]') limit 3;
 -- @regex("Vector Index Scan", true)
