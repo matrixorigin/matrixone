@@ -21,14 +21,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
-	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
@@ -341,18 +340,14 @@ func (opts *CDCCreateTaskOptions) BuildTaskDetails() (details *task.Details, err
 
 func (opts *CDCCreateTaskOptions) ToInsertTaskSQL(
 	ctx context.Context,
-	tx taskservice.SqlExecutor,
+	tx executor.TxnExecutor,
 	service string,
 ) (sql string, err error) {
 	var encodedSinkPwd string
 	if !opts.UseConsole {
-		if err = initAesKeyBySqlExecutor(
-			ctx, tx, catalog.System_Account, service,
-		); err != nil {
-			return
-		}
-		if encodedSinkPwd, err = opts.SinkUriInfo.GetEncodedPassword(); err != nil {
-			return
+		encodedSinkPwd, err = cdc.EncodeTaskPassword(ctx, tx, opts.SinkUriInfo.Password, getPu(service).SV.KeyEncryptionKey)
+		if err != nil {
+			return "", err
 		}
 	}
 

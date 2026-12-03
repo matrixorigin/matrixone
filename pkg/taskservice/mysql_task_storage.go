@@ -28,9 +28,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
@@ -268,16 +271,12 @@ var (
 	countSQLTaskTrigger = "select trigger_count from sql_task where task_id=?"
 )
 
-// CDCAdmissionSessionVariable configures the task connections whose explicit
-// transactions hold the schema evolution admission lock.
-const CDCAdmissionSessionVariable = "mo_cdc_task_admission"
-
 type mysqlTaskStorage struct {
-	db             *sql.DB
-	cdcAdmissionDB *sql.DB
+	rt runtime.Runtime
+	db *sql.DB
 }
 
-func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
+func newMysqlTaskStorage(rt runtime.Runtime, dsn string) (TaskStorage, error) {
 	config, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -294,25 +293,7 @@ func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(3)
 
-	// The driver applies this option on each new connection before BEGIN.
-	// Keeping these connections in their own pool prevents the override from
-	// leaking to scheduler transactions or other task writes.
-	if config.Params == nil {
-		config.Params = make(map[string]string)
-	}
-	config.Params[CDCAdmissionSessionVariable] = "1"
-	cdcAdmissionDB, err := sql.Open("mysql", config.FormatDSN())
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	cdcAdmissionDB.SetMaxOpenConns(5)
-	cdcAdmissionDB.SetMaxIdleConns(3)
-
-	return &mysqlTaskStorage{
-		db:             db,
-		cdcAdmissionDB: cdcAdmissionDB,
-	}, nil
+	return &mysqlTaskStorage{rt: rt, db: db}, nil
 }
 
 func (m *mysqlTaskStorage) Close() error {
@@ -320,7 +301,6 @@ func (m *mysqlTaskStorage) Close() error {
 	// connections. The MySQL driver also cleans up each connection even when
 	// writing COM_QUIT fails, so there is no remaining cleanup to retry here.
 	_ = m.db.Close()
-	_ = m.cdcAdmissionDB.Close()
 	return nil
 }
 
@@ -1890,66 +1870,99 @@ func (m *mysqlTaskStorage) ValidateDaemonTask(
 	return found == 1, nil
 }
 
-func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (n int, err error) {
+// CDCTaskWriter writes the coverage row in the task registration transaction.
+type CDCTaskWriter func(context.Context, executor.TxnExecutor) (int, error)
+
+func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, write CDCTaskWriter) (int, error) {
 	if taskFrameworkDisabled() {
 		return 0, nil
 	}
-
-	db := m.db
-	if callback != nil {
-		db = m.cdcAdmissionDB
+	if write == nil {
+		return 0, moerr.NewInternalError(ctx, "CDC task registration requires a coverage writer")
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	if m.rt == nil {
+		return 0, moerr.NewInternalError(ctx, "internal SQL executor is unavailable for CDC task registration")
+	}
+	internal, _ := m.rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	sqlExec, ok := internal.(executor.SQLExecutor)
+	if !ok || sqlExec == nil {
+		return 0, moerr.NewInternalError(ctx, "internal SQL executor is unavailable for CDC task registration")
+	}
+
+	insert, err := cdcDaemonTaskInsertSQL(dt)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if e := tx.Rollback(); e != nil && !errors.Is(e, sql.ErrTxDone) && err != nil {
-			err = errors.Join(err, e)
+	var registered int
+	// The lock, coverage row and daemon row belong to one transaction. An
+	// optimistic transaction would skip the locking read; RC lets a waiter
+	// see writes committed by the previous owner.
+	err = sqlExec.ExecTxn(ctx, func(tx executor.TxnExecutor) (err error) {
+		// ExecTxn rolls back on returned errors.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = moerr.ConvertPanicError(ctx, recovered)
+			}
+		}()
+		if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
+			return err
 		}
-	}()
-
-	var cdcTaskRowsAffected int
-	if callback != nil {
-		// Both SQL entry points write coverage through this callback. Its
-		// reads and writes are protected through the task transaction's commit.
-		if err = lockCDCSchemaEvolution(ctx, tx); err != nil {
-			return 0, err
-		}
-		cdcTaskRowsAffected, err = callback(ctx, tx)
+		covered, err := write(ctx, tx)
 		if err != nil {
-			return 0, err
+			return err
 		}
-	}
-
-	daemonTaskRowsAffected, err := m.RunAddDaemonTask(ctx, tx, dt)
+		result, err := tx.Exec(insert, executor.StatementOption{})
+		if err != nil {
+			return err
+		}
+		defer result.Close()
+		registered = int(result.AffectedRows)
+		if covered != registered {
+			return moerr.NewInternalError(ctx, "add cdc task status failed.")
+		}
+		return nil
+	}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MOTaskDB).
+		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
 	if err != nil {
 		return 0, err
 	}
-
-	if daemonTaskRowsAffected != int(cdcTaskRowsAffected) {
-		err = moerr.NewInternalError(ctx, "add cdc task status failed.")
-		return 0, err
-	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	return daemonTaskRowsAffected, nil
+	return registered, nil
 }
 
-func lockCDCSchemaEvolution(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for share")
+func lockCDCSchemaEvolution(ctx context.Context, tx executor.TxnExecutor) error {
+	result, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for share", executor.StatementOption{})
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return err
+	defer result.Close()
+	for _, rows := range result.Batches {
+		if rows.RowCount() != 0 {
+			return nil
 		}
-		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
 	}
-	return rows.Close()
+	return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+}
+
+// The internal executor accepts SQL text. Hex literals preserve the original
+// bytes without relying on the session's string escaping rules.
+func cdcDaemonTaskInsertSQL(t task.DaemonTask) (string, error) {
+	options, err := json.Marshal(t.Metadata.Options)
+	if err != nil {
+		return "", err
+	}
+	details, err := t.Details.Marshal()
+	if err != nil {
+		return "", err
+	}
+	const timestampFormat = "2006-01-02 15:04:05.999999"
+	metadataContext := "NULL"
+	if t.Metadata.Context != nil {
+		metadataContext = fmt.Sprintf("X'%x'", t.Metadata.Context)
+	}
+	return fmt.Sprintf(insertDaemonTask+"(X'%x', %d, %s, X'%x', %d, X'%x', X'%x', %d, '%s', '%s', X'%x')",
+		t.Metadata.ID, t.Metadata.Executor, metadataContext, options, t.Details.AccountID,
+		t.Details.Account, t.TaskType.String(), t.TaskStatus, t.CreateAt.UTC().Format(timestampFormat),
+		t.UpdateAt.UTC().Format(timestampFormat), details), nil
 }
 
 func (m *mysqlTaskStorage) UpdateCDCTask(

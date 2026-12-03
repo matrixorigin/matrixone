@@ -25,8 +25,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
-	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -126,8 +126,6 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	require.NoError(t, err)
 	defer db.Close()
-	_, err = db.ExecContext(ctx, "set session "+taskservice.CDCAdmissionSessionVariable+" = 1")
-	require.ErrorContains(t, err, "CDC task admission mode requires an internal task connection")
 	execSQLRequire(t, ctx, db, "create database cdc_admission_src")
 	execSQLRequire(t, ctx, db, "create table cdc_admission_src.t (id int primary key)")
 	execSQLRequire(t, ctx, db, "create database cdc_admission_dst")
@@ -223,4 +221,34 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 			require.Equal(t, i+1, registered)
 		})
 	}
+
+	t.Run("rollback after daemon write", func(t *testing.T) {
+		taskService, ok := service.GetTaskService()
+		require.True(t, ok)
+		execSQLRequire(t, ctx, db, "create table cdc_admission_src.rollback_marker (id int primary key)")
+		const taskID = "cdc-admission-rollback"
+		_, err := taskService.AddCDCTask(ctx, task.TaskMetadata{ID: taskID},
+			&task.Details{AccountID: catalog.System_Account, Account: "sys", Details: &task.Details_CreateCdc{
+				CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: taskID},
+			}},
+			func(_ context.Context, tx executor.TxnExecutor) (int, error) {
+				result, err := tx.Exec("insert into cdc_admission_src.rollback_marker values (1)", executor.StatementOption{})
+				if err != nil {
+					return 0, err
+				}
+				defer result.Close()
+				if result.AffectedRows != 1 {
+					return int(result.AffectedRows), fmt.Errorf("expected one coverage write, got %d", result.AffectedRows)
+				}
+				// Reject the registration after both writes by reporting a mismatch.
+				return 0, nil
+			})
+		require.ErrorContains(t, err, "add cdc task status failed")
+		var marker, daemon int
+		require.NoError(t, db.QueryRowContext(ctx, "select "+
+			"(select count(*) from cdc_admission_src.rollback_marker), "+
+			"(select count(*) from mo_task.sys_daemon_task where task_metadata_id = ?)", taskID).Scan(&marker, &daemon))
+		require.Zero(t, marker)
+		require.Zero(t, daemon)
+	})
 }

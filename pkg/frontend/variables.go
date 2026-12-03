@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 )
 
@@ -2471,20 +2470,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("local_infile"),
 		Default:           int64(0),
-	},
-	taskservice.CDCAdmissionSessionVariable: {
-		Name:    taskservice.CDCAdmissionSessionVariable,
-		Scope:   ScopeSession,
-		Dynamic: true,
-		Type:    InitSystemVariableBoolType(taskservice.CDCAdmissionSessionVariable),
-		Default: int8(0),
-		UpdateSessVar: func(ctx context.Context, ses *Session, vars *SystemVariables, name string, value interface{}) error {
-			if !authenticatedSpecialUser(ses.GetTenantInfo()) {
-				return moerr.NewNotSupported(ctx, "CDC task admission mode requires an internal task connection")
-			}
-			vars.Set(name, value)
-			return nil
-		},
 	},
 	"lock_wait_timeout": {
 		Name:              "lock_wait_timeout",
