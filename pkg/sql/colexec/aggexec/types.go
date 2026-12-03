@@ -258,6 +258,11 @@ func makeSpecialAggExec(
 		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
 	case AggIdOfApproxCount, AggIdOfApproxCountDistinct:
 		return makeApproxCount(mp, id, params[0]), true, nil
+	case AggIdOfIndexPrefixFrequencies:
+		if isDistinct || len(params) != 1 || (params[0].Oid != types.T_varchar && params[0].Oid != types.T_varbinary) {
+			return nil, true, moerr.NewInvalidInputNoCtx("_index_prefix_frequencies requires one varchar or varbinary argument without DISTINCT")
+		}
+		return makePrefixFrequencies(mp, id, params[0]), true, nil
 	case AggIdOfHllAdd:
 		return makeHllAdd(mp, id, params[0]), true, nil
 	case AggIdOfHllMerge:

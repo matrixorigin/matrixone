@@ -1307,17 +1307,9 @@ func handleShowVariables(ses FeSession, execCtx *ExecCtx, sv *tree.ShowVariables
 func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) error {
 	ses.EnterFPrint(FPHandleAnalyzeStmt)
 	defer ses.ExitFPrint(FPHandleAnalyzeStmt)
-	// rewrite analyzeStmt to `select approx_count_distinct(col), .. from tbl`
-	// IMO, this approach is simple and future-proof
-	// Although this rewriting processing could have been handled in rewrite module,
-	// `handleAnalyzeStmt` can be easily managed by cron jobs in the future
-
-	//backup the inside statement
+	// Collect the visible column NDVs and optional index-prefix statistics in one scan.
 	prevInsideStmt := ses.ReplaceDerivedStmt(true)
-	defer func() {
-		//restore the inside statement
-		ses.ReplaceDerivedStmt(prevInsideStmt)
-	}()
+	defer ses.ReplaceDerivedStmt(prevInsideStmt)
 	if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 		defer tcc.SetExecCtx(execCtx)
 		tcc.SetExecCtx(execCtx)
@@ -1330,6 +1322,7 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 	results := make([]ExecResult, 0, len(stmt.Entries))
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
+		var measurement analyzeIndexMeasurement
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
 			// call below may have left it pointing at a closed tempExecCtx
@@ -1337,15 +1330,29 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 				tcc.SetExecCtx(execCtx)
 			}
-			resolved, err := resolveTableVisibleColumns(ses, execCtx.reqCtx, entry.Table)
+			obj, def, err := resolveAnalyzeTable(ses, execCtx.reqCtx, entry.Table)
 			if err != nil {
 				return err
 			}
-			cols = resolved
+			for _, col := range def.Cols {
+				if !col.Hidden {
+					cols = append(cols, tree.Identifier(col.GetOriginCaseName()))
+				}
+			}
+			if len(cols) == 0 {
+				return moerr.NewInternalErrorf(execCtx.reqCtx, "ANALYZE TABLE: no visible columns found for table %s", entry.Table.Name())
+			}
+			// Rewrites may analyze a role-filtered projection of the table.
+			_, hinted := leadingHintContent(execCtx.sqlOfStmt)
+			if !execCtx.rewriteEnabled && !hinted &&
+				obj != nil && obj.PubInfo == nil && obj.SubscriptionName == "" &&
+				entry.Table.AtTsExpr == nil && !ses.GetTxnHandler().InMultiStmtTransactionMode() {
+				measurement = analyzeIndexMeasurement{table: def, prefixes: plan2.AnalyzeIndexPrefixes(def), visible: len(cols)}
+			}
 		}
-		sql := buildAnalyzeDerivedSQL(entry, cols)
+		sql := buildAnalyzeDerivedSQL(entry, cols, measurement.prefixes...)
 		sql = inheritAnalyzeRewriteHint(execCtx.sqlOfStmt, sql)
-		result, err := executeAnalyzeDerivedQuery(ses, execCtx, sql)
+		result, err := executeAnalyzeDerivedQuery(ses, execCtx, sql, measurement)
 		if err != nil {
 			return err
 		}
@@ -1363,14 +1370,15 @@ func inheritAnalyzeRewriteHint(outerSQL, derivedSQL string) string {
 	return "/*+" + content + "*/ " + derivedSQL
 }
 
-func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string) (*MysqlResultSet, error) {
+func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string, measurement analyzeIndexMeasurement) (*MysqlResultSet, error) {
 	liveResponder := ses.GetResponser()
 	proto := &analyzeDerivedProtocol{
 		internalProtocol: &internalProtocol{
 			result:      &internalExecResult{},
 			stashResult: true,
 		},
-		live: liveResponder,
+		live:        liveResponder,
+		measurement: measurement,
 	}
 	ses.ReplaceResponser(&analyzeDerivedResponder{
 		MysqlResp: NewMysqlResp(proto),
@@ -1400,14 +1408,28 @@ func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string)
 	if err := doComQuery(ses, &tempExecCtx, derivedInput); err != nil {
 		return nil, err
 	}
-	return proto.swapOutResult().resultSet, nil
+	result := proto.swapOutResult().resultSet
+	if len(proto.measurement.prefixes) > 0 {
+		if err := proto.measurement.publish(ses, outerExecCtx.reqCtx, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // analyzeDerivedProtocol keeps the internal protocol's output sink while exposing
 // the live connection properties to code executing the derived statement.
 type analyzeDerivedProtocol struct {
 	*internalProtocol
-	live Responser
+	live        Responser
+	measurement analyzeIndexMeasurement
+}
+
+func (p *analyzeDerivedProtocol) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat *batch.Batch) error {
+	if len(p.measurement.prefixes) > 0 && bat.RowCount() > 0 {
+		p.measurement.capture(execCtx)
+	}
+	return p.internalProtocol.Write(execCtx, crs, bat)
 }
 
 var _ MysqlRrWr = (*analyzeDerivedProtocol)(nil)
@@ -1466,7 +1488,7 @@ func (r *analyzeDerivedResponder) GetU32(id PropertyID) uint32 { return r.live.G
 func (r *analyzeDerivedResponder) GetU8(id PropertyID) uint8   { return r.live.GetU8(id) }
 func (r *analyzeDerivedResponder) GetBool(id PropertyID) bool  { return r.live.GetBool(id) }
 
-func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierList) string {
+func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierList, prefixes ...plan2.AnalyzeIndexPrefix) string {
 	ctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteIdentifier())
 	ctx.WriteString("select ")
 	for i, ident := range cols {
@@ -1476,6 +1498,16 @@ func buildAnalyzeDerivedSQL(entry *tree.AnalyzeTableEntry, cols tree.IdentifierL
 		ctx.WriteString("approx_count_distinct(")
 		ctx.WriteIdentifier(ident)
 		ctx.WriteByte(')')
+	}
+	for _, prefix := range prefixes {
+		ctx.WriteString(",_index_prefix_frequencies(serial_full(")
+		for i, col := range prefix.Columns {
+			if i > 0 {
+				ctx.WriteByte(',')
+			}
+			ctx.WriteIdentifier(tree.Identifier(col.GetOriginCaseName()))
+		}
+		ctx.WriteString("))")
 	}
 	ctx.WriteString(" from ")
 	entry.Table.Format(ctx)
@@ -1489,40 +1521,28 @@ func resolveAnalyzeDatabase(tcc *TxnCompilerContext, tbl *tree.TableName) string
 	return tcc.DefaultDatabase()
 }
 
-// resolveTableVisibleColumns returns the names of all visible (non-hidden) columns
-// of the given table. Used by ANALYZE TABLE without an explicit column list.
-func resolveTableVisibleColumns(ses *Session, ctx context.Context, tbl *tree.TableName) (tree.IdentifierList, error) {
+func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
 	tcc := ses.GetTxnCompileCtx()
 	dbName := resolveAnalyzeDatabase(tcc, tbl)
 	if dbName == "" {
-		return nil, moerr.NewNoDB(ctx)
+		return nil, nil, moerr.NewNoDB(ctx)
 	}
 	tblName := string(tbl.Name())
 
 	snapshot, err := resolveSnapshot(ses, tbl.AtTsExpr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	_, tableDef, err := tcc.Resolve(dbName, tblName, snapshot)
+	obj, tableDef, err := tcc.Resolve(dbName, tblName, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, dbName, tblName)
+		return nil, nil, moerr.NewNoSuchTable(ctx, dbName, tblName)
 	}
 
-	var cols tree.IdentifierList
-	for _, col := range tableDef.Cols {
-		if col.Hidden {
-			continue
-		}
-		cols = append(cols, tree.Identifier(col.GetOriginCaseName()))
-	}
-	if len(cols) == 0 {
-		return nil, moerr.NewInternalErrorf(ctx, "ANALYZE TABLE: no visible columns found for table %s", tblName)
-	}
-	return cols, nil
+	return obj, tableDef, nil
 }
 
 func handleCheckTableStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.CheckTableStmt) error {
@@ -2986,6 +3006,13 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 ) (*plan2.Plan, error) {
+	// A retry can build a different plan for the same statement.
+	if tcc, ok := ctx.(*TxnCompilerContext); ok && tcc.execCtx != nil {
+		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+			cw.indexStats = nil
+			cw.protocolVersion = currentProtocolVersion(cw.proc)
+		}
+	}
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
 	target := authorizationStatement(stmt)
@@ -3167,24 +3194,24 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 		return true, nil
 	}
 
+	changed := func(db, name string, snapshot *plan.Snapshot, id uint64, version uint32) (bool, error) {
+		_, current, err := resolveFn(db, name, snapshot)
+		return err != nil || current == nil || current.TblId != id || current.Version != version, err
+	}
 	checkFn := func(ref *plan.ObjectRef, def *plan.TableDef) (bool, error) {
 		if ref == nil || def == nil {
 			return true, nil
 		}
-		_, tableDef, err := resolveFn(ref.SchemaName, def.Name, nil)
-		if err != nil {
-			return true, err
-		}
-		if tableDef == nil {
-			return true, nil
-		}
-		if tableDef.Version != def.Version || tableDef.TblId != def.TblId {
-			return true, nil
-		}
-		return false, nil
+		return changed(ref.SchemaName, def.Name, nil, def.TblId, def.Version)
 	}
 	switch p := plan0.Plan.(type) {
 	case *plan.Plan_Query:
+		for _, dep := range p.Query.GetCatalogDependencies() {
+			if stale, err := changed(dep.GetSchemaName(), dep.GetObjName(), dep.GetSnapshot(),
+				uint64(dep.GetObj()), uint32(dep.GetServer())); stale {
+				return true, err
+			}
+		}
 		for i := range p.Query.Nodes {
 			if def := p.Query.Nodes[i].TableDef; def != nil {
 				flag, err := checkFn(p.Query.Nodes[i].ObjRef, def)
@@ -3259,21 +3286,23 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		if schedulingErr != nil {
 			return nil, schedulingErr
 		}
-		if len(statementSchedulingSQL) != len(cached.stmts) || len(sources) != len(cached.stmts) {
+		if len(statementSchedulingSQL) != len(cached.statements) || len(sources) != len(cached.statements) {
 			return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of scheduling policies is not equal to cached statements")
 		}
 		statementRemaps, remapErr = extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode)
 		if remapErr != nil {
 			return nil, remapErr
 		}
-		if len(statementRemaps) != len(cached.stmts) {
+		if len(statementRemaps) != len(cached.statements) {
 			return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of remapdb policies is not equal to cached statements")
 		}
 		execCtx.input.setSqlSourceTypes(ses, sources)
-		for i, stmt := range cached.stmts {
-			tcw := InitTxnComputationWrapper(ses, stmt, proc)
+		for i := range cached.statements {
+			stmt := &cached.statements[i]
+			tcw := InitTxnComputationWrapper(ses, stmt.stmt, proc)
+			tcw.indexStats = stmt.indexStats
 			tcw.stmtBorrowed = true
-			tcw.plan = cached.plans[i]
+			tcw.plan = stmt.plan
 			tcw.protocolVersion = cached.protocolVersion
 			tcw.SetRemapDb(statementRemaps[i])
 			tcw.SetSchedulingSQL(statementSchedulingSQL[i])
@@ -4413,8 +4442,9 @@ func dispatchStmt(ses FeSession,
 			return err
 		}
 		if flag {
-			//plan changed
-			//clear all cached plan and parse sql again
+			if s, ok := ses.(*Session); ok {
+				s.invalidateCachedPlan(execCtx.input.getHash())
+			}
 			var stmts []tree.Statement
 			stmts, err = parseSql(execCtx, ses.GetMySQLParser())
 			if err != nil {
@@ -4856,16 +4886,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}()
 
 	canCache := !stagedSQLMode && input.canUsePlanCache()
-	Cached := false
 	defer func() {
 		execCtx.stmt = nil
 		execCtx.cw = nil
 		execCtx.cws = nil
 		execCtx.runner = nil
-		if !Cached {
-			for i := 0; i < len(cws); i++ {
-				cws[i].Free()
-			}
+		for _, cw := range cws {
+			cw.Free()
 		}
 	}()
 	var sqlRecord []string
@@ -5058,30 +5085,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 
 	} // end of for
 
-	cacheProtocolVersion := currentProtocolVersion(proc)
-	if canCache && !ses.isCached(input.getHash()) {
-		for _, cw := range cws {
-			tcw, ok := cw.(*TxnComputationWrapper)
-			if !ok || tcw.protocolVersion != cacheProtocolVersion {
-				canCache = false
-				break
-			}
-		}
-	}
-	if canCache && !ses.isCached(input.getHash()) {
-		plans := make([]*plan.Plan, len(cws))
-		stmts := make([]tree.Statement, len(cws))
-		for i, cw := range cws {
-			if checkNodeCanCache(cw.Plan()) {
-				plans[i] = cw.Plan()
-				stmts[i] = cw.GetAst()
-			} else {
-				return nil
-			}
-			cw.Clear()
-		}
-		Cached = true
-		ses.cachePlan(input.getHash(), stmts, plans, cacheProtocolVersion)
+	if canCache {
+		ses.cacheExecutedPlans(input.getHash(), cws, currentProtocolVersion(proc))
 	}
 
 	return nil
@@ -5170,11 +5175,18 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 
 func checkNodeCanCache(p *plan2.Plan) bool {
 	if p == nil {
-		return true
+		return false
 	}
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
 		if q.Query.GetHasForeignKeyAction() {
 			return false
+		}
+		for _, dep := range q.Query.GetCatalogDependencies() {
+			// Publication mappings and named snapshots can change independently
+			// of the table version captured when the name was bound.
+			if dep.GetSubscriptionName() != "" || dep.GetSnapshot().GetExtraInfo().GetName() != "" {
+				return false
+			}
 		}
 		for _, node := range q.Query.Nodes {
 			if node.NotCacheable {

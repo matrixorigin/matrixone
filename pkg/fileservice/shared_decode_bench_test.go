@@ -80,9 +80,9 @@ func BenchmarkS3FSSharedDecode(b *testing.B) {
 						return out, nil
 					}
 					makeRead := func() IOVector {
-						entry := IOEntry{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: convert}
+						entry := IOEntry{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: CacheDataConstructor{Format: "benchmark-lz4-v1", Decode: convert}}
 						if share {
-							entry.DecodeSharing = DecodeSharing{Codec: "benchmark-lz4-v1"}
+							entry.ShareDecoded = true
 						}
 						return IOVector{FilePath: "column", Entries: []IOEntry{entry}}
 					}

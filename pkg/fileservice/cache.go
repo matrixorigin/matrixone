@@ -49,9 +49,22 @@ type CacheConfig struct {
 	KeyRouterFactory KeyRouterFactory[pb.CacheKey] `json:"-"`
 	KeyRouter        client.KeyRouter[pb.CacheKey] `json:"-"`
 	InitKeyRouter    *sync.Once                    `json:"-"`
-	CacheCallbacks   `json:"-"`
+	// DiskDownloadMaxExtraWait bounds how much later than a range read another
+	// read may receive its bytes by joining a whole-object download.
+	DiskDownloadMaxExtraWait *toml.Duration `toml:"disk-download-max-extra-wait"`
+	CacheCallbacks           `json:"-"`
 
 	enableDiskCacheForLocalFS bool // for testing only
+}
+
+// DefaultDiskDownloadMaxExtraWait is the default extra wait for a disk download.
+const DefaultDiskDownloadMaxExtraWait = 200 * time.Millisecond
+
+func (c *CacheConfig) diskDownloadMaxExtraWait() time.Duration {
+	if c.DiskDownloadMaxExtraWait == nil {
+		return DefaultDiskDownloadMaxExtraWait
+	}
+	return max(c.DiskDownloadMaxExtraWait.Duration, 0)
 }
 
 type CacheCallbacks struct {
@@ -113,9 +126,7 @@ var DisabledCacheConfig = CacheConfig{
 const DisableCacheCapacity = 1
 
 var DefaultCacheDataAllocator = sync.OnceValue(func() CacheDataAllocator {
-	return &bytesAllocator{
-		allocator: memoryCacheAllocator(),
-	}
+	return newBytesAllocator(memoryCacheAllocator())
 })
 
 // VectorCache caches IOVector
@@ -149,8 +160,73 @@ type IOVectorCache interface {
 
 var slowCacheReadThreshold = time.Second * 0
 
+// A read may fill memory from disk. Retire those sources first, then invalidate
+// memory so a decoder already holding their old bytes cannot republish them.
+func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, storageErr error) error {
+	var cacheErr error
+	if len(paths) > 0 && (disk != nil || memory != nil) {
+		canonical, err := canonicalFilePaths(paths)
+		cacheErr = err
+		if err == nil {
+			if disk != nil {
+				cacheErr = disk.deletePathsAfterStorage(ctx, canonical)
+			}
+			if memory != nil {
+				memory.deletePaths(ctx, canonical)
+			}
+		}
+	}
+	if cacheErr == nil {
+		cacheErr = ctx.Err()
+	}
+	if storageErr == nil {
+		return cacheErr
+	}
+	if cacheErr == nil {
+		return storageErr // Preserve the storage error's public MatrixOne code.
+	}
+	return errors.Join(storageErr, cacheErr)
+}
+
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
-	return readCacheWith(ctx, cache, vector, cache.Read)
+	return readCacheWith(ctx, cache, vector, func(ctx context.Context, v *IOVector) error {
+		return readFileCache(ctx, cache, v)
+	})
+}
+
+// Value caches return CachedData. During a file read only a caller requesting
+// a converted result can consume it. Byte and stream requests use the raw tiers.
+func readFileCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	if c, ok := cache.(interface {
+		readValues(context.Context, *IOVector, bool) error
+	}); ok {
+		return c.readValues(ctx, vector, false)
+	}
+	return cache.Read(ctx, vector)
+}
+
+// ReadCache is a lookup for a value, including raw bytes when no format is supplied.
+func readCacheOnly(ctx context.Context, vector *IOVector, memory *MemCache) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(vector.Entries) == 0 {
+		return moerr.NewEmptyVectorNoCtx()
+	}
+	for _, cache := range vector.Caches {
+		if err := readCacheWith(ctx, cache, vector, cache.Read); err != nil || vector.allDone() {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				err = cache.Update(ctx, vector, false)
+			}
+		}()
+	}
+	if memory != nil {
+		return readCacheWith(ctx, memory, vector, memory.Read)
+	}
+	return nil
 }
 
 func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
@@ -166,7 +242,9 @@ func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, r
 
 	err := read(ctx, vector)
 	if err != nil {
-
+		if dst, ok := err.(*readDestinationError); ok {
+			return dst.error
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			LogEvent(ctx, str_read_cache_exceed_deadline)
 			err = moerr.AttachCause(ctx, err)

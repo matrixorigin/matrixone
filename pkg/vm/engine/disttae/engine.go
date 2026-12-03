@@ -1368,24 +1368,36 @@ func (e *Engine) ReadTableContentVersions(ctx context.Context, snapshot timestam
 	s := &c.subscribed
 	s.rw.RLock()
 	defer s.rw.RUnlock()
-	visible := types.TimestampToTS(snapshot.Prev())
 	now := time.Now().UnixNano()
 	for i, dependency := range dependencies {
 		ent := s.m[dependency.TableID]
-		if ent == nil || ent.dbID != dependency.DatabaseID || ent.state != Subscribed || ent.incarnation == 0 || ent.partition == nil {
-			return false
-		}
-		pending := ent.pendingTo.Load() != nil
-		state := ent.partition.Snapshot()
-		canServe, _ := canServeTableSnapshotWithPending(state, snapshot, pending)
-		revision, upper := state.ContentVersion()
-		if !canServe || upper.GT(&visible) {
+		version, ok := ent.contentVersionAt(dependency.DatabaseID, snapshot, replay)
+		if !ok {
 			return false
 		}
 		if now-ent.lastTs.Load() > int64(time.Minute) {
 			ent.lastTs.Store(now)
 		}
-		versions[i] = engine.TableContentVersion{Replay: replay, Subscription: ent.incarnation, Revision: revision, ChangeUpper: upper}
+		versions[i] = version
 	}
 	return ctx.Err() == nil && c.receivedLogTailTime.ready.Load() && c.replayVersion.Load() == replay
+}
+
+// contentVersionAt is called under the subscription lock. Only a partition
+// covering this statement's visible data can certify a measurement.
+func (ent *subEntry) contentVersionAt(db uint64, snapshot timestamp.Timestamp, replay uint64) (engine.TableContentVersion, bool) {
+	if ent == nil || ent.dbID != db || ent.state != Subscribed || ent.incarnation == 0 || ent.partition == nil {
+		return engine.TableContentVersion{}, false
+	}
+	pending := ent.pendingTo.Load() != nil
+	state := ent.partition.Snapshot()
+	if canServe, _ := canServeTableSnapshotWithPending(state, snapshot, pending); !canServe {
+		return engine.TableContentVersion{}, false
+	}
+	revision, upper := state.ContentVersion()
+	visible := types.TimestampToTS(snapshot.Prev())
+	if upper.GT(&visible) {
+		return engine.TableContentVersion{}, false
+	}
+	return engine.TableContentVersion{Replay: replay, Subscription: ent.incarnation, Revision: revision, ChangeUpper: upper}, true
 }

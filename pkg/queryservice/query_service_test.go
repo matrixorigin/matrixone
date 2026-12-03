@@ -25,6 +25,7 @@ import (
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -596,21 +597,11 @@ func TestQueryService_RemoteCache(t *testing.T) {
 		ServiceID: "s1",
 	}
 
-	qt, err := client.NewQueryClient(cn.ServiceID, morpc.Config{})
-	assert.NoError(t, err)
-	defer qt.Close()
-
 	ctx := context.Background()
-	dir := t.TempDir()
 	memCap := toml.ByteSize(102400)
-	fs, err := fileservice.NewLocalFS(ctx, "local", dir,
-		fileservice.CacheConfig{
-			MemoryCapacity:     &memCap,
-			RemoteCacheEnabled: true,
-			QueryClient:        qt,
-		}, nil)
-	assert.Nil(t, err)
-	defer func() { fs.Close(ctx) }()
+	fs, err := fileservice.NewLocalFS(ctx, "local", t.TempDir(), fileservice.CacheConfig{MemoryCapacity: &memCap}, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
 
 	t.Run("main", func(t *testing.T) {
 		runTestWithQueryService(t, cn, fs, func(cli client.QueryClient, addr string) {
@@ -626,10 +617,10 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			}
 			writeEntry0 := readEntry0
 			writeEntry0.Data = []byte{10, 20}
-			writeEntry0.ToCacheData = nil
+			writeEntry0.ToCacheData = fileservice.CacheDataConstructor{}
 			writeEntry1 := readEntry1
 			writeEntry1.Data = []byte{30, 40, 50}
-			writeEntry1.ToCacheData = nil
+			writeEntry1.ToCacheData = fileservice.CacheDataConstructor{}
 
 			err = fs.Write(ctx, fileservice.IOVector{
 				FilePath: "foo",
@@ -647,11 +638,12 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			defer cancel()
 			req := cli.NewRequest(pb.CmdMethod_GetCacheData)
 			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+				MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
 						CacheKey: &pb.CacheKey{
-							Path:   "foo",
+							Path: "foo", Representation: fileservice.CacheOriginalData.Format,
 							Offset: 10,
 							Sz:     2,
 						},
@@ -659,7 +651,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 					{
 						Index: 1,
 						CacheKey: &pb.CacheKey{
-							Path:   "foo",
+							Path: "foo", Representation: fileservice.CacheOriginalData.Format,
 							Offset: 20,
 							Sz:     3,
 						},
@@ -677,6 +669,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 				*resp1.GetCacheDataResponse.GetResponseCacheData()[1])
 
 			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+				MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
@@ -695,6 +688,12 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			assert.Equal(t, 1, len(resp2.GetCacheDataResponse.ResponseCacheData))
 			assert.Equal(t, pb.ResponseCacheData{Index: 0, Hit: false},
 				*resp2.GetCacheDataResponse.GetResponseCacheData()[0])
+
+			req.GetCacheDataRequest.MatchRepresentation = false
+			legacy, err := cli.SendMessage(ctx, addr, req)
+			require.NoError(t, err)
+			defer cli.Release(legacy)
+			require.Empty(t, legacy.GetCacheDataResponse.ResponseCacheData)
 		})
 	})
 

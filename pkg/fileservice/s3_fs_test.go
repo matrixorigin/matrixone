@@ -20,7 +20,9 @@ import (
 	"encoding/csv"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -286,16 +289,16 @@ func (b *blockingReadObjectStorage) Read(ctx context.Context, key string, min *i
 	return b.ObjectStorage.Read(ctx, key, min, max)
 }
 
-func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) error {
+func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion) (bool, error) {
 	if b.updateCount.Add(1) == 1 {
 		close(b.updateStarted)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-b.releaseUpdate:
 		}
 	}
-	return b.DataCache.Set(ctx, key, data)
+	return b.DataCache.Set(ctx, key, data, version)
 }
 
 func (g *generatedRangeObjectStorage) Read(
@@ -511,6 +514,129 @@ func testS3FS(
 		})
 	})
 
+}
+
+// Delete can finish while a decoder still holds the old bytes. That reader
+// may finish, but subsequent readers must see the deletion and the new file.
+func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
+	for _, backend := range []string{"local", "s3"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			config := CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}
+			var fs FileService
+			var err error
+			if backend == "s3" {
+				fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "qa", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+			} else {
+				fs, err = NewLocalFS(ctx, "qa", t.TempDir(), config, nil)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+
+			for _, policy := range []Policy{0, MemoryCacheNoEvict | PinnedObjectLifetime} {
+				path := "ordinary"
+				if policy.Any(MemoryCacheNoEvict) {
+					path = "late"
+				}
+				t.Run(path, func(t *testing.T) {
+					write := func(value string) {
+						t.Helper()
+						require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(len(value)), Data: []byte(value)}}}))
+					}
+					read := func() *IOVector {
+						v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
+							Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData,
+							ShareDecoded: true,
+						}}}
+						t.Cleanup(v.Release)
+						return v
+					}
+					write("old")
+					old := read()
+					old.Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+						if err := fs.Delete(ctx, "qa:/"+path); err != nil {
+							return nil, err
+						}
+						return CacheOriginalData.Decode(ctx, r, b, alloc)
+					}
+					require.NoError(t, fs.Read(ctx, old))
+					require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+					require.True(t, moerr.IsMoErrCode(fs.Read(ctx, read()), moerr.ErrFileNotFound))
+					write("new")
+					current := read()
+					require.NoError(t, fs.Read(ctx, current))
+					require.Equal(t, "new", string(current.Entries[0].CachedData.Bytes()))
+					hit := read()
+					require.NoError(t, fs.ReadCache(ctx, hit))
+					require.NotNil(t, hit.Entries[0].CachedData)
+					require.Equal(t, "new", string(hit.Entries[0].CachedData.Bytes()))
+				})
+			}
+		})
+	}
+}
+
+func TestS3FSDeletedRangeCannotBeRepublished(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprint("async=", async), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "data", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{DiskPath: &dir, DiskCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			fs.SetAsyncUpdate(async)
+			write := func(data string) error {
+				return fs.Write(ctx, IOVector{FilePath: "dir/obj", Policy: SkipDiskCacheWrites,
+					Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}})
+			}
+			require.NoError(t, write("xoldz"))
+			old := IOVector{FilePath: "dir/obj", Policy: SkipFullFilePreloads | SkipMemoryCache, Entries: []IOEntry{{
+				Offset: 1, Size: 3,
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+					if err := fs.Delete(ctx, "data:/dir//obj"); err != nil {
+						return nil, err
+					}
+					if err := write("xnewz"); err != nil {
+						return nil, err
+					}
+					return CacheOriginalData.Decode(ctx, r, b, a)
+				}},
+			}}}
+			defer old.Release()
+			require.NoError(t, fs.Read(ctx, &old))
+			require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+			fs.diskCache.Flush(ctx)
+			next := IOVector{FilePath: "dir/obj", Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{{Offset: 1, Size: 3}}}
+			defer next.Release()
+			require.NoError(t, fs.Read(ctx, &next))
+			require.Equal(t, "new", string(next.Entries[0].Data))
+		})
+	}
+}
+
+func TestS3FSRangeCostSamplesOnlyBufferedStorageReads(t *testing.T) {
+	fs := newSelectedDecodeFS(t, true)
+	cost := &fs.diskCache.downloads.rangeCost
+	cost.latency = time.Hour.Seconds()
+	ctx := t.Context()
+	vec := IOVector{FilePath: "columns", Policy: SkipAllCache | SkipFullFilePreloads, Entries: []IOEntry{{Offset: 1, Size: 3}}}
+	var reader io.ReadCloser
+	vec.Entries[0].ReadCloserForRead = &reader
+	require.NoError(t, fs.Read(ctx, &vec))
+	b, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, "bcd", string(b))
+	require.NoError(t, reader.Close())
+	require.NoError(t, reader.Close())
+	require.Equal(t, time.Hour, cost.cost(0))
+
+	vec.Entries = []IOEntry{{Offset: 1, Size: 3}}
+	defer vec.Release()
+	require.NoError(t, fs.Read(ctx, &vec))
+	require.Equal(t, "bcd", string(vec.Entries[0].Data))
+	require.Less(t, cost.cost(0), time.Hour)
 }
 
 func TestDynamicS3(t *testing.T) {
@@ -1222,6 +1348,7 @@ func TestS3FSFullObjectDiskCacheFillDoesNotReturnWholeObjectDataWithCachedData(t
 				Size:        int64(len(data)),
 				ToCacheData: CacheOriginalData,
 			},
+			{Offset: 1, Size: 3, Data: []byte("????????"), ToCacheData: CacheOriginalData},
 		},
 	}
 	err = fs.Read(ctx, vec)
@@ -1231,6 +1358,8 @@ func TestS3FSFullObjectDiskCacheFillDoesNotReturnWholeObjectDataWithCachedData(t
 		assert.Equal(t, data, vec.Entries[0].CachedData.Bytes())
 	}
 	assert.Nil(t, vec.Entries[0].Data)
+	require.Equal(t, data[1:4], vec.Entries[1].Data)
+	require.Equal(t, data[1:4], vec.Entries[1].CachedData.Bytes())
 	assert.Equal(t, int64(1), pcSet.FileService.S3.Get.Load())
 	vec.Release()
 }
@@ -1283,7 +1412,7 @@ func TestS3FSRangeCacheWaitStopsOnCancel(t *testing.T) {
 				Entries:  []IOEntry{{Offset: 1, Size: 3}},
 				Policy:   tc.policy | SkipFullFilePreloads,
 			}
-			diskPath := cache.pathForIOEntry(path, vector.Entries[0])
+			diskPath := rangeFilePath(cache.rangeDirectory(path), vector.Entries[0])
 			release := holdDiskCacheUpdate(t, cache, diskPath)
 			<-locker.unlocked
 			readCtx, cancel := context.WithCancel(ctx)
@@ -1619,11 +1748,12 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 
 	storage := &generatedRangeObjectStorage{}
 	fs.storage = storage
+	var rc io.ReadCloser
 	vector := &IOVector{
 		FilePath: "foo/bar",
 		Entries: []IOEntry{
 			{Offset: 0, Size: 1},
-			{Offset: 9 << 20, Size: 1},
+			{Offset: 9 << 20, Size: 1, ReadCloserForRead: &rc, ToCacheData: CacheOriginalData},
 		},
 	}
 	doneMerge, waitMerge := fs.ioMerger.Merge(fs.readMergeKey(vector), maxIOWaitDuration)
@@ -1653,12 +1783,284 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 		t.Fatal("follower with no caller deadline did not reach a bounded fallback")
 	}
 
+	require.NotNil(t, rc)
+	raw, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	require.Len(t, raw, 1)
+	require.NotNil(t, vector.Entries[1].CachedData)
+	require.Equal(t, raw, vector.Entries[1].CachedData.Bytes())
+
 	reads := storage.readRanges()
 	require.Len(t, reads, 2)
 	require.Equal(t, int64(0), *reads[0].min)
 	require.Equal(t, int64(1), *reads[0].max)
 	require.Equal(t, int64(9<<20), *reads[1].min)
 	require.Equal(t, int64(9<<20)+1, *reads[1].max)
+
+	late := &IOVector{FilePath: vector.FilePath, Policy: MemoryCacheNoEvict, Entries: []IOEntry{
+		{Size: 1}, {Offset: 9 << 20, Size: 1},
+	}}
+	require.NoError(t, fs.Read(ctx, late))
+	defer late.Release()
+	require.Equal(t, reads, storage.readRanges()[len(reads):], "an unpinned read also fetches only the two requested bytes")
+}
+
+func TestS3FSSparseReadRanges(t *testing.T) {
+	const far = 9 << 20
+	root := t.TempDir()
+	fs := newReadContractFS(t, "S3", root, false).(*S3FS)
+	// A sparse object keeps the fixture small and makes the far byte distinct.
+	file, err := os.Create(path.Join(root, "object"))
+	require.NoError(t, err)
+	prefix := make([]byte, 127)
+	for i := range prefix {
+		prefix[i] = byte(i + 1)
+	}
+	_, err = file.Write(prefix)
+	require.NoError(t, err)
+	_, err = file.WriteAt([]byte{0xfe}, far)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate((16<<20)+1))
+	require.NoError(t, file.Close())
+	storage := fs.storage
+
+	for _, tc := range []struct {
+		name      string
+		n, stride int
+		wantBytes int64
+		policy    Policy
+	}{
+		{"adjacent", 127, 1, 128, MemoryCacheNoEvict},
+		{"many small gaps and one distant byte", 10, 2, 20, SkipAllCache},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meter := &cacheFillReadMeter{ObjectStorage: storage}
+			fs.storage = meter
+			var out bytes.Buffer
+			var reader io.ReadCloser
+			v := IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{
+				{Offset: far, Size: 1, WriterForRead: &out},
+			}}
+			for i := tc.n - 1; i >= 0; i-- {
+				v.Entries = append(v.Entries, IOEntry{Offset: int64(i * tc.stride), Size: 1})
+			}
+			v.Entries = append(v.Entries, IOEntry{Size: 2}, IOEntry{Size: 2, WriterForRead: &out, ReadCloserForRead: &reader, ToCacheData: CacheOriginalData})
+			defer v.Release()
+			require.NoError(t, fs.Read(t.Context(), &v))
+			for _, e := range v.Entries[1 : len(v.Entries)-1] {
+				require.Equal(t, prefix[e.Offset:e.Offset+e.Size], e.Data)
+			}
+			require.Equal(t, []byte{0xfe, 1, 2}, out.Bytes(), "write in caller order")
+			require.NotNil(t, reader)
+			b, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.NoError(t, reader.Close())
+			require.Equal(t, prefix[:2], b)
+			require.Equal(t, b, v.Entries[len(v.Entries)-1].CachedData.Bytes())
+			require.Equal(t, 2, meter.opens)
+			require.Equal(t, meter.opens, meter.closes)
+			require.Equal(t, tc.wantBytes, meter.bytes.Load())
+		})
+	}
+	for _, tc := range []struct {
+		name                      string
+		streamFirst, disk, sparse bool
+	}{
+		{"buffer first with disk cache", false, true, false},
+		{"reader first", true, false, false},
+		{"reader first in a sparse vector", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readerFS := newReadContractFS(t, "S3", root, tc.disk).(*S3FS)
+			meter := &cacheFillReadMeter{ObjectStorage: readerFS.storage}
+			readerFS.storage = meter
+			var reader io.ReadCloser
+			v := IOVector{FilePath: "object", Entries: []IOEntry{
+				{Size: 1}, {Offset: 1, Size: 8 << 20, ReadCloserForRead: &reader},
+			}}
+			if tc.streamFirst {
+				v.Entries[0], v.Entries[1] = v.Entries[1], v.Entries[0]
+			}
+			if tc.sparse {
+				v.Entries = append(v.Entries, IOEntry{Offset: far, Size: 1})
+			}
+			defer v.Release()
+			require.NoError(t, readerFS.Read(t.Context(), &v))
+			require.NotNil(t, reader)
+			defer reader.Close()
+			buffered := len(v.Entries) - 1
+			require.EqualValues(t, buffered, meter.bytes.Load())
+			var b [1]byte
+			_, err := io.ReadFull(reader, b[:])
+			require.NoError(t, err)
+			require.Equal(t, prefix[1], b[0])
+			require.EqualValues(t, buffered+1, meter.bytes.Load())
+		})
+	}
+
+	t.Run("compact writers only cache a complete object", func(t *testing.T) {
+		data := append(bytes.Clone(prefix), 0)
+		require.NoError(t, os.WriteFile(path.Join(root, "small"), data, 0600))
+		readerFS := newReadContractFS(t, "S3", root, true).(*S3FS)
+		meter := &cacheFillReadMeter{ObjectStorage: readerFS.storage}
+		readerFS.storage = meter
+		for _, object := range []string{"small", "object"} {
+			for round := range 2 {
+				var out bytes.Buffer
+				v := IOVector{FilePath: object, Entries: []IOEntry{{Size: 1}}}
+				for i := 1; i < len(data); i++ {
+					v.Entries = append(v.Entries, IOEntry{Offset: int64(i), Size: 1, WriterForRead: &out})
+				}
+				wantFirst := data[0]
+				if object == "small" && round == 0 {
+					wantFirst ^= 0xff
+					v.Entries[len(v.Entries)-1].WriterForRead = writerFunc(func(p []byte) (int, error) {
+						v.Entries[0].Data[0] = wantFirst
+						return out.Write(p)
+					})
+				}
+				before, opens := meter.bytes.Load(), meter.opens
+				require.NoError(t, readerFS.Read(t.Context(), &v))
+				require.Equal(t, []byte{wantFirst}, v.Entries[0].Data)
+				require.Equal(t, data[1:], out.Bytes())
+				v.Release()
+				wantGETs, wantBytes := 1, len(data)+1
+				if object == "small" {
+					wantBytes = len(data)
+					if round == 1 {
+						wantGETs, wantBytes = 0, 0
+					}
+				}
+				require.Equal(t, wantGETs, meter.opens-opens)
+				require.EqualValues(t, wantBytes, meter.bytes.Load()-before)
+			}
+		}
+		// Replacement after the GET revokes publication of its old bytes.
+		ctx := t.Context()
+		require.NoError(t, os.WriteFile(path.Join(root, "replaced"), []byte("ab"), 0600))
+		replace := writerFunc(func(p []byte) (int, error) {
+			require.Equal(t, "b", string(p))
+			require.NoError(t, readerFS.Delete(ctx, "replaced"))
+			require.NoError(t, readerFS.Write(ctx, IOVector{FilePath: "replaced", Policy: SkipAllCache, Entries: []IOEntry{{Size: 2, Data: []byte("cd")}}}))
+			return len(p), nil
+		})
+		v := IOVector{FilePath: "replaced", Entries: []IOEntry{{Size: 1}, {Offset: 1, Size: 1, WriterForRead: replace}}}
+		require.NoError(t, readerFS.Read(ctx, &v))
+		v.Release()
+		v = IOVector{FilePath: "replaced", Entries: []IOEntry{{Size: 2}}}
+		require.NoError(t, readerFS.Read(ctx, &v))
+		defer v.Release()
+		require.Equal(t, "cd", string(v.Entries[0].Data))
+	})
+
+	t.Run("bounded batch and early writer failure", func(t *testing.T) {
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		v := IOVector{FilePath: "object", Policy: SkipAllCache}
+		for i := range 64 {
+			v.Entries = append(v.Entries, IOEntry{Offset: int64(i) << 14, Size: 16 << 10, WriterForRead: io.Discard})
+		}
+		v.Entries[0].WriterForRead = writerFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe })
+		require.ErrorIs(t, fs.Read(t.Context(), &v), io.ErrClosedPipe)
+		require.Equal(t, 1, meter.opens)
+		require.LessOrEqual(t, meter.bytes.Load(), int64(256<<10))
+		v.Entries[0].WriterForRead = io.Discard
+		require.NoError(t, fs.Read(t.Context(), &v))
+		require.LessOrEqual(t, meter.opens-1, 4)
+
+		before := meter.bytes.Load()
+		v.Entries = []IOEntry{{Size: 1, WriterForRead: &failingWriter{limit: 0, err: io.ErrClosedPipe}},
+			{Offset: 1, Size: 1 << 20}}
+		require.ErrorIs(t, fs.Read(t.Context(), &v), io.ErrClosedPipe)
+		require.EqualValues(t, 1, meter.bytes.Load()-before, "failing writer leaves the later buffer unread")
+		require.Equal(t, meter.opens, meter.closes)
+	})
+	t.Run("large dual output streams one object version", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("old"), 128<<10)
+		require.NoError(t, os.WriteFile(path.Join(root, "replay"), payload, 0600))
+		require.NoError(t, os.WriteFile(path.Join(root, "new"), []byte("changed"), 0600))
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		var rc io.ReadCloser
+		var dst bytes.Buffer
+		w := writerFunc(func(p []byte) (int, error) {
+			if dst.Len() == 0 {
+				require.Less(t, meter.bytes.Load(), int64(len(payload)), "first write precedes the end of the GET")
+				require.NoError(t, os.Rename(path.Join(root, "new"), path.Join(root, "replay")))
+			}
+			return dst.Write(p)
+		})
+		v := &IOVector{FilePath: "replay", Policy: SkipAllCache,
+			Entries: []IOEntry{{Size: -1, WriterForRead: w, ReadCloserForRead: &rc}}}
+		require.NoError(t, fs.Read(t.Context(), v))
+		defer v.Release()
+		require.NotNil(t, rc)
+		got, err := io.ReadAll(rc)
+		require.NoError(t, rc.Close())
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(payload, dst.Bytes()), "writer returned %d bytes from the original object", dst.Len())
+		require.True(t, bytes.Equal(dst.Bytes(), got), "reader replayed %d of %d original bytes", len(got), dst.Len())
+		require.Equal(t, 1, meter.opens)
+		require.Equal(t, meter.opens, meter.closes)
+
+		rc = nil
+		v.Entries[0].WriterForRead = &failingWriter{limit: 1, err: io.ErrClosedPipe}
+		require.ErrorIs(t, fs.Read(t.Context(), v), io.ErrClosedPipe)
+		require.Nil(t, rc)
+	})
+	t.Run("writer failure stops before the next window", func(t *testing.T) {
+		meter := &cacheFillReadMeter{ObjectStorage: storage}
+		fs.storage = meter
+		dst := &failingWriter{limit: 1, err: io.ErrClosedPipe}
+		v := IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Size: 1, WriterForRead: dst}}}
+		for i := range 9 {
+			v.Entries = append(v.Entries, IOEntry{Offset: int64(i) * (2 << 20), Size: 1})
+		}
+		defer v.ReleaseReadResultOnError()
+		require.ErrorIs(t, fs.Read(t.Context(), &v), dst.err)
+		require.Equal(t, prefix[:1], dst.received.Bytes())
+		require.Equal(t, 1, meter.opens)
+		require.Equal(t, meter.opens, meter.closes)
+		require.EqualValues(t, 1, meter.bytes.Load())
+	})
+
+	for _, tc := range []struct {
+		name                string
+		count, stride, last int
+		wantGETs, wantBytes int
+	}{
+		{"eight extents", 8, 2 << 20, 14 << 20, 8, 8},
+		{"nine extents", 9, 2 << 20, 16 << 20, 8, (2 << 20) + 8},
+		{"one distant extent", 10, 2, far, 2, 18},
+		{"largest hole", 10, far, 128 << 20, 8, 2*(far-1) + 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.Create(path.Join(root, "ranges"))
+			require.NoError(t, err)
+			v := IOVector{FilePath: "ranges", Policy: SkipAllCache}
+			for i := range tc.count {
+				offset := int64(i * tc.stride)
+				if i == tc.count-1 {
+					offset = int64(tc.last)
+				}
+				_, err := f.WriteAt([]byte{byte(i + 1)}, offset)
+				require.NoError(t, err)
+				v.Entries = append(v.Entries, IOEntry{Offset: offset, Size: 1})
+			}
+			require.NoError(t, f.Close())
+			meter := &cacheFillReadMeter{ObjectStorage: storage}
+			fs.storage = meter
+			defer v.Release()
+			require.NoError(t, fs.Read(t.Context(), &v))
+			for i, entry := range v.Entries {
+				require.Equal(t, []byte{byte(i + 1)}, entry.Data)
+			}
+			require.Equal(t, tc.wantGETs, meter.opens)
+			require.Equal(t, meter.opens, meter.closes)
+			require.EqualValues(t, tc.wantBytes, meter.bytes.Load())
+		})
+	}
 }
 
 func TestS3FSCacheFillDoesNotWaitForNonProducingLeader(t *testing.T) {
@@ -2312,7 +2714,7 @@ func TestS3FSReadAfterMissRacesFullFilePublication(t *testing.T) {
 				if tc.name == "many-published" && updateDone == nil {
 					// This update started after the initial disk lookup. Reusing
 					// the full file must not wait for an unrelated entry writer.
-					entryPath := fs.diskCache.pathForIOEntry(path, v.Entries[0])
+					entryPath := rangeFilePath(fs.diskCache.rangeDirectory(path), v.Entries[0])
 					finish := holdDiskCacheUpdate(t, fs.diskCache, entryPath)
 					updateDone = make(chan struct{})
 					go func() {
@@ -2410,7 +2812,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 	data := make([]byte, 16<<20)
 	data[0], data[far] = 'a', 'b'
 	for _, backend := range []string{"minio", "aws", "cos", "oss"} {
-		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "not-found"} {
+		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found", "at-most-cross", "at-most-eof", "at-most-not-found", "at-most-overflow"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				var mu sync.Mutex
 				var ranges []string
@@ -2428,9 +2830,9 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 							bodyBytes += out.n
 						}
 					}()
-					if mode == "not-found" || mode == "at-eof" || mode == "past-eof-fixed" {
+					if mode != "sparse" && mode != "at-most-cross" {
 						w.Header().Set("Content-Type", "application/xml")
-						if mode == "not-found" {
+						if mode == "not-found" || mode == "at-most-not-found" {
 							out.WriteHeader(http.StatusNotFound)
 							_, _ = io.WriteString(out, `<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>`)
 						} else {
@@ -2442,7 +2844,8 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 					http.ServeContent(out, r, "object", time.Unix(1, 0), bytes.NewReader(data))
 				}))
 				defer srv.Close()
-				ctx := t.Context()
+				var counter perfcounter.CounterSet
+				ctx := perfcounter.WithCounterSet(t.Context(), &counter)
 				fs, err := NewS3FS(ctx, ObjectStorageArguments{
 					Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", IsMinio: backend == "minio",
 					NoBucketValidation: true, KeyID: "id", KeySecret: "secret",
@@ -2473,12 +2876,31 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				})
 				v := IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 1}, {Offset: far, Size: 1}}}
 				defer v.Release()
+				var atMost io.ReadCloser
+				var atMostData []byte
 				if mode == "at-eof" || mode == "not-found" {
 					v.Entries = []IOEntry{{Offset: int64(len(data)), Size: -1}}
-				} else if mode == "past-eof-fixed" {
+				} else if mode == "past-eof-fixed" || mode == "fixed-before-tail" {
 					v.Entries = []IOEntry{{Offset: int64(len(data)) + 1, Size: 1}}
+					if mode == "fixed-before-tail" {
+						v.Entries = append(v.Entries, IOEntry{Offset: int64(len(data)) + 2, Size: -1})
+					}
+				} else if strings.HasPrefix(mode, "at-most-") {
+					offset := int64(len(data))
+					if mode == "at-most-cross" {
+						offset -= 2
+					} else if mode == "at-most-overflow" {
+						offset = math.MaxInt64 - 1
+					}
+					v.Policy = SkipAllCache
+					v.Entries = []IOEntry{ReadAtMostEntry(offset, 8, &atMost)}
 				}
 				err = fs.Read(ctx, &v)
+				if atMost != nil {
+					var readErr error
+					atMostData, readErr = io.ReadAll(atMost)
+					err = errors.Join(err, readErr, atMost.Close())
+				}
 				srv.Close() // join handlers before inspecting byte counts
 				switch mode {
 				case "sparse":
@@ -2490,15 +2912,100 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				case "at-eof":
 					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrEmptyRange), "%v", err)
-				case "past-eof-fixed":
+				case "past-eof-fixed", "fixed-before-tail":
 					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
 				case "not-found":
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+				case "at-most-cross":
+					require.NoError(t, err)
+					require.Equal(t, []byte{0, 0}, atMostData)
+					require.Equal(t, []int{http.StatusPartialContent}, statuses)
+					require.Equal(t, []string{"bytes=16777214-16777221"}, ranges)
+					require.EqualValues(t, 2, counter.FileService.S3ReadSize.Load())
+				case "at-most-eof", "at-most-overflow":
+					require.NoError(t, err)
+					require.Empty(t, atMostData)
+					require.Zero(t, counter.FileService.S3ReadSize.Load())
+					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
+					if mode == "at-most-overflow" {
+						require.Equal(t, []string{"bytes=9223372036854775806-"}, ranges)
+					}
+				case "at-most-not-found":
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 				}
 			})
 		}
 	}
+}
+
+func TestS3FSReadAtMostFullFileCache(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{
+		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+	}, CacheConfig{
+		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](32 << 20),
+		MemoryCapacity: ptrTo[toml.ByteSize](0),
+	}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	for _, path := range []string{"complete", "short-cache", "short-range"} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Policy: SkipAllCache,
+			Entries: []IOEntry{{Size: 4, Data: []byte("abcd")}}}))
+	}
+	for path, content := range map[string]string{"complete": "abcd", "short-cache": "a"} {
+		require.NoError(t, fs.diskCache.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(content)), nil
+		}))
+	}
+	shortRange := rangeFilePath(fs.diskCache.rangeDirectory("short-range"), IOEntry{Size: 1 << 40})
+	require.NoError(t, os.MkdirAll(path.Dir(shortRange), 0755))
+	require.NoError(t, os.WriteFile(shortRange, []byte("a"), 0600))
+	storage := &publicationReadStorage{ObjectStorage: fs.storage}
+	fs.storage = storage
+	for _, tc := range []struct {
+		path         string
+		offset, size int64
+		want         string
+		opens        int64
+	}{
+		{"complete", 1, 2, "bc", 0},
+		{"short-cache", 0, 1 << 40, "abcd", 1},
+		{"short-range", 0, 1 << 40, "abcd", 2},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var reader io.ReadCloser
+			v := &IOVector{FilePath: tc.path, Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{ReadAtMostEntry(tc.offset, tc.size, &reader)}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			got, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+			require.NoError(t, reader.Close())
+			require.Equal(t, tc.opens, storage.opens.Load())
+		})
+	}
+	t.Run("huge offset", func(t *testing.T) {
+		for _, atMost := range []bool{true, false} {
+			var reader io.ReadCloser
+			entry := IOEntry{Offset: math.MaxInt64 - 1, Size: 8, ReadCloserForRead: &reader}
+			if atMost {
+				entry = ReadAtMostEntry(entry.Offset, entry.Size, &reader)
+			}
+			v := &IOVector{FilePath: "complete", Policy: SkipAllCache, Entries: []IOEntry{entry}}
+			require.NoError(t, fs.Read(ctx, v))
+			got, err := io.ReadAll(reader)
+			if atMost {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+			require.Empty(t, got)
+			require.NoError(t, reader.Close())
+			v.Release()
+		}
+	})
 }
 
 func TestS3FSReadFullObjectToDiskCacheStreamingDoesNotWaitForAsyncFinalize(t *testing.T) {
@@ -2724,7 +3231,7 @@ func TestS3FSRangeFollowerDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 	}
 	require.Equal(t, []byte("ello"), follower.Entries[0].Data)
 	require.Equal(t, int64(2), pcSet.FileService.S3.Get.Load())
-	diskPath := fs.diskCache.pathForIOEntry("foo/bar", follower.Entries[0])
+	diskPath := rangeFilePath(fs.diskCache.rangeDirectory("foo/bar"), follower.Entries[0])
 	require.True(t, fs.diskCache.isUpdating(diskPath))
 
 	unblock()
@@ -2734,43 +3241,181 @@ func TestS3FSRangeFollowerDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 	require.NoError(t, flushCtx.Err())
 }
 
-func TestS3FSReadFullObjectToDiskCacheStreamingReturnsReaderError(t *testing.T) {
+// Fail on the same read that supplies the requested bytes. Hold Close so the
+// test can inspect what a concurrent reader could obtain from the staging file.
+type failingChunkStorage struct {
+	ObjectStorage
+	err              error
+	closing, release chan struct{}
+}
+
+func (s *failingChunkStorage) Read(context.Context, string, *int64, *int64) (io.ReadCloser, error) {
+	return &readCloser{
+		r:         readerFunc(func(p []byte) (int, error) { return copy(p, "damaged"), s.err }),
+		closeFunc: func() error { close(s.closing); <-s.release; return nil },
+	}, nil
+}
+
+func TestS3FSFullFillRejectsFailingChunk(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
+			fs := newReadContractFS(t, "S3", t.TempDir(), true).(*S3FS)
+			fs.SetAsyncUpdate(async)
+			ctx := t.Context()
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Size: 7, Data: []byte("healthy")}}}))
+			source := &failingChunkStorage{ObjectStorage: fs.storage, err: errors.New("checksum mismatch"), closing: make(chan struct{}), release: make(chan struct{})}
+			fs.storage = source
+			unblock := sync.OnceFunc(func() { close(source.release) })
+			defer unblock()
+			v := IOVector{FilePath: "object", Entries: []IOEntry{{Size: 7, ToCacheData: CacheOriginalData}}}
+			first := make(chan error, 1)
+			go func() { first <- fs.Read(ctx, &v) }()
+			waitPendingPublicationSignal(t, "storage close", source.closing, unblock)
+			dl := fs.diskCache.download(fs.diskCache.pathForFile("object"))
+			require.NotNil(t, dl)
+			staged, _ := dl.waitFor(ctx, 7, 0)
+			unblock()
+			require.ErrorIs(t, waitResult(t, first), source.err)
+			require.Zero(t, staged)
+			require.Nil(t, v.Entries[0].CachedData)
+			v.ReleaseReadResultOnError()
+
+			fs.storage = source.ObjectStorage
+			next := IOVector{FilePath: "object", Entries: []IOEntry{{Size: 7, ToCacheData: CacheOriginalData}}}
+			defer next.Release()
+			require.NoError(t, fs.Read(ctx, &next))
+			require.Equal(t, "healthy", string(next.Entries[0].CachedData.Bytes()))
+		})
+	}
+}
+
+// streamFill runs readFullObjectToDiskCacheStreaming of foo/bar bytes 1-3 in the
+// background with an async disk cache, reading the object from getReader.
+func streamFill(
+	t *testing.T,
+	ctx context.Context,
+	getReader func(context.Context, *int64, *int64) (io.ReadCloser, error),
+) (*DiskCache, *IOVector, chan error) {
+	cache, err := NewDiskCache(context.Background(), t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { cache.Close(context.Background()) })
+	s3 := &S3FS{diskCache: cache, asyncUpdate: true}
+	vector := &IOVector{FilePath: "foo/bar", Entries: []IOEntry{{Offset: 1, Size: 3}}}
+	done := make(chan error, 1)
+	go func() {
+		ok, err := s3.readFullObjectToDiskCacheStreaming(ctx, vector, "foo/bar", getReader)
+		if err == nil && !ok {
+			err = errors.New("not done")
+		}
+		done <- err
+	}()
+	return cache, vector, done
+}
+
+func waitResult(t *testing.T, done chan error) error {
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("read did not return")
+		return nil
+	}
+}
+
+// A reader whose ranges are captured returns while the rest of the object still
+// downloads, and the download then caches the whole object.
+func TestS3FSReadFullObjectToDiskCacheStreamingReturnsOnceCaptured(t *testing.T) {
 	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
-	assert.Nil(t, err)
-	defer cache.Close(ctx)
+	pr, pw := io.Pipe()
+	release := make(chan struct{})
+	go func() {
+		_, _ = pw.Write([]byte("hello"))
+		<-release
+		_, _ = pw.Write([]byte(" world"))
+		_ = pw.Close()
+	}()
+	cache, vector, done := streamFill(t, ctx, func(context.Context, *int64, *int64) (io.ReadCloser, error) {
+		return pr, nil
+	})
 
-	fs := &S3FS{
-		diskCache: cache,
+	require.NoError(t, waitResult(t, done))
+	require.Equal(t, []byte("ell"), vector.Entries[0].Data)
+	require.True(t, cache.isUpdating(cache.pathForFile("foo/bar")))
+
+	close(release)
+	flushCtx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+	defer cancel()
+	cache.Flush(flushCtx)
+	require.True(t, cache.cache.Contains(cache.pathForFile("foo/bar")))
+}
+
+// A download that fails after the ranges were captured does not fail the read, and
+// caches nothing.
+func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
+	ctx := context.Background()
+	cache, vector, done := streamFill(t, ctx, func(context.Context, *int64, *int64) (io.ReadCloser, error) {
+		return io.NopCloser(io.MultiReader(strings.NewReader("hello world"), iotest.ErrReader(errors.New("reader failed")))), nil
+	})
+
+	require.NoError(t, waitResult(t, done))
+	require.Equal(t, []byte("ell"), vector.Entries[0].Data)
+	flushCtx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+	defer cancel()
+	cache.Flush(flushCtx)
+	require.False(t, cache.cache.Contains(cache.pathForFile("foo/bar")))
+}
+
+// Cancelling the read before its ranges are captured cancels the download.
+func TestS3FSReadFullObjectToDiskCacheStreamingCancelBeforeCapture(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	go func() { _, _ = pw.Write([]byte("h")) }()
+	cache, _, done := streamFill(t, ctx, func(fillCtx context.Context, _ *int64, _ *int64) (io.ReadCloser, error) {
+		go func() {
+			<-fillCtx.Done()
+			_ = pw.CloseWithError(fillCtx.Err())
+		}()
+		return pr, nil
+	})
+
+	cancel()
+	require.ErrorIs(t, waitResult(t, done), context.Canceled)
+	require.False(t, cache.cache.Contains(cache.pathForFile("foo/bar")))
+}
+
+// With every background slot taken, a reader waits for its download as before.
+func TestS3FSReadFullObjectToDiskCacheStreamingWaitsWhenBackgroundFull(t *testing.T) {
+	require.Eventually(t, func() bool { return len(backgroundFills) == 0 },
+		diskCacheLifecycleTestTimeout, time.Millisecond, "fills of earlier tests released their slots")
+	for i := 0; i < cap(backgroundFills); i++ {
+		backgroundFills <- struct{}{}
 	}
-	vector := &IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{
-				Offset: 1,
-				Size:   3,
-			},
-		},
+	t.Cleanup(func() {
+		for i := 0; i < cap(backgroundFills); i++ {
+			<-backgroundFills
+		}
+	})
+	ctx := context.Background()
+	pr, pw := io.Pipe()
+	release := make(chan struct{})
+	go func() {
+		_, _ = pw.Write([]byte("hello"))
+		<-release
+		_, _ = pw.Write([]byte(" world"))
+		_ = pw.Close()
+	}()
+	_, vector, done := streamFill(t, ctx, func(context.Context, *int64, *int64) (io.ReadCloser, error) {
+		return pr, nil
+	})
+
+	select {
+	case err := <-done:
+		t.Fatalf("read returned before its download ended: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
-	readerErr := errors.New("reader failed")
-
-	done, err := fs.readFullObjectToDiskCacheStreaming(
-		ctx,
-		vector,
-		"foo/bar",
-		func(context.Context, *int64, *int64) (io.ReadCloser, error) {
-			return &errorReadCloser{
-				reader: bytes.NewReader([]byte("hello world")),
-				err:    readerErr,
-			}, nil
-		},
-	)
-
-	assert.True(t, done)
-	assert.ErrorIs(t, err, readerErr)
-	assert.False(t, vector.Entries[0].done)
-	assert.Nil(t, vector.Entries[0].Data)
-	assert.Equal(t, int64(3), vector.Entries[0].Size)
+	close(release)
+	require.NoError(t, waitResult(t, done))
+	require.Equal(t, []byte("ell"), vector.Entries[0].Data)
 }
 
 func TestS3FSReadFullObjectToDiskCacheStreamingReadToEnd(t *testing.T) {
@@ -2843,48 +3488,6 @@ func TestS3FSReadFullObjectToDiskCacheStreamingUnexpectedEOF(t *testing.T) {
 	assert.Equal(t, int64(20), vector.Entries[0].Size)
 }
 
-func TestS3FSShouldStreamFullObjectToDiskCacheExclusions(t *testing.T) {
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
-	assert.Nil(t, err)
-	defer cache.Close(ctx)
-
-	fs := &S3FS{
-		diskCache: cache,
-	}
-
-	assert.False(t, fs.shouldStreamFullObjectToDiskCache(&IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{
-				Size: 0,
-			},
-		},
-	}))
-
-	buf := new(bytes.Buffer)
-	assert.False(t, fs.shouldStreamFullObjectToDiskCache(&IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{
-				Size:          3,
-				WriterForRead: buf,
-			},
-		},
-	}))
-
-	var reader io.ReadCloser
-	assert.False(t, fs.shouldStreamFullObjectToDiskCache(&IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{
-				Size:              3,
-				ReadCloserForRead: &reader,
-			},
-		},
-	}))
-}
-
 func TestS3FSWillCacheFullObject(t *testing.T) {
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
@@ -2918,7 +3521,6 @@ func TestS3FSWillCacheFullObject(t *testing.T) {
 				{Size: 1, WriterForRead: writer},
 				{Offset: 1, Size: 1},
 			}},
-			want: true,
 		},
 		{
 			name: "zero-sized entry prevents publication",
@@ -2940,23 +3542,6 @@ func TestS3FSWillCacheFullObject(t *testing.T) {
 			require.Equal(t, test.want, fs.willCacheFullObject(test.vector))
 		})
 	}
-}
-
-type errorReadCloser struct {
-	reader *bytes.Reader
-	err    error
-}
-
-func (e *errorReadCloser) Read(p []byte) (int, error) {
-	n, err := e.reader.Read(p)
-	if err != nil {
-		return n, e.err
-	}
-	return n, nil
-}
-
-func (e *errorReadCloser) Close() error {
-	return nil
 }
 
 type S3CredentialTestCase struct {
@@ -3453,7 +4038,7 @@ func TestS3FSCommittedDeleteSurvivesCancellation(t *testing.T) {
 	release()
 	fs.FlushCache(ctx)
 	require.NoFileExists(t, fs.diskCache.pathForFile("pending"))
-	require.NoFileExists(t, fs.diskCache.pathForIOEntry("queued", entry))
+	require.NoFileExists(t, rangeFilePath(fs.diskCache.rangeDirectory("queued"), entry))
 	for _, key := range []string{"published", "pending", "queued"} {
 		check(key, SkipAllCache, "new")
 		require.NoError(t, fs.PrefetchFile(ctx, key))
@@ -3525,4 +4110,39 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 	require.NoFileExists(t, fs.diskCache.pathForFile("upload"))
 	require.NoError(t, fs.PrefetchFile(ctx, "upload"))
 	require.Equal(t, data, readReplayCache(t, fs, "upload"))
+}
+
+// With every background slot taken, cancelling a reader that waits for its download
+// cancels the download and returns.
+func TestS3FSReadFullObjectToDiskCacheStreamingCancelWhileWaiting(t *testing.T) {
+	require.Eventually(t, func() bool { return len(backgroundFills) == 0 },
+		diskCacheLifecycleTestTimeout, time.Millisecond, "fills of earlier tests released their slots")
+	for i := 0; i < cap(backgroundFills); i++ {
+		backgroundFills <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < cap(backgroundFills); i++ {
+			<-backgroundFills
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	go func() { _, _ = pw.Write([]byte("hello")) }()
+	cache, _, done := streamFill(t, ctx, func(fillCtx context.Context, _ *int64, _ *int64) (io.ReadCloser, error) {
+		go func() {
+			<-fillCtx.Done()
+			_ = pw.CloseWithError(fillCtx.Err())
+		}()
+		return pr, nil
+	})
+
+	select {
+	case err := <-done:
+		t.Fatalf("read returned before its download ended: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	require.Error(t, waitResult(t, done))
+	require.False(t, cache.cache.Contains(cache.pathForFile("foo/bar")))
 }

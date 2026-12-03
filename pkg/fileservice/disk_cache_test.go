@@ -29,7 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -272,11 +271,14 @@ func TestIOEntryReadErrorClearsAllocatedDataOwner(t *testing.T) {
 	require.NoError(t, err)
 	defer file.Close()
 
-	entry := IOEntry{Size: 3}
-	err = entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator())
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Nil(t, entry.Data)
-	require.Nil(t, entry.releaseData)
+	for _, data := range [][]byte{nil, {0}} {
+		_, err := file.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+		entry := IOEntry{Size: 3, Data: data}
+		require.ErrorIs(t, entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator()), io.ErrUnexpectedEOF)
+		require.Equal(t, data, entry.Data, "a cache miss must preserve the caller's raw destination for fallback")
+		require.Nil(t, entry.releaseData)
+	}
 }
 
 func TestIOEntryAllocatedDataErrorCleanupIsIdempotent(t *testing.T) {
@@ -305,9 +307,9 @@ func TestIOEntryCacheConversionErrorClearsAllocatedReader(t *testing.T) {
 	entry := IOEntry{
 		Size:              3,
 		ReadCloserForRead: &reader,
-		ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, fmt.Errorf("cache conversion failed")
-		},
+		}},
 	}
 	err = entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator())
 	require.EqualError(t, err, "cache conversion failed")
@@ -1168,44 +1170,6 @@ func TestDiskCacheSetFromFile(t *testing.T) {
 	require.True(t, written)
 }
 
-func TestDiskCacheReadEnsuresMemoryCacheCapacity(t *testing.T) {
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
-	require.Nil(t, err)
-	defer cache.Close(ctx)
-
-	dataCache := new(countingDataCache)
-	cache.memoryCache = dataCache
-
-	err = cache.Update(ctx, &IOVector{
-		FilePath: "foo",
-		Entries: []IOEntry{{
-			Offset: 0,
-			Size:   3,
-			Data:   []byte("foo"),
-		}},
-	}, false)
-	require.Nil(t, err)
-
-	vec := &IOVector{
-		FilePath: "foo",
-		Entries: []IOEntry{{
-			Offset: 0,
-			Size:   3,
-			ToCacheData: func(ctx context.Context, _ io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-				return allocator.AllocateCacheDataWithHint(ctx, 10, malloc.NoClear), nil
-			},
-		}},
-	}
-	defer vec.Release()
-	err = cache.Read(ctx, vec)
-	require.Nil(t, err)
-	require.Equal(t, 1, dataCache.ensureCalls)
-	require.Equal(t, 10, dataCache.ensureBytes)
-	require.True(t, vec.Entries[0].done)
-	require.NotNil(t, vec.Entries[0].CachedData)
-}
-
 func TestDiskCacheQuotaExceeded(t *testing.T) {
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(3), nil, false, nil, "")
@@ -1222,34 +1186,121 @@ func TestDiskCacheQuotaExceeded(t *testing.T) {
 
 }
 
-type countingDataCache struct {
-	ensureCalls int
-	ensureBytes int
+func TestIsWholeObjectCachedOnlyCountsFullFiles(t *testing.T) {
+	ctx := t.Context()
+	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { cache.Close(ctx) })
+
+	const path = "test-object"
+	fs := &S3FS{diskCache: cache}
+	checkRead := func(offset, size int64, want string) {
+		t.Helper()
+		vector := &IOVector{
+			FilePath: path,
+			Entries:  []IOEntry{{Offset: offset, Size: size}},
+		}
+		defer vector.Release()
+		require.NoError(t, cache.Read(ctx, vector))
+		require.Equal(t, want != "", vector.Entries[0].done)
+		require.Equal(t, want, string(vector.Entries[0].Data))
+	}
+	require.False(t, IsWholeObjectCached(fs, path))
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
+		{Offset: 0, Size: 1, Data: []byte("a")},
+	}}, false))
+	require.False(t, IsWholeObjectCached(fs, path), "a cached range is insufficient")
+	checkRead(0, 1, "a")
+	checkRead(1, 2, "")
+
+	require.NoError(t, cache.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewBufferString("abc")), nil
+	}))
+	require.True(t, IsWholeObjectCached(fs, path))
+	checkRead(1, 2, "bc")
+
+	require.NoError(t, cache.DeletePaths(ctx, []string{path}))
+	require.False(t, IsWholeObjectCached(fs, path))
+	checkRead(1, 2, "")
+	checkRead(0, 1, "") // The exact range existed before the full file.
 }
 
-func (c *countingDataCache) EnsureNBytes(_ context.Context, want int) {
-	c.ensureCalls++
-	c.ensureBytes += want
+func TestDiskCacheReclaimsEmptyRangeDirectories(t *testing.T) {
+	ctx := t.Context()
+	capacity := int64(1 << 20)
+	cache, err := NewDiskCache(ctx, t.TempDir(), func() int64 { return capacity }, nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(ctx)
+	for i := range 8 {
+		require.NoError(t, cache.Update(ctx, &IOVector{
+			FilePath: strconv.Itoa(i), Entries: []IOEntry{{Size: 1, Data: []byte("x")}},
+		}, false))
+	}
+
+	activeDir := cache.rangeDirectory("0")
+	sourceErr := errors.New("stop cache fill")
+	// The sibling fill already owns a temporary file when its reader opens.
+	// Evict the published ranges at that point, then fail the unindexed fill.
+	_, err = cache.writeFile(ctx, rangeFilePath(activeDir, IOEntry{Offset: 1, Size: 1}), func(context.Context) (io.ReadCloser, error) {
+		capacity = 0
+		cache.Evict(ctx, nil)
+		require.Zero(t, cache.cache.Used())
+		for i := 1; i < 8; i++ {
+			_, err := os.Stat(cache.rangeDirectory(strconv.Itoa(i)))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		files, err := os.ReadDir(activeDir)
+		require.NoError(t, err)
+		require.Len(t, files, 1, "the active fill's temp file must survive eviction")
+		return nil, sourceErr
+	})
+	require.ErrorIs(t, err, sourceErr)
+	_, err = os.Stat(activeDir)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func (*countingDataCache) Capacity() int64 { return 0 }
-
-func (*countingDataCache) Used() int64 { return 0 }
-
-func (*countingDataCache) Available() int64 { return 0 }
-
-func (*countingDataCache) Get(context.Context, fscache.CacheKey) (fscache.Data, bool) {
-	return nil, false
+// The name begins with a digit so (size=1,path="23") and (size=12,path="3")
+// would denote the same file if the range and object had no boundary.
+func TestDiskCacheDeleteRangesAfterReopen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *DiskCache {
+		c, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
+		require.NoError(t, err)
+		return c
+	}
+	cache := open()
+	for path, data := range map[string]string{"23": "a", "3": "abcdefghijkl"} {
+		require.NoError(t, cache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: int64(len(data)), Data: []byte(data),
+		}}}, false))
+	}
+	cache.Close(ctx)
+	cache = open()
+	defer cache.Close(ctx)
+	require.NoError(t, cache.DeletePaths(ctx, []string{"qa:/23"}))
+	for path, expected := range map[string]string{"23": "", "3": "abcdefghijkl"} {
+		size := max(1, len(expected))
+		vec := IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(size)}}}
+		require.NoError(t, cache.Read(ctx, &vec))
+		require.Equal(t, expected, string(vec.Entries[0].Data))
+		vec.Release()
+	}
 }
 
-func (*countingDataCache) Set(context.Context, fscache.CacheKey, fscache.Data) error {
-	return nil
+// Files found on disk at startup are older than a file indexed while the cache loads.
+func TestDiskCacheLoadIndexesFilesAsOldest(t *testing.T) {
+	ctx := context.Background()
+	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(12<<10), nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(ctx)
+	old := cache.pathForFile("old")
+	require.NoError(t, os.MkdirAll(filepath.Dir(old), 0755))
+	require.NoError(t, os.WriteFile(old, make([]byte, 8<<10), 0644))
+
+	live := cache.pathForFile("live")
+	cache.cache.Set(ctx, live, struct{}{}, 8<<10)
+	cache.loadCache(ctx)
+	require.True(t, cache.cache.Contains(live))
+	require.False(t, cache.cache.Contains(old))
 }
-
-func (*countingDataCache) DeletePaths(context.Context, []string) {}
-
-func (*countingDataCache) Flush(context.Context) {}
-
-func (*countingDataCache) Evict(context.Context, chan int64) {}
-
-func (*countingDataCache) EvictToTargetWithWait(context.Context, int64) int64 { return 0 }

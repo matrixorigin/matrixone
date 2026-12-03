@@ -73,13 +73,13 @@ func TestCachedInt32BlocksRequiresCompleteMetadata(t *testing.T) {
 	require.False(t, CachedInt32Blocks(ctx, loc, []uint16{1}, dst[:]), "unsupported column type")
 
 	key := encodeCacheKey(*loc.ShortName(), cacheKeyTypeMeta)
-	raw, ok := metaCache.Get(ctx, key)
+	raw, _, ok, _ := metaCache.Get(key, nil)
 	require.True(t, ok)
 	// Publish a truncated copy under its own key so neither the fixture nor
 	// immutable metadata borrowed by other readers is modified.
 	invalidID := NewObjectid()
 	invalid := BuildLocation(BuildObjectNameWithObjectID(&invalidID), loc.Extent(), loc.Rows(), 0)
-	metaCache.Set(ctx, encodeCacheKey(*invalid.ShortName(), cacheKeyTypeMeta), bytes.Clone(raw[:IOEntryHeaderSize]), IOEntryHeaderSize)
+	metaCache.Set(encodeCacheKey(*invalid.ShortName(), cacheKeyTypeMeta), bytes.Clone(raw[:IOEntryHeaderSize]), IOEntryHeaderSize)
 	require.False(t, CachedInt32Blocks(ctx, invalid, []uint16{0}, dst[:]), "truncated metadata")
 }
 

@@ -823,13 +823,15 @@ const (
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE = 599
 
-	FUNCTION_END_NUMBER = 600
+	INDEX_PREFIX_FREQUENCIES = 642
+	FUNCTION_END_NUMBER      = 643
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
+	"_index_prefix_frequencies":    INDEX_PREFIX_FREQUENCIES,
 	// operators
 	"=":            EQUAL,
 	"<=>":          NULL_SAFE_EQUAL,

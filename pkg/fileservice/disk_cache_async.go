@@ -21,11 +21,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 
 	"go.uber.org/zap"
 
@@ -91,7 +95,6 @@ type diskCacheAsyncState struct {
 
 // A non-nil done revokes publication and signals when the admission drains.
 type diskCacheAdmission struct {
-	object      string // canonical object path of a range update
 	done        chan struct{}
 	stagedBytes int64
 }
@@ -105,19 +108,18 @@ func (a *diskCacheAsyncState) finishAdmissionLocked(path string) {
 	delete(a.mu.pending, path)
 }
 
-func (d *DiskCache) diskPathsForDelete(paths []string) map[string]chan struct{} {
+func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}, error) {
 	targets := make(map[string]chan struct{}, len(paths))
-	objects := make(map[string]struct{}, len(paths))
+	rangeDirs := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
-		objects[path] = struct{}{}
+		rangeDirs[d.rangeDirectory(path)] = struct{}{}
 		targets[d.pathForFile(path)] = nil
 	}
 	a := &d.async
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for diskPath, admission := range a.mu.pending {
 		_, full := targets[diskPath]
-		if _, ok := objects[admission.object]; !ok && !full {
+		if _, ok := rangeDirs[filepath.Dir(diskPath)]; !ok && !full {
 			continue
 		}
 		if admission.done == nil {
@@ -126,7 +128,36 @@ func (d *DiskCache) diskPathsForDelete(paths []string) map[string]chan struct{} 
 		}
 		targets[diskPath] = admission.done
 	}
-	return targets
+	a.mu.Unlock()
+
+	// Snapshot writers before listing files. A writer that finishes between
+	// these steps is covered by both; a writer that has yet to rename is
+	// covered by its existing path owner.
+	d.updatingPaths.L.Lock()
+	for path := range d.updatingPaths.m {
+		if _, ok := rangeDirs[filepath.Dir(path)]; ok {
+			if _, queued := targets[path]; !queued {
+				targets[path] = nil
+			}
+		}
+	}
+	d.updatingPaths.L.Unlock()
+	var err error
+	for dir := range rangeDirs {
+		entries, e := os.ReadDir(dir)
+		if e != nil && !os.IsNotExist(e) {
+			err = errors.Join(err, e)
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), cacheFileSuffix) {
+				path := filepath.Join(dir, entry.Name())
+				if _, queued := targets[path]; !queued {
+					targets[path] = nil
+				}
+			}
+		}
+	}
+	return targets, err
 }
 
 type diskCacheWriteFailureState struct {
@@ -142,32 +173,18 @@ type diskCacheSourceError struct {
 func (e *diskCacheSourceError) Error() string { return e.err.Error() }
 func (e *diskCacheSourceError) Unwrap() error { return e.err }
 
-type diskCacheDestinationWriter struct {
-	io.Writer
-	err error
-}
-
-func (w *diskCacheDestinationWriter) Write(p []byte) (int, error) {
-	n, err := w.Writer.Write(p)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		w.err = err
-	}
-	return n, err
-}
-
 // Each async full-file writer spends its admission's disk reservation before
 // writing. If the source outgrows the budget, keep consuming it: a streaming
 // Read captures the caller's entries as it goes and must still see source errors.
 type diskCacheStagingWriter struct {
-	cache   *DiskCache
-	path    string
-	file    *os.File
-	ctx     context.Context
-	credit  int64 // reserved space not yet written by this file
-	skipped bool
+	cache    *DiskCache
+	path     string
+	file     *os.File
+	writer   io.Writer
+	download *objectDownload
+	ctx      context.Context
+	credit   int64 // reserved space not yet written by this file
+	skipped  bool
 }
 
 func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
@@ -180,6 +197,9 @@ func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
 	if need := int64(len(p)) - w.credit; need > 0 {
 		granted := w.cache.reserveStagingBytes(w.ctx, w.path, need)
 		if granted == 0 {
+			if w.download != nil {
+				w.download.abandon()
+			}
 			if err := w.file.Truncate(0); err != nil {
 				return 0, err
 			}
@@ -196,7 +216,7 @@ func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
 		}
 		w.credit += granted
 	}
-	n, err := w.file.Write(p)
+	n, err := w.writer.Write(p)
 	w.credit -= int64(n)
 	return n, err
 }
@@ -235,19 +255,6 @@ func (d *DiskCache) sourceError(ctx context.Context, path string, err error) err
 			zap.Error(err), zap.String("path", path))
 	}
 	return &diskCacheSourceError{err: err}
-}
-
-type diskCacheSourceReader struct {
-	io.Reader
-	err error
-}
-
-func (r *diskCacheSourceReader) Read(buf []byte) (int, error) {
-	n, err := r.Reader.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.err = err
-	}
-	return n, err
 }
 
 func (d *DiskCache) initAsyncUpdates() {
@@ -356,9 +363,10 @@ func cleanupDiskCacheTempFile(file *os.File) error {
 }
 
 func (d *DiskCache) scheduleAsyncUpdate(
-	filePath, object, diskPath string,
+	filePath, diskPath string,
 	entry IOEntry,
 	callbacks []OnDiskCacheWrittenFunc,
+	version fscache.ReadVersion,
 ) {
 	dataBytes := int64(len(entry.Data))
 	a := &d.async
@@ -368,7 +376,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 		a.mu.Unlock()
 		return
 	}
-	if _, ok := a.mu.pending[diskPath]; ok {
+	if _, ok := a.mu.pending[diskPath]; ok || !version.Current() {
 		// FileService objects are immutable. One pending write for the same
 		// canonical range is sufficient and avoids copying duplicate data.
 		a.mu.Unlock()
@@ -390,7 +398,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	if len(a.mu.pending) == 0 {
 		a.mu.idle = make(chan struct{})
 	}
-	a.mu.pending[diskPath] = diskCacheAdmission{object: object}
+	a.mu.pending[diskPath] = diskCacheAdmission{}
 	a.mu.pendingBytes += dataBytes
 	a.submitters.Add(1)
 	a.mu.Unlock()
@@ -528,6 +536,7 @@ func (d *DiskCache) runAsyncUpdates() {
 						job.diskPath,
 						job.entry,
 						claim,
+						fscache.ReadVersion{},
 					)
 					retainForCallbacks = written && len(job.callbacks) > 0
 				}

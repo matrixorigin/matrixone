@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -36,6 +37,64 @@ const (
 	maxPointSampleExtents = 64
 	maxPointSampleBytes   = 2 << 20
 )
+
+type analyzedIndexPrefixes struct {
+	version       engine.TableContentVersion
+	schemaVersion uint32
+	frequencies   engine.IndexPrefixFrequencies
+}
+
+// SetIndexPrefixStats publishes only while the subscribed table still has the
+// contents visible to the ANALYZE scan. A late scan cannot replace newer data.
+func (e *Engine) SetIndexPrefixStats(ctx context.Context, snapshot timestamp.Timestamp, table *plan.TableDef, frequencies engine.IndexPrefixFrequencies) {
+	c := &e.pClient
+	c.subscribed.rw.Lock()
+	defer c.subscribed.rw.Unlock()
+	ent := c.subscribed.m[table.TblId]
+	if version, ok := c.indexPrefixVersion(ctx, ent, table.DbId, snapshot); ok &&
+		(ent.indexPrefixes == nil || ent.indexPrefixes.schemaVersion <= table.Version) {
+		ent.indexPrefixes = &analyzedIndexPrefixes{version: version, schemaVersion: table.Version, frequencies: frequencies}
+	}
+}
+
+// IndexPrefixStats borrows published frequencies for the planning transaction.
+// The subscription owns their lifetime, including across session cache hits.
+func (e *Engine) IndexPrefixStats(ctx context.Context, op client.TxnOperator, table engine.TableContentDependency, schemaVersion uint32) (engine.IndexPrefixFrequencies, engine.TableContentVersion) {
+	if op == nil || op.IsSnapOp() {
+		return nil, engine.TableContentVersion{}
+	}
+	txn, ok := op.GetWorkspace().(*Transaction)
+	if !ok || txn.engine != e || txn.haveDDL.Load() {
+		return nil, engine.TableContentVersion{}
+	}
+	// Bound optional planning work even in large write transactions.
+	const maxWorkspaceEntries = 64
+	if !txn.ReadOnly() && txn.tableMayHaveWrites(table.TableID, maxWorkspaceEntries) {
+		return nil, engine.TableContentVersion{}
+	}
+	snapshot := op.SnapshotTS()
+	c := &e.pClient
+	c.subscribed.rw.RLock()
+	defer c.subscribed.rw.RUnlock()
+	ent := c.subscribed.m[table.TableID]
+	if ent == nil || ent.indexPrefixes == nil || ent.indexPrefixes.schemaVersion != schemaVersion {
+		return nil, engine.TableContentVersion{}
+	}
+	if version, ok := c.indexPrefixVersion(ctx, ent, table.DatabaseID, snapshot); ok && version == ent.indexPrefixes.version {
+		return ent.indexPrefixes.frequencies, version
+	}
+	return nil, engine.TableContentVersion{}
+}
+
+func (c *PushClient) indexPrefixVersion(ctx context.Context, ent *subEntry, db uint64, snapshot timestamp.Timestamp) (engine.TableContentVersion, bool) {
+	replay := c.replayVersion.Load()
+	if replay == 0 || ctx.Err() != nil || snapshot.IsEmpty() || !c.receivedLogTailTime.ready.Load() ||
+		!snapshot.Prev().LessEq(c.receivedLogTailTime.getTimestamp()) {
+		return engine.TableContentVersion{}, false
+	}
+	version, ok := ent.contentVersionAt(db, snapshot, replay)
+	return version, ok && c.receivedLogTailTime.ready.Load() && c.replayVersion.Load() == replay
+}
 
 // SamplePointIndexMatches borrows an already subscribed base-table snapshot
 // and already cached INT columns for one statement. The counts only inform a

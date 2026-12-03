@@ -529,9 +529,9 @@ func TestOpenReaderResolveSnapshotAndFileServiceWriteCloser(t *testing.T) {
 		Entries: []fileservice.IOEntry{{
 			Offset: 0,
 			Size:   4,
-			ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error) {
+			ToCacheData: fileservice.CacheDataConstructor{Decode: func(ctx context.Context, _ io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error) {
 				return allocator.CopyToCacheData(ctx, data), nil
-			},
+			}},
 		}},
 	}
 	require.NoError(t, fs.Read(ctx, vec))

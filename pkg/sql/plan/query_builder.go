@@ -9014,6 +9014,12 @@ func (builder *QueryBuilder) bindView(
 	}
 	ctx.recordViews([]string{viewDependencyKey})
 	ctx.recordViews(viewCtx.views)
+	if !builder.isPrepareStatement {
+		// PREPARE collects view schemas from the binding context. Text plans
+		// need the same dependency after expansion removes the view's scan.
+		builder.qry.CatalogDependencies = appendPrepareSchemas(builder.qry.CatalogDependencies,
+			prepareSchemaRefWithSnapshot(obj, tableDef, snapshot))
+	}
 	return
 }
 

@@ -266,13 +266,7 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 	var r io.ReadCloser
 	vec := fileservice.IOVector{
 		FilePath: readPath,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            d.Offset, //0 - default
-				Size:              d.Size,   //-1 - default
-				ReadCloserForRead: &r,
-			},
-		},
+		Entries:  []fileservice.IOEntry{fileservice.ReadAtMostEntry(d.Offset, d.Size, &r)},
 	}
 	err = fs.Read(proc.Ctx, &vec)
 	if err != nil {
