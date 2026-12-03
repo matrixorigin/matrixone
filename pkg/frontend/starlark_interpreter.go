@@ -32,6 +32,13 @@ import (
 	"go.uber.org/zap"
 )
 
+var matrixoneStarlarkFileOptions = &syntax.FileOptions{
+	While:           true,
+	TopLevelControl: true,
+	GlobalReassign:  true,
+	Recursion:       true,
+}
+
 type starlarkInterpreter struct {
 	interp      *Interpreter
 	thread      *starlark.Thread
@@ -162,7 +169,7 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 	// preamble
 	interpreter.bh.ClearExecResultSet()
 	// use current database
-	err = interpreter.bh.Exec(interpreter.ctx, "use "+dbName)
+	err = interpreter.bh.Exec(interpreter.ctx, useDatabaseSQL(dbName))
 	if err != nil {
 		return err
 	}
@@ -228,12 +235,7 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 
 	interpreter.setAffectedRows(interpreter.initialAffectedRows)
 	globals, err := starlark.ExecFileOptions(
-		&syntax.FileOptions{
-			While:           true,
-			TopLevelControl: true,
-			GlobalReassign:  true,
-			Recursion:       true,
-		},
+		matrixoneStarlarkFileOptions,
 		si.thread,
 		"",
 		spBody,

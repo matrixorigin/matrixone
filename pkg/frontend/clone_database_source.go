@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 )
@@ -919,22 +918,23 @@ func rewriteCloneStoredProcedureBodies(
 ) ([]storedProcedureDefinition, error) {
 	rewritten := slices.Clone(procedures)
 	for i := range rewritten {
-		if !strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
+		procedure := &rewritten[i]
+		var body string
+		var err error
+		switch {
+		case strings.EqualFold(procedure.lang, string(tree.SQL)):
+			body, err = rewriteCloneSQLRoutineBody(
+				ctx, procedure.body, procedure.sqlMode, srcDBName, dstDBName, lowerCaseTableNames, cloneSQLProcedureBody,
+			)
+		case strings.EqualFold(procedure.lang, "starlark"):
+			body, err = rewriteCloneStarlarkProcedureBody(ctx, procedure.body, srcDBName, dstDBName, lowerCaseTableNames)
+		default:
 			continue
 		}
-		body, err := rewriteCloneSQLRoutineBody(
-			ctx,
-			rewritten[i].body,
-			rewritten[i].sqlMode,
-			srcDBName,
-			dstDBName,
-			lowerCaseTableNames,
-			false,
-		)
 		if err != nil {
 			return nil, err
 		}
-		rewritten[i].body = body
+		procedure.body = body
 	}
 	return rewritten, nil
 }
@@ -976,9 +976,7 @@ func rewriteCloneSQLFunctionBody(
 	lowerCaseTableNames int64,
 ) (string, error) {
 	sql, nullOnNonFinite := function.DecodeSQLUdfBody(body)
-	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
-		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
-	})
+	rewritten, err := rewriteCloneSQLRoutineBody(ctx, sql, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, cloneSQLFunctionBody)
 	if err != nil {
 		return "", err
 	}
@@ -988,6 +986,14 @@ func rewriteCloneSQLFunctionBody(
 	return rewritten, nil
 }
 
+type cloneSQLBodyKind uint8
+
+const (
+	cloneSQLProcedureBody cloneSQLBodyKind = iota
+	cloneSQLFunctionBody
+	cloneStarlarkSQLLiteral
+)
+
 func rewriteCloneSQLRoutineBody(
 	ctx context.Context,
 	body string,
@@ -995,43 +1001,103 @@ func rewriteCloneSQLRoutineBody(
 	srcDBName string,
 	dstDBName string,
 	lowerCaseTableNames int64,
-	isFunction bool,
+	kind cloneSQLBodyKind,
+	defaultDatabase ...*cloneSQLDefaultDatabase,
 ) (string, error) {
-	if srcDBName == "" || srcDBName == dstDBName {
+	if kind != cloneStarlarkSQLLiteral && (srcDBName == "" || srcDBName == dstDBName) {
 		return body, nil
 	}
 
-	stmts, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
-	if err != nil {
-		if parseAsExpression {
-			return body, nil
+	// Reuse the UDF parser's query/scalar classification. Only scalar
+	// expressions that were parsed through a synthetic SELECT need a prefix.
+	prefix := ""
+	if kind == cloneSQLFunctionBody {
+		probe, _, queryBody, err := function.ParseSQLUdfBody(ctx, body, lowerCaseTableNames, sqlMode)
+		if err != nil {
+			if !queryBody {
+				return body, nil
+			}
+			return "", err
 		}
-		return "", err
+		if !queryBody {
+			if selectStmt, ok := probe[0].(*tree.Select); ok {
+				if _, wrapped := selectStmt.Select.(*tree.SelectClause); wrapped {
+					prefix = "select "
+				}
+			}
+		}
+		freeStatements(probe)
 	}
-	defer freeStatements(stmts)
+	if lowerCaseTableNames == 1 {
+		srcDBName = tree.NewCStr(srcDBName, 1).Compare()
+		dstDBName = tree.NewCStr(dstDBName, 1).Compare()
+	}
 
-	options := []tree.FmtCtxOption{
-		tree.WithSingleQuoteString(),
-		tree.WithQuoteIdentifier(),
-		tree.WithPreserveBinaryHexLiterals(),
+	collectEdits := func(sql string, rememberDefault bool) ([]sqlSpanEdit, int, error) {
+		stmts, spans, err := mysql.ParseWithDBSpans(ctx, sql, lowerCaseTableNames, sqlMode)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer freeStatements(stmts)
+		if kind == cloneStarlarkSQLLiteral && len(stmts) != 1 {
+			return nil, 0, moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
+		}
+		rewrite := cloneSQLSpanRewrite{
+			sql: sql, spans: spans,
+			source: srcDBName, target: dstDBName, lower: lowerCaseTableNames,
+			isFunction: kind == cloneSQLFunctionBody, verifying: !rememberDefault,
+			edits: make(map[mysql.DBSourceSpan]string),
+		}
+		if err := remapCloneRoutineStatements(ctx, stmts, nil, lowerCaseTableNames, &rewrite); err != nil {
+			return nil, 0, err
+		}
+		if rememberDefault && len(defaultDatabase) != 0 {
+			state := defaultDatabase[0]
+			state.otherUse = state.otherUse || rewrite.defaultDatabase.otherUse
+			state.implicitHeading = state.implicitHeading || rewrite.defaultDatabase.implicitHeading
+		}
+		edits := make([]sqlSpanEdit, 0, len(rewrite.edits))
+		for span, replacement := range rewrite.edits {
+			edits = append(edits, sqlSpanEdit{span.Start, span.End, replacement})
+		}
+		return edits, len(stmts), nil
 	}
-	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
-		options = append(options, tree.WithNoBackslashEscape())
-	}
-	original := formatCloneRoutineStatements(stmts, options...)
-	if err := remapCloneRoutineStatements(
-		ctx, stmts, map[string]string{srcDBName: dstDBName}, lowerCaseTableNames,
-	); err != nil {
+
+	sql := prefix + body
+	edits, statementCount, err := collectEdits(sql, true)
+	if err != nil {
 		return "", err
 	}
-	rewritten := formatCloneRoutineStatements(stmts, options...)
-	if rewritten == original {
+	if len(edits) == 0 {
 		return body, nil
 	}
-	if parseAsExpression {
-		rewritten = strings.TrimPrefix(rewritten, "select ")
+	slices.SortFunc(edits, func(a, b sqlSpanEdit) int {
+		// Offsets are non-negative and bounded by len(sql).
+		return b.Start - a.Start
+	})
+	limit := len(sql)
+	for _, edit := range edits {
+		if edit.Start < len(prefix) || edit.Start >= edit.End || edit.End > limit {
+			return "", moerr.NewNotSupported(ctx, "invalid or overlapping cloned SQL database source spans")
+		}
+		limit = edit.Start
 	}
-	return rewritten, nil
+	for _, edit := range edits {
+		sql = sql[:edit.Start] + edit.Replacement + sql[edit.End:]
+	}
+	remaining, rewrittenCount, err := collectEdits(sql, false)
+	if err != nil {
+		return "", err
+	}
+	if len(remaining) != 0 || rewrittenCount != statementCount {
+		return "", moerr.NewNotSupported(ctx, "cloned SQL rewrite left source database references or changed the statement count")
+	}
+	return sql[len(prefix):], nil
+}
+
+type sqlSpanEdit struct {
+	Start, End  int
+	Replacement string
 }
 
 func parseCloneRoutineBody(
@@ -1043,16 +1109,6 @@ func parseCloneRoutineBody(
 	}
 	statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, body, lowerCaseTableNames, sqlMode)
 	return statements, false, err
-}
-
-func formatCloneRoutineStatements(stmts []tree.Statement, options ...tree.FmtCtxOption) string {
-	parts := make([]string, 0, len(stmts))
-	for _, stmt := range stmts {
-		if stmt != nil {
-			parts = append(parts, tree.StringWithOpts(stmt, dialect.MYSQL, options...))
-		}
-	}
-	return strings.Join(parts, "; ")
 }
 
 // validateCloneDatabaseSourceAccess preserves the clone privilege contract

@@ -1,0 +1,393 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package frontend
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"go.starlark.net/resolve"
+	"go.starlark.net/syntax"
+)
+
+type cloneStarlarkEdit struct {
+	start       int
+	end         int
+	replacement string
+}
+
+type cloneStarlarkBodyRewriter struct {
+	ctx                 context.Context
+	body                string
+	srcDBName           string
+	dstDBName           string
+	lowerCaseTableNames int64
+	edits               []cloneStarlarkEdit
+	defaultDatabase     cloneSQLDefaultDatabase
+}
+
+func rewriteCloneStarlarkProcedureBody(
+	ctx context.Context,
+	body string,
+	srcDBName string,
+	dstDBName string,
+	lowerCaseTableNames int64,
+) (string, error) {
+	// Use source positions to preserve the original comments. RetainComments
+	// would run the parser's comment walker, which does not handle while loops.
+	file, err := matrixoneStarlarkFileOptions.Parse("", body, 0)
+	if err != nil {
+		return "", moerr.NewInvalidInputf(ctx, "cannot parse cloned Starlark routine: %v", err)
+	}
+	// CALL injects procedure arguments as predeclared names, including names
+	// that may shadow builtins. Only "mo" is relevant to this scan and is
+	// reserved by the SQL procedure declaration.
+	if err := resolve.File(file, func(string) bool { return true }, nil); err != nil {
+		return "", moerr.NewInvalidInputf(ctx, "cannot resolve cloned Starlark routine: %v", err)
+	}
+
+	rewriter := cloneStarlarkBodyRewriter{
+		ctx:                 ctx,
+		body:                body,
+		srcDBName:           srcDBName,
+		dstDBName:           dstDBName,
+		lowerCaseTableNames: lowerCaseTableNames,
+	}
+	if err := rewriter.walkStmts(file.Stmts); err != nil {
+		return "", err
+	}
+	if rewriter.defaultDatabase.otherUse && rewriter.defaultDatabase.implicitHeading {
+		return "", moerr.NewNotSupported(ctx, "ambiguous SHOW TABLES heading across mo.sql calls that can change the default database")
+	}
+	if len(rewriter.edits) == 0 {
+		return body, nil
+	}
+
+	sort.Slice(rewriter.edits, func(i, j int) bool {
+		return rewriter.edits[i].start > rewriter.edits[j].start
+	})
+	rewritten := body
+	for _, edit := range rewriter.edits {
+		rewritten = rewritten[:edit.start] + edit.replacement + rewritten[edit.end:]
+	}
+	return rewritten, nil
+}
+
+func (r *cloneStarlarkBodyRewriter) walkStmts(stmts []syntax.Stmt) error {
+	for _, stmt := range stmts {
+		if err := r.walkStmt(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *cloneStarlarkBodyRewriter) walkStmt(stmt syntax.Stmt) error {
+	switch stmt := stmt.(type) {
+	case *syntax.ExprStmt:
+		return r.walkExpr(stmt.X)
+	case *syntax.BranchStmt:
+		return nil
+	case *syntax.IfStmt:
+		if err := r.walkExpr(stmt.Cond); err != nil {
+			return err
+		}
+		if err := r.walkStmts(stmt.True); err != nil {
+			return err
+		}
+		return r.walkStmts(stmt.False)
+	case *syntax.WhileStmt:
+		if err := r.walkExpr(stmt.Cond); err != nil {
+			return err
+		}
+		return r.walkStmts(stmt.Body)
+	case *syntax.AssignStmt:
+		if err := r.walkExpr(stmt.LHS); err != nil {
+			return err
+		}
+		return r.walkExpr(stmt.RHS)
+	case *syntax.DefStmt:
+		for _, param := range stmt.Params {
+			if err := r.walkParam(param); err != nil {
+				return err
+			}
+		}
+		return r.walkStmts(stmt.Body)
+	case *syntax.ForStmt:
+		if err := r.walkExpr(stmt.Vars); err != nil {
+			return err
+		}
+		if err := r.walkExpr(stmt.X); err != nil {
+			return err
+		}
+		return r.walkStmts(stmt.Body)
+	case *syntax.ReturnStmt:
+		return r.walkExpr(stmt.Result)
+	case *syntax.LoadStmt:
+		return nil
+	default:
+		return moerr.NewNotSupportedf(
+			r.ctx,
+			"cannot safely clone Starlark routine: unsupported statement %T",
+			stmt,
+		)
+	}
+}
+
+func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr) error {
+	if expr == nil {
+		return nil
+	}
+
+	switch expr := expr.(type) {
+	case *syntax.Ident:
+		if isStarlarkMoModule(expr) {
+			return r.unsupportedMoSQL(expr, "module may only be accessed through a direct member call")
+		}
+		return nil
+	case *syntax.Literal:
+		return nil
+	case *syntax.ListExpr:
+		return r.walkExprs(expr.List)
+	case *syntax.TupleExpr:
+		return r.walkExprs(expr.List)
+	case *syntax.ParenExpr:
+		return r.walkExpr(expr.X)
+	case *syntax.CondExpr:
+		if err := r.walkExpr(expr.Cond); err != nil {
+			return err
+		}
+		if err := r.walkExpr(expr.True); err != nil {
+			return err
+		}
+		return r.walkExpr(expr.False)
+	case *syntax.IndexExpr:
+		if err := r.walkExpr(expr.X); err != nil {
+			return err
+		}
+		return r.walkExpr(expr.Y)
+	case *syntax.DictEntry:
+		if err := r.walkExpr(expr.Key); err != nil {
+			return err
+		}
+		return r.walkExpr(expr.Value)
+	case *syntax.SliceExpr:
+		if err := r.walkExpr(expr.X); err != nil {
+			return err
+		}
+		if err := r.walkExpr(expr.Lo); err != nil {
+			return err
+		}
+		if err := r.walkExpr(expr.Hi); err != nil {
+			return err
+		}
+		return r.walkExpr(expr.Step)
+	case *syntax.Comprehension:
+		if err := r.walkExpr(expr.Body); err != nil {
+			return err
+		}
+		for _, clause := range expr.Clauses {
+			switch clause := clause.(type) {
+			case *syntax.IfClause:
+				if err := r.walkExpr(clause.Cond); err != nil {
+					return err
+				}
+			case *syntax.ForClause:
+				if err := r.walkExpr(clause.Vars); err != nil {
+					return err
+				}
+				if err := r.walkExpr(clause.X); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case *syntax.DictExpr:
+		return r.walkExprs(expr.List)
+	case *syntax.UnaryExpr:
+		return r.walkExpr(expr.X)
+	case *syntax.BinaryExpr:
+		if err := r.walkExpr(expr.X); err != nil {
+			return err
+		}
+		return r.walkExpr(expr.Y)
+	case *syntax.DotExpr:
+		if isStarlarkMoSQL(expr) {
+			return r.unsupportedMoSQL(expr, "must be used as a direct call")
+		}
+		if isStarlarkMoModule(expr.X) {
+			return nil
+		}
+		return r.walkExpr(expr.X)
+	case *syntax.CallExpr:
+		if isStarlarkMoSQL(expr.Fn) {
+			return r.rewriteMoSQLCall(expr)
+		}
+		if err := r.walkExpr(expr.Fn); err != nil {
+			return err
+		}
+		for _, arg := range expr.Args {
+			if keyword, ok := arg.(*syntax.BinaryExpr); ok && keyword.Op == syntax.EQ {
+				arg = keyword.Y
+			}
+			if err := r.walkExpr(arg); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *syntax.LambdaExpr:
+		for _, param := range expr.Params {
+			if err := r.walkParam(param); err != nil {
+				return err
+			}
+		}
+		return r.walkExpr(expr.Body)
+	default:
+		return moerr.NewNotSupportedf(
+			r.ctx,
+			"cannot safely clone Starlark routine: unsupported expression %T",
+			expr,
+		)
+	}
+}
+
+func (r *cloneStarlarkBodyRewriter) walkParam(param syntax.Expr) error {
+	switch param := param.(type) {
+	case *syntax.Ident:
+		return nil
+	case *syntax.BinaryExpr:
+		return r.walkExpr(param.Y)
+	case *syntax.UnaryExpr:
+		return nil
+	default:
+		return r.walkExpr(param)
+	}
+}
+
+func (r *cloneStarlarkBodyRewriter) walkExprs(exprs []syntax.Expr) error {
+	for _, expr := range exprs {
+		if err := r.walkExpr(expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) error {
+	if len(call.Args) != 1 {
+		return r.unsupportedMoSQL(call, "requires exactly one argument")
+	}
+	arg := call.Args[0]
+	for {
+		parenthesized, ok := arg.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		arg = parenthesized.X
+	}
+	literal, ok := arg.(*syntax.Literal)
+	if !ok || literal.Token != syntax.STRING {
+		return r.unsupportedMoSQL(call, "requires a string literal")
+	}
+	query, ok := literal.Value.(string)
+	if !ok {
+		return r.unsupportedMoSQL(call, "requires a string literal")
+	}
+	// BackgroundExec.Exec always parses with the default SQL mode.
+	rewritten, err := rewriteCloneSQLRoutineBody(
+		r.ctx, query, "", r.srcDBName, r.dstDBName, r.lowerCaseTableNames, cloneStarlarkSQLLiteral, &r.defaultDatabase,
+	)
+	if err != nil {
+		return r.sqlRewriteError(literal, err)
+	}
+	if rewritten == query {
+		return nil
+	}
+	// Starlark strings cannot quote invalid UTF-8 bytes. Reject SQL that
+	// still contains raw bytes after executable literal formatting.
+	if !utf8.ValidString(rewritten) {
+		return r.unsupportedMoSQL(literal, "cannot preserve non-UTF-8 bytes in rewritten SQL")
+	}
+	start, err := cloneStarlarkByteOffset(r.body, syntax.Start(literal))
+	if err != nil {
+		return err
+	}
+	end, err := cloneStarlarkByteOffset(r.body, syntax.End(literal))
+	if err != nil {
+		return err
+	}
+	r.edits = append(r.edits, cloneStarlarkEdit{
+		start:       start,
+		end:         end,
+		replacement: syntax.Quote(rewritten, false),
+	})
+	return nil
+}
+
+func (r *cloneStarlarkBodyRewriter) sqlRewriteError(literal *syntax.Literal, err error) error {
+	return moerr.NewNotSupportedf(r.ctx,
+		"cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line %d: %v",
+		syntax.Start(literal).Line, err)
+}
+
+func (r *cloneStarlarkBodyRewriter) unsupportedMoSQL(node syntax.Node, detail string) error {
+	return moerr.NewNotSupportedf(
+		r.ctx,
+		"cannot safely clone Starlark routine: mo.sql at line %d %s",
+		syntax.Start(node).Line,
+		detail,
+	)
+}
+
+func isStarlarkMoModule(expr syntax.Expr) bool {
+	ident, ok := expr.(*syntax.Ident)
+	if !ok || ident.Name != "mo" {
+		return false
+	}
+	binding, ok := ident.Binding.(*resolve.Binding)
+	return ok && binding.Scope == resolve.Predeclared
+}
+
+func isStarlarkMoSQL(expr syntax.Expr) bool {
+	dot, ok := expr.(*syntax.DotExpr)
+	return ok && dot.Name.Name == "sql" && isStarlarkMoModule(dot.X)
+}
+
+func cloneStarlarkByteOffset(src string, pos syntax.Position) (int, error) {
+	line := int32(1)
+	offset := 0
+	for line < pos.Line {
+		next := strings.IndexAny(src[offset:], "\r\n")
+		if next < 0 {
+			return 0, moerr.NewInternalErrorNoCtxf("invalid Starlark source position at line %d", pos.Line)
+		}
+		offset += next + 1
+		if src[offset-1] == '\r' && offset < len(src) && src[offset] == '\n' {
+			offset++
+		}
+		line++
+	}
+	for col := int32(1); col < pos.Col; col++ {
+		if offset >= len(src) {
+			return 0, moerr.NewInternalErrorNoCtxf("invalid Starlark source position at line %d column %d", pos.Line, pos.Col)
+		}
+		_, size := utf8.DecodeRuneInString(src[offset:])
+		offset += size
+	}
+	return offset, nil
+}

@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -7795,4 +7796,107 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 			stmt.Free()
 		})
 	}
+}
+
+func TestParseWithDBSpans(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, mode string
+		tokens          []string
+	}{
+		{"lookahead", "SELECT src.t.*, src . t.c FROM  src /* keep */ . `t`", "", []string{"src", "src", "src"}},
+		{"identifier quotes", "SELECT \"SRC\".t.c FROM `s``rc`.t JOIN \"S\"\"RC\" . q", "ANSI_QUOTES", []string{`"SRC"`, "`s``rc`", `"S""RC"`}},
+		{"keyword", "USE  STATUS ; SHOW TABLES  FROM  DATA WHERE Tables_in_DATA = 't'", "", []string{"STATUS", "DATA"}},
+		{"multiple", "USE /* comment */ `Src`; CALL src.p(); SHOW TABLES FROM SRC WHERE Tables_in_SRC = 'p'", "", []string{"`Src`", "src", "SRC"}},
+		{"show fields", "SHOW CREATE DATABASE src; SHOW COLUMNS FROM catalog.src.t FROM SRC; SHOW INDEX FROM src.t FROM src; SHOW TABLE STATUS IN src; SHOW TRIGGERS FROM src", "", []string{"src", "src", "SRC", "src", "src", "src", "src"}},
+		{"value copies", "LOCK TABLES src.t READ, SRC.t WRITE, src.t2 READ; CREATE TABLE src.c LIKE SRC.t", "", []string{"src", "SRC", "src", "src", "SRC"}},
+		{"executable comments", "SELECT * /*!50000 FROM src.t */; SELECT * FROM src.t", "", []string{"", "src"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statements, spans, err := ParseWithDBSpans(t.Context(), tc.sql, 2, tc.mode)
+			require.NoError(t, err)
+			defer func() {
+				for _, stmt := range statements {
+					stmt.Free()
+				}
+			}()
+			var sources []DBSourceSpan
+			spans.VisitDatabaseTokens(func(span DBSourceSpan, _ string) {
+				sources = append(sources, span)
+			})
+			sort.Slice(sources, func(i, j int) bool { return sources[i].Start < sources[j].Start })
+			var tokens []string
+			for _, span := range sources {
+				tokens = append(tokens, tc.sql[span.Start:span.End])
+			}
+			require.Equal(t, tc.tokens, tokens)
+
+			switch stmt := statements[0].(type) {
+			case *tree.Use:
+				span, name, found := spans.DatabaseToken(stmt.Name)
+				require.True(t, found)
+				require.Equal(t, stmt.Name.Origin(), name)
+				require.Equal(t, tc.tokens[0], tc.sql[span.Start:span.End])
+			case *tree.LockTableStmt:
+				for i := range stmt.TableLocks {
+					span, _, found := spans.DatabaseToken(&stmt.TableLocks[i].Table)
+					require.True(t, found)
+					require.Equal(t, tc.tokens[i], tc.sql[span.Start:span.End])
+				}
+			}
+		})
+	}
+}
+
+func TestDBSourceSpansAcrossLockStatements(t *testing.T) {
+	const sql = "LOCK TABLES \"src\".a READ, unqualified WRITE; LOCK TABLES unqualified READ, /*!50000 \"SRC\" */ . b WRITE, \"s\"\"rc\".c READ"
+	stmts, spans, err := ParseWithDBSpans(t.Context(), sql, 2, "ANSI_QUOTES")
+	require.NoError(t, err)
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	require.Len(t, stmts, 2)
+	want := [][]struct{ raw, name string }{
+		{{`"src"`, "src"}, {"", ""}},
+		{{"", ""}, {"", "SRC"}, {`"s""rc"`, `s"rc`}},
+	}
+	for i, stmt := range stmts {
+		locks := stmt.(*tree.LockTableStmt).TableLocks
+		require.Len(t, locks, len(want[i]))
+		for j := range locks {
+			span, name, found := spans.DatabaseToken(&locks[j].Table)
+			require.Equal(t, want[i][j].name != "", found, "statement %d, lock %d", i, j)
+			require.Equal(t, want[i][j].name, name)
+			if want[i][j].raw == "" {
+				require.Equal(t, DBSourceSpan{}, span)
+			} else {
+				start := strings.Index(sql, want[i][j].raw)
+				require.Equal(t, DBSourceSpan{Start: start, End: start + len(want[i][j].raw)}, span)
+			}
+		}
+	}
+}
+
+func TestSetScannerClearsDBSourcesAfterFailedParse(t *testing.T) {
+	var parser MySQLParser
+	parser.scanner.setSql("LOCK TABLES src.t READ,")
+	spans := &DBSourceSpans{sources: make(map[any]dbSourceToken), databases: make(map[dbSourceToken]struct{})}
+	parser.lexer.scanner = &parser.scanner
+	parser.lexer.dbSources = spans
+	parser.lexer.dbTokens = make(map[int]dbSourceToken)
+	require.NotZero(t, yyParse(&parser.lexer))
+	require.NotEmpty(t, parser.lexer.dbTokens)
+	require.NotEmpty(t, parser.lexer.tableLockSources)
+
+	stmts, err := parser.Parse(t.Context(), "LOCK TABLES other_db.t WRITE", 2)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	require.Nil(t, parser.lexer.dbSources)
+	require.Nil(t, parser.lexer.dbTokens)
+	require.Nil(t, parser.lexer.tableLockSources)
+	lock := stmts[0].(*tree.LockTableStmt)
+	require.Equal(t, tree.Identifier("other_db"), lock.TableLocks[0].Table.SchemaName)
+	_, _, found := spans.DatabaseToken(&lock.TableLocks[0].Table)
+	require.False(t, found)
 }

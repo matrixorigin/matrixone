@@ -61,6 +61,43 @@ drop database db_alter_clone_source;
 call db_alter_clone_copy.p_add_fk();
 drop database db_alter_clone_copy;
 
+-- issue #29150: execute the same source-qualified query through SQL and Starlark after clone.
+create database db_starlark_clone_src;
+create table db_starlark_clone_src.probe(id int primary key, v varchar(32), abc varchar(32));
+insert into db_starlark_clone_src.probe values (1, 'before-clone', 'long-bound');
+create procedure db_starlark_clone_src.`select`() 'begin select v as answer from db_starlark_clone_src.probe where id = 1; end';
+create procedure db_starlark_clone_src.p_sql() 'begin use db_starlark_clone_src; call db_starlark_clone_src.`select`(); end';
+set sql_mode = 'PIPES_AS_CONCAT';
+create procedure db_starlark_clone_src.p_starlark(out answer varchar(128)) language 'starlark'
+$$
+attempt = 0
+while attempt < 1: attempt += 1 # Starlark loop comment
+tag = "O'Brien\\archive"
+rows, err = mo.sql("select v, 1 || 0, interval(3, length('abc'), 4) from db_starlark_clone_src.probe where id = 1 and v <> 'missing'")
+out_answer = "ERR" if err != None or attempt != 1 else ":".join(rows[0]) + ":" + tag
+$$;
+set sql_mode = default;
+create database `rev-dst` clone db_starlark_clone_src;
+update db_starlark_clone_src.probe set v = 'source' where id = 1;
+update `rev-dst`.probe set v = 'cloned' where id = 1;
+call db_starlark_clone_src.p_sql();
+call `rev-dst`.p_sql();
+call db_starlark_clone_src.p_starlark(@source_starlark);
+call `rev-dst`.p_starlark(@cloned_starlark);
+select @source_starlark, @cloned_starlark;
+select count(*) as preserved_loop_comment from mo_catalog.mo_stored_procedure where db = 'rev-dst' and name = 'p_starlark' and body like '%# Starlark loop comment%';
+create procedure db_starlark_clone_src.p_dynamic() language 'starlark'
+$$
+query = "select v from db_starlark_clone_src.probe"
+rows, err = mo.sql(query)
+$$;
+create database db_starlark_clone_rejected clone db_starlark_clone_src;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_starlark_clone_rejected';
+select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_starlark_clone_rejected';
+select count(*) as target_procedures from mo_catalog.mo_stored_procedure where db = 'db_starlark_clone_rejected';
+drop database `rev-dst`;
+drop database db_starlark_clone_src;
+
 -- View dependency sorting runs before the restore loop. Its UDF lookup must
 -- therefore use the source snapshot, even after the live source is gone.
 drop database if exists db_snapshot_udf;

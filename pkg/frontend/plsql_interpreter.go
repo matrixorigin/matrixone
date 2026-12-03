@@ -135,6 +135,31 @@ func (interpreter *Interpreter) GetExprString(input tree.Expr) string {
 
 func (interpreter *Interpreter) GetStatementString(input tree.Statement) string {
 	interpreter.fmtctx.Reset()
+	switch stmt := input.(type) {
+	case *tree.Use:
+		if !stmt.IsUseRole() && stmt.Name != nil && !stmt.Name.Empty() {
+			return useDatabaseSQL(stmt.Name.Compare())
+		}
+	case *tree.CallStmt:
+		name := stmt.Name.Name
+		if name.ExplicitCatalog || name.ExplicitSchema {
+			// ProcedureName.Format writes raw names even in identifier-quoting mode.
+			interpreter.fmtctx.WriteString("call ")
+			if name.ExplicitCatalog {
+				interpreter.fmtctx.WriteString(quoteIdentifierForSQL(string(name.CatalogName)))
+				interpreter.fmtctx.WriteByte('.')
+			}
+			if name.ExplicitSchema {
+				interpreter.fmtctx.WriteString(quoteIdentifierForSQL(string(name.SchemaName)))
+				interpreter.fmtctx.WriteByte('.')
+			}
+			interpreter.fmtctx.WriteString(quoteIdentifierForSQL(string(name.ObjectName)))
+			interpreter.fmtctx.WriteByte('(')
+			stmt.Args.Format(interpreter.fmtctx)
+			interpreter.fmtctx.WriteByte(')')
+			return interpreter.fmtctx.String()
+		}
+	}
 	input.Format(interpreter.fmtctx)
 	return interpreter.fmtctx.String()
 }
@@ -356,7 +381,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	interpreter.bh.ClearExecResultSet()
 
 	// use current database as default
-	err = interpreter.bh.Exec(interpreter.ctx, "use "+dbName)
+	err = interpreter.bh.Exec(interpreter.ctx, useDatabaseSQL(dbName))
 	if err != nil {
 		return err
 	}
