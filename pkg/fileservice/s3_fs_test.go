@@ -287,7 +287,7 @@ func (b *blockingReadObjectStorage) Read(ctx context.Context, key string, min *i
 	return b.ObjectStorage.Read(ctx, key, min, max)
 }
 
-func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion) (bool, error) {
 	if b.updateCount.Add(1) == 1 {
 		close(b.updateStarted)
 		select {
@@ -296,7 +296,7 @@ func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data 
 		case <-b.releaseUpdate:
 		}
 	}
-	return b.DataCache.Set(ctx, key, data)
+	return b.DataCache.Set(ctx, key, data, version)
 }
 
 func (g *generatedRangeObjectStorage) Read(
@@ -512,6 +512,89 @@ func testS3FS(
 		})
 	})
 
+}
+
+// Delete can finish while a decoder still holds the old bytes. That reader
+// may finish, but subsequent readers must see the deletion and the new file.
+func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
+	for _, backend := range []string{"local", "s3"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			config := CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}
+			var fs FileService
+			var err error
+			if backend == "s3" {
+				fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "qa", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+			} else {
+				fs, err = NewLocalFS(ctx, "qa", t.TempDir(), config, nil)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+
+			for _, policy := range []Policy{0, MemoryCacheNoEvict} {
+				path := "ordinary"
+				if policy == MemoryCacheNoEvict {
+					path = "late"
+				}
+				t.Run(path, func(t *testing.T) {
+					write := func(value string) {
+						t.Helper()
+						require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(len(value)), Data: []byte(value)}}}))
+					}
+					read := func() *IOVector {
+						v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
+							Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData,
+							DecodeSharing: DecodeSharing{Codec: "raw"},
+						}}}
+						t.Cleanup(v.Release)
+						return v
+					}
+					write("old")
+					old := read()
+					old.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+						if err := fs.Delete(ctx, "qa:/"+path); err != nil {
+							return nil, err
+						}
+						return CacheOriginalData(ctx, r, b, alloc)
+					}
+					require.NoError(t, fs.Read(ctx, old))
+					require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+					require.True(t, moerr.IsMoErrCode(fs.Read(ctx, read()), moerr.ErrFileNotFound))
+					write("new")
+					current := read()
+					require.NoError(t, fs.Read(ctx, current))
+					require.Equal(t, "new", string(current.Entries[0].CachedData.Bytes()))
+					hit := read()
+					require.NoError(t, fs.ReadCache(ctx, hit))
+					require.NotNil(t, hit.Entries[0].CachedData)
+					require.Equal(t, "new", string(hit.Entries[0].CachedData.Bytes()))
+				})
+			}
+		})
+	}
+}
+
+func TestS3FSRangeCostSamplesOnlyBufferedStorageReads(t *testing.T) {
+	fs := newSelectedDecodeFS(t, true)
+	cost := &fs.diskCache.downloads.rangeCost
+	cost.latency = time.Hour.Seconds()
+	ctx := t.Context()
+	vec := IOVector{FilePath: "columns", Policy: SkipAllCache | SkipFullFilePreloads, Entries: []IOEntry{{Offset: 1, Size: 3}}}
+	var reader io.ReadCloser
+	vec.Entries[0].ReadCloserForRead = &reader
+	require.NoError(t, fs.Read(ctx, &vec))
+	b, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, "bcd", string(b))
+	require.NoError(t, reader.Close())
+	require.NoError(t, reader.Close())
+	require.Equal(t, time.Hour, cost.cost(0))
+
+	vec.Entries = []IOEntry{{Offset: 1, Size: 3}}
+	defer vec.Release()
+	require.NoError(t, fs.Read(ctx, &vec))
+	require.Equal(t, "bcd", string(vec.Entries[0].Data))
+	require.Less(t, cost.cost(0), time.Hour)
 }
 
 func TestDynamicS3(t *testing.T) {

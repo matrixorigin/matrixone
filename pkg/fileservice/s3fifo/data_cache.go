@@ -129,12 +129,12 @@ func dataSizes(data fscache.Data) (logical, backing int64) {
 	return logical, logical
 }
 
-func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion) (bool, error) {
 	logicalSize, size := dataSizes(data)
 	if logicalSize < 0 || size < logicalSize {
 		panic("cache data reports an invalid logical size or backing capacity")
 	}
-	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size)
+	inserted, rejected := d.c.set(key, DataValue{Data: data, LogicalSize: logicalSize}, size, version)
 	if rejected {
 		return false, fscache.ErrCacheAdmissionRejected
 	}

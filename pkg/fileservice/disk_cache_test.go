@@ -1242,7 +1242,7 @@ func (*countingDataCache) Get(context.Context, fscache.CacheKey) (fscache.Data, 
 	return nil, false
 }
 
-func (*countingDataCache) Set(context.Context, fscache.CacheKey, fscache.Data) (bool, error) {
+func (*countingDataCache) Set(context.Context, fscache.CacheKey, fscache.Data, fscache.ReadVersion) (bool, error) {
 	return false, nil
 }
 

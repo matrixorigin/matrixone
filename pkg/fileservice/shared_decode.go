@@ -50,6 +50,7 @@ const (
 )
 
 type decodedReadKey struct {
+	pathVersion           uint64
 	path                  string
 	offset, size, decoded int64
 	policy                Policy
@@ -533,7 +534,7 @@ func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (*decodedFillTicket,
 // shares conversion, not I/O or cache-update outcomes. Its finalizer runs after
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
-func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, *decodedFillTicket, bool, error) {
+func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, readAt uint64) (*decodedReadScope, *decodedFillTicket, bool, error) {
 	if s.decodedReads == nil || len(vector.Caches) != 0 || vector.Policy.Any(SkipMemoryCache) {
 		return nil, nil, false, nil
 	}
@@ -570,7 +571,11 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, 
 	if !s.decodedReads.beginRead() {
 		return nil, nil, false, sharedDecodeClosed()
 	}
-	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
+	key := decodedReadKey{
+		pathVersion: min(readAt, s.memCache.lastDelete(path.File).Load()),
+		path:        path.File, offset: entry.Offset, size: entry.Size,
+		decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing,
+	}
 	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData}
 	var fill *decodedFillTicket
 	fillAttempted := false

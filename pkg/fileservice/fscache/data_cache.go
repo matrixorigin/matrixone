@@ -16,6 +16,7 @@ package fscache
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/query"
@@ -29,13 +30,24 @@ type CacheKey = pb.CacheKey
 // read; cancellation and backend errors must remain distinct.
 var ErrCacheAdmissionRejected = moerr.NewInternalErrorNoCtx("cache admission rejected")
 
+// ReadVersion lets a cache skip a fill invalidated after its source read began.
+// The zero value permits an unconditional insertion.
+type ReadVersion struct {
+	LastDelete *atomic.Uint64
+	ReadAt     uint64
+}
+
+func (v ReadVersion) Current() bool {
+	return v.LastDelete == nil || v.LastDelete.Load() <= v.ReadAt
+}
+
 type DataCache interface {
 	EnsureNBytes(ctx context.Context, want int)
 	Capacity() int64
 	Used() int64
 	Available() int64
 	Get(context.Context, CacheKey) (Data, bool)
-	Set(context.Context, CacheKey, Data) (inserted bool, err error)
+	Set(context.Context, CacheKey, Data, ReadVersion) (inserted bool, err error)
 	DeletePaths(context.Context, []string)
 	Flush(ctx context.Context)
 	Evict(ctx context.Context, done chan int64)

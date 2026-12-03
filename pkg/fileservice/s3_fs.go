@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -720,6 +721,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
+	readAt := s.memCache.readSequence()
 	vector.resetCacheAdmission()
 
 	for _, cache := range vector.Caches {
@@ -775,7 +777,7 @@ read_memory_cache:
 			}
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			err = s.memCache.Update(ctx, vector, s.asyncUpdate)
+			err = s.memCache.update(ctx, vector, readAt)
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
@@ -786,7 +788,7 @@ read_disk_cache:
 	if !decodePrepared {
 		decodePrepared = true
 		var fillAttempted bool
-		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
+		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, readAt)
 		if err != nil {
 			return err
 		}
@@ -1209,9 +1211,6 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
 				metric.S3ReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
-				if max != nil {
-					rangeReadCosts.observe(bytesCounter.Load(), time.Since(t0))
-				}
 				return r.Close()
 			},
 		}, nil
@@ -1300,6 +1299,12 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err
 		metric.FSReadDurationIOReadAll.Observe(time.Since(tStart).Seconds())
 		if err != nil {
 			return nil, err
+		}
+
+		// Only a completed buffered range measures storage latency. A caller
+		// may keep a streaming reader open or block its destination writer.
+		if max != nil && s.diskCache != nil {
+			s.diskCache.downloads.rangeCost.observe(int64(len(bs)), time.Since(t0))
 		}
 
 		return
@@ -1425,12 +1430,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err
 				}
 				ret := &readCloser{
 					r:         reader,
-					closeFunc: reader.Close,
+					closeFunc: sync.OnceValue(reader.Close),
 				}
-				// to avoid potential leaks
-				runtime.SetFinalizer(ret, func(_ *readCloser) {
-					_ = reader.Close() // ignore return
-				})
+				runtime.SetFinalizer(ret, func(r *readCloser) { _ = r.Close() })
 				*ptr = ret
 			}
 		}
@@ -1781,27 +1783,8 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 	}
 
-	return errors.Join(
-		s.storage.Delete(ctx, keys...),
-		func() error {
-			if s.memCache == nil {
-				return nil
-			}
-			return s.memCache.DeletePaths(ctx, filePaths)
-		}(),
-		func() error {
-			if s.diskCache == nil {
-				return nil
-			}
-			return s.diskCache.deletePathsAfterStorage(ctx, filePaths)
-		}(),
-		func() error {
-			if s.remoteCache == nil {
-				return nil
-			}
-			return s.remoteCache.DeletePaths(ctx, filePaths)
-		}(),
-	)
+	return errors.Join(s.storage.Delete(ctx, keys...),
+		invalidateFileCaches(ctx, filePaths, s.diskCache, s.remoteCache, s.memCache))
 }
 
 var _ ETLFileService = new(S3FS)

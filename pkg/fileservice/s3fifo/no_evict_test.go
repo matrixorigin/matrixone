@@ -24,6 +24,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDataCacheRejectsInvalidatedReadAtPublication(t *testing.T) {
+	cache := NewDataCache(DataOptions{Capacity: fscache.ConstCapacity(128)})
+	key := fscache.CacheKey{Path: "deleted", Sz: 3}
+	var deleted atomic.Uint64
+	version := fscache.ReadVersion{LastDelete: &deleted, ReadAt: deleted.Load()}
+	deleted.Add(1)
+	data := testBytes("old")
+	inserted, err := cache.Set(t.Context(), key, data, version)
+	require.NoError(t, err)
+	require.False(t, inserted)
+	inserted, err = cache.SetWithoutEviction(t.Context(), key, data, version, nil)
+	require.NoError(t, err)
+	require.False(t, inserted)
+	require.Zero(t, cache.Used())
+}
+
 func TestSetWithoutEvictionPreservesResidentAndGhost(t *testing.T) {
 	ctx := context.Background()
 	var capacity atomic.Int64
@@ -32,25 +48,25 @@ func TestSetWithoutEvictionPreservesResidentAndGhost(t *testing.T) {
 	a := fscache.CacheKey{Path: "a", Sz: 64}
 	b := fscache.CacheKey{Path: "b", Sz: 64}
 	for _, key := range []fscache.CacheKey{a, b} {
-		inserted, err := cache.SetWithoutEviction(ctx, key, testBytes(make([]byte, 64)), nil)
+		inserted, err := cache.SetWithoutEviction(ctx, key, testBytes(make([]byte, 64)), fscache.ReadVersion{}, nil)
 		require.NoError(t, err)
 		require.True(t, inserted)
 	}
-	_, err := cache.SetWithoutEviction(ctx, fscache.CacheKey{Path: "tail", Sz: 64}, testBytes(make([]byte, 64)), nil)
+	_, err := cache.SetWithoutEviction(ctx, fscache.CacheKey{Path: "tail", Sz: 64}, testBytes(make([]byte, 64)), fscache.ReadVersion{}, nil)
 	require.ErrorIs(t, err, fscache.ErrCacheAdmissionRejected)
 	require.Equal(t, int64(128), cache.Used())
 	cache.EvictToTargetWithWait(ctx, 64)
 	_, exists := cache.Get(ctx, a)
 	require.False(t, exists)
 	capacity.Store(64)
-	_, err = cache.SetWithoutEviction(ctx, a, testBytes(make([]byte, 64)), nil)
+	_, err = cache.SetWithoutEviction(ctx, a, testBytes(make([]byte, 64)), fscache.ReadVersion{}, nil)
 	require.ErrorIs(t, err, fscache.ErrCacheAdmissionRejected)
 	resident, exists := cache.Get(ctx, b)
 	require.True(t, exists, "a ghost hit must not evict the remaining resident")
 	resident.Release()
 	require.Equal(t, int64(64), cache.Used())
 	capacity.Store(128)
-	inserted, err := cache.SetWithoutEviction(ctx, a, testBytes(make([]byte, 64)), nil)
+	inserted, err := cache.SetWithoutEviction(ctx, a, testBytes(make([]byte, 64)), fscache.ReadVersion{}, nil)
 	require.NoError(t, err)
 	require.True(t, inserted)
 	shard := cache.c.policyOf(hashKey(a))
@@ -77,7 +93,7 @@ func TestSetWithoutEvictionConcurrentCapacity(t *testing.T) {
 		t.Cleanup(data.Release)
 		wg.Go(func() {
 			<-start
-			if ok, _ := cache.SetWithoutEviction(ctx, benchKey(i), data, nil); ok {
+			if ok, _ := cache.SetWithoutEviction(ctx, benchKey(i), data, fscache.ReadVersion{}, nil); ok {
 				inserted.Add(1)
 			}
 		})
@@ -111,7 +127,7 @@ func TestSetWithoutEvictionRejectsPublicationConditions(t *testing.T) {
 				cancel()
 				callCtx = canceled
 			}
-			_, err := cache.SetWithoutEviction(callCtx, key, testBytes(make([]byte, 64)), admit)
+			_, err := cache.SetWithoutEviction(callCtx, key, testBytes(make([]byte, 64)), fscache.ReadVersion{}, admit)
 			if reason == "cancel" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {

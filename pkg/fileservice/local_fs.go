@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"errors"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -478,6 +477,7 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
+	readAt := l.memCache.readSequence()
 	vector.resetCacheAdmission()
 
 	for _, cache := range vector.Caches {
@@ -520,7 +520,7 @@ read_memory_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.memCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.memCache.update(ctx, vector, readAt)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -1041,26 +1041,7 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 	}
 
-	return errors.Join(
-		func() error {
-			if l.memCache == nil {
-				return nil
-			}
-			return l.memCache.DeletePaths(ctx, filePaths)
-		}(),
-		func() error {
-			if l.diskCache == nil {
-				return nil
-			}
-			return l.diskCache.deletePathsAfterStorage(ctx, filePaths)
-		}(),
-		func() error {
-			if l.remoteCache == nil {
-				return nil
-			}
-			return l.remoteCache.DeletePaths(ctx, filePaths)
-		}(),
-	)
+	return invalidateFileCaches(ctx, filePaths, l.diskCache, l.remoteCache, l.memCache)
 }
 
 func (l *LocalFS) deleteSingle(_ context.Context, filePath string) error {

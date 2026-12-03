@@ -27,10 +27,13 @@ import (
 )
 
 // downloading starts a whole-object fill of "obj" whose source is a pipe the test writes.
-func downloading(t *testing.T) (*DiskCache, *io.PipeWriter, chan error) {
+func downloading(t *testing.T, rangeLatency time.Duration) (*DiskCache, *io.PipeWriter, chan error) {
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
+	if rangeLatency > 0 {
+		cache.downloads.rangeCost = rangeReadCostModel{latency: rangeLatency.Seconds(), bytesPerS: 1 << 40}
+	}
 	t.Cleanup(func() { cache.Close(ctx) })
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
@@ -63,18 +66,10 @@ func waitVector(t *testing.T, done chan *IOVector) *IOVector {
 	}
 }
 
-// rangeReadsCost makes every range read take latency for the test.
-func rangeReadsCost(t *testing.T, latency time.Duration) {
-	latency0, bytesPerS0 := rangeReadCosts.latency, rangeReadCosts.bytesPerS
-	t.Cleanup(func() { rangeReadCosts.latency, rangeReadCosts.bytesPerS = latency0, bytesPerS0 })
-	rangeReadCosts.latency, rangeReadCosts.bytesPerS = latency.Seconds(), 1<<40
-}
-
 // A read of an object being downloaded returns its bytes once they are written, without
 // waiting for the rest of the object.
 func TestDiskCacheReadWaitsForDownloadedBytes(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, pw, filled := downloading(t)
+	cache, pw, filled := downloading(t, time.Hour)
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)
 
@@ -103,8 +98,7 @@ func TestDiskCacheReadWaitsForDownloadedBytes(t *testing.T) {
 
 // A read whose bytes the download never writes is not served from it.
 func TestDiskCacheReadFallsBackWhenDownloadFails(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, pw, filled := downloading(t)
+	cache, pw, filled := downloading(t, time.Hour)
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)
 
@@ -117,8 +111,7 @@ func TestDiskCacheReadFallsBackWhenDownloadFails(t *testing.T) {
 
 // A read waiting for a download stops when its context is done.
 func TestDiskCacheReadOfDownloadStopsOnCancel(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, _, _ := downloading(t)
+	cache, _, _ := downloading(t, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	pending := readRange(ctx, cache, 6, 5)
 	cancel()
@@ -127,8 +120,7 @@ func TestDiskCacheReadOfDownloadStopsOnCancel(t *testing.T) {
 
 // A download that ends with the object shorter than a read leaves the read unserved.
 func TestDiskCacheReadBeyondDownloadedObject(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, pw, filled := downloading(t)
+	cache, pw, filled := downloading(t, time.Hour)
 	pending := readRange(context.Background(), cache, 2, 10)
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)
@@ -141,7 +133,7 @@ func TestDiskCacheReadBeyondDownloadedObject(t *testing.T) {
 // published, and after a failed download's file is removed.
 func TestObjectDownloadReadableAfterPublishOrRemoval(t *testing.T) {
 	for _, fail := range []bool{false, true} {
-		cache, pw, filled := downloading(t)
+		cache, pw, filled := downloading(t, 0)
 		download := cache.download(cache.pathForFile("obj"))
 		_, err := pw.Write([]byte("hello"))
 		require.NoError(t, err)
@@ -169,8 +161,7 @@ func TestObjectDownloadReadableAfterPublishOrRemoval(t *testing.T) {
 // A read whose bytes the download writes later than a range read fetches them goes to a
 // range read at once, and a read of bytes already written still reads the download.
 func TestDiskCacheReadDeclinesDownloadFarBehind(t *testing.T) {
-	rangeReadsCost(t, time.Nanosecond)
-	cache, pw, filled := downloading(t)
+	cache, pw, filled := downloading(t, time.Nanosecond)
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)
 	download := cache.download(cache.pathForFile("obj"))
@@ -210,13 +201,10 @@ func TestDiskDownloadMaxExtraWaitConfig(t *testing.T) {
 // A read whose bytes are most of what the download still writes before them waits for
 // the download even without a margin, instead of fetching those bytes again.
 func TestDiskCacheReadWaitsWhenItWouldDuplicateTheDownload(t *testing.T) {
-	rangeReadsCost(t, time.Nanosecond)
-	rate0 := downloadRates.rate()
-	downloadRates.mu.Lock()
-	downloadRates.bytesPerS = 1
-	downloadRates.mu.Unlock()
-	t.Cleanup(func() { downloadRates.mu.Lock(); downloadRates.bytesPerS = rate0; downloadRates.mu.Unlock() })
-	cache, pw, filled := downloading(t)
+	cache, pw, filled := downloading(t, time.Nanosecond)
+	cache.downloads.rate.mu.Lock()
+	cache.downloads.rate.bytesPerS = 1
+	cache.downloads.rate.mu.Unlock()
 	cache.downloadMaxExtraWait = 0
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)

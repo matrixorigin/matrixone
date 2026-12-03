@@ -68,7 +68,7 @@ func runBench(b *testing.B, c fscache.DataCache, getPercent int) {
 					continue
 				}
 			}
-			_, _ = c.Set(ctx, cacheKeys[i], values[i])
+			_, _ = c.Set(ctx, cacheKeys[i], values[i], fscache.ReadVersion{})
 		}
 	})
 }

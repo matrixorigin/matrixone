@@ -151,6 +151,10 @@ func newDiskCacheWithDownloadWait(
 
 	var cache *lrucache.Cache[string, struct{}]
 	ret = &DiskCache{
+		downloads: diskCacheDownloads{
+			rate:      downloadRateModel{bytesPerS: 100 << 20},
+			rangeCost: rangeReadCostModel{latency: 0.02, bytesPerS: 100 << 20},
+		},
 		path:               path,
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,

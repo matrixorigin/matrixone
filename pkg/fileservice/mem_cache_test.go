@@ -836,6 +836,6 @@ func TestMemoryCachePressureAdmissionExpires(t *testing.T) {
 }
 
 func setTestMemoryCache(cache fscache.DataCache, ctx context.Context, key fscache.CacheKey, data fscache.Data) error {
-	_, err := cache.Set(ctx, key, data)
+	_, err := cache.Set(ctx, key, data, fscache.ReadVersion{})
 	return err
 }

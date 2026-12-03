@@ -169,7 +169,7 @@ func benchDataKey(i int) fscache.CacheKey {
 	return fscache.CacheKey{Path: "foo" + strconv.Itoa(i), Sz: int64(i % 65536), Offset: int64(i)}
 }
 func setTestBytes(c *DataCache, k fscache.CacheKey) {
-	c.Set(context.Background(), k, testBytes([]byte("foo")))
+	c.Set(context.Background(), k, testBytes([]byte("foo")), fscache.ReadVersion{})
 }
 
 func BenchmarkEnsureNBytesAndSet(b *testing.B) {

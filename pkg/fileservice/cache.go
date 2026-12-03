@@ -158,6 +158,25 @@ type IOVectorCache interface {
 	Close(ctx context.Context)
 }
 
+// A read may fill memory from disk. Retire those sources first, then invalidate
+// memory so a decoder already holding their old bytes cannot republish them.
+func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, remote *RemoteCache, memory *MemCache) error {
+	var err error
+	if disk != nil {
+		err = disk.deletePathsAfterStorage(ctx, paths)
+	}
+	if remote != nil {
+		err = errors.Join(err, remote.DeletePaths(ctx, paths))
+	}
+	if memory != nil {
+		err = errors.Join(err, memory.DeletePaths(ctx, paths))
+	}
+	if err == nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
 	return readCacheWith(ctx, cache, vector, cache.Read)
 }

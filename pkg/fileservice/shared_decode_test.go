@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"runtime"
 	"sync"
@@ -658,7 +659,7 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 			v := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
 				DecodeSharing: DecodeSharing{Codec: "test"}, ToCacheData: CacheOriginalData}}}
 			tc.change(&v)
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v)
+			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, fs.memCache.readSequence())
 			require.NoError(t, err)
 			require.Nil(t, scope)
 			require.Nil(t, ticket)
@@ -699,7 +700,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 					read := func(v *IOVector) {
 						original := reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer()
 						if path == "individual" {
-							scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(v)
+							scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(v, fs.memCache.readSequence())
 							require.NoError(t, err)
 							require.NotNil(t, scope)
 							require.Nil(t, ticket)
@@ -762,8 +763,8 @@ func (c *observedAdmissionCache) Get(ctx context.Context, key fscache.CacheKey) 
 	return data, ok
 }
 
-func (c *observedAdmissionCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
-	inserted, err := c.DataCache.Set(ctx, key, data)
+func (c *observedAdmissionCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion) (bool, error) {
+	inserted, err := c.DataCache.Set(ctx, key, data, version)
 	if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 		c.rejected.Add(1)
 	}
@@ -887,7 +888,7 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			require.Equal(t, tc.want, sharedDecodeFillMayStart(m, tc.size))
 			v := selectedDecodeVector(1)
 			v.Entries[1].CachedDataSize = tc.size
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v)
+			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, fs.memCache.readSequence())
 			if scope != nil {
 				t.Cleanup(scope.finish)
 			}
@@ -1051,6 +1052,9 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+	// This case exercises a publication that finishes within the path wait
+	// budget. A slow host fsync exercises the separate timeout/fallback path.
+	fs.diskCache.fileSync = func(*os.File) error { return nil }
 	storage := &blockingReadObjectStorage{
 		ObjectStorage: fs.storage,
 		readStarted:   make(chan struct{}),
@@ -1641,7 +1645,7 @@ type failingDecodeCache struct {
 	calls int
 }
 
-func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data) (bool, error) {
+func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data, fscache.ReadVersion) (bool, error) {
 	f.calls++
 	return false, errors.New("injected cache update failure")
 }

@@ -35,6 +35,15 @@ type MemCache struct {
 	callbacksMu [256]sync.Mutex
 	postGet     []CacheCallbackFunc
 
+	// Reads sample one sequence before consulting any storage tier. Only fills
+	// sharing a bucket with a later deletion are skipped; resident entries are
+	// removed by exact path. The fixed table retains no deleted object names.
+	deletions struct {
+		mu     sync.Mutex
+		seq    atomic.Uint64
+		byPath [256]atomic.Uint64
+	}
+
 	allocator          *bytesAllocator
 	uncachedAllocator  *bytesAllocator
 	closed             atomic.Bool
@@ -126,7 +135,7 @@ func (r *memoryCacheReservation) recycle(data *Bytes) bool {
 	return r.cache.recycleReservedCacheData(data, int(r.bytes))
 }
 
-var memCacheCallbackSeed = maphash.MakeSeed()
+var memCacheHashSeed = maphash.MakeSeed()
 
 var (
 	memCachePressureMu                sync.Mutex
@@ -237,7 +246,7 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 }
 
 func (m *MemCache) callbacksLock(key fscache.CacheKey) *sync.Mutex {
-	return &m.callbacksMu[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbacksMu))]
+	return &m.callbacksMu[maphash.Comparable(memCacheHashSeed, key)%uint64(len(m.callbacksMu))]
 }
 
 func NewMemCache(
@@ -550,11 +559,22 @@ func (m *MemCache) Read(
 	return
 }
 
-func (m *MemCache) Update(
-	ctx context.Context,
-	vector *IOVector,
-	async bool,
-) error {
+func (m *MemCache) readSequence() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.deletions.seq.Load()
+}
+
+func (m *MemCache) lastDelete(path string) *atomic.Uint64 {
+	return &m.deletions.byPath[maphash.String(memCacheHashSeed, path)%uint64(len(m.deletions.byPath))]
+}
+
+func (m *MemCache) Update(ctx context.Context, vector *IOVector, _ bool) error {
+	return m.update(ctx, vector, m.readSequence())
+}
+
+func (m *MemCache) update(ctx context.Context, vector *IOVector, readAt uint64) error {
 
 	if vector.Policy.Any(SkipMemoryCacheWrites) {
 		return nil
@@ -563,6 +583,11 @@ func (m *MemCache) Update(
 	path, err := ParsePath(vector.FilePath)
 	if err != nil {
 		return err
+	}
+
+	version := fscache.ReadVersion{LastDelete: m.lastDelete(path.File), ReadAt: readAt}
+	if !version.Current() {
+		return nil
 	}
 
 	for i := range vector.Entries {
@@ -578,6 +603,7 @@ func (m *MemCache) Update(
 			continue
 		}
 
+		key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
 		if vector.Policy.Any(MemoryCacheNoEvict) {
 			owned, owns := entry.CachedData.(fscache.DataOwnership)
 			_, reserved := entry.CachedData.(fscache.DataCacheReservation)
@@ -585,8 +611,7 @@ func (m *MemCache) Update(
 			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
 				continue
 			}
-			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, m.nonEvictingPublicationAllowed)
+			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, version, m.nonEvictingPublicationAllowed)
 			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 				metric.FSCachePressureMemorySkipCounter.Inc()
 				continue
@@ -606,13 +631,8 @@ func (m *MemCache) Update(
 			continue
 		}
 
-		key := fscache.CacheKey{
-			Path:   path.File,
-			Offset: entry.Offset,
-			Sz:     entry.Size,
-		}
 		LogEvent(ctx, str_set_memory_cache_entry_begin)
-		_, err := m.cache.Set(ctx, key, data)
+		_, err := m.cache.Set(ctx, key, data, version)
 		if data != entry.CachedData {
 			data.Release()
 		}
@@ -667,6 +687,16 @@ func (m *MemCache) DeletePaths(
 	if err != nil {
 		return err
 	}
+	if len(canonical) == 0 {
+		return nil
+	}
+	m.deletions.mu.Lock()
+	next := m.deletions.seq.Load() + 1
+	for _, path := range canonical {
+		m.lastDelete(path).Store(next)
+	}
+	m.deletions.seq.Store(next)
+	m.deletions.mu.Unlock()
 	m.cache.DeletePaths(ctx, canonical)
 	return nil
 }

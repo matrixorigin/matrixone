@@ -42,14 +42,14 @@ type localBlockingDataCache struct {
 	once          sync.Once
 }
 
-func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion) (bool, error) {
 	c.once.Do(func() { close(c.updateStarted) })
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-c.releaseUpdate:
 	}
-	return c.DataCache.Set(ctx, key, data)
+	return c.DataCache.Set(ctx, key, data, version)
 }
 
 func TestLocalFSStatFileReturnsNonNotExistError(t *testing.T) {
@@ -529,7 +529,7 @@ func TestLocalFSCommittedDeleteSurvivesCancellation(t *testing.T) {
 	cached := local.diskCache.pathForFile("obj")
 	require.FileExists(t, cached)
 
-	// LocalFS invalidates memory after unlink and before invalidating disk.
+	// Cancellation at the last cache invalidation cannot undo the committed unlink.
 	request, cancel := context.WithCancel(ctx)
 	defer cancel()
 	local.memCache.cache = cancelOnMemoryInvalidation{local.memCache.cache, cancel}

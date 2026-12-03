@@ -23,7 +23,7 @@ import (
 // SetWithoutEviction retains and publishes a reserved fill only when it fits,
 // using ordinary S3-FIFO queue placement and notifications, without eviction.
 // admit runs under ChargeGuard, when set, and must not re-enter the cache.
-func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey, data fscache.Data, admit func() bool) (inserted bool, err error) {
+func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion, admit func() bool) (inserted bool, err error) {
 	logical, size := dataSizes(data)
 	if logical < 0 || size < logical {
 		panic("cache data reports an invalid logical size or backing capacity")
@@ -46,7 +46,7 @@ func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey
 	inserted, rejected = func() (bool, bool) {
 		ix.mu.Lock()
 		defer ix.mu.Unlock()
-		if _, cached := ix.index[key]; cached {
+		if _, cached := ix.index[key]; cached || !version.Current() {
 			return false, false
 		}
 		if c.opts.ChargeGuard != nil {

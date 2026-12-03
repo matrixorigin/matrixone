@@ -129,7 +129,7 @@ func TestMemCacheSetTakesReservationLockOnlyForReservedData(t *testing.T) {
 	cache.capacityMu.Lock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "plain", Sz: 3}, NewBytes([]byte("abc")))
+		_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "plain", Sz: 3}, NewBytes([]byte("abc")), fscache.ReadVersion{})
 		done <- err
 	}()
 	select {
@@ -142,7 +142,7 @@ func TestMemCacheSetTakesReservationLockOnlyForReservedData(t *testing.T) {
 
 	reserved := cache.AllocateCacheData(ctx, 3)
 	require.True(t, reserved.(*Bytes).CacheReservationPending())
-	_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "reserved", Sz: 3}, reserved)
+	_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "reserved", Sz: 3}, reserved, fscache.ReadVersion{})
 	require.NoError(t, err)
 	require.False(t, reserved.(*Bytes).CacheReservationPending(), "caching commits the reservation")
 	reserved.Release()

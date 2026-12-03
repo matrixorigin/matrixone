@@ -30,6 +30,7 @@ import (
 // which keeps them readable after the file is published or removed.
 type objectDownload struct {
 	started time.Time
+	rate    *downloadRateModel
 
 	mu       sync.Mutex
 	written  int64
@@ -41,8 +42,8 @@ type objectDownload struct {
 	retired  bool
 }
 
-func newObjectDownload(tempPath string) *objectDownload {
-	o := &objectDownload{started: time.Now(), changed: make(chan struct{})}
+func newObjectDownload(tempPath string, rate *downloadRateModel) *objectDownload {
+	o := &objectDownload{started: time.Now(), rate: rate, changed: make(chan struct{})}
 	if f, err := os.Open(tempPath); err == nil {
 		o.file = f
 	}
@@ -101,7 +102,7 @@ func (o *objectDownload) end(complete bool) {
 		o.ended, o.complete = true, complete
 		o.notifyLocked()
 		if complete {
-			downloadRates.observe(o.written, time.Since(o.started))
+			o.rate.observe(o.written, time.Since(o.started))
 		}
 	}
 	o.mu.Unlock()
@@ -126,7 +127,7 @@ func (o *objectDownload) estimate(end int64) (int64, time.Duration) {
 	if written >= end {
 		return written, 0
 	}
-	rate := downloadRates.rate()
+	rate := o.rate.rate()
 	if elapsed := time.Since(o.started); written >= downloadRateMinBytes && elapsed > 0 {
 		rate = float64(written) / elapsed.Seconds()
 	}
@@ -172,12 +173,14 @@ func (p downloadProgressWriter) Write(b []byte) (int, error) {
 }
 
 type diskCacheDownloads struct {
-	mu sync.Mutex
-	m  map[string]*objectDownload
+	rate      downloadRateModel
+	rangeCost rangeReadCostModel
+	mu        sync.Mutex
+	m         map[string]*objectDownload
 }
 
 func (d *DiskCache) startDownload(diskPath, tempPath string) *objectDownload {
-	o := newObjectDownload(tempPath)
+	o := newObjectDownload(tempPath, &d.downloads.rate)
 	d.updatingPaths.L.Lock()
 	if update := d.updatingPaths.m[diskPath]; update == nil || update.deleting {
 		d.updatingPaths.L.Unlock()
@@ -232,7 +235,7 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry
 			// existing path wait ends. Keep that wait's shared budget.
 			return false, false, nil, nil
 		}
-		budget := rangeReadCosts.cost(entry.Size) + d.downloadMaxExtraWait
+		budget := d.downloads.rangeCost.cost(entry.Size) + d.downloadMaxExtraWait
 		if wait > budget {
 			// A range read fetches these bytes again; it pays only when they are a small
 			// part of what the download still writes before them.
@@ -282,8 +285,6 @@ type downloadRateModel struct {
 	bytesPerS float64
 }
 
-var downloadRates = &downloadRateModel{bytesPerS: 100 << 20}
-
 func (m *downloadRateModel) observe(n int64, d time.Duration) {
 	if n < downloadRateMinBytes || d <= 0 {
 		return
@@ -306,8 +307,6 @@ type rangeReadCostModel struct {
 	latency   float64 // seconds
 	bytesPerS float64
 }
-
-var rangeReadCosts = &rangeReadCostModel{latency: 0.02, bytesPerS: 100 << 20}
 
 func (m *rangeReadCostModel) observe(n int64, d time.Duration) {
 	if n <= 0 || d <= 0 {

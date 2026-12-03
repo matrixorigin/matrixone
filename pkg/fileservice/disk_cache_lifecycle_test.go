@@ -218,10 +218,10 @@ func TestDiskCacheReadSharesWaitBudgetAcrossEntries(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Measure the shared timer budget, not scheduler or filesystem delay
-			// on a loaded race runner. Keep all path wait channels in this bubble.
+			// The cache uses the process-wide allocator. Initialize it outside the
+			// virtual clock so its channels can also be used by later tests.
+			cache := newLifecycleTestDiskCache(t)
 			synctest.Test(t, func(t *testing.T) {
-				cache := newLifecycleTestDiskCache(t)
 				entries := make([]IOEntry, 64)
 				for i := range entries {
 					entries[i] = IOEntry{Offset: int64(i), Size: 1}
