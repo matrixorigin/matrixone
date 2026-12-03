@@ -46,6 +46,8 @@ SELECT JSON_UNQUOTE(JSON_EXTRACT('{"你":"x"}', JSON_UNQUOTE(JSON_SEARCH('{"你"
 SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a":"plain","a ":"spaced"}', '$.a ')) AS legacy_spaced_key;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a ')) AS legacy_updated_key;
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a')) AS legacy_neighbor_key;
+SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a ":"search","a�":"legacy"}', '$.a ')) = 'legacy' AS legacy_nbsp_path;
+SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a ":"search","a�":"legacy"}', JSON_UNQUOTE(JSON_SEARCH('{"a ":"search","a�":"legacy"}', 'one', 'search')))) = 'search' AS search_nbsp_roundtrip;
 SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{}', '$.missing')) IS NULL AS json_path_sql_null;
 SELECT JSON_SEARCH(NULL, 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) IS NULL AS null_document_json_path;
 SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{"p":1}', '$.p')) AS invalid_json_path;

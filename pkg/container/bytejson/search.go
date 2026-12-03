@@ -348,7 +348,7 @@ func searchLocationLength(steps []searchLocationStep) int {
 			continue
 		}
 		length += 1 + len(step.key) // dot and key bytes
-		if isSearchPathIdentifier(step.key) {
+		if canEmitUnquotedSearchKey(step.key) {
 			continue
 		}
 		length += 2 // quotes
@@ -376,7 +376,7 @@ func appendSearchLocation(dst []byte, steps []searchLocationStep) ([]byte, error
 			continue
 		}
 		dst = append(dst, '.')
-		if isSearchPathIdentifier(step.key) {
+		if canEmitUnquotedSearchKey(step.key) {
 			dst = append(dst, step.key...)
 			continue
 		}
@@ -449,6 +449,20 @@ func encodeSearchStringPaths(ctx context.Context, locations []string, dst []byte
 		offset += copy(dst[offset:], location)
 	}
 	return ctx.Err()
+}
+
+// Search results are also inputs to the legacy path parser. Its byte-based
+// separator rule can split a UTF-8 identifier, so quote those keys.
+func canEmitUnquotedSearchKey(key string) bool {
+	if !isSearchPathIdentifier(key) {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if isJSONPathSpace(key[i], false) {
+			return false
+		}
+	}
+	return true
 }
 
 // JSON path names without quotes use ECMAScript identifier characters.

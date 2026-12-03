@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -457,20 +458,16 @@ func JSONSearch(
 			return func(value []byte) (bool, error) { return match(value, term) }, nil
 		}
 	default:
-		regexpSet := newOpBuiltInRegexp().regMap
+		var foldRune func(rune) rune
+		if fold == likeFoldGeneralCI {
+			foldRune = func(r rune) rune { return rune(collation.GeneralCIWeightRune(r)) }
+		}
 		prepareMatcher = func(term []byte) (func([]byte) (bool, error), error) {
 			if !utf8.Valid(term) {
 				return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
 			}
-			pattern, err := regexpSet.prepareLikeRegexp(term, escape, escapeEnabled, fold)
-			if err != nil {
-				return nil, err
-			}
-			if pattern == nil {
-				return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search pattern")
-			}
 			return func(value []byte) (bool, error) {
-				return pattern.Match(likeFoldValue(fold, value)), nil
+				return collation.MatchRuneLike(proc.Ctx, value, term, escape, escapeEnabled, foldRune)
 			}, nil
 		}
 	}

@@ -130,21 +130,21 @@ func ParseSearchPath(path string) (Path, error) {
 	return parseJsonPath(path, true)
 }
 
-func parseJsonPath(path string, strictIdentifiers bool) (p Path, err error) {
+func parseJsonPath(path string, search bool) (p Path, err error) {
 	pg := newPathGenerator(path)
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() || pg.next() != '$' {
 		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
-	pg.trimSpace()
+	pg.trimSpace(search)
 	subPaths := make([]subPath, 0, 8)
 	var ok bool
 	for pg.hasNext() {
 		switch pg.front() {
 		case '.':
-			subPaths, ok = pg.generateKey(subPaths, strictIdentifiers)
+			subPaths, ok = pg.generateKey(subPaths, search)
 		case '[':
-			subPaths, ok = pg.generateIndex(subPaths)
+			subPaths, ok = pg.generateIndex(subPaths, search)
 		case '*':
 			subPaths, ok = pg.generateDoubleStar(subPaths)
 		default:
@@ -154,7 +154,7 @@ func parseJsonPath(path string, strictIdentifiers bool) (p Path, err error) {
 			err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 			return
 		}
-		pg.trimSpace()
+		pg.trimSpace(search)
 	}
 
 	if len(subPaths) > 0 && subPaths[len(subPaths)-1].tp == subPathDoubleStar {

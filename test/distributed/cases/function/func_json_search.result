@@ -122,6 +122,12 @@ changed
 SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{"a":"plain","a ":"spaced"}', '$.a ', 'changed'), '$.a')) AS legacy_neighbor_key;
 ➤ legacy_neighbor_key[12,2147483647,0]  𝄀
 plain
+SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a ":"search","a�":"legacy"}', '$.a ')) = 'legacy' AS legacy_nbsp_path;
+➤ legacy_nbsp_path[-6,8,0]  𝄀
+1
+SELECT JSON_UNQUOTE(JSON_EXTRACT('{"a ":"search","a�":"legacy"}', JSON_UNQUOTE(JSON_SEARCH('{"a ":"search","a�":"legacy"}', 'one', 'search')))) = 'search' AS search_nbsp_roundtrip;
+➤ search_nbsp_roundtrip[-6,8,0]  𝄀
+1
 SELECT JSON_SEARCH('["x"]', 'one', 'x', NULL, JSON_EXTRACT('{}', '$.missing')) IS NULL AS json_path_sql_null;
 ➤ json_path_sql_null[-6,8,0]  𝄀
 1

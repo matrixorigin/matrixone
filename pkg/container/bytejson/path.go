@@ -15,10 +15,12 @@
 package bytejson
 
 import (
-	"encoding/json/v2"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
@@ -140,12 +142,16 @@ func newPathGenerator(path string) *pathGenerator {
 	}
 }
 
-func isJSONPathSpace(b byte) bool {
+func isJSONPathSpace(b byte, search bool) bool {
+	if !search {
+		// Keep the byte-based whitespace classification of persisted paths.
+		return unicode.IsSpace(rune(b))
+	}
 	return b == ' ' || b >= '\t' && b <= '\r'
 }
 
-func (pg *pathGenerator) trimSpace() {
-	for pg.hasNext() && isJSONPathSpace(pg.front()) {
+func (pg *pathGenerator) trimSpace(search bool) {
+	for pg.hasNext() && isJSONPathSpace(pg.front(), search) {
 		pg.next()
 	}
 }
@@ -199,18 +205,18 @@ func (pg *pathGenerator) generateDoubleStar(legs []subPath) ([]subPath, bool) {
 	return legs, true
 }
 
-func (pg *pathGenerator) tryIndices(rs *subPathIndices) bool {
+func (pg *pathGenerator) tryIndices(rs *subPathIndices, search bool) bool {
 	rs.num = 0
 	if pg.tryNext(lastKeyLen) == lastKey {
 		rs.tp = lastIndices
 		pg.skip(lastKeyLen)
-		pg.trimSpace()
+		pg.trimSpace(search)
 		if !pg.hasNext() {
 			return false
 		}
 		if pg.front() == '-' {
 			pg.next()
-			pg.trimSpace()
+			pg.trimSpace(search)
 			if !pg.hasNext() {
 				return false
 			}
@@ -244,9 +250,9 @@ func (pg *pathGenerator) tryNumberIndex() (int, bool) {
 	return index, true
 }
 
-func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
+func (pg *pathGenerator) generateIndex(legs []subPath, search bool) ([]subPath, bool) {
 	pg.next()
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() {
 		return nil, false
 	}
@@ -259,35 +265,35 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 				num: subPathIdxALL,
 			},
 		})
-		pg.trimSpace()
+		pg.trimSpace(search)
 		if !pg.hasNext() || pg.next() != ']' {
 			return nil, false
 		}
 		return legs, true
 	}
 	i1 := &subPathIndices{}
-	ok := pg.tryIndices(i1)
+	ok := pg.tryIndices(i1, search)
 	if !ok {
 		return nil, false
 	}
 	if !pg.hasNext() {
 		return nil, false
 	}
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if pg.tryNext(toKeyLen) == toKey {
-		if !isJSONPathSpace(pg.pathStr[pg.pos-1]) {
+		if !isJSONPathSpace(pg.pathStr[pg.pos-1], search) {
 			return nil, false
 		}
 		pg.skip(toKeyLen)
 		if !pg.hasNext() {
 			return nil, false
 		}
-		if !isJSONPathSpace(pg.front()) {
+		if !isJSONPathSpace(pg.front(), search) {
 			return nil, false
 		}
-		pg.trimSpace()
+		pg.trimSpace(search)
 		i2 := &subPathIndices{}
-		ok = pg.tryIndices(i2)
+		ok = pg.tryIndices(i2, search)
 		if !ok {
 			return nil, false
 		}
@@ -309,16 +315,16 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 		})
 	}
 
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() || pg.next() != ']' {
 		return nil, false
 	}
 	return legs, true
 }
 
-func (pg *pathGenerator) generateKey(legs []subPath, strictIdentifiers bool) ([]subPath, bool) {
+func (pg *pathGenerator) generateKey(legs []subPath, search bool) ([]subPath, bool) {
 	pg.next()
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() {
 		return nil, false
 	}
@@ -347,17 +353,24 @@ func (pg *pathGenerator) generateKey(legs []subPath, strictIdentifiers bool) ([]
 			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {
-				return !isJSONPathSpace(b) && b != '.' && b != '[' && b != '*'
+				return !isJSONPathSpace(b, search) && b != '.' && b != '[' && b != '*'
 			})
 		}
 		key = "\"" + key + "\""
-		// Strict JSON decoding rejects isolated UTF-16 surrogates.
-		// Substituting U+FFFD could select an unrelated object member.
-		if err := json.Unmarshal(util.UnsafeStringToBytes(key), &key); err != nil {
-			return nil, false
-		}
-		if !quoted {
-			if strictIdentifiers && !isSearchPathIdentifier(key) || !strictIdentifiers && !isIdentifier(key) {
+		if search {
+			if err := jsonv2.Unmarshal(util.UnsafeStringToBytes(key), &key); err != nil {
+				return nil, false
+			}
+			if !quoted && !isSearchPathIdentifier(key) {
+				return nil, false
+			}
+		} else {
+			if !json.Valid(util.UnsafeStringToBytes(key)) {
+				return nil, false
+			}
+			var err error
+			key, err = strconv.Unquote(key)
+			if err != nil || !quoted && !isIdentifier(key) {
 				return nil, false
 			}
 		}

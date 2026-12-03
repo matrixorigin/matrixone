@@ -158,11 +158,11 @@ func TestSearchStringPathsRoundTripsKeys(t *testing.T) {
 		{`{"\u0001":"x"}`, `$."\u0001"`},
 		{`{"🧪":"x"}`, `$."🧪"`},
 		{`{"字":"x"}`, `$.字`},
-		{`{"你":"x"}`, `$.你`},
+		{`{"你":"x"}`, `$."你"`},
 		{`{"℘":"x"}`, `$.℘`},
 		{`{"a·b":"x"}`, `$.a·b`},
-		{`{"à":"x"}`, `$.à`},
-		{`{"Å":"x"}`, `$.Å`},
+		{`{"à":"x"}`, `$."à"`},
+		{`{"Å":"x"}`, `$."Å"`},
 		{`{"a\"b":"x"}`, `$."a\"b"`},
 	} {
 		doc, err := ParseFromByteSlice([]byte(tc.document))
@@ -170,7 +170,9 @@ func TestSearchStringPathsRoundTripsKeys(t *testing.T) {
 		found, err := doc.testSearchStringPaths(t.Context(), []*Path{NewRecursiveSearchPath()}, exactSearchMatcher("x"), false, 4096)
 		require.NoError(t, err)
 		require.Equal(t, []string{tc.wantPath}, found)
-		value, exists := doc.QuerySimpleNoWrap(mustSearchPath(t, found[0]))
+		legacy, err := ParseJsonPath(found[0])
+		require.NoError(t, err)
+		value, exists := doc.QuerySimpleNoWrap(&legacy)
 		require.True(t, exists)
 		require.Equal(t, "x", string(value.GetString()))
 	}
@@ -198,7 +200,7 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 	}{
 		{`$."a\/b"`, `$."a/b"`},
 		{`$."\ud83e\uddea"`, `$."🧪"`},
-		{`$.你`, `$.你`},
+		{`$.你`, `$."你"`},
 		{`$.℘`, `$.℘`},
 		{`$.a·b`, `$.a·b`},
 	} {
@@ -207,7 +209,9 @@ func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
 		found, err := doc.testSearchStringPaths(t.Context(), []*Path{&path}, exactSearchMatcher("x"), false, 4096)
 		require.NoError(t, err)
 		require.Equal(t, []string{tc.want}, found)
-		value, exists := doc.QuerySimpleNoWrap(mustSearchPath(t, found[0]))
+		legacy, err := ParseJsonPath(found[0])
+		require.NoError(t, err)
+		value, exists := doc.QuerySimpleNoWrap(&legacy)
 		require.True(t, exists)
 		require.Equal(t, "x", string(value.GetString()))
 	}
@@ -232,6 +236,29 @@ func TestJSONPathPreservesTrailingUnicodeSpaceInLegacyKey(t *testing.T) {
 
 	_, err = ParseSearchPath("$.a\u2003")
 	require.ErrorContains(t, err, "invalid json path")
+}
+
+func TestJSONSearchAndLegacyPathKeepDistinctKeySemantics(t *testing.T) {
+	doc, err := ParseFromByteSlice([]byte(`{"a\u00a0":"search","a\ufffd":"legacy"}`))
+	require.NoError(t, err)
+	rawPath := "$.a\u00a0"
+
+	legacy, err := ParseJsonPath(rawPath)
+	require.NoError(t, err)
+	value, exists := doc.QuerySimpleNoWrap(&legacy)
+	require.True(t, exists)
+	require.Equal(t, "legacy", string(value.GetString()))
+
+	_, err = ParseSearchPath(rawPath)
+	require.ErrorContains(t, err, "invalid json path")
+	found, err := doc.testSearchStringPaths(t.Context(), []*Path{mustSearchPath(t, `$."a "`)}, exactSearchMatcher("search"), false, 4096)
+	require.NoError(t, err)
+	require.Equal(t, []string{`$."a "`}, found)
+	returned, err := ParseJsonPath(found[0])
+	require.NoError(t, err)
+	value, exists = doc.QuerySimpleNoWrap(&returned)
+	require.True(t, exists)
+	require.Equal(t, "search", string(value.GetString()))
 }
 
 func TestSearchStringPathsEncodedLimit(t *testing.T) {
