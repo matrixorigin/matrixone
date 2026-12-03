@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -592,7 +591,7 @@ func newInsertDaemonTaskExpect(t *testing.T, mock sqlmock.Sqlmock) {
 }
 
 func expectCDCSchemaEvolutionLock(mock sqlmock.Sqlmock) *sqlmock.ExpectedQuery {
-	return mock.ExpectQuery(regexp.QuoteMeta(catalog.SchemaEvolutionAdmissionSQL + " for share"))
+	return mock.ExpectQuery(catalog.SchemaEvolutionAdmissionSQL + " for share")
 }
 
 func expectCDCSchemaEvolutionGrant(mock sqlmock.Sqlmock) {
