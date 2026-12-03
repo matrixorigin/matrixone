@@ -33,16 +33,14 @@ var ErrCacheAdmissionRejected = moerr.NewInternalErrorNoCtx("cache admission rej
 // ReadVersion lets a cache skip a fill invalidated after its source read began.
 // The zero value permits an unconditional insertion.
 type ReadVersion struct {
-	LastDelete *atomic.Uint64
-	ReadAt     uint64
+	Invalidated *atomic.Bool
 }
 
 func (v ReadVersion) Current() bool {
-	return v.LastDelete == nil || v.LastDelete.Load() <= v.ReadAt
+	return v.Invalidated == nil || !v.Invalidated.Load()
 }
 
 type DataCache interface {
-	EnsureNBytes(ctx context.Context, want int)
 	Capacity() int64
 	Used() int64
 	Available() int64

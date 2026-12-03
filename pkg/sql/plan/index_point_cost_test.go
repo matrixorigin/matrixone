@@ -127,6 +127,8 @@ func TestAnalyzeIndexPrefixesSharesAndBoundsWork(t *testing.T) {
 	for i, key := range want {
 		require.Equal(t, key, prefixes[i].Key)
 	}
+	table.Indexes[1].Parts = []string{"a", "b", "id"}
+	require.Empty(t, AnalyzeIndexPrefixes(table), "identical index shapes cannot change the choice")
 	table.Indexes[0].Parts = []string{"a", "b", "c", "d", "id"}
 	table.Indexes[1].Parts = []string{"d", "c", "b", "a", "id"}
 	require.Empty(t, AnalyzeIndexPrefixes(table), "over-budget tables use the ordinary ANALYZE")

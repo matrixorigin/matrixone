@@ -172,17 +172,6 @@ func setTestBytes(c *DataCache, k fscache.CacheKey) {
 	c.Set(context.Background(), k, testBytes([]byte("foo")), fscache.ReadVersion{})
 }
 
-func BenchmarkEnsureNBytesAndSet(b *testing.B) {
-	ctx := context.Background()
-	cache := newTestDataCache(1024)
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			cache.EnsureNBytes(ctx, 1)
-		}
-	})
-}
-
 func BenchmarkDataCacheSet(b *testing.B) {
 	cache := newTestDataCache(1024)
 	b.ResetTimer()

@@ -659,7 +659,7 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 			v := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
 				DecodeSharing: DecodeSharing{Codec: "test"}, ToCacheData: CacheOriginalData}}}
 			tc.change(&v)
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, fs.memCache.readSequence())
+			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
 			require.NoError(t, err)
 			require.Nil(t, scope)
 			require.Nil(t, ticket)
@@ -700,7 +700,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 					read := func(v *IOVector) {
 						original := reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer()
 						if path == "individual" {
-							scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(v, fs.memCache.readSequence())
+							scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(v, nil)
 							require.NoError(t, err)
 							require.NotNil(t, scope)
 							require.Nil(t, ticket)
@@ -841,7 +841,7 @@ func TestS3FSSharedDecodeDiskFillEligibility(t *testing.T) {
 	multi := selectedDecodeVector(1)
 	entry := multi.Entries[1]
 	require.False(t, sharedDecodeDiskFillAvailable(fs.diskCache, "columns", &multi))
-	inserted, rejected := fs.diskCache.cache.Set(t.Context(), fs.diskCache.pathForIOEntry("columns", entry), struct{}{}, entry.Size)
+	inserted, rejected := fs.diskCache.cache.Set(t.Context(), rangeFilePath(fs.diskCache.rangeDirectory("columns"), entry), struct{}{}, entry.Size)
 	require.True(t, inserted)
 	require.False(t, rejected)
 	single := IOVector{FilePath: "columns", Entries: []IOEntry{entry}}
@@ -888,7 +888,7 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			require.Equal(t, tc.want, sharedDecodeFillMayStart(m, tc.size))
 			v := selectedDecodeVector(1)
 			v.Entries[1].CachedDataSize = tc.size
-			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, fs.memCache.readSequence())
+			scope, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, nil)
 			if scope != nil {
 				t.Cleanup(scope.finish)
 			}
@@ -1113,7 +1113,7 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 		}
 		vectors[i] = IOVector{FilePath: "columns", Entries: []IOEntry{{
 			Offset: offset, Size: 3, CachedDataSize: 3, ToCacheData: decode,
-			DecodeSharing: DecodeSharing{Codec: "test-copy"},
+			DecodeSharing: DecodeSharing{Codec: CanonicalCacheCodec},
 		}}}
 		readCtx := WithEventLogger(ctx)
 		loggers[i] = readCtx.Value(EventLoggerKey).(*eventLogger)
@@ -1606,7 +1606,7 @@ func selectedDecodeVector(selected int) IOVector {
 	for i := range v.Entries {
 		v.Entries[i] = IOEntry{Offset: int64(3 * i), Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData}
 		if i == selected {
-			v.Entries[i].DecodeSharing = DecodeSharing{Codec: "test-copy"}
+			v.Entries[i].DecodeSharing = DecodeSharing{Codec: CanonicalCacheCodec}
 		}
 	}
 	return v
@@ -1968,7 +1968,7 @@ func TestS3FSSharedDecodeCloseDefersCacheRetirement(t *testing.T) {
 	unblockLeader := sync.OnceFunc(func() { close(unblock) })
 	t.Cleanup(unblockLeader)
 	var original fscache.Data
-	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: CanonicalCacheCodec}, ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		original = a.CopyToCacheData(ctx, data)
 		close(entered)
 		<-unblock
@@ -2008,7 +2008,7 @@ func TestS3FSSharedDecodeCloseDuringCacheUpdate(t *testing.T) {
 	t.Cleanup(unblockUpdate)
 	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, Data: []byte("abc")}}, Policy: SkipAllCache}))
 	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
-		DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: CacheOriginalData}}}
+		DecodeSharing: DecodeSharing{Codec: CanonicalCacheCodec}, ToCacheData: CacheOriginalData}}}
 	done := make(chan error, 1)
 	go func() { done <- fs.Read(ctx, &vec) }()
 	select {

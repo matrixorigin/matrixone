@@ -20,6 +20,7 @@ import (
 	"encoding/csv"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -570,6 +571,46 @@ func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
 					require.Equal(t, "new", string(hit.Entries[0].CachedData.Bytes()))
 				})
 			}
+		})
+	}
+}
+
+func TestS3FSDeletedRangeCannotBeRepublished(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprint("async=", async), func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "data", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{DiskPath: &dir, DiskCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			fs.SetAsyncUpdate(async)
+			write := func(data string) error {
+				return fs.Write(ctx, IOVector{FilePath: "dir/obj", Policy: SkipDiskCacheWrites,
+					Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}})
+			}
+			require.NoError(t, write("xoldz"))
+			old := IOVector{FilePath: "dir/obj", Policy: SkipFullFilePreloads | SkipMemoryCache, Entries: []IOEntry{{
+				Offset: 1, Size: 3,
+				ToCacheData: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+					if err := fs.Delete(ctx, "data:/dir//obj"); err != nil {
+						return nil, err
+					}
+					if err := write("xnewz"); err != nil {
+						return nil, err
+					}
+					return CacheOriginalData(ctx, r, b, a)
+				},
+			}}}
+			defer old.Release()
+			require.NoError(t, fs.Read(ctx, &old))
+			require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+			fs.diskCache.Flush(ctx)
+			next := IOVector{FilePath: "dir/obj", Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{{Offset: 1, Size: 3}}}
+			defer next.Release()
+			require.NoError(t, fs.Read(ctx, &next))
+			require.Equal(t, "new", string(next.Entries[0].Data))
 		})
 	}
 }
@@ -1367,7 +1408,7 @@ func TestS3FSRangeCacheWaitStopsOnCancel(t *testing.T) {
 				Entries:  []IOEntry{{Offset: 1, Size: 3}},
 				Policy:   tc.policy | SkipFullFilePreloads,
 			}
-			diskPath := cache.pathForIOEntry(path, vector.Entries[0])
+			diskPath := rangeFilePath(cache.rangeDirectory(path), vector.Entries[0])
 			release := holdDiskCacheUpdate(t, cache, diskPath)
 			<-locker.unlocked
 			readCtx, cancel := context.WithCancel(ctx)
@@ -2396,7 +2437,7 @@ func TestS3FSReadAfterMissRacesFullFilePublication(t *testing.T) {
 				if tc.name == "many-published" && updateDone == nil {
 					// This update started after the initial disk lookup. Reusing
 					// the full file must not wait for an unrelated entry writer.
-					entryPath := fs.diskCache.pathForIOEntry(path, v.Entries[0])
+					entryPath := rangeFilePath(fs.diskCache.rangeDirectory(path), v.Entries[0])
 					finish := holdDiskCacheUpdate(t, fs.diskCache, entryPath)
 					updateDone = make(chan struct{})
 					go func() {
@@ -2808,7 +2849,7 @@ func TestS3FSRangeFollowerDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 	}
 	require.Equal(t, []byte("ello"), follower.Entries[0].Data)
 	require.Equal(t, int64(2), pcSet.FileService.S3.Get.Load())
-	diskPath := fs.diskCache.pathForIOEntry("foo/bar", follower.Entries[0])
+	diskPath := rangeFilePath(fs.diskCache.rangeDirectory("foo/bar"), follower.Entries[0])
 	require.True(t, fs.diskCache.isUpdating(diskPath))
 
 	unblock()
@@ -3675,7 +3716,7 @@ func TestS3FSCommittedDeleteSurvivesCancellation(t *testing.T) {
 	release()
 	fs.FlushCache(ctx)
 	require.NoFileExists(t, fs.diskCache.pathForFile("pending"))
-	require.NoFileExists(t, fs.diskCache.pathForIOEntry("queued", entry))
+	require.NoFileExists(t, rangeFilePath(fs.diskCache.rangeDirectory("queued"), entry))
 	for _, key := range []string{"published", "pending", "queued"} {
 		check(key, SkipAllCache, "new")
 		require.NoError(t, fs.PrefetchFile(ctx, key))

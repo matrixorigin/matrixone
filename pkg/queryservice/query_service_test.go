@@ -25,6 +25,7 @@ import (
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -596,21 +597,11 @@ func TestQueryService_RemoteCache(t *testing.T) {
 		ServiceID: "s1",
 	}
 
-	qt, err := client.NewQueryClient(cn.ServiceID, morpc.Config{})
-	assert.NoError(t, err)
-	defer qt.Close()
-
 	ctx := context.Background()
-	dir := t.TempDir()
 	memCap := toml.ByteSize(102400)
-	fs, err := fileservice.NewLocalFS(ctx, "local", dir,
-		fileservice.CacheConfig{
-			MemoryCapacity:     &memCap,
-			RemoteCacheEnabled: true,
-			QueryClient:        qt,
-		}, nil)
-	assert.Nil(t, err)
-	defer func() { fs.Close(ctx) }()
+	fs, err := fileservice.NewLocalFS(ctx, "local", t.TempDir(), fileservice.CacheConfig{MemoryCapacity: &memCap}, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
 
 	t.Run("main", func(t *testing.T) {
 		runTestWithQueryService(t, cn, fs, func(cli client.QueryClient, addr string) {
@@ -647,6 +638,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			defer cancel()
 			req := cli.NewRequest(pb.CmdMethod_GetCacheData)
 			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+				MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
@@ -677,6 +669,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 				*resp1.GetCacheDataResponse.GetResponseCacheData()[1])
 
 			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+				MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
@@ -695,6 +688,12 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			assert.Equal(t, 1, len(resp2.GetCacheDataResponse.ResponseCacheData))
 			assert.Equal(t, pb.ResponseCacheData{Index: 0, Hit: false},
 				*resp2.GetCacheDataResponse.GetResponseCacheData()[0])
+
+			req.GetCacheDataRequest.MatchRepresentation = false
+			legacy, err := cli.SendMessage(ctx, addr, req)
+			require.NoError(t, err)
+			defer cli.Release(legacy)
+			require.Empty(t, legacy.GetCacheDataResponse.ResponseCacheData)
 		})
 	})
 

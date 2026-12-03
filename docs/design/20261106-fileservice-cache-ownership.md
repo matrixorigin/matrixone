@@ -146,7 +146,7 @@ choice of which table switches is unchanged.
 | Disk-cache files | disk cache index | capacity, evicted in bounded batches; files being written are counted against room for whole objects |
 | Download records | the disk cache, one per object being downloaded | removed when the download is published or fails; at most one per object |
 | Downloads continuing after their reader returned | background goroutines | 8 at a time; past that the reader waits for its download |
-| Cost estimates | process-wide moving averages | constant size |
+| Cost estimates | moving averages per disk cache | constant size |
 
 ## Alternatives
 

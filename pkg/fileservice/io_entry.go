@@ -17,6 +17,7 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -25,6 +26,33 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
+
+// The default representation is fixed by the file format. Callers that read
+// multiple representations of one physical extent must name each conversion.
+func (i *IOVector) cacheKey(path string, index int) (fscache.CacheKey, bool) {
+	entry := &i.Entries[index]
+	key := fscache.CacheKey{Path: path, Offset: entry.Offset, Sz: entry.Size}
+	if i.peerCacheKeys != nil {
+		key.Representation = i.peerCacheKeys[index].CacheKey.Representation
+	} else if codec := entry.DecodeSharing.Codec; codec != "" && codec != CanonicalCacheCodec {
+		var ok bool
+		key.Representation, ok = entry.cacheRepresentation()
+		return key, ok
+	}
+	return key, true
+}
+
+func (i *IOEntry) cacheRepresentation() (string, bool) {
+	d := &i.DecodeSharing
+	if len(d.Codec) > maxDecodeCodecBytes {
+		return "", false
+	}
+	size := i.CachedDataSize
+	if size == 0 {
+		size = i.Size
+	}
+	return fmt.Sprintf("%x/%x/%x/%s", size, d.Parameters[0], d.Parameters[1], d.Codec), true
+}
 
 func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {
 	LogEvent(ctx, str_set_cache_data_begin)

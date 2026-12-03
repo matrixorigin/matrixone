@@ -1063,6 +1063,7 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	queryClient := &objectioRemoteCacheClient{
 		response: &query.Response{
 			GetCacheDataResponse: &query.GetCacheDataResponse{
+				MatchedRepresentation: true,
 				ResponseCacheData: []*query.ResponseCacheData{{
 					Index: 0,
 					Hit:   true,

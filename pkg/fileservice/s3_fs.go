@@ -349,6 +349,7 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 		}
 		if s.memCache != nil {
 			s.diskCache.cacheDataAllocator = s.memCache
+			s.diskCache.reads = &s.memCache.reads
 		}
 		logutil.Info("fileservice: disk cache initialized",
 			zap.Any("fs-name", s.name),
@@ -486,7 +487,7 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 		func(ctx context.Context) (io.ReadCloser, error) {
 			return s.newReadCloser(ctx, path.File)
 		},
-		s.asyncUpdate,
+		s.asyncUpdate, fscache.ReadVersion{},
 	); err != nil {
 		return err
 	}
@@ -577,6 +578,11 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	// upload and the cache fill, without cloning or mutating its entries.
 	size := vector.size()
 	writeDiskCache := s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheWrites)
+	var source *cacheRead
+	if writeDiskCache {
+		source = s.diskCache.reads.begin(canonicalCachePath(path.File))
+		defer source.release()
+	}
 	replayDiskCache := writeDiskCache && vector.Policy.Any(ReplayDataForDiskCache) && size != nil && canReplayWriteEntries(vector.Entries)
 	var reader io.Reader
 	if replayDiskCache {
@@ -660,7 +666,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 			}
 		}
 		diskCacheStart := time.Now()
-		if err := s.diskCache.setFile(ctx, vector.FilePath, openReader, s.asyncUpdate); err != nil {
+		if err := s.diskCache.setFile(ctx, vector.FilePath, openReader, s.asyncUpdate, source.version()); err != nil {
 			// Object storage has already accepted the write. A failed cache replay
 			// cannot turn it into a failed upload.
 			logutil.Debug("skip disk cache after upload", zap.Error(err))
@@ -721,7 +727,11 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
-	readAt := s.memCache.readSequence()
+	var source *cacheRead
+	defer func() { source.release() }()
+	if len(vector.Caches) > 0 {
+		source = beginCacheRead(vector, s.memCache, s.diskCache)
+	}
 	vector.resetCacheAdmission()
 
 	for _, cache := range vector.Caches {
@@ -777,18 +787,21 @@ read_memory_cache:
 			}
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			err = s.memCache.update(ctx, vector, readAt)
+			err = s.memCache.update(ctx, vector, source)
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
 
 read_disk_cache:
+	if source == nil {
+		source = beginCacheRead(vector, s.memCache, s.diskCache)
+	}
 	var beforeFullFileRead func(context.Context, *IOEntry, string) error
 	if !decodePrepared {
 		decodePrepared = true
 		var fillAttempted bool
-		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, readAt)
+		decodeScope, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, source)
 		if err != nil {
 			return err
 		}
@@ -872,7 +885,7 @@ read_disk_cache:
 				}
 				t0 := time.Now()
 				LogEvent(ctx, str_update_disk_cache_Caches_begin)
-				err = s.diskCache.updateAfterRead(ctx, vector, s.asyncUpdate)
+				err = s.diskCache.updateAfterRead(ctx, vector, s.asyncUpdate, source.version())
 				LogEvent(ctx, str_update_disk_cache_Caches_end)
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			}()
@@ -1030,7 +1043,7 @@ read_s3:
 	if forcePerEntryRangeRead {
 		err = s.readEntriesIndividually(ctx, vector)
 	} else {
-		err = s.read(ctx, vector, readMode)
+		err = s.read(ctx, vector, readMode, source.version())
 		if err == errFullObjectFillSkipped {
 			if err = ctx.Err(); err != nil {
 				return err
@@ -1117,7 +1130,7 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 			ExpireAt: vector.ExpireAt,
 			Policy:   vector.Policy,
 		}
-		if err := s.read(ctx, single, s3ReadMinimal); err != nil {
+		if err := s.read(ctx, single, s3ReadMinimal, fscache.ReadVersion{}); err != nil {
 			return err
 		}
 		vector.Entries[i] = single.Entries[0]
@@ -1170,7 +1183,7 @@ const (
 )
 const errFullObjectFillSkipped = errorStr("full-object fill did not supply requested entries")
 
-func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err error) {
+func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode, version fscache.ReadVersion) (err error) {
 	if vector.allDone() {
 		// all cache hit
 		return nil
@@ -1470,7 +1483,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err
 		LogEvent(ctx, str_disk_cache_setfile_begin)
 		err := s.diskCache.setFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(contentBytes)), nil
-		}, s.asyncUpdate)
+		}, s.asyncUpdate, version)
 		LogEvent(ctx, str_disk_cache_setfile_end)
 		metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
 		// All entries, including caller-owned writers, have received their data.
@@ -1602,7 +1615,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 			}
 			stream.reader = reader
 			return stream, nil
-		}, asyncUpdate)
+		}, asyncUpdate, fscache.ReadVersion{})
 	}()
 
 	select {
@@ -1783,8 +1796,8 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 	}
 
-	return errors.Join(s.storage.Delete(ctx, keys...),
-		invalidateFileCaches(ctx, filePaths, s.diskCache, s.remoteCache, s.memCache))
+	err := s.storage.Delete(ctx, keys...)
+	return invalidateFileCaches(ctx, filePaths, s.diskCache, s.memCache, err)
 }
 
 var _ ETLFileService = new(S3FS)

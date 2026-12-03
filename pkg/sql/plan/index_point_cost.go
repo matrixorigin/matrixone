@@ -62,7 +62,8 @@ func AnalyzeIndexPrefixes(table *plan.TableDef) []AnalyzeIndexPrefix {
 	components := 0
 	seen := make(map[string]bool)
 	var result []AnalyzeIndexPrefix
-	eligible := 0
+	var firstShape []string
+	distinctShapes := false
 	for _, idx := range table.Indexes {
 		if !idx.TableExist || !catalog.IsRegularIndexAlgo(idx.IndexAlgo) || !comparablePointIndex(idx) {
 			continue
@@ -96,11 +97,15 @@ func AnalyzeIndexPrefixes(table *plan.TableDef) []AnalyzeIndexPrefix {
 			seen[key] = true
 			result = append(result, AnalyzeIndexPrefix{Columns: cols, Key: key})
 		}
-		if len(cols) > 0 {
-			eligible++
+		if len(names) > 0 && !distinctShapes {
+			if firstShape == nil {
+				firstShape = names
+			} else {
+				distinctShapes = !slices.Equal(firstShape, names)
+			}
 		}
 	}
-	if eligible < 2 {
+	if !distinctShapes {
 		return nil
 	}
 	return result

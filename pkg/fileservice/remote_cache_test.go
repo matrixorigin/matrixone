@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -153,6 +154,7 @@ func TestHandleRemoteReadTransfersCacheDataRelease(t *testing.T) {
 	fs := &remoteReadTestFileService{data: data}
 	req := &query.Request{
 		GetCacheDataRequest: &query.GetCacheDataRequest{
+			MatchRepresentation: true,
 			RequestCacheKey: []*query.RequestCacheKey{{
 				Index:    3,
 				CacheKey: &query.CacheKey{Path: "foo", Sz: 2},
@@ -169,6 +171,12 @@ func TestHandleRemoteReadTransfersCacheDataRelease(t *testing.T) {
 
 	wr.ReleaseFunc()
 	require.Equal(t, 1, data.releaseCount)
+
+	req.GetCacheDataRequest.MatchRepresentation = false
+	wr = &query.WrappedResponse{Response: &query.Response{}}
+	require.NoError(t, HandleRemoteRead(context.Background(), fs, req, wr))
+	require.Empty(t, wr.GetCacheDataResponse.ResponseCacheData)
+	require.Nil(t, wr.ReleaseFunc)
 }
 
 func TestHandleRemoteReadReleasesPartialCacheDataOnError(t *testing.T) {
@@ -177,6 +185,7 @@ func TestHandleRemoteReadReleasesPartialCacheDataOnError(t *testing.T) {
 	fs := &remoteReadTestFileService{data: data, err: readErr}
 	req := &query.Request{
 		GetCacheDataRequest: &query.GetCacheDataRequest{
+			MatchRepresentation: true,
 			RequestCacheKey: []*query.RequestCacheKey{{
 				CacheKey: &query.CacheKey{Path: "foo", Sz: 2},
 			}},
@@ -194,6 +203,7 @@ func TestRemoteCacheReadIgnoresInvalidResponses(t *testing.T) {
 	tests := []struct {
 		name         string
 		responseData []*query.ResponseCacheData
+		legacyPeer   bool
 		expectDone   bool
 		expectData   []byte
 	}{
@@ -202,6 +212,7 @@ func TestRemoteCacheReadIgnoresInvalidResponses(t *testing.T) {
 		{name: "in-process/nil repeated response", responseData: []*query.ResponseCacheData{nil}},
 		{name: "negative index", responseData: []*query.ResponseCacheData{{Index: -1, Hit: true, Data: []byte{1, 2}}}},
 		{name: "out of bounds index", responseData: []*query.ResponseCacheData{{Index: 1, Hit: true, Data: []byte{1, 2}}}},
+		{name: "peer cannot match representations", legacyPeer: true, responseData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: []byte{1, 2}}}},
 		{name: "wrong data length", responseData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: []byte{1}}}},
 		{
 			name: "invalid hit does not consume index",
@@ -229,7 +240,8 @@ func TestRemoteCacheReadIgnoresInvalidResponses(t *testing.T) {
 				responses: map[string]*query.Response{
 					"target": {
 						GetCacheDataResponse: &query.GetCacheDataResponse{
-							ResponseCacheData: test.responseData,
+							MatchedRepresentation: !test.legacyPeer,
+							ResponseCacheData:     test.responseData,
 						},
 					},
 				},
@@ -263,6 +275,7 @@ func TestRemoteCacheReadReleasesRejectedValidatedData(t *testing.T) {
 		responses: map[string]*query.Response{
 			"target": {
 				GetCacheDataResponse: &query.GetCacheDataResponse{
+					MatchedRepresentation: true,
 					ResponseCacheData: []*query.ResponseCacheData{{
 						Index: 0,
 						Hit:   true,
@@ -303,12 +316,14 @@ func TestRemoteCacheReadAcceptsOnlyIndicesRequestedFromTarget(t *testing.T) {
 		responses: map[string]*query.Response{
 			"target-a": {
 				GetCacheDataResponse: &query.GetCacheDataResponse{
-					ResponseCacheData: []*query.ResponseCacheData{{Index: 1, Hit: true, Data: []byte{9}}},
+					MatchedRepresentation: true,
+					ResponseCacheData:     []*query.ResponseCacheData{{Index: 1, Hit: true, Data: []byte{9}}},
 				},
 			},
 			"target-b": {
 				GetCacheDataResponse: &query.GetCacheDataResponse{
-					ResponseCacheData: []*query.ResponseCacheData{{Index: 1, Hit: false}},
+					MatchedRepresentation: true,
+					ResponseCacheData:     []*query.ResponseCacheData{{Index: 1, Hit: false}},
 				},
 			},
 		},
@@ -344,7 +359,8 @@ func TestLocalFSFallsBackAfterInvalidRemoteCacheHit(t *testing.T) {
 		responses: map[string]*query.Response{
 			"target": {
 				GetCacheDataResponse: &query.GetCacheDataResponse{
-					ResponseCacheData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: []byte{9}}},
+					MatchedRepresentation: true,
+					ResponseCacheData:     []*query.ResponseCacheData{{Index: 0, Hit: true, Data: []byte{9}}},
 				},
 			},
 		},
@@ -428,6 +444,31 @@ func TestRemoteCache(t *testing.T) {
 		assert.NotNil(t, ioVec2.Entries[0].fromCache)
 		ioVec2.Release()
 
+		// Same size and same codec, but different parameters produce different
+		// bytes. Exercise memory, the real peer protocol and an exact miss.
+		for _, mask := range []uint64{0x10, 0x20} {
+			descriptor := DecodeSharing{Codec: "xor", Parameters: [2]uint64{mask}}
+			src := IOVector{FilePath: "foo", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{
+				Size: 2, CachedDataSize: 2, DecodeSharing: descriptor,
+				ToCacheData: func(ctx context.Context, _ io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+					return alloc.CopyToCacheData(ctx, []byte{b[0] ^ byte(mask), b[1] ^ byte(mask)}), nil
+				},
+			}}}
+			require.NoError(t, sf1.fs.Read(ctx, &src))
+			src.Release()
+		}
+		for _, mask := range []uint64{0x10, 0x20, 0x30} {
+			v := IOVector{FilePath: "foo", Entries: []IOEntry{{
+				Size: 2, DecodeSharing: DecodeSharing{Codec: "xor", Parameters: [2]uint64{mask}},
+			}}}
+			require.NoError(t, sf2.rc.Read(ctx, &v))
+			if mask == 0x30 {
+				require.Nil(t, v.Entries[0].CachedData)
+			} else {
+				require.Equal(t, []byte{1 ^ byte(mask), 2 ^ byte(mask)}, v.Entries[0].CachedData.Bytes())
+			}
+			v.Release()
+		}
 		sf1.fs.Close(ctx)
 	})
 }

@@ -53,7 +53,12 @@ var _ fscache.DataCacheWithPinAdmission = (*DataCache)(nil)
 var keySeed = maphash.MakeSeed()
 
 func hashKey(key fscache.CacheKey) uint64 {
-	return maphash.Comparable(keySeed, key)
+	// Keep all representations of a physical range on the same shard.
+	// The shard's map compares the complete key.
+	return maphash.Comparable(keySeed, struct {
+		Path         string
+		Offset, Size int64
+	}{key.Path, key.Offset, key.Sz})
 }
 
 // NewDataCache returns a DataCache configured by opts.
@@ -145,10 +150,6 @@ func (d *DataCache) DeletePaths(_ context.Context, paths []string) {
 	for _, path := range paths {
 		d.c.DeleteGroup(path)
 	}
-}
-
-func (d *DataCache) EnsureNBytes(ctx context.Context, want int) {
-	d.c.EvictTo(ctx, d.c.Capacity()-int64(want))
 }
 
 func (d *DataCache) Flush(ctx context.Context) { d.c.EvictTo(ctx, 0) }

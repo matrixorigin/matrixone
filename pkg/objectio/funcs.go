@@ -229,7 +229,7 @@ func readOneBlockWithMeta(
 		entry := newColumnIOEntry(ext, factory)
 		if shareDecode && len(seqnums) == 1 && len(typs) == 1 && typs[0].Oid.IsArrayRelate() {
 			entry.DecodeSharing = fileservice.DecodeSharing{
-				Codec:      "objectio-validated-column-v1",
+				Codec:      fileservice.CanonicalCacheCodec,
 				Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
 			}
 		}

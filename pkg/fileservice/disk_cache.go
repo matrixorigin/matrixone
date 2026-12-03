@@ -17,6 +17,7 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ import (
 )
 
 type DiskCache struct {
+	reads                *cacheReads
 	downloads            diskCacheDownloads
 	downloadMaxExtraWait time.Duration
 	downloadContext      context.Context
@@ -46,7 +48,6 @@ type DiskCache struct {
 
 	path               string
 	cacheDataAllocator CacheDataAllocator
-	memoryCache        fscache.DataCache
 	perfCounterSets    []*perfcounter.CounterSet
 
 	updatingPaths struct {
@@ -151,6 +152,7 @@ func newDiskCacheWithDownloadWait(
 
 	var cache *lrucache.Cache[string, struct{}]
 	ret = &DiskCache{
+		reads: new(cacheReads),
 		downloads: diskCacheDownloads{
 			rate:      downloadRateModel{bytesPerS: 100 << 20},
 			rangeCost: rangeReadCostModel{latency: 0.02, bytesPerS: 100 << 20},
@@ -235,12 +237,7 @@ func newDiskCacheWithDownloadWait(
 func (d *DiskCache) loadCache(ctx context.Context) {
 	t0 := time.Now()
 
-	type Info struct {
-		Path  string
-		Entry os.DirEntry
-	}
-	works := make(chan Info)
-
+	works := make(chan string)
 	numWorkers := runtime.NumCPU()
 	wg := new(sync.WaitGroup)
 	for i := 0; i < numWorkers; i++ {
@@ -251,16 +248,18 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 				select {
 				case <-ctx.Done():
 					return
-				case work, ok := <-works:
+				case path, ok := <-works:
 					if !ok {
 						return
 					}
-					info, err := work.Entry.Info()
-					if err != nil {
-						continue // ignore
+					done, owned := d.tryStartUpdateWithCleanup(path, nil)
+					if !owned {
+						continue
 					}
-
-					d.cache.SetOldest(ctx, work.Path, struct{}{}, int64(fileSize(info)))
+					if info, err := os.Stat(path); err == nil {
+						d.cache.SetOldest(ctx, path, struct{}{}, fileSize(info))
+					}
+					_ = done()
 				}
 			}
 		}()
@@ -279,13 +278,18 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 		if entry.IsDir() {
 			if path != d.path {
+				if d.beforeLoadDirectoryCleanup != nil {
+					d.beforeLoadDirectoryCleanup(path)
+				}
 				d.removeEmptyDirectory(path)
 			}
 			return nil
 
 		} else {
 			// plain files
-			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) {
+			rel, _ := filepath.Rel(d.path, path)
+			knownLayout := strings.HasPrefix(rel, "full") || strings.HasPrefix(rel, "ranges"+string(filepath.Separator))
+			if !knownLayout || !strings.HasSuffix(entry.Name(), cacheFileSuffix) {
 				// not cache file
 				if strings.HasSuffix(entry.Name(), cacheFileTempSuffix) {
 					numTempFiles++
@@ -307,9 +311,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 		numCacheFiles++
 		select {
-		case works <- Info{
-			Path: path, Entry: entry,
-		}:
+		case works <- path:
 		case <-ctx.Done():
 			return fs.SkipAll
 		}
@@ -383,7 +385,7 @@ func (d *DiskCache) read(
 		LogEvent(ctx, str_update_metrics_end)
 	}()
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := parseCachePath(vector.FilePath)
 	if err != nil {
 		return false, err
 	}
@@ -440,7 +442,11 @@ func (d *DiskCache) read(
 		return opened, true, nil
 	}
 
-	fullPath := d.pathForFile(path.File)
+	fullPath := d.pathForFile(path)
+	var ranges string
+	if !fullFileOnly {
+		ranges = d.rangeDirectory(path)
+	}
 	if fullFileOnly {
 		if f, _, _ := openPath(fullPath, 0, nil); f.file == nil {
 			return false, ctx.Err()
@@ -468,7 +474,7 @@ func (d *DiskCache) read(
 		diskPath := fullPath
 		if !fullFileOnly {
 			// entry file
-			diskPath = d.pathForIOEntry(path.File, *entry)
+			diskPath = rangeFilePath(ranges, *entry)
 			if f, newlyOpened, _ := openPath(diskPath, shortIOWaitDuration, nil); f.file != nil {
 				if newlyOpened {
 					opened = f
@@ -559,18 +565,11 @@ func (d *DiskCache) read(
 		}
 		LogEvent(ctx, str_disk_cache_update_states_end)
 
-		allocator := d.cacheDataAllocator
-		if entry.ToCacheData != nil && d.memoryCache != nil {
-			allocator = cacheCapacityGuardedAllocator{
-				cache:     d.memoryCache,
-				allocator: allocator,
-			}
-		}
 		readOffset, readSize := int64(0), entry.Size
 		if diskPath == fullPath {
 			readOffset = entry.Offset
 		}
-		if err := entry.ReadFromOSFile(ctx, file, allocator); err != nil {
+		if err := entry.ReadFromOSFile(ctx, file, d.cacheDataAllocator); err != nil {
 			return err, nil
 		}
 		fadviseDontNeed(file, readOffset, readSize)
@@ -612,22 +611,22 @@ func (d *DiskCache) read(
 	return openedFullFile, ctx.Err()
 }
 
-func (d *DiskCache) Update(
-	ctx context.Context,
-	vector *IOVector,
-	async bool,
-) (
-	err error,
-) {
+func (d *DiskCache) Update(ctx context.Context, vector *IOVector, async bool) error {
+	read := beginCacheRead(vector, nil, d)
+	defer read.release()
+	return d.update(ctx, vector, async, read.version())
+}
+
+func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, version fscache.ReadVersion) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	if vector.Policy.Any(SkipDiskCacheWrites) {
+	if vector.Policy.Any(SkipDiskCacheWrites) || !version.Current() {
 		return nil
 	}
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := parseCachePath(vector.FilePath)
 	if err != nil {
 		return err
 	}
@@ -638,6 +637,7 @@ func (d *DiskCache) Update(
 		onWritten = append(onWritten, v.(*DiskCacheCallbacks).OnWritten...)
 	}
 
+	var ranges string
 	for _, entry := range vector.Entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -655,12 +655,15 @@ func (d *DiskCache) Update(
 			continue
 		}
 
-		diskPath := d.pathForIOEntry(path.File, entry)
+		if ranges == "" {
+			ranges = d.rangeDirectory(path)
+		}
+		diskPath := rangeFilePath(ranges, entry)
 		if async {
-			d.scheduleAsyncUpdate(vector.FilePath, path.File, diskPath, entry, onWritten)
+			d.scheduleAsyncUpdate(vector.FilePath, diskPath, entry, onWritten, version)
 			continue
 		}
-		if err := d.updateEntry(ctx, vector.FilePath, diskPath, entry, onWritten); err != nil {
+		if err := d.updateEntry(ctx, vector.FilePath, diskPath, entry, onWritten, version); err != nil {
 			return err
 		}
 	}
@@ -670,8 +673,8 @@ func (d *DiskCache) Update(
 
 // The caller has already obtained the data. Cancellation while populating
 // the optional cache does not invalidate that successful read.
-func (d *DiskCache) updateAfterRead(ctx context.Context, vector *IOVector, async bool) error {
-	err := d.Update(ctx, vector, async)
+func (d *DiskCache) updateAfterRead(ctx context.Context, vector *IOVector, async bool, version fscache.ReadVersion) error {
+	err := d.update(ctx, vector, async, version)
 	if err == ctx.Err() {
 		return nil
 	}
@@ -684,8 +687,9 @@ func (d *DiskCache) updateEntry(
 	diskPath string,
 	entry IOEntry,
 	onWritten []OnDiskCacheWrittenFunc,
+	version fscache.ReadVersion,
 ) error {
-	written, err := d.writeEntry(ctx, diskPath, entry, nil)
+	written, err := d.writeEntry(ctx, diskPath, entry, nil, version)
 	if err != nil || !written {
 		return err
 	}
@@ -700,10 +704,11 @@ func (d *DiskCache) writeEntry(
 	diskPath string,
 	entry IOEntry,
 	claimPublication func() bool,
+	version fscache.ReadVersion,
 ) (bool, error) {
 	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, false, claimPublication, false)
+	}, false, claimPublication, false, version)
 	if writeErr != nil {
 		return false, d.observeWriteResult(diskPath, writeErr)
 	}
@@ -721,17 +726,21 @@ func (d *DiskCache) writeFile(
 	diskPath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 ) (written bool, err error) {
-	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, nil, false)
+	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, nil, false, fscache.ReadVersion{})
 }
 
 func (d *DiskCache) removeEmptyDirectory(path string) {
-	if d.beforeLoadDirectoryCleanup != nil {
-		d.beforeLoadDirectoryCleanup(path)
-	}
 	d.directoryMu.Lock()
 	defer d.directoryMu.Unlock()
 	// os.Remove will not delete a non-empty directory.
 	_ = os.Remove(path)
+}
+
+func (d *DiskCache) removeEmptyRangeDirectory(path string) {
+	dir := filepath.Dir(path)
+	if filepath.Dir(dir) == filepath.Join(d.path, "ranges") {
+		d.removeEmptyDirectory(dir)
+	}
 }
 
 func (d *DiskCache) createCacheTempFile(dir string) (*os.File, error) {
@@ -753,6 +762,7 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	asyncFinalize bool,
 	claimPublication func() bool,
 	trackDownload bool,
+	version fscache.ReadVersion,
 ) (written bool, err error) {
 	asyncSlotOwned := false
 	if asyncFinalize {
@@ -797,6 +807,12 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	}()
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+
+	// A delete that raced the storage read either invalidated its source
+	// before we took this path, or will retire this owner before returning.
+	if !version.Current() {
+		return false, nil
 	}
 
 	if _, ok := d.cache.Get(ctx, diskPath); ok {
@@ -985,21 +1001,24 @@ const (
 	cacheFileTempSuffix = cacheFileSuffix + ".tmp"
 )
 
-func (d *DiskCache) pathForIOEntry(path string, entry IOEntry) string {
+func rangeFilePath(dir string, entry IOEntry) string {
 	if entry.Size < 0 {
 		panic("should not cache size -1 entry")
 	}
-	return filepath.Join(
-		d.path,
-		fmt.Sprintf("%d-%d%s%s", entry.Offset, entry.Size, toOSPath(path), cacheFileSuffix),
-	)
+	return filepath.Join(dir, fmt.Sprintf("%d-%d%s", entry.Offset, entry.Size, cacheFileSuffix))
+}
+
+// Group ranges by their canonical object, including names with shared prefixes
+// or path separators. A deletion can find files even before startup indexing.
+func (d *DiskCache) rangeDirectory(path string) string {
+	return filepath.Join(d.path, "ranges", fmt.Sprintf("%x", sha256.Sum256([]byte(path))))
 }
 
 // IsWholeObjectCached reports a hint from the local disk index without
 // reading the file or changing its eviction order.
 func IsWholeObjectCached(fs FileService, path string) bool {
 	s, ok := fs.(*S3FS)
-	return ok && s.diskCache != nil && s.diskCache.cache.Contains(s.diskCache.pathForFile(path))
+	return ok && s.diskCache != nil && s.diskCache.cache.Contains(s.diskCache.pathForFile(canonicalCachePath(path)))
 }
 
 func (d *DiskCache) pathForFile(path string) string {
@@ -1295,7 +1314,7 @@ func (d *DiskCache) SetFile(
 	filePath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 ) error {
-	return d.setFile(ctx, filePath, openReader, false)
+	return d.setFile(ctx, filePath, openReader, false, fscache.ReadVersion{})
 }
 
 func (d *DiskCache) setFile(
@@ -1303,13 +1322,14 @@ func (d *DiskCache) setFile(
 	filePath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 	asyncFinalize bool,
+	version fscache.ReadVersion,
 ) error {
-	path, err := ParsePath(filePath)
+	path, err := parseCachePath(filePath)
 	if err != nil {
 		return err
 	}
-	diskPath := d.pathForFile(path.File)
-	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, nil, true)
+	diskPath := d.pathForFile(path)
+	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, nil, true, version)
 	if writeErr != nil {
 		return d.observeWriteResult(diskPath, writeErr)
 	}
@@ -1331,18 +1351,19 @@ func (d *DiskCache) DeletePaths(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return d.deletePathsAfterStorage(ctx, paths)
+	canonical, err := canonicalFilePaths(paths)
+	if err != nil {
+		return err
+	}
+	return d.deletePathsAfterStorage(ctx, canonical)
 }
 
 // Once storage has deleted a path, cancellation can only stop the wait.
 // First revoke publication for queued fills and transfer physical removal to
 // the current path owner. Readers cannot open that path until removal finishes.
-func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, paths []string) error {
-	canonical, err := canonicalFilePaths(paths)
-	if err != nil {
-		return err
-	}
-	targets := d.diskPathsForDelete(canonical)
+func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []string) error {
+	d.reads.invalidate(canonical)
+	targets, err := d.diskPathsForDelete(canonical)
 	deletions := make([]*diskCachePathDeletion, 0, len(targets))
 	for path := range targets {
 		deletions = append(deletions, d.beginPathDeletion(path))
@@ -1397,6 +1418,7 @@ func (d *DiskCache) unlinkDiskPath(path string) error {
 		return err
 	}
 	d.cache.Delete(context.Background(), path)
+	d.removeEmptyRangeDirectory(path)
 	return nil
 }
 

@@ -28,12 +28,34 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLocalFSPartialDeleteInvalidatesRemovedPrefix(t *testing.T) {
+	ctx := t.Context()
+	fs, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	for _, path := range []string{"dir/first", "last"} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: 1, Data: []byte("a")}}}))
+		v := IOVector{FilePath: path, Entries: []IOEntry{{Size: 1, ToCacheData: CacheOriginalData}}}
+		require.NoError(t, fs.Read(ctx, &v))
+		v.Release()
+	}
+	err = fs.Delete(ctx, "local:/dir/./first", "wrong:/bad", "last")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongService))
+	for _, path := range []string{"dir/first", "last"} {
+		v := IOVector{FilePath: path, Entries: []IOEntry{{Size: 1}}}
+		require.NoError(t, fs.ReadCache(ctx, &v))
+		require.Equal(t, path == "last", v.Entries[0].CachedData != nil)
+		v.Release()
+	}
+}
 
 type localBlockingDataCache struct {
 	fscache.DataCache

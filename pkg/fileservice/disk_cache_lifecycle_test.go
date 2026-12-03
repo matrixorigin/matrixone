@@ -124,7 +124,7 @@ func requireDiskCacheUnlock(t *testing.T, locker *notifyingDiskCacheLocker) {
 func TestDiskCacheIOEntryWaitHonorsCancellation(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
 	locker := installNotifyingDiskCacheLocker(cache)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
+	diskPath := rangeFilePath(cache.rangeDirectory("foo"), IOEntry{Offset: 0, Size: 1})
 	release := cache.startUpdate(diskPath)
 	requireDiskCacheUnlock(t, locker)
 
@@ -211,7 +211,7 @@ func TestDiskCacheReadSharesWaitBudgetAcrossEntries(t *testing.T) {
 			holdPaths: func(cache *DiskCache, entries []IOEntry) []string {
 				paths := make([]string, 0, len(entries))
 				for _, entry := range entries {
-					paths = append(paths, cache.pathForIOEntry("foo", entry))
+					paths = append(paths, rangeFilePath(cache.rangeDirectory("foo"), entry))
 				}
 				return paths
 			},
@@ -256,7 +256,7 @@ func TestDiskCacheReadSharesWaitBudgetAcrossEntries(t *testing.T) {
 func TestDiskCacheSynchronousUpdateWaitHonorsCancellation(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
 	locker := installNotifyingDiskCacheLocker(cache)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
+	diskPath := rangeFilePath(cache.rangeDirectory("foo"), IOEntry{Offset: 0, Size: 1})
 	release := cache.startUpdate(diskPath)
 	requireDiskCacheUnlock(t, locker)
 
@@ -612,7 +612,7 @@ func TestDiskCacheAsyncUpdateReturnsBeforePathAvailable(t *testing.T) {
 	// This test owns the scheduling gates, not the filesystem's sync latency.
 	syncStarted, unblockSync := installBlockedDiskCacheFileSync(cache)
 	t.Cleanup(unblockSync)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
+	diskPath := rangeFilePath(cache.rangeDirectory("foo"), IOEntry{Offset: 0, Size: 1})
 	release := cache.startUpdate(diskPath)
 	t.Cleanup(release)
 	data := []byte("x")
@@ -852,7 +852,7 @@ func TestDiskCacheAsyncSetFileReturnsBeforeFinalize(t *testing.T) {
 			readerOpened = true
 			return io.NopCloser(strings.NewReader("payload")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	require.True(t, readerOpened)
 	select {
@@ -874,7 +874,7 @@ func TestDiskCacheAsyncSetFileReturnsBeforeFinalize(t *testing.T) {
 			duplicateReaderOpened = true
 			return io.NopCloser(strings.NewReader("duplicate")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	require.False(t, duplicateReaderOpened)
 
@@ -909,7 +909,7 @@ func TestDiskCacheAsyncSetFileSkipsSourceWhenFinalizeCapacityIsFull(t *testing.T
 			readerOpened = true
 			return io.NopCloser(strings.NewReader("payload")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	require.False(t, readerOpened)
 	require.False(t, cache.isUpdating(cache.pathForFile("foo")))
@@ -925,7 +925,7 @@ func TestDiskCacheAsyncSetFileSourceErrorReleasesOwnership(t *testing.T) {
 		func(context.Context) (io.ReadCloser, error) {
 			return nil, expectedErr
 		},
-		true,
+		true, fscache.ReadVersion{},
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.False(t, cache.isUpdating(cache.pathForFile("foo")))
@@ -951,7 +951,7 @@ func TestDiskCacheAsyncSetFileFinalizeErrorIsFailOpenAndObservable(t *testing.T)
 		func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader("payload")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
 	defer cancel()
@@ -976,14 +976,14 @@ func TestDiskCacheCloseDrainsQueuedFileFinalize(t *testing.T) {
 			return io.NopCloser(strings.NewReader(value)), nil
 		}
 	}
-	require.NoError(t, cache.setFile(context.Background(), "first", open("first"), true))
+	require.NoError(t, cache.setFile(context.Background(), "first", open("first"), true, fscache.ReadVersion{}))
 	firstPath := cache.pathForFile("first")
 	select {
 	case <-syncStarted:
 	case <-time.After(diskCacheLifecycleTestTimeout):
 		t.Fatal("first full-file finalizer did not start")
 	}
-	require.NoError(t, cache.setFile(context.Background(), "queued", open("queued"), true))
+	require.NoError(t, cache.setFile(context.Background(), "queued", open("queued"), true, fscache.ReadVersion{}))
 	queuedPath := cache.pathForFile("queued")
 	require.True(t, cache.isUpdating(queuedPath))
 	// Canceling a queued finalizer only cleans its temporary artifact; it must
@@ -1199,7 +1199,7 @@ func TestDiskCacheCloseCancelsActiveFileFinalizeBeforePublish(t *testing.T) {
 		func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader("payload")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	select {
 	case <-syncStarted:
@@ -1240,7 +1240,7 @@ func TestDiskCacheCloseWinsAtFilePublicationBoundary(t *testing.T) {
 		func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader("payload")), nil
 		},
-		true,
+		true, fscache.ReadVersion{},
 	))
 	select {
 	case <-publicationReached:
@@ -1415,7 +1415,7 @@ func TestDiskCacheCloseTracksReservedFileFinalize(t *testing.T) {
 				close(readerOpened)
 				return reader, nil
 			},
-			true,
+			true, fscache.ReadVersion{},
 		)
 	}()
 	select {
@@ -1539,7 +1539,7 @@ func TestDiskCacheAsyncUpdateMemoryIsBounded(t *testing.T) {
 	cache.async.mu.maxPendingBytes = 1
 	cache.async.mu.Unlock()
 
-	release := cache.startUpdate(cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1}))
+	release := cache.startUpdate(rangeFilePath(cache.rangeDirectory("foo"), IOEntry{Offset: 0, Size: 1}))
 	t.Cleanup(release)
 	require.NoError(t, cache.Update(context.Background(), &IOVector{
 		FilePath: "foo",
@@ -1585,7 +1585,7 @@ func TestDiskCacheAsyncUpdateRejectsCanceledCaller(t *testing.T) {
 
 func TestDiskCacheCloseCancelsQueuedUpdateWaits(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
-	release := cache.startUpdate(cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1}))
+	release := cache.startUpdate(rangeFilePath(cache.rangeDirectory("foo"), IOEntry{Offset: 0, Size: 1}))
 	require.NoError(t, cache.Update(context.Background(), &IOVector{
 		FilePath: "foo",
 		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
@@ -1694,14 +1694,14 @@ func TestDeleteDrainsAdmittedDiskCacheWrites(t *testing.T) {
 	fill := func(path string) {
 		require.NoError(t, cache.setFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader(path)), nil
-		}, true))
+		}, true, fscache.ReadVersion{}))
 	}
 	fill("other")
 	<-started
 	fill("victim")
 	entry := IOEntry{Offset: 2, Size: 1, Data: []byte("A")}
 	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: "svc:victim", Entries: []IOEntry{entry}}, true))
-	rangePath := cache.pathForIOEntry("victim", entry)
+	rangePath := rangeFilePath(cache.rangeDirectory("victim"), entry)
 	fullPath := cache.pathForFile("victim")
 
 	// Deleting a different path can complete while the worker is blocked.
@@ -1734,12 +1734,12 @@ func TestDiskCacheWriterToSourceErrorAndExpiredAdmission(t *testing.T) {
 			// The replay source promises two bytes but can only supply one.
 			return io.NopCloser(&replayDataReader{ctx: ctx, entries: []IOEntry{{Data: []byte("x")}}, remaining: 2}), nil
 		}
-		require.ErrorIs(t, cache.setFile(t.Context(), "partial", open, async), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, cache.setFile(t.Context(), "partial", open, async, fscache.ReadVersion{}), io.ErrUnexpectedEOF)
 		expired, cancel := context.WithDeadline(t.Context(), time.Unix(1, 0))
 		err := cache.setFile(expired, "expired", func(context.Context) (io.ReadCloser, error) {
 			t.Fatal("expired request opened the source")
 			return nil, nil
-		}, async)
+		}, async, fscache.ReadVersion{})
 		cancel()
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	}
@@ -1748,7 +1748,7 @@ func TestDiskCacheWriterToSourceErrorAndExpiredAdmission(t *testing.T) {
 	err := cache.setFile(ctx, "canceled-before-handoff", func(context.Context) (io.ReadCloser, error) {
 		cancel()
 		return io.NopCloser(strings.NewReader("data")), nil
-	}, true)
+	}, true, fscache.ReadVersion{})
 	require.ErrorIs(t, err, context.Canceled)
 	cache.Flush(t.Context())
 	files, err := os.ReadDir(cache.path)
@@ -1775,7 +1775,7 @@ func TestDiskCacheQuotaEvictionDrainsBeforeClose(t *testing.T) {
 		defer close(exited)
 		result <- cache.setFile(ctx, "failed", func(context.Context) (io.ReadCloser, error) {
 			return nil, quota
-		}, true)
+		}, true, fscache.ReadVersion{})
 	}()
 	select {
 	case <-entered:
@@ -1826,7 +1826,7 @@ func TestDiskCacheDeleteAfterPublicationClaim(t *testing.T) {
 			close(claimed)
 			<-resume
 			return true
-		}, false)
+		}, false, fscache.ReadVersion{})
 		finished <- err
 	}()
 	select {
@@ -1878,7 +1878,7 @@ func TestDiskCacheStagingAccountsForActiveCopies(t *testing.T) {
 				return 1, nil
 			}))
 			return io.NopCloser(struct{ io.Reader }{reader}), nil
-		}, true)
+		}, true, fscache.ReadVersion{})
 	}()
 	select {
 	case <-copied:
@@ -1896,7 +1896,7 @@ func TestDiskCacheStagingAccountsForActiveCopies(t *testing.T) {
 				require.EqualValues(t, half, staged())
 				return 0, io.ErrUnexpectedEOF
 			}))), nil
-	}, true)
+	}, true, fscache.ReadVersion{})
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.NoFileExists(t, cache.pathForFile("second"))
 	cancel()

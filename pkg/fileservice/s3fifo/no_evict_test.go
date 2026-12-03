@@ -27,9 +27,9 @@ import (
 func TestDataCacheRejectsInvalidatedReadAtPublication(t *testing.T) {
 	cache := NewDataCache(DataOptions{Capacity: fscache.ConstCapacity(128)})
 	key := fscache.CacheKey{Path: "deleted", Sz: 3}
-	var deleted atomic.Uint64
-	version := fscache.ReadVersion{LastDelete: &deleted, ReadAt: deleted.Load()}
-	deleted.Add(1)
+	var deleted atomic.Bool
+	version := fscache.ReadVersion{Invalidated: &deleted}
+	deleted.Store(true)
 	data := testBytes("old")
 	inserted, err := cache.Set(t.Context(), key, data, version)
 	require.NoError(t, err)

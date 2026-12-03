@@ -160,21 +160,30 @@ type IOVectorCache interface {
 
 // A read may fill memory from disk. Retire those sources first, then invalidate
 // memory so a decoder already holding their old bytes cannot republish them.
-func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, remote *RemoteCache, memory *MemCache) error {
-	var err error
-	if disk != nil {
-		err = disk.deletePathsAfterStorage(ctx, paths)
+func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, storageErr error) error {
+	var cacheErr error
+	if len(paths) > 0 && (disk != nil || memory != nil) {
+		canonical, err := canonicalFilePaths(paths)
+		cacheErr = err
+		if err == nil {
+			if disk != nil {
+				cacheErr = disk.deletePathsAfterStorage(ctx, canonical)
+			}
+			if memory != nil {
+				memory.deletePaths(ctx, canonical)
+			}
+		}
 	}
-	if remote != nil {
-		err = errors.Join(err, remote.DeletePaths(ctx, paths))
+	if cacheErr == nil {
+		cacheErr = ctx.Err()
 	}
-	if memory != nil {
-		err = errors.Join(err, memory.DeletePaths(ctx, paths))
+	if storageErr == nil {
+		return cacheErr
 	}
-	if err == nil {
-		return ctx.Err()
+	if cacheErr == nil {
+		return storageErr // Preserve the storage error's public MatrixOne code.
 	}
-	return err
+	return errors.Join(storageErr, cacheErr)
 }
 
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {

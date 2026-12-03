@@ -27,8 +27,15 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
+// CanonicalCacheCodec lets a scoped reader share the file format's default
+// decoded value with ordinary reads of the same extent.
+const CanonicalCacheCodec = "fileservice/canonical"
+
+const maxDecodeCodecBytes = 64
+
 // DecodeSharing opts a scoped reader into sharing immutable conversion results.
-// Codec and Parameters must identify all conversion/validation semantics. The
+// Codec and Parameters identify the conversion and validation semantics.
+// Use CanonicalCacheCodec for the default representation of an extent. The
 // caller must consume every borrowed decoded view before releasing the complete
 // IOVector; only owned results may escape that scope.
 // A zero descriptor is ignored. Only write-once, non-reused paths are eligible.
@@ -50,7 +57,7 @@ const (
 )
 
 type decodedReadKey struct {
-	pathVersion           uint64
+	source                *cacheRead
 	path                  string
 	offset, size, decoded int64
 	policy                Policy
@@ -308,6 +315,7 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 		return nil, false, nil
 	}
 	entry := &decodedRead{key: key, done: make(chan struct{}), participants: 1, bytes: bytes}
+	key.source.retain()
 	r.entries[key] = entry
 	r.bytes += bytes
 	r.count++
@@ -352,6 +360,7 @@ func (lease *decodedReadLease) release() {
 	data := entry.data
 	entry.data = nil
 	r.mu.Unlock()
+	entry.key.source.release()
 	// Keep quota charged until the retained reference has actually been released.
 	if data != nil {
 		data.Release()
@@ -518,7 +527,7 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 	if d.cache.Contains(d.pathForFile(path)) {
 		return true
 	}
-	return len(vector.Entries) == 1 && d.cache.Contains(d.pathForIOEntry(path, vector.Entries[0]))
+	return len(vector.Entries) == 1 && d.cache.Contains(rangeFilePath(d.rangeDirectory(path), vector.Entries[0]))
 }
 
 func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (*decodedFillTicket, bool, error) {
@@ -534,7 +543,7 @@ func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (*decodedFillTicket,
 // shares conversion, not I/O or cache-update outcomes. Its finalizer runs after
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
-func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, readAt uint64) (*decodedReadScope, *decodedFillTicket, bool, error) {
+func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, source *cacheRead) (*decodedReadScope, *decodedFillTicket, bool, error) {
 	if s.decodedReads == nil || len(vector.Caches) != 0 || vector.Policy.Any(SkipMemoryCache) {
 		return nil, nil, false, nil
 	}
@@ -558,7 +567,7 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, readAt uint64) (*dec
 		return nil, nil, false, nil
 	}
 	sharing := entry.DecodeSharing
-	if sharing.Codec == "" || len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
+	if sharing.Codec == "" || len(sharing.Codec) > maxDecodeCodecBytes || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
 		entry.ToCacheData == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
 		entry.done || entry.Data != nil || entry.CachedData != nil || entry.decodeLease != nil {
@@ -572,15 +581,15 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, readAt uint64) (*dec
 		return nil, nil, false, sharedDecodeClosed()
 	}
 	key := decodedReadKey{
-		pathVersion: min(readAt, s.memCache.lastDelete(path.File).Load()),
-		path:        path.File, offset: entry.Offset, size: entry.Size,
+		source: source,
+		path:   canonicalCachePath(path.File), offset: entry.Offset, size: entry.Size,
 		decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing,
 	}
 	scope := &decodedReadScope{registry: s.decodedReads, key: key, vector: vector, index: index, original: entry.ToCacheData}
 	var fill *decodedFillTicket
 	fillAttempted := false
 	if s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheReads) {
-		if sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
+		if sharedDecodeDiskFillAvailable(s.diskCache, key.path, vector) {
 			fill, fillAttempted, err = scope.acquireDiskFill(s.memCache)
 			if err != nil {
 				s.decodedReads.endRead()

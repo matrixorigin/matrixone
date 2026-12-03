@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 )
 
 // FileService is a write-once file system
@@ -84,6 +85,8 @@ type ObjectCopier interface {
 }
 
 type IOVector struct {
+	// Only a peer cache lookup carries precomputed representation keys.
+	peerCacheKeys []*query.RequestCacheKey
 
 	// FilePath indicates where to find the file
 	// a path has two parts, service name and file name, separated by ':'

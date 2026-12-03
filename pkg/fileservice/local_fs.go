@@ -309,6 +309,7 @@ func (l *LocalFS) initCaches(ctx context.Context, config CacheConfig) error {
 		}
 		if l.memCache != nil {
 			l.diskCache.cacheDataAllocator = l.memCache
+			l.diskCache.reads = &l.memCache.reads
 		}
 		logutil.Info("fileservice: disk cache initialized",
 			zap.Any("fs-name", l.name),
@@ -477,7 +478,11 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
-	readAt := l.memCache.readSequence()
+	var source *cacheRead
+	defer func() { source.release() }()
+	if len(vector.Caches) > 0 {
+		source = beginCacheRead(vector, l.memCache, l.diskCache)
+	}
 	vector.resetCacheAdmission()
 
 	for _, cache := range vector.Caches {
@@ -520,11 +525,14 @@ read_memory_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.memCache.update(ctx, vector, readAt)
+			err = l.memCache.update(ctx, vector, source)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
 read_disk_cache:
+	if source == nil {
+		source = beginCacheRead(vector, l.memCache, l.diskCache)
+	}
 	if l.diskCache != nil {
 
 		t0 := time.Now()
@@ -562,7 +570,7 @@ read_disk_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.diskCache.updateAfterRead(ctx, vector, l.asyncUpdate)
+			err = l.diskCache.updateAfterRead(ctx, vector, l.asyncUpdate, source.version())
 			metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -1035,43 +1043,33 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
+	var attempted int
+	var err error
 	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
-			return err
+		var path Path
+		path, err = ParsePathAtService(filePath, l.name)
+		if err != nil {
+			break
+		}
+		// Unlink may succeed before a directory sync fails.
+		attempted++
+		if err = l.deleteSingle(path.File); err != nil {
+			break
 		}
 	}
-
-	return invalidateFileCaches(ctx, filePaths, l.diskCache, l.remoteCache, l.memCache)
+	return invalidateFileCaches(ctx, filePaths[:attempted], l.diskCache, l.memCache, err)
 }
 
-func (l *LocalFS) deleteSingle(_ context.Context, filePath string) error {
-	path, err := ParsePathAtService(filePath, l.name)
-	if err != nil {
-		return err
-	}
-	nativePath := l.toNativeFilePath(path.File)
-
-	_, err = os.Stat(nativePath)
-	if err != nil {
+func (l *LocalFS) deleteSingle(filePath string) error {
+	nativePath := l.toNativeFilePath(filePath)
+	if err := os.Remove(nativePath); err != nil {
 		if os.IsNotExist(err) {
-			// ignore not found error
 			return nil
 		}
 		return err
 	}
-
-	err = os.Remove(nativePath)
-	if err != nil {
-		return err
-	}
-
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.syncDir(parentDir)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	dir, _ := filepath.Split(nativePath)
+	return l.syncDir(dir)
 }
 
 var _ ReaderWriterFileService = new(LocalFS)
