@@ -698,7 +698,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 					read := func(v *IOVector) {
 						original := reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer()
 						if path == "stream" {
-							require.True(t, fs.shouldStreamFullObjectToDiskCache(v))
+							require.True(t, fs.willCacheFullObject(v))
 						}
 						require.NoError(t, fs.Read(ctx, v))
 						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer())

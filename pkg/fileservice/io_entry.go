@@ -170,6 +170,8 @@ func unwrapReadDestinationError(err error) error {
 // Stream into the writer. A converter consumes the same bytes as they are
 // delivered, including when the requested range extends to EOF.
 func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator CacheDataAllocator, path string) error {
+	// Always deliver through Write, even when the destination embeds a ReaderFrom.
+	dst := &errorRecordingWriter{Writer: i.WriterForRead}
 	if i.ToCacheData.Decode != nil {
 		src := &errorRecordingReader{Reader: r}
 		r = src
@@ -177,7 +179,6 @@ func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator Cache
 		if i.Size >= 0 {
 			r = limited
 		}
-		dst := &errorRecordingWriter{Writer: i.WriterForRead}
 		err := i.decode(ctx, io.TeeReader(r, dst), nil, allocator)
 		// A decoder using io.ReadFull can consume the last byte and discard
 		// the error returned by the destination on that same write.
@@ -198,7 +199,7 @@ func (i *IOEntry) readToWriter(ctx context.Context, r io.Reader, allocator Cache
 	var buf []byte
 	put := ioBufferPool.Get(&buf)
 	defer put.Put()
-	n, err := io.CopyBuffer(i.WriterForRead, r, buf)
+	n, err := io.CopyBuffer(dst, r, buf)
 	if err == nil && i.Size >= 0 && n != i.Size {
 		return moerr.NewUnexpectedEOFNoCtx(path)
 	}

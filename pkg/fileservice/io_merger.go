@@ -165,20 +165,14 @@ func (i *IOVector) ioMergeKey() IOMergeKey {
 		Path:   i.FilePath,
 		Policy: i.Policy,
 	}
-	min, max, readFull := i.readRange(true)
-	if readFull {
+	if i.Policy.CacheFullFile() && !i.Policy.Any(SkipDiskCache) {
 		key.FullObject = true
 		return key
 	}
-	return i.ioMergeKeyWithRange(key, min, max)
-}
-
-func (i *IOVector) ioMergeKeyWithRange(key IOMergeKey, min *int64, max *int64) IOMergeKey {
-	if min != nil {
-		key.Offset = *min
-	}
-	if max != nil {
-		key.End = *max
+	start, end := i.readMinimalRange(false)
+	key.Offset = *start
+	if end != nil {
+		key.End = *end
 	}
 	return key
 }

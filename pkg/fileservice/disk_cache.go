@@ -645,16 +645,8 @@ func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, ve
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(entry.Data) == 0 {
-			// no data
-			continue
-		}
-		if entry.Size < 0 {
-			// ignore size unknown entry
-			continue
-		}
-		if entry.fromCache == d {
-			// no need to update
+		// Streaming destinations own the result. Data may still hold caller scratch.
+		if entry.hasStreamDestination() || len(entry.Data) == 0 || entry.Size < 0 || entry.fromCache == d {
 			continue
 		}
 

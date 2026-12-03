@@ -237,6 +237,48 @@ func TestFileServiceReadDestinations(t *testing.T) {
 	}
 }
 
+func TestDiskCachePublishesOnlyMaterializedRanges(t *testing.T) {
+	fs := newReadContractFS(t, "S3", t.TempDir(), true)
+	const policy = SkipFullFilePreloads | SkipMemoryCache
+	for _, tc := range []struct {
+		name   string
+		size   int64
+		reader bool
+	}{
+		{"writer", 6, false}, {"writer-to-EOF", -1, false},
+		{"reader", 6, true}, {"reader-to-EOF", -1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: tc.name, Policy: SkipAllCache, Entries: []IOEntry{{Size: 7, Data: []byte("abcdefg")}}}))
+			var dst bytes.Buffer
+			var rc io.ReadCloser
+			v := IOVector{FilePath: tc.name, Policy: policy, Entries: []IOEntry{
+				{Size: -1}, {Offset: 1, Size: tc.size, Data: []byte("??????")},
+			}}
+			if tc.reader {
+				v.Entries[1].ReadCloserForRead = &rc
+			} else {
+				v.Entries[1].WriterForRead = &dst
+			}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, &v))
+			if tc.reader {
+				require.NotNil(t, rc)
+				_, err := io.Copy(&dst, rc)
+				require.NoError(t, err)
+				require.NoError(t, rc.Close())
+			}
+			require.Equal(t, "bcdefg", dst.String())
+			next := IOVector{FilePath: tc.name, Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 6}, {Size: 7}}}
+			defer next.Release()
+			require.NoError(t, fs.Read(ctx, &next))
+			require.Equal(t, "bcdefg", string(next.Entries[0].Data))
+			require.True(t, next.Entries[1].WasFromCache(), "materialized range stays reusable")
+		})
+	}
+}
+
 func testFileService(
 	t *testing.T,
 	policy Policy,

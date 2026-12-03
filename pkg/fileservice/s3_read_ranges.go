@@ -21,6 +21,7 @@ import (
 	"context"
 	"io"
 	"slices"
+	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -33,69 +34,79 @@ type s3ReadSpan struct {
 	data       []byte
 }
 
+// An open-ended entry needs an open-ended buffer. Subtraction avoids overflowing
+// the end of an entry at a large file offset.
+func (i *IOEntry) within(start int64, end *int64) bool {
+	return i.Offset >= start && (end == nil || i.Size >= 0 && i.Offset <= *end && i.Size <= *end-i.Offset)
+}
+
 const maxSerialRangeReads = 8
 
-func coalescedReadSpans(entries []IOEntry) []s3ReadSpan {
-	order := make([]int, 0, len(entries))
-	for i := range entries {
-		if !entries[i].done && !entries[i].hasStreamDestination() {
-			order = append(order, i)
-		}
-	}
-	slices.SortFunc(order, func(a, b int) int {
-		return cmp.Compare(entries[a].Offset, entries[b].Offset)
-	})
-	var spans []s3ReadSpan
-	for _, i := range order {
-		entry := &entries[i]
-		end := entry.Offset + entry.Size
-		if n := len(spans); n > 0 && entry.Offset <= spans[n-1].end {
-			span := &spans[n-1]
-			span.end = max(span.end, end)
-		} else {
-			spans = append(spans, s3ReadSpan{start: entry.Offset, end: end})
-		}
-	}
-	return spans
+// cuts holds the first span of each additional GET in file order.
+type sparseReadPlan struct {
+	spans []s3ReadSpan
+	cuts  []int
 }
 
-// Save a round trip across small gaps. Spend the limited extra GETs on
-// the largest gaps, so one distant range cannot force an object-wide scan.
-func readSparseWindows(ctx context.Context, spans []s3ReadSpan, file string, open func(context.Context, *int64, *int64) (io.ReadCloser, error)) error {
-	gap := func(i int) int64 { return spans[i].start - spans[i-1].end }
-	var cuts []int
-	for i := 1; i < len(spans); i++ {
-		if gap(i) >= minExpensiveRangeReadSpan {
-			cuts = append(cuts, i)
+func planSparseReads(entries []IOEntry) sparseReadPlan {
+	spans := make([]s3ReadSpan, 0, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		if !e.done && !e.hasStreamDestination() {
+			spans = append(spans, s3ReadSpan{start: e.Offset, end: e.Offset + e.Size})
 		}
 	}
-	if len(cuts) >= maxSerialRangeReads {
-		slices.SortFunc(cuts, func(a, b int) int { return cmp.Compare(gap(b), gap(a)) })
-		cuts = cuts[:maxSerialRangeReads-1]
-		slices.Sort(cuts)
+	slices.SortFunc(spans, func(a, b s3ReadSpan) int { return cmp.Compare(a.start, b.start) })
+	merged := spans[:0]
+	for _, span := range spans {
+		if n := len(merged); n > 0 && span.start <= merged[n-1].end {
+			merged[n-1].end = max(merged[n-1].end, span.end)
+		} else {
+			merged = append(merged, span)
+		}
+	}
+
+	// Allocate at most seven extra GETs. Each must save at least one GET's
+	// share of the large-range threshold. Tiny holes stay in the same request.
+	gap := func(i int) int64 { return merged[i].start - merged[i-1].end }
+	var top [maxSerialRangeReads]int
+	cuts := top[:0]
+	for i := 1; i < len(merged); i++ {
+		size := gap(i)
+		if size < minExpensiveRangeReadSpan/maxSerialRangeReads {
+			continue
+		}
+		j := sort.Search(len(cuts), func(j int) bool { return gap(cuts[j]) < size })
+		if j < maxSerialRangeReads-1 {
+			cuts = slices.Insert(cuts, j, i)
+			cuts = cuts[:min(len(cuts), maxSerialRangeReads-1)]
+		}
+	}
+	slices.Sort(cuts)
+	return sparseReadPlan{spans: merged, cuts: cuts}
+}
+
+// Look up the buffered extent and the physical GET that supplies it.
+func (p sparseReadPlan) forEntry(entry *IOEntry) (*s3ReadSpan, []s3ReadSpan) {
+	if len(p.spans) == 0 {
+		return nil, nil
+	}
+	i := sort.Search(len(p.spans), func(i int) bool { return p.spans[i].end > entry.Offset })
+	if i == len(p.spans) || !entry.within(p.spans[i].start, &p.spans[i].end) {
+		return nil, nil
 	}
 	start := 0
-	for _, end := range append(cuts, len(spans)) {
-		r, err := open(ctx, &spans[start].start, &spans[end-1].end)
-		if err != nil {
-			if isHTTPRangeNotSatisfiable(err) {
-				return moerr.NewUnexpectedEOFNoCtx(file)
-			}
-			return err
+	for _, cut := range p.cuts {
+		if i < cut {
+			return &p.spans[i], p.spans[start:cut]
 		}
-		err = readSparseEnvelope(ctx, r, spans[start:end], file)
-		_ = r.Close()
-		if err != nil {
-			return err
-		}
-		start = end
+		start = cut
 	}
-	return nil
+	return &p.spans[i], p.spans[start:]
 }
 
-// The stream starts at the first span. Consume each physical byte once,
-// bounding memory by the requested ranges even when the gaps are large.
-func readSparseEnvelope(ctx context.Context, reader io.Reader, spans []s3ReadSpan, file string) error {
+// Consume a window once. Buffer only requested bytes, even across a large gap.
+func readSparseWindow(ctx context.Context, reader io.Reader, spans []s3ReadSpan, file string) error {
 	source := &errorRecordingReader{Reader: reader}
 	in := bufio.NewReader(source)
 	var kept bytes.Buffer

@@ -69,20 +69,12 @@ func (i *IOVector) ReleaseReadResultOnError() {
 	}
 }
 
-func (i *IOVector) readRange(allowFullFile bool) (start, end *int64, fullFile bool) {
-	if allowFullFile && i.Policy.CacheFullFile() && !i.Policy.Any(SkipDiskCache) {
-		return ptrTo[int64](0), nil, true
-	}
-	start, end = i.readMinimalRange()
-	return start, end, false
-}
-
-func (i *IOVector) readMinimalRange() (*int64, *int64) {
+func (i *IOVector) readMinimalRange(bufferedOnly bool) (*int64, *int64) {
 	start, end := int64(math.MaxInt64), int64(0)
 	var toEOF bool
 	for idx := range i.Entries {
 		e := &i.Entries[idx]
-		if e.done {
+		if e.done || bufferedOnly && e.hasStreamDestination() {
 			continue
 		}
 		start = min(start, e.Offset)
@@ -105,7 +97,7 @@ func (i *IOVector) expensiveReadSpan(start, end *int64) (requested int64, expens
 	}
 	for idx := range i.Entries {
 		e := &i.Entries[idx]
-		if e.done {
+		if e.done || e.hasStreamDestination() {
 			continue
 		}
 		if e.Size <= 0 || e.Offset > math.MaxInt64-e.Size || e.Size > math.MaxInt64/maxMinimalRangeReadAmplification-requested {
