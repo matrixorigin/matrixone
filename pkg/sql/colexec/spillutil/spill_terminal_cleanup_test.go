@@ -24,6 +24,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -245,6 +246,33 @@ func TestJoinTerminalWriterDoesNotRetainQuery(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(base, defines.SpillFileServiceName))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
+}
+
+func TestJoinScatterReturnsOriginalRetryErrorAfterCleanup(t *testing.T) {
+	proc, fs, _, budget, base := joinTerminalFixture(t)
+	engine := newExactTestSpillEngine(t, SpillEngineConfig{Budget: budget, NeedsProbeForEmptyBuild: true})
+	t.Cleanup(func() { engine.Cleanup(proc) })
+	engine.buckets = []SpillBucket{{}}
+	engine.scatterCoalesceDisabled = true
+	input := makeInt32Batch(proc, []int32{1, 2, 3, 4})
+	defer input.Clean(proc.Mp())
+	upstream := moerr.NewTxnNeedRetry(proc.Ctx)
+	next := input
+	err := engine.ScatterProbeTable(proc, func() (*batch.Batch, error) {
+		if next == nil {
+			return nil, upstream
+		}
+		next = nil
+		return input, nil
+	}, process.NewAnalyzer(0, false, false, "test"), makeTestEvalKeysFn())
+	require.Same(t, upstream, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+	require.Equal(t, 1, fs.attempts)
+	require.Zero(t, budget.SpillDiskUsed())
+	require.Zero(t, budget.SpillFDUsed())
+	entries, readErr := os.ReadDir(filepath.Join(base, defines.SpillFileServiceName))
+	require.NoError(t, readErr)
+	require.Empty(t, entries)
 }
 
 func TestJoinTerminalScatterPreservesUpstreamAndCleanupErrors(t *testing.T) {

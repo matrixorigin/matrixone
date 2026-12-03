@@ -17,7 +17,6 @@ package group
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1101,24 +1100,24 @@ func (c *distinctSpillController) flushSortSet(
 		return nil, err
 	}
 	if err = c.ctr.openSpillBucket(proc, spillfs, run); err != nil {
-		return nil, errors.Join(err, run.free())
+		return nil, moerr.JoinWithCleanup(err, run.free())
 	}
 	it := set.NewIter(nil, nil)
 	defer it.Close()
 	for ok, key, _ := it.First(); ok; ok, key, _ = it.Next() {
 		if err, canceled := vm.CancelCheck(proc); canceled {
-			return nil, errors.Join(err, run.free())
+			return nil, moerr.JoinWithCleanup(err, run.free())
 		}
 		if err := writeDistinctSortKey(run.writer, key); err != nil {
-			return nil, errors.Join(err, run.free())
+			return nil, moerr.JoinWithCleanup(err, run.free())
 		}
 		run.cnt++
 	}
 	if run.cnt == 0 {
-		return nil, errors.Join(moerr.NewInternalErrorNoCtx("empty distinct sort run"), run.free())
+		return nil, moerr.JoinWithCleanup(moerr.NewInternalErrorNoCtx("empty distinct sort run"), run.free())
 	}
 	if err := run.flushWriter(); err != nil {
-		return nil, errors.Join(err, run.free())
+		return nil, moerr.JoinWithCleanup(err, run.free())
 	}
 	return run, nil
 }
@@ -1163,7 +1162,7 @@ func (c *distinctSpillController) mergeSortRuns(
 	}
 	defer func() {
 		if result == nil {
-			retErr = errors.Join(retErr, out.free())
+			retErr = moerr.JoinWithCleanup(retErr, out.free())
 		}
 	}()
 	if err = c.ctr.openSpillBucket(proc, spillfs, out); err != nil {
@@ -1239,7 +1238,7 @@ func (c *distinctSpillController) addSortRun(
 	run *spillBucket,
 ) (retErr error) {
 	// The current run can become an intermediate unknown to the caller.
-	defer func() { retErr = errors.Join(retErr, run.free()) }()
+	defer func() { retErr = moerr.JoinWithCleanup(retErr, run.free()) }()
 	for level := 0; level < len(slots); level++ {
 		if slots[level] == nil {
 			run.lv = level
@@ -1303,7 +1302,7 @@ func (c *distinctSpillController) externalSortH0Partition(
 	defer func() {
 		for i := range slots {
 			if slots[i] != nil {
-				retErr = errors.Join(retErr, slots[i].free())
+				retErr = moerr.JoinWithCleanup(retErr, slots[i].free())
 				slots[i] = nil
 			}
 		}
@@ -1395,7 +1394,7 @@ func (c *distinctSpillController) externalSortH0Partition(
 	// final can already own a popped run before a later merge fails.
 	defer func() {
 		if final != nil {
-			retErr = errors.Join(retErr, final.free())
+			retErr = moerr.JoinWithCleanup(retErr, final.free())
 		}
 	}()
 	for level := range slots {
