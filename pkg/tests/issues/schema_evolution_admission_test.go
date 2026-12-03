@@ -247,8 +247,13 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 			CreateAt: time.Now(), UpdateAt: time.Now(),
 		})
 		require.NoError(t, err)
-		execSQLRequire(t, ctx, db, "update mo_task.sys_daemon_task set task_runner = 'admission-test', last_run = '2026-01-01 00:00:00' where task_metadata_id = 'admission-heartbeat'")
-		heartbeatCond := taskservice.WithTaskMetadataId(taskservice.EQ, heartbeatID)
+		claim, err := service.GetSQLExecutor().Exec(ctx,
+			"update mo_task.sys_daemon_task set task_runner = 'admission-test', last_run = '2026-01-01 00:00:00' where task_metadata_id = 'admission-heartbeat'",
+			executor.Options{}.WithAccountID(catalog.System_Account))
+		require.NoError(t, err)
+		defer claim.Close()
+		require.EqualValues(t, 1, claim.AffectedRows)
+		heartbeatCond := taskservice.WithTaskRunnerCond(taskservice.EQ, "admission-test")
 
 		register := func(ctx context.Context, name string, marker int) error {
 			_, err := ts.AddCDCTask(ctx, task.TaskMetadata{ID: name},
