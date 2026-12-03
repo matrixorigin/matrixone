@@ -52,14 +52,19 @@ insert into items values ('null-vector', null);
 select id from items where id='a' order by l2_distance(v, (select v from items ref where ref.id='null-vector')) limit 2;
 select count(*) from (select id from items order by l2_distance(v, (select v from items ref where ref.id='null-vector')) limit 2) s;
 select count(*) from (select id from items order by l2_distance(v, (select v from items ref where ref.id='null-vector')) limit 0) s;
+-- A non-NULL scalar target still ranks the NULL stored vector first. The
+-- second row follows the rebound target, including after updating its vector.
 prepare scalar_query from 'select id from items order by l2_distance(v, (select v from items ref where ref.id=?)) limit ?';
 set @id='b';
 set @k=2;
+-- @sortkey:0
 execute scalar_query using @id, @k;
 set @id='c';
+-- @sortkey:0
 execute scalar_query using @id, @k;
 update items set v='[5,0,0]' where id='b';
 set @id='b';
+-- @sortkey:0
 execute scalar_query using @id, @k;
 deallocate prepare scalar_query;
 prepare scalar_null from 'select id from items where id=''a'' order by l2_distance(v, (select v from items ref where ref.id=?)) limit ?';

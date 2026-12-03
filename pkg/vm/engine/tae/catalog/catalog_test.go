@@ -485,6 +485,25 @@ func TestAlterSchema(t *testing.T) {
 	require.Equal(t, "CHECK (`renamed_0` > 0)", schema.Extra.Checks[0].OriginSql)
 }
 
+func TestRenameTableAppliesCheckMetadataFromWire(t *testing.T) {
+	schema := MockSchema(2, 0)
+	schema.Extra.Checks = []*planpb.CheckDef{{Name: "__mo_chk_1"}}
+	req := api.NewRenameTableReq(0, 0, schema.Name, "renamed")
+	req.GetRenameTable().Checks = []*planpb.CheckDef{{Name: "__mo_chk_1", GeneratedNameOrdinal: 1}}
+	data, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded api.AlterTableReq
+	require.NoError(t, decoded.Unmarshal(data))
+	require.NoError(t, schema.ApplyAlterTable(&decoded))
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+	decoded.GetRenameTable().Checks[0].GeneratedNameOrdinal = 0
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+
+	// Requests written by earlier versions omit CHECKs.
+	require.NoError(t, schema.ApplyAlterTable(api.NewRenameTableReq(0, 0, "renamed", "again")))
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+}
+
 func randomTxnID(t *testing.T) []byte {
 	bytes := make([]byte, 8)
 	_, err := rand.Read(bytes)

@@ -2788,6 +2788,26 @@ function run_batched_race_fallback(){
     return "${status}"
 }
 
+# In the eight-batch embed profile, several minute-long tests can land in a
+# late batch while other workers finish early. Match their current batches by
+# root name because round-robin indices shift as tests are added.
+function prioritize_slow_embed_batches(){
+    local pattern root
+    local -a first=() rest=()
+    for pattern in "${race_patterns[@]}"; do
+        for root in TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
+            TestCDCTargetGenerationContractsOnMO TestCDCSourceGenerationGuardAcrossCN \
+            TestSnapshotDatabasePublicationReplayBoundaries TestDropAccountConcurrentPublicationGrant; do
+            if [[ "${root}" =~ ${pattern} ]]; then
+                first+=("${pattern}")
+                continue 2
+            fi
+        done
+        rest+=("${pattern}")
+    done
+    race_patterns=(${first[@]+"${first[@]}"} ${rest[@]+"${rest[@]}"})
+}
+
 function run_race_test_batches_impl(){
     local package=$1 binary=$2 batches=$3 parallel=${4:-1}
     local child_go_budget=${5:-} main_contract=${6:-independent}
@@ -2895,6 +2915,11 @@ function run_race_test_batches_impl(){
         race_patterns+=("${shard_patterns[index]}")
         race_deadlines+=("${deadline}")
     done
+    if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+          "${batches}" == 8 && "${parallel}" == 4 ]]; then
+        # All command fields except the root filter are identical in this pool.
+        prioritize_slow_embed_batches
+    fi
     # Execution alone owns the smaller CPU and cluster-admission budget.
     # Compilation, inventory and the caller retain their ordinary CPU budget.
     if [[ -n "${child_go_budget}" ]]; then
@@ -3007,6 +3032,12 @@ function run_embedded_tests(){
         done
         if (( ordinary_parallel > 1 )); then
             ordinary_env=(MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${ordinary_parallel}" GOMAXPROCS=2)
+            # The upgrade suite outlasts the other packages in this pool.
+            # Give Go its link and test work first when it is in the inventory.
+            local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
+            if grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}"; then
+                ordinary_scope="${upgrade_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${upgrade_package}")"
+            fi
         fi
         run_ut_command embedded "embedded-cluster race-test packages" \
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
@@ -3380,11 +3411,12 @@ function run_tests(){
             engine_test_scope="${engine_package}"
         fi
 
+        # TAE db tests have the longest tail in the two-slot heavy/plan overlap.
         if ! resource_heavy_test_scope=$(go list ${GO_MODULE_MODE} \
-            ./pkg/backup \
+            ./pkg/vm/engine/tae/db/test \
             ./pkg/fileservice \
             ./pkg/sql/plan/function \
-            ./pkg/vm/engine/tae/db/test); then
+            ./pkg/backup); then
             logger "ERR" "Failed to resolve resource-heavy race-test packages"
             UT_TEST_STATUS=1
             return 0

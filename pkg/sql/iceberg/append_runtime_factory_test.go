@@ -98,6 +98,8 @@ func TestReadAppendBaseManifestListIsBounded(t *testing.T) {
 func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 	ctx := context.Background()
 	tableLocation := "s3://warehouse/writer/gold_kpi"
+	baseDataLocation := tableLocation + "/data/base.parquet"
+	basePayload := []byte("data referenced by snapshot 30")
 	baseManifestLocation := tableLocation + "/metadata/base-manifest.avro"
 	baseManifestListLocation := tableLocation + "/metadata/base-list.avro"
 	baseManifestBytes, err := encodeSQLIcebergTestManifest([]api.ManifestEntry{{
@@ -105,11 +107,12 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		SnapshotID:     30,
 		SequenceNumber: 44,
 		DataFile: api.DataFile{
-			Content:     api.DataFileContentData,
-			FilePath:    tableLocation + "/data/base.parquet",
-			FileFormat:  "parquet",
-			RecordCount: 2,
-			SpecID:      0,
+			Content:         api.DataFileContentData,
+			FilePath:        baseDataLocation,
+			FileFormat:      "parquet",
+			RecordCount:     2,
+			FileSizeInBytes: int64(len(basePayload)),
+			SpecID:          0,
 		},
 	}})
 	require.NoError(t, err)
@@ -273,7 +276,8 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		defer bat.Clean(mp)
 		err = failed.Append(ctx, bat)
 		metaBytes := retainedDMLDataFileMetadataBytesForSchema(api.Schema{Fields: make([]api.SchemaField, 3)}, api.PartitionSpec{})
-		assertConsumerBudgetError(t, err, weight, metaBytes, weight)
+		dataPath := tableLocation + "/" + appendDataDir(request.StatementID, 45) + "/part-append-" + api.PathHash(request.StatementID) + "-1.parquet"
+		assertConsumerBudgetError(t, err, weight, metaBytes+4*int64(len(dataPath)), weight)
 		require.Equal(t, weight, inner.memoryBudget.usedBytes())
 		require.NoError(t, failed.Abort(ctx, err))
 		require.Equal(t, weight, inner.memoryBudget.usedBytes())
@@ -293,8 +297,39 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, next.Commit(ctx))
 		require.Equal(t, nextReq.IdempotencyKey, commitReq.IdempotencyKey)
 	})
+	t.Run("closed_file_metadata_makes_room_for_next_file", func(t *testing.T) {
+		f := NewAppendRuntimeCoordinatorFactory(factory.opts)
+		// Enough for one full metadata reservation, its payload, and one
+		// closed file with small bounds. Two full reservations cannot fit.
+		const limit = 224 << 10
+		f.opts.Config.Write.DMLMaxMemory = limit
+		f.opts.TargetFileSizeBytes = 1
+		req := request
+		req.StatementID = "small-retained-bounds"
+		req.IdempotencyKey = req.StatementID
+		coord, err := f.NewCoordinator(ctx, req)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, coord.Abort(ctx, nil)) })
+		require.NoError(t, coord.Begin(ctx, req))
+		bat, mp := appendGoldKPIBatch(t)
+		defer bat.Clean(mp)
+		require.NoError(t, coord.Append(ctx, bat))
+
+		inner := coord.(*appendRuntimeSharedCoordinatorScope).shared.inner.(*AppendRuntimeCoordinator)
+		used := inner.memoryBudget.usedBytes()
+		require.GreaterOrEqual(t, used, weight+int64(2*(2048+3*(8<<10))))
+		require.Less(t, used, weight+int64(2*(28<<10)))
+		require.NoError(t, coord.Commit(ctx))
+		require.Equal(t, req.IdempotencyKey, commitReq.IdempotencyKey)
+		require.Len(t, commitReq.Updates, 2)
+		snapshot := commitReq.Updates[0].Snapshot
+		require.NotNil(t, snapshot)
+		require.Equal(t, "2", snapshot.Summary["added-records"])
+		require.Equal(t, "2", snapshot.Summary["added-data-files"])
+	})
 	t.Run("pressure_upload_cancel_and_recover", func(t *testing.T) {
 		commitReq = api.CommitRequest{}
+		t.Cleanup(func() { store.orphanFiles = nil })
 		// Keep two partitions live while pressure closes files, and pause the
 		// second upload so the first has already transferred ownership.
 		savedMeta := rawMeta
@@ -314,6 +349,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		coord, err := f.NewCoordinator(ctx, req)
 		require.NoError(t, err)
 		scope := coord.(*appendRuntimeSharedCoordinatorScope)
+		t.Cleanup(func() { require.NoError(t, coord.Abort(ctx, nil)) })
 		inner := scope.shared.inner.(*AppendRuntimeCoordinator)
 		require.NoError(t, coord.Begin(ctx, req))
 		secondReq := req
@@ -333,34 +369,62 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		}
 		bat.SetRowCount(100)
 		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- coord.Append(cancelCtx, bat) }()
-		var uncertain string
+		done := make(chan struct{})
+		var appendErr error
+		go func() {
+			defer close(done)
+			appendErr = coord.Append(cancelCtx, bat)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		openCharge := func(location string) int64 {
+			return int64(2048+3*(40<<10)+1024) + 4*int64(len(location))
+		}
+		var firstPath, uncertainPath string
+		var publishedMin int64
 		select {
-		case uncertain = <-started:
-			// The upload blocks inside closeActive, before it removes that
-			// writer. Inspect the other partition while Append is paused.
+		case uncertain := <-started:
+			select {
+			case first := <-uploaded:
+				firstPath = "s3://" + first
+			default:
+				t.Fatal("the first upload did not complete before the second upload")
+			}
+			uncertainPath = "s3://" + uncertain
+			publishedMin = int64(2048+3*(8<<10)+1024) +
+				4*int64(len(firstPath)+len(api.RedactPath(firstPath))+len(api.PathHash(firstPath))+len("region")+len("p0"))
+			// The upload blocks inside closeActive. Inspect the other
+			// partition while Append is paused.
 			active := reflect.ValueOf(inner.writer).Elem().FieldByName("active")
 			otherRows := int64(0)
+			otherCharge := int64(0)
 			for _, key := range active.MapKeys() {
 				entry := active.MapIndex(key).Elem()
-				if !strings.HasSuffix(uncertain, strings.TrimPrefix(entry.FieldByName("location").String(), "s3://")) {
+				location := entry.FieldByName("location").String()
+				if location != uncertainPath {
 					otherRows += entry.FieldByName("writer").Elem().FieldByName("rows").Int()
+					otherCharge += openCharge(location)
 				}
 			}
 			require.Positive(t, otherRows, "another partition writer must contain rows at the upload barrier")
-			require.Greater(t, inner.memoryBudget.usedBytes(), weight)
+			obj, err := fs.StatFile(ctx, uncertain)
+			require.NoError(t, err)
+			used := inner.memoryBudget.usedBytes()
+			require.GreaterOrEqual(t, used, weight+publishedMin+openCharge(uncertainPath)+otherCharge+2*obj.Size,
+				"the shared budget must include the settled file, active reservations, and both publishing buffers")
+			require.LessOrEqual(t, used, f.opts.Config.Write.DMLMaxMemory)
 			cancel()
-		case err := <-done:
-			t.Fatalf("append returned before second pressure upload: %v", err)
+		case <-done:
+			t.Fatalf("append returned before second pressure upload: %v", appendErr)
 		case <-time.After(10 * time.Second):
 			cancel()
 			t.Fatal("pressure upload not reached")
 		}
 		select {
-		case err := <-done:
-			require.Error(t, err)
+		case <-done:
+			require.ErrorContains(t, appendErr, string(api.ErrObjectIO))
 		case <-time.After(10 * time.Second):
 			t.Fatal("append did not return")
 		}
@@ -368,14 +432,74 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, coord.Abort(context.Background(), context.Canceled))
 		require.True(t, inner.closed)
 		require.Empty(t, f.shared.entries)
-		first := <-uploaded
 		require.Len(t, store.orphanFiles, 2)
-		require.ElementsMatch(t, []string{"s3://" + first, "s3://" + uncertain}, []string{store.orphanFiles[0].FilePath, store.orphanFiles[1].FilePath})
-		schema := api.Schema{Fields: []api.SchemaField{{ID: 1, Name: "id", Type: api.IcebergType{Kind: api.TypeLong}}, {ID: 2, Name: "region", Type: api.IcebergType{Kind: api.TypeString}}, {ID: 3, Name: "amount", Type: api.IcebergType{Kind: api.TypeString}}}}
-		spec := api.PartitionSpec{Fields: []api.PartitionField{{SourceID: 2, FieldID: 1000, Name: "region", Transform: "identity"}}}
-		metaBytes := retainedDMLDataFileMetadataBytesForSchema(schema, spec)
-		require.Equal(t, weight+2*metaBytes, inner.memoryBudget.usedBytes(), "only preserved and uploaded/uncertain metadata remain")
+		require.ElementsMatch(t, []string{firstPath, uncertainPath}, []string{store.orphanFiles[0].FilePath, store.orphanFiles[1].FilePath})
+		used := inner.memoryBudget.usedBytes()
+		require.GreaterOrEqual(t, used, weight+openCharge(uncertainPath)+publishedMin)
+		require.LessOrEqual(t, used, weight+openCharge(uncertainPath)+publishedMin+256,
+			"only the id and region have small bounds in the successfully uploaded file")
 		require.Empty(t, commitReq.Updates)
+
+		writeAppendRuntimeMemoryFile(t, ctx, fs, baseDataLocation, basePayload)
+		// An audit row may refer to a committed object if a commit outcome
+		// was unknown. Pass one through the same recorder and sweep.
+		require.NoError(t, inner.workflow.RecordOrphanPaths(ctx, inner.appendReq, []string{baseDataLocation}, false))
+		writtenAt := f.opts.Now()
+		expireAt := writtenAt.Add(f.opts.Config.Write.OrphanTTL)
+		for _, candidate := range store.orphanFiles {
+			require.Equal(t, writtenAt, candidate.WrittenAt)
+			require.Equal(t, expireAt, candidate.ExpireAt)
+			require.Equal(t, api.PathHash(candidate.FilePath), candidate.FilePathHash)
+			require.Equal(t, OrphanCleanupStatusPending, candidate.CleanupStatus)
+			entry, err := fs.StatFile(ctx, appendRuntimeMemoryPath(candidate.FilePath))
+			require.NoError(t, err)
+			require.Positive(t, entry.Size)
+		}
+		sweepStore := &fakeOrphanSweeperStore{
+			catalog:      store.catalog,
+			files:        store.orphanFiles,
+			statusByHash: make(map[string]string),
+		}
+		now := expireAt.Add(-time.Nanosecond)
+		sweeper := NewOrphanSweeper(OrphanSweeperOptions{
+			Store:     sweepStore,
+			AccountID: req.AccountID,
+			CatalogFactory: staticCatalogFactory{client: &icebergcatalog.MockClient{
+				LoadTableFunc: func(_ context.Context, load api.LoadTableRequest) (*api.LoadTableResponse, error) {
+					require.Equal(t, "all", load.Snapshots)
+					require.Equal(t, api.Namespace{req.Namespace}, load.Namespace)
+					require.Equal(t, req.Table, load.Table)
+					return &api.LoadTableResponse{MetadataJSON: savedMeta}, nil
+				},
+			}},
+			ObjectIOProvider: icebergio.ScopedProvider{FileService: fs},
+			ScopeForLocation: scopeForLocation,
+			Now:              func() time.Time { return now },
+		})
+		result, err := sweeper.Sweep(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 3, result.Scanned)
+		require.Zero(t, result.Deleted)
+		require.Zero(t, result.Failed)
+		require.Empty(t, sweepStore.statusByHash)
+		for _, candidate := range store.orphanFiles {
+			_, err := fs.StatFile(ctx, appendRuntimeMemoryPath(candidate.FilePath))
+			require.NoError(t, err)
+		}
+		now = expireAt
+		result, err = sweeper.Sweep(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 3, result.Scanned)
+		require.Equal(t, 2, result.Deleted)
+		require.Equal(t, 1, result.Failed)
+		for _, location := range []string{firstPath, uncertainPath} {
+			_, err := fs.StatFile(ctx, appendRuntimeMemoryPath(location))
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+			require.Equal(t, OrphanCleanupStatusDeleted, sweepStore.statusByHash[api.PathHash(location)])
+		}
+		require.Equal(t, basePayload, readAppendRuntimeMemoryFile(t, ctx, fs, baseDataLocation))
+		require.Equal(t, OrphanCleanupStatusPending, sweepStore.statusByHash[api.PathHash(baseDataLocation)])
+
 		f.opts.ObjectIOProvider = icebergio.ScopedProvider{FileService: fs}
 		nextReq := req
 		nextReq.StatementID = "after-pressure-cancel"
@@ -383,6 +507,7 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		nextReq.MaxParallel = 1
 		next, err := f.NewCoordinator(ctx, nextReq)
 		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, next.Abort(ctx, nil)) })
 		require.NoError(t, next.Begin(ctx, nextReq))
 		nextBatch := batch.NewWithSize(3)
 		nextBatch.Vecs = []*vector.Vector{vector.NewVec(types.T_int64.ToType(), mp), vector.NewVec(types.T_varchar.ToType(), mp), vector.NewVec(types.T_varchar.ToType(), mp)}
@@ -395,7 +520,6 @@ func TestAppendRuntimeCoordinatorCommitsPreservedManifestList(t *testing.T) {
 		require.NoError(t, next.Commit(ctx))
 		require.Equal(t, nextReq.IdempotencyKey, commitReq.IdempotencyKey)
 		require.Empty(t, f.shared.entries)
-		store.orphanFiles = nil
 	})
 	commitReq = api.CommitRequest{}
 	coord, err := factory.NewCoordinator(ctx, request)
@@ -1042,7 +1166,7 @@ func (m *metricsCatalogClient) ReportMetrics(context.Context, api.MetricsReportR
 	return nil
 }
 
-// pressureUploadFS blocks the second data-object upload until cancellation.
+// pressureUploadFS persists the second object before blocking its acknowledgment.
 type pressureUploadFS struct {
 	fileservice.ETLFileService
 	started, uploaded chan string
@@ -1050,6 +1174,9 @@ type pressureUploadFS struct {
 }
 
 func (f *pressureUploadFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if err := f.ETLFileService.Write(ctx, vec); err != nil {
+		return err
+	}
 	if strings.HasSuffix(vec.FilePath, ".parquet") {
 		f.calls++
 		if f.calls == 2 {
@@ -1057,11 +1184,9 @@ func (f *pressureUploadFS) Write(ctx context.Context, vec fileservice.IOVector) 
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		if err := f.ETLFileService.Write(ctx, vec); err != nil {
-			return err
+		if f.calls == 1 {
+			f.uploaded <- vec.FilePath
 		}
-		f.uploaded <- vec.FilePath
-		return nil
 	}
-	return f.ETLFileService.Write(ctx, vec)
+	return nil
 }

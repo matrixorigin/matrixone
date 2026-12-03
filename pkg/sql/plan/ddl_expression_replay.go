@@ -29,6 +29,41 @@ import (
 )
 
 type persistedDDLReplayKey struct{}
+type legacyTableExpressionReplayKey struct{}
+
+// WithLegacyTableExpressionReplay permits historical RANDOM_BYTES in
+// generated columns and CHECK constraints while a persisted definition is
+// replayed or verified.
+func WithLegacyTableExpressionReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, true)
+}
+
+// TableDumpCheckOrdinals records generated suffixes that differ from the position
+// after ALTER or accompany a released __mo_chk_N name in the archive DDL.
+type TableDumpCheckOrdinals []uint32
+
+func (ordinals TableDumpCheckOrdinals) ForCheck(index int) uint32 {
+	if index < len(ordinals) && ordinals[index] != 0 {
+		return ordinals[index]
+	}
+	return uint32(index + 1)
+}
+
+// IsLegacyGenerated distinguishes a released generated name from an explicit
+// constraint with the same spelling. Only DUMP supplies the recorded ordinal.
+func (ordinals TableDumpCheckOrdinals) IsLegacyGenerated(index int, name string) bool {
+	return index < len(ordinals) && ordinals[index] != 0 && name == LegacyGeneratedCheckName(ordinals[index])
+}
+
+func WithTableDumpSchemaReplay(ctx context.Context, ordinals TableDumpCheckOrdinals) context.Context {
+	return context.WithValue(ctx, legacyTableExpressionReplayKey{}, ordinals)
+}
+
+// TableDumpSchemaReplay identifies archive CREATE and returns its CHECK ordinals.
+func TableDumpSchemaReplay(ctx context.Context) (TableDumpCheckOrdinals, bool) {
+	ordinals, ok := ctx.Value(legacyTableExpressionReplayKey{}).(TableDumpCheckOrdinals)
+	return ordinals, ok
+}
 
 // persistedDDLReplay carries the already-bound expressions of an existing
 // table through SQL reconstruction. New declarations and physical type changes
@@ -98,8 +133,7 @@ func checkReferencesPreservedByColID(expr *planpb.Expr, originalCols []*planpb.C
 }
 
 // WithPersistedDDLReplay scopes expression preservation to one reconstructed
-// CREATE, used by COPY ALTER and CREATE TABLE LIKE. It does not change the
-// ordinary CREATE path.
+// CREATE used by COPY ALTER, CREATE TABLE LIKE, and TRUNCATE.
 func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableDef) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -287,7 +321,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 	// CONVERT may add a destination assignment around an otherwise unchanged
 	// typed expression. Prove that exact transformation before preserving it;
 	// physical dependency changes or newly authored SQL still take the ordinary binder.
-	copyAssignment := func(source, target *planpb.Expr, typ planpb.Type, retainLegacyPower bool) *planpb.Expr {
+	copyAssignment := func(source, target *planpb.Expr, oldType, typ planpb.Type, retainLegacyPower bool) *planpb.Expr {
 		raw := copyExpression(source, rawPositions, retainLegacyPower)
 		if raw == nil {
 			return nil
@@ -299,7 +333,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 			// The CONVERT skeleton still carries the old expression. Retarget
 			// its binary assignment without rebinding the typed computation.
 			if (typ.Id == int32(types.T_binary) || typ.Id == int32(types.T_varbinary)) &&
-				!ctasSameDefaultType(source.Typ, typ) {
+				!ctasSameDefaultType(oldType, typ) && !ctasSameDefaultType(source.Typ, typ) {
 				converted, err := convertedPersistedAssignment(ctx, visible, typ)
 				if err != nil {
 					replay.err = err
@@ -331,7 +365,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 		}
 		entry := &replayedColumnExpressions{columnType: oldCol.Typ}
 		if oldCol.Default != nil && newCol.Default != nil {
-			expr := copyAssignment(oldCol.Default.Expr, newCol.Default.Expr, newCol.Typ, false)
+			expr := copyAssignment(oldCol.Default.Expr, newCol.Default.Expr, oldCol.Typ, newCol.Typ, false)
 			unchangedAbsentDefault := oldCol.Default.Expr == nil && newCol.Default.Expr == nil &&
 				proto.Equal(&oldCol.Typ, &newCol.Typ) && proto.Equal(oldCol.Default, newCol.Default)
 			if unchangedAbsentDefault || expr != nil {
@@ -340,13 +374,13 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 			}
 		}
 		if oldCol.OnUpdate != nil && oldCol.OnUpdate.Expr != nil && newCol.OnUpdate != nil {
-			if expr := copyAssignment(oldCol.OnUpdate.Expr, newCol.OnUpdate.Expr, newCol.Typ, false); expr != nil {
+			if expr := copyAssignment(oldCol.OnUpdate.Expr, newCol.OnUpdate.Expr, oldCol.Typ, newCol.Typ, false); expr != nil {
 				entry.onUpdate = proto.Clone(newCol.OnUpdate).(*planpb.OnUpdate)
 				entry.onUpdate.Expr = expr
 			}
 		}
 		if oldCol.GeneratedCol != nil && oldCol.GeneratedCol.Expr != nil && newCol.GeneratedCol != nil {
-			if expr := copyAssignment(oldCol.GeneratedCol.Expr, newCol.GeneratedCol.Expr, newCol.Typ, retainedGeneratedPower(newCol)); expr != nil {
+			if expr := copyAssignment(oldCol.GeneratedCol.Expr, newCol.GeneratedCol.Expr, oldCol.Typ, newCol.Typ, retainedGeneratedPower(newCol)); expr != nil {
 				entry.generated = proto.Clone(newCol.GeneratedCol).(*planpb.GeneratedCol)
 				entry.generated.Expr = expr
 			}

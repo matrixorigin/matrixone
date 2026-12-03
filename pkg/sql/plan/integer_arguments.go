@@ -418,6 +418,16 @@ func bindIntegerSelector(ctx context.Context, args []*Expr, bitSources bool) (*E
 	return BindFuncExprImplByPlanExpr(ctx, "case", args)
 }
 
+func usesReleasedIntegerArguments(ctx context.Context, name string) bool {
+	switch name {
+	case "format", "makedate", "maketime":
+		return function.LegacySpecialConsumers(ctx)
+	case "random_bytes":
+		return function.ReleasedRandomBytesForTableDump(ctx)
+	}
+	return false
+}
+
 func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
 	var result []*Expr
 	for i, arg := range args {
