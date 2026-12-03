@@ -951,8 +951,15 @@ func Test_makeMysqlConfig(t *testing.T) {
 	assert.True(t, cfg.MultiStatements)
 	assert.True(t, cfg.AllowNativePasswords)
 	// Every physical sink session must establish the literal dialect assumed
-	// by convertColIntoSql.
-	assert.Equal(t, map[string]string{"sql_mode": sinkSessionSQLModeExpr}, cfg.Params)
+	// by convertColIntoSql and the UTC zone extractRowFromEveryVector renders
+	// timestamps in. The driver applies both Params on every physical
+	// connection after the handshake - so pooled or reconnected sessions
+	// included - and a zone-free UTC literal then parses as the same instant
+	// whatever the server or account default time zone is.
+	assert.Equal(t, map[string]string{
+		"sql_mode":  sinkSessionSQLModeExpr,
+		"time_zone": "'+00:00'",
+	}, cfg.Params)
 }
 
 // convertColIntoSql emits backslash-escaped text literals. They round-trip
