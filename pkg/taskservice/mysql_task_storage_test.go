@@ -514,7 +514,8 @@ func newMockStorage(t *testing.T) (*mysqlTaskStorage, sqlmock.Sqlmock) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)
 	return &mysqlTaskStorage{
-		db: db,
+		db:             db,
+		cdcAdmissionDB: db,
 	}, mock
 }
 
