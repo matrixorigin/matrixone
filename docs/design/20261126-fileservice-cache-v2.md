@@ -208,10 +208,11 @@ A stream is an entry read through `ReadCloserForRead` or `WriterForRead`: LOAD a
 tables, parquet and arrow, Iceberg, backup, table dump, log archive, export, upgrade
 snapshots, `load_file` and datalinks, legacy column replay.
 
-- **Two governors.** The object storage server governs the cache path only: scans, index
-  reads, prefetches and fills, with its room, order, memory budget and floor. Streams are
-  governed by the stream governor. Neither takes room, connections or memory from the
-  other.
+- **Two governors.** The object storage server governs every request of its file service
+  but streams: scans, index reads, prefetches and fills, writes, deletes, listings and
+  stats, with its room, order, memory budget and floor. Streams, which include the writes
+  of a caller's reader to object storage without multipart upload, are governed by the
+  stream governor. Neither takes room, connections or memory from the other.
 - **Streams have connections of their own (decision, 2026-12-02; reaffirmed
   2026-12-03).** A file service reads its streams through a connection pool of its own,
   sized to the open stream limit. Only the pool is apart:
