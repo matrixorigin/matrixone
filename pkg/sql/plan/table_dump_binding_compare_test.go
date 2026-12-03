@@ -302,7 +302,7 @@ func TestRecoverReleasedBitCountRejectsLossyIntegerCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 			ddl := "create table t (id int primary key, s " + tc.columnType +
-				", d double, check (" + tc.predicate + " and bit_count(cast(d as double)) = 1))"
+				", d double, constraint native_range check (" + tc.predicate + " and bit_count(cast(d as double)) = 1))"
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -310,8 +310,20 @@ func TestRecoverReleasedBitCountRejectsLossyIntegerCheck(t *testing.T) {
 			require.NoError(t, err)
 			target := current.GetDdl().GetCreateTable().GetTableDef()
 
+			expressions := tableDumpExpressions(target)
+			require.Len(t, expressions, 1)
+			check := expressions[0]
+			parsed, ast, _, err := parseTableDumpExpression(t.Context(), check.origin, "")
+			require.NoError(t, err)
+			defer parsed.Free()
+			historical, err := bindTableDumpExpression(compiler, target, check, ast, 0, tableDumpBindingReleasedBitCount, &tableDumpDefaultSession{})
+			require.NoError(t, err)
+			proof := releasedBitCountProof{table: target}
+			require.True(t, proof.matches(t.Context(), check, ast, check.expr), "current comparison is lossless")
+			require.False(t, proof.matches(t.Context(), check, ast, historical), "released comparison narrows its constant")
+
 			recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
-			require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+			require.ErrorContains(t, err, "table dump cannot verify bound check expression native_range")
 			require.Nil(t, recovered)
 		})
 	}
