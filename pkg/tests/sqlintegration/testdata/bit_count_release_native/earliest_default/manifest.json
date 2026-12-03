@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "folded",
+  "create_sql": "CREATE TABLE folded (id INT PRIMARY KEY,\n        b DOUBLE DEFAULT (BIT_COUNT(CAST(3.9 AS DOUBLE))))",
+  "schema_hash": "70291574ce0e3b574b0deca6f41079d3372d1f0330ffdccb65b2eaf7a16751c1",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "folded",
+      "schema_hash": "70291574ce0e3b574b0deca6f41079d3372d1f0330ffdccb65b2eaf7a16751c1",
+      "objects": [
+        {
+          "name": "01a2379a-84fd-7daf-9140-38baedbc8598_00000",
+          "stats": "AaI3moT9fa+RQDi67byFmAAAMDFhMjM3OWEtODRmZC03ZGFmLTkxNDAtMzhiYWVkYmM4NTk4XzAwMDAwAYABAABNAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/Fg0DAABlBwAAAg==",
+          "tombstone": false,
+          "size": 781,
+          "sha256": "eaba822af12fc103a2150d23f8c477fd9c926bc885af6b9224f7db2e42293fb2",
+          "fixture_path": "objects/01a2379a-84fd-7daf-9140-38baedbc8598_00000"
+        }
+      ]
+    }
+  ]
+}

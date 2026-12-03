@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "anonymous_source",
+  "source_table": "declared",
+  "create_sql": "CREATE TABLE declared (id INT PRIMARY KEY, d DOUBLE, CHECK (BIT_COUNT(CAST(d AS DOUBLE)) \u003c 2))",
+  "schema_hash": "f953939ea3405b5205b391a3b7cd9259de326f0426d64dfa82d3597c42bfb5cd",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "declared",
+      "schema_hash": "f953939ea3405b5205b391a3b7cd9259de326f0426d64dfa82d3597c42bfb5cd",
+      "objects": [
+        {
+          "name": "01a23534-8357-78ea-8abd-3ef525d775ef_00000",
+          "stats": "AaI1NINXeOqKvT71Jdd17wAAMDFhMjM1MzQtODM1Ny03OGVhLThhYmQtM2VmNTI1ZDc3NWVmXzAwMDAwAYQBAABVAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FhkDAABlBwAAAg==",
+          "tombstone": false,
+          "size": 793,
+          "sha256": "3321aa18ef3c6b5f973d1e9d1b1536c8e0a14dbca8594d20d4263b61ab1bca38",
+          "fixture_path": "objects/01a23534-8357-78ea-8abd-3ef525d775ef_00000"
+        }
+      ]
+    }
+  ]
+}

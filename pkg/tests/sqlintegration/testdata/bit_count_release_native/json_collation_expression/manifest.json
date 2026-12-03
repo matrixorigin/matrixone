@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "native_expression",
+  "create_sql": "CREATE TABLE native_expression (id INT PRIMARY KEY, k INT, d DOUBLE, doc JSON,\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,\n    CONSTRAINT ck_doc CHECK (CAST(doc AS CHAR) LIKE '%ok%'))",
+  "schema_hash": "a08aea2a46b589f460d3bec113decd96b5dcae14d4403623f495ca4840383b37",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "native_expression",
+      "schema_hash": "a08aea2a46b589f460d3bec113decd96b5dcae14d4403623f495ca4840383b37",
+      "objects": [
+        {
+          "name": "01a237f3-bd0f-7d0c-a20e-23ab0a719fc3_00000",
+          "stats": "AaI3870PfQyiDiOrCnGfwwAAMDFhMjM3ZjMtYmQwZi03ZDBjLWEyMGUtMjNhYjBhNzE5ZmMzXzAwMDAwAXUCAADrAQAAHwgAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FqAEAAC+CwAAAg==",
+          "tombstone": false,
+          "size": 1184,
+          "sha256": "e22d09718bb6c10142d17dba059dcf59e4cb5fe18dd5e9a50d2b8da2414af815",
+          "fixture_path": "objects/01a237f3-bd0f-7d0c-a20e-23ab0a719fc3_00000"
+        }
+      ]
+    }
+  ]
+}

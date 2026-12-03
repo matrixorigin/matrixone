@@ -921,28 +921,19 @@ func bitCountFromFloat[T constraints.Float](v T, proc *process.Process) (uint64,
 	if val <= float64(math.MinInt64) {
 		return bitCountFromUint64(minInt64BitPattern), nil
 	}
-	//2^63 - 1 = 9223372036854775807
-	//2^64 - 1 = 18446744073709551615
-	// The largest longlong that will fix into a double (LLONG_MAX is not
-	// exactly convertible to double, so for large double x, the test
-	// x <= LLONG_MAX does not guarantee x will fit in a longlong,
-	// and may give a compiler warning). LLONG_MIN is exact.
-
-	// Similar, for ulonglong.
-	const ULLONG_MAX_DOUBLE = 18446744073709549568.0
-
-	if val >= ULLONG_MAX_DOUBLE {
-		return bitCountFromUint64(uint64(math.MaxUint64)), nil
+	// Largest representable double below 2^64. Saturate before converting
+	// to avoid an out-of-range float-to-integer conversion.
+	const maxUint64Double = 18446744073709549568.0
+	if val >= maxUint64Double {
+		return bitCountFromUint64(math.MaxUint64), nil
 	}
-	// MySQL truncates FLOAT/DOUBLE inputs toward zero before counting bits.
-	truncated := math.Trunc(val)
-	// Converting a negative float directly to uint64 is undefined in Go (the
-	// result is implementation-specific: two's-complement on amd64, 0 on arm64),
-	// so route negatives through int64 first and reinterpret the bit pattern.
-	if truncated < 0 {
-		return bitCountFromSignedInt64Pattern(int64(truncated)), nil
+	// Float-to-integer conversion truncates toward zero. Convert negatives
+	// through int64 before reinterpreting their bits; a negative conversion
+	// directly to uint64 is implementation-specific.
+	if val < 0 {
+		return bitCountFromSignedInt64Pattern(int64(val)), nil
 	}
-	return bitCountFromUint64(uint64(truncated)), nil
+	return bitCountFromUint64(uint64(val)), nil
 }
 
 func bitCountFromDecimal64(v types.Decimal64, scale int32) (uint64, error) {
@@ -984,7 +975,66 @@ func BitCountInteger[T constraints.Unsigned | constraints.Signed](ivecs []*vecto
 	})
 }
 
-func BitCountFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+const (
+	// 4.2.8 stored these overload IDs in generated expressions. Their rounding
+	// behavior is part of the persisted definition.
+	BitCountRoundedFloat32Overload = 8
+	BitCountRoundedFloat64Overload = 9
+
+	bitCountTruncatedFloat32Overload  = 15
+	bitCountTruncatedFloat64Overload  = 16
+	BitCountFloat32FieldOverload      = 17
+	BitCountFloat64FieldOverload      = 18
+	BitCountFloat32ExpressionOverload = 19
+	BitCountFloat64ExpressionOverload = 20
+	BitCountFloat64LiteralOverload    = 21
+	BitCountFloat64ParamOverload      = 22
+)
+
+func IsBitCountFloatOverload(overload int32) bool {
+	return overload == BitCountRoundedFloat32Overload || overload == BitCountRoundedFloat64Overload ||
+		overload >= bitCountTruncatedFloat32Overload && overload <= BitCountFloat64ParamOverload
+}
+
+func bitCountFloatField[T constraints.Float](upperBound float64, saturated int64, rowScopedWarning bool) executeLogicOfOverload {
+	return func(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+		warningRows := 1
+		if ivecs[0].IsConst() {
+			// Selection is applied by the expression executor. For a constant
+			// vector the unary loop invokes this callback once for the batch.
+			warningRows = length
+		}
+		return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+			value := float64(v)
+			rounded := math.RoundToEven(value)
+			if rowScopedWarning && (rounded >= upperBound || rounded <= float64(math.MinInt64)) {
+				text := string(util.AppendMySQLFloat(nil, value, 64))
+				for range warningRows {
+					appendIntegerNumericCoercionWarning(proc, text, "", false, true)
+				}
+			}
+			if rounded >= upperBound {
+				return bitCountFromSignedInt64Pattern(saturated), nil
+			}
+			return bitCountFromFloat(rounded, proc)
+		})
+	}
+}
+
+func bitCountFloatExpression[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+		value, err := explicitFloatToInt64(float64(v))
+		return bitCountFromSignedInt64Pattern(value), err
+	})
+}
+
+func bitCountRoundedFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+		return bitCountFromFloat(math.RoundToEven(float64(v)), proc)
+	})
+}
+
+func bitCountTruncatedFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
 		return bitCountFromFloat(v, proc)
 	})

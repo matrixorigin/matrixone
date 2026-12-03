@@ -61,6 +61,10 @@ func serialFixedEncodedTypeSizeBound(oid types.T) (uint64, bool) {
 	case types.T_bit, types.T_int64, types.T_uint64,
 		types.T_time, types.T_datetime, types.T_timestamp:
 		return 10, true
+	case types.T_float8, types.T_float4:
+		return 2, true
+	case types.T_bf16, types.T_float16:
+		return 3, true
 	case types.T_float32:
 		return 5, true
 	case types.T_float64:
@@ -110,7 +114,8 @@ func serialTypePayloadSizeBound(typ types.Type) (uint64, bool) {
 		return uint64(dimension) * uint64(typ.GetArrayElementSize()), true
 	case types.T_array_float8, types.T_array_float4:
 		format, _ := typ.Oid.BlockScaledFormat()
-		return uint64(types.BlockScaledCellSize(format, int(declaredOr(types.MaxArrayDimension)))), true
+		dimension := declaredOr(types.MaxArrayDimension)
+		return uint64(types.BlockScaledCellSize(format, int(dimension))), true
 	case types.T_json, types.T_blob, types.T_text, types.T_geometry, types.T_geometry32, types.T_datalink:
 		bound := int64(types.MaxBlobLen)
 		if declared > bound {
@@ -142,28 +147,8 @@ func NewSerialValueEncoder(
 // accepting a type here promises that NewSerialValueEncoder will succeed for
 // a vector of that type.
 func SerialTypeSupported(oid types.T) bool {
-	switch oid {
-	case types.T_bool,
-		types.T_bit,
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_float32, types.T_float64,
-		types.T_date, types.T_time, types.T_datetime, types.T_timestamp,
-		types.T_enum, types.T_year,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_uuid,
-		types.T_json, types.T_char, types.T_varchar,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text,
-		types.T_geometry, types.T_geometry32,
-		types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16,
-		types.T_array_int8, types.T_array_uint8,
-		types.T_array_float8, types.T_array_float4,
-		types.T_datalink:
-		return true
-	default:
-		return false
-	}
+	_, ok := SerialEncodedTypeSizeBound(types.Type{Oid: oid})
+	return ok
 }
 
 // SerialEncodedValueSizeBound returns a no-allocation upper bound for the
