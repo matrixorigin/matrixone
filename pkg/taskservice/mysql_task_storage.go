@@ -1873,6 +1873,9 @@ func (m *mysqlTaskStorage) ValidateDaemonTask(
 // CDCTaskWriter writes the coverage row in the task registration transaction.
 type CDCTaskWriter func(context.Context, executor.TxnExecutor) (int, error)
 
+// Keep the registration budget aligned with the task storage driver read timeout.
+const cdcRegistrationTimeout = 15 * time.Second
+
 func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, write CDCTaskWriter) (int, error) {
 	if taskFrameworkDisabled() {
 		return 0, nil
@@ -1889,6 +1892,11 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 		return 0, moerr.NewInternalError(ctx, "internal SQL executor is unavailable for CDC task registration")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, cdcRegistrationTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	insert, err := cdcDaemonTaskInsertSQL(dt)
 	if err != nil {
 		return 0, err
@@ -1907,6 +1915,9 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 		if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		covered, err := write(ctx, tx)
 		if err != nil {
 			return err
@@ -1920,9 +1931,10 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 		if covered != registered {
 			return moerr.NewInternalError(ctx, "add cdc task status failed.")
 		}
-		return nil
+		return ctx.Err()
 	}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MOTaskDB).
-		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC).
+		WithLockWaitTimeout(cdcRegistrationTimeout))
 	if err != nil {
 		return 0, err
 	}
