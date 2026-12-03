@@ -1217,7 +1217,9 @@ get_crm_prop(){
   local value
   # 先保留查询退出码，避免管道末端的 tail 把超时或查询失败吞掉。
   value="$(check_query crm_attribute --type crm_config --query --name "$1" 2>/dev/null)" || return
-  sed -n 's/.*value=\(.*\)/\1/p' <<< "$value" | tail -1
+  value="$(sed -n 's/.*value=\(.*\)/\1/p' <<< "$value" | tail -1)" || return
+  case "$value" in ""|"(null)"|unset) value="$2" ;; esac
+  printf '%s\n' "$value"
 }
 
 # 在线 pcs status 在资源和历史失败记录之后才出现 Daemon Status。
@@ -1240,9 +1242,8 @@ pcs_status_is_recognized(){
 # “Failed Resource Actions”或“Failed Fencing Actions”，旧版是 “Failed Actions”。
 # 只匹配最后一种时，前两种都会被写成没有失败。读不到状态同样不能记成通过。
 check_failed_resource_actions(){
-  local xml="" xrc=0 text="" trc=0 n=0
-  xml="$(check_query pcs status xml 2>/dev/null)" || xrc=$?
-  if [ "$xrc" = 0 ]; then
+  local xml text trc=0 n
+  if xml="$(check_query pcs status xml 2>/dev/null)"; then
     n="$(grep -cE '<failure([[:space:]/>]|$)' <<< "$xml" || true)"
     if [ "${n:-0}" -gt 0 ]; then
       bad "存在 ${n} 条 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
@@ -1250,28 +1251,20 @@ check_failed_resource_actions(){
     fi
   fi
   text="$(check_query pcs status 2>/dev/null)" || trc=$?
-  if [ "$trc" = 124 ] || [ "$trc" = 137 ]; then
-    bad "不能确认 Failed Actions：pcs status 查询超时"
-    return
-  fi
-  if [ "$trc" != 0 ]; then
-    bad "不能确认 Failed Actions：pcs status 退出码 ${trc}，读不到状态不能当成没有失败"
-    return
-  fi
+  case "$trc" in
+    0) ;;
+    124|137) bad "不能确认 Failed Actions：pcs status 查询超时"; return ;;
+    *) bad "不能确认 Failed Actions：pcs status 退出码 ${trc}，读不到状态不能当成没有失败"; return ;;
+  esac
   if grep -qiE '^[[:space:]]*Failed Fencing Actions:[[:space:]]*$' <<< "$text"; then
     bad "存在 Failed Fencing Actions（历史隔离失败记录；不表示 fencing 设备当前已停止）"
-    return
-  fi
-  if grep -qiE '^[[:space:]]*Failed (Resource )?Actions:[[:space:]]*$' <<< "$text"; then
+  elif grep -qiE '^[[:space:]]*Failed (Resource )?Actions:[[:space:]]*$' <<< "$text"; then
     bad "存在 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
-    return
-  fi
-  # 读到资源列表的中途也可能发生截断，此时不能确认后续没有历史失败。
-  if ! pcs_status_is_recognized <<< "$text"; then
+  elif pcs_status_is_recognized <<< "$text"; then
+    ok "无 Failed Actions"
+  else
     bad "不能确认 Failed Actions：pcs status 输出为空、不完整或无法识别"
-    return
   fi
-  ok "无 Failed Actions"
 }
 
 # 只有连接已建立且双方都能核对为 UpToDate，才是双副本一致。
@@ -1308,11 +1301,14 @@ check_drbd_consistency(){
       bad "DRBD 状态未知（drbdadm status 退出码 ${_drc}），不能确认双端一致；此时不具备双副本保护"
       return
     fi
+    if [ "$shown" = 0 ]; then
+      sed 's/^/    /' <<< "$_dstat"
+      shown=1
+    fi
     if grep -qE 'connection:(Connecting|StandAlone|Disconnecting|Unconnected|Timeout|BrokenPipe|NetworkFailure|ProtocolError|TearDown|WFConnection|WFReportParams)' <<< "$_dstat"; then
       down=1
     fi
     if [ "$down" = 0 ] && drbd_is_syncing "$_dstat"; then
-      if [ "$shown" = 0 ]; then printf '%s\n' "$_dstat" | sed 's/^/    /'; shown=1; fi
       read -r pct pending <<< "$(drbd_sync_sample "$_dstat")"
       # 有待同步量时优先使用该计数。只提高最佳进度，回退或恢复到旧值均不重置计时。
       if [ "$pending" != - ] && awk -v cur="$pending" -v best="$best_pending" 'BEGIN { exit !(best == "-" || cur + 0 < best + 0) }'; then
@@ -1335,12 +1331,10 @@ check_drbd_consistency(){
       if [ "$step" -lt "$remaining" ]; then sleep "$step"; else sleep "$remaining"; fi
       continue
     fi
-    if [ "$shown" = 0 ]; then printf '%s\n' "$_dstat" | sed 's/^/    /'; fi
-    local local_ok=0 peer_ok=0 established=0
-    if printf '%s\n' "$_dstat" | grep -qE '(^|[[:space:]])disk:UpToDate'; then local_ok=1; fi
-    if printf '%s\n' "$_dstat" | grep -q 'peer-disk:UpToDate'; then peer_ok=1; fi
-    if printf '%s\n' "$_dstat" | grep -q 'replication:Established'; then established=1; fi
-    if [ "$local_ok" = 1 ] && [ "$peer_ok" = 1 ] && [ "$established" = 1 ] && [ "$down" = 0 ]; then
+    if [ "$down" = 0 ] &&
+       grep -qE '(^|[[:space:]])disk:UpToDate' <<< "$_dstat" &&
+       grep -q 'peer-disk:UpToDate' <<< "$_dstat" &&
+       grep -q 'replication:Established' <<< "$_dstat"; then
       ok "DRBD 两侧数据已一致（连接 Established，双方 disk UpToDate）"
       return
     fi
@@ -1389,47 +1383,39 @@ fencing_target_ready(){
 pcs_resources_ready(){
   local status rc=0
   status="$(check_query pcs status 2>/dev/null)" || rc=$?
-  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    # 单次查询超时仍可能在就绪窗口内恢复，总截止时间由 wait_for 保持。
-    pcs_readiness="timeout - - - - - -"
-    return 1
-  fi
-  if [ "$rc" != 0 ]; then
-    pcs_readiness="unknown - - - - - -"
-    return 1
-  fi
-  # 无法识别的资源段与 Failed Actions 一样失败关闭，不能因为其中有相似的资源行就通过。
-  if ! pcs_status_is_recognized <<< "$status"; then
-    pcs_readiness="unknown - - - - - -"
-    return 1
-  fi
+  # 单次查询失败可重试。结构识别和 Failed Actions 使用同一条规则。
+  case "$rc" in
+    0) ;;
+    124|137) pcs_readiness=timeout; return 1 ;;
+    *) pcs_readiness=unknown; return 1 ;;
+  esac
+  pcs_readiness=unknown
+  pcs_status_is_recognized <<< "$status" || return 1
   pcs_readiness="$(awk -v self="$SELF" -v peer="$PEER" -v no_mo="$NO_MO" -v vip="$VIP" '
-    BEGIN { wanted["p_fs"] = wanted["p_mo"] = wanted["p_vip"] = 1; standby_node = "" }
     function state(resource) {
       if (unmanaged[resource]) return "unmanaged"
       if (started[resource] != 1) return "stopped"
       if (active != "-" && node[resource] != active) return "misplaced"
       return "ready"
     }
+    function read_nodes(line, nodes) {
+      sub(/^[^[]*\[[[:space:]]*/, "", line)
+      sub(/[[:space:]]*\].*$/, "", line)
+      return split(line, nodes, /[[:space:]]+/)
+    }
     {
       lower = tolower($0)
-      if (lower ~ /^cluster name:[[:space:]]*[^[:space:]]/) named = 1
-      if (lower ~ /^daemon status:[[:space:]]*$/) complete = 1
       if (lower ~ /^[[:space:]*]*resource management is disabled([[:space:]*]|$)/) maintenance = 1
       unmanaged_line = lower ~ /[(,][[:space:]]*(unmanaged|maintenance)[[:space:]]*[,)]/
       if (lower ~ /^[[:space:]]*failed (resource |fencing )?actions:[[:space:]]*$/) failures = 1
       match($0, /^[[:space:]]*/)
       indent = RLENGTH
       sub(/^[[:space:]]*[*]?[[:space:]]*/, "")
-      lower_item = tolower($0)
-      if (lower_item ~ /^online:[[:space:]]*\[/ && $0 ~ /\[[^]]*\]/) {
-        list = $0
-        sub(/^[^[]*\[[[:space:]]*/, "", list)
-        sub(/[[:space:]]*\].*$/, "", list)
-        count = split(list, listed, /[[:space:]]+/)
-        for (i = 1; i <= count; i++) if (listed[i] != "") online[listed[i]] = 1
+      if (tolower($0) ~ /^online:[[:space:]]*\[[^]]*\]/) {
+        count = read_nodes($0, listed)
+        for (i = 1; i <= count; i++) online[listed[i]] = 1
       }
-      if (($1 in wanted) && $2 ~ /^\([^()]+\):$/) {
+      if ($1 ~ /^p_(fs|mo|vip)$/ && $2 ~ /^\([^()]+\):$/) {
         if (unmanaged_line) unmanaged[$1] = 1
         if ($3 == "Started" && NF >= 4) {
           started[$1]++
@@ -1441,29 +1427,23 @@ pcs_resources_ready(){
         in_clone = 1
         clone_indent = indent
       }
-      if (in_clone) {
-        if (unmanaged_line) clone_unmanaged = 1
-        if (($1 == "Promoted:" || $1 == "Masters:") && $0 ~ /\[[^]]*\][[:space:]]*$/) {
-          sub(/^[^[]*\[[[:space:]]*/, "")
-          sub(/[[:space:]]*\][[:space:]]*$/, "")
-          promoted += NF
-          promoted_node = $1
-        } else if (($1 == "Unpromoted:" || $1 == "Slaves:") && $0 ~ /\[[^]]*\][[:space:]]*$/) {
-          list = $0
-          sub(/^[^[]*\[[[:space:]]*/, "", list)
-          sub(/[[:space:]]*\][[:space:]]*$/, "", list)
-          count = split(list, listed, /[[:space:]]+/)
-          standby_count += count
-          standby_node = (count == 1 ? listed[1] : "-")
-        }
+      if (!in_clone) next
+      if (unmanaged_line) clone_unmanaged = 1
+      if ($0 !~ /^[^[]*\[[^][]*\][[:space:]]*$/) next
+      if ($1 == "Promoted:" || $1 == "Masters:") {
+        promoted += read_nodes($0, listed)
+        promoted_node = listed[1]
+      } else if ($1 == "Unpromoted:" || $1 == "Slaves:") {
+        count = read_nodes($0, listed)
+        standby_count += count
+        standby_node = (count == 1 ? listed[1] : "-")
       }
     }
     END {
-      if (!named || !complete) { print "unknown - - - - - -"; exit 1 }
-      if (maintenance) { print "maintenance - - - - - -"; exit 2 }
-      if (failures) { print "failures - - - - - -"; exit 2 }
+      if (maintenance) { print "maintenance"; exit 2 }
+      if (failures) { print "failures"; exit 2 }
       active = (promoted == 1 && (promoted_node == self || promoted_node == peer)) ? promoted_node : "-"
-      if (clone_unmanaged) { print "unmanaged - - - - - -"; exit 2 }
+      if (clone_unmanaged) { print "unmanaged"; exit 2 }
       # 同一份快照里核对成员、备端和同侧资源，避免把切换前后的结果拼成通过。
       fs = state("p_fs")
       mo = (no_mo == 1) ? "skip" : state("p_mo")
@@ -1474,9 +1454,7 @@ pcs_resources_ready(){
         exit 2
       }
       nodes_state = (online[self] && online[peer]) ? "online" : "offline"
-      other = "-"
-      if (active == self) other = peer
-      else if (active == peer) other = self
+      other = (active == self) ? peer : self
       # 没有唯一 Promoted 节点时，备端角色还无法对照；节点是否 Online 单独判断。
       if (active == "-") standby_state = "skip"
       else if (standby_count == 1 && standby_node == other) standby_state = "ready"
@@ -1515,7 +1493,7 @@ stage_check(){
 
   # 资源刚创建时需要时间进入稳态（DRBD promote / FS 挂载 / MO 拉起容器）
   local settle="${CHECK_SETTLE_SEC:-180}"
-  if [ "$DRY_RUN" != 1 ] && [ "$BOOTSTRAP" = 1 ] && [ "$settle" -gt 0 ]; then
+  if [ "$BOOTSTRAP" = 1 ] && [ "$settle" -gt 0 ]; then
     info "等待集群资源进入稳态（最多 ${settle}s）..."
     local _s=0 settle_status
     while [ "$_s" -lt "$settle" ]; do
@@ -1532,14 +1510,12 @@ stage_check(){
   else
     bad "未确认 quorum 就绪"
   fi
-  if en="$(get_crm_prop stonith-enabled)"; then
-    case "$en" in ""|"(null)"|"unset") en=true;; esac
+  if en="$(get_crm_prop stonith-enabled true)"; then
     [ "$en" = "true" ] && ok "stonith-enabled=true" || bad "stonith-enabled=$en"
   else
     bad "stonith-enabled 查询失败或超时"
   fi
-  if nq="$(get_crm_prop no-quorum-policy)"; then
-    case "$nq" in ""|"(null)"|"unset") nq=stop;; esac
+  if nq="$(get_crm_prop no-quorum-policy stop)"; then
     [ "$nq" = "stop" ] && ok "no-quorum-policy=stop" || wrn "no-quorum-policy=$nq"
   else
     bad "no-quorum-policy 查询失败或超时"
@@ -1558,7 +1534,7 @@ stage_check(){
     bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
   fi
 
-  local pcs_readiness="unknown - - - - - -" readiness_wait=180
+  local pcs_readiness=unknown readiness_wait=180
   local snapshot active_node fs_state mo_state vip_state nodes_state standby_state
   if [ "$NO_MO" != 1 ] && [[ "$CHECK_MO_WAIT" =~ ^[0-9]{1,9}$ ]] &&
      [ "$((10#$CHECK_MO_WAIT))" -gt "$readiness_wait" ]; then
