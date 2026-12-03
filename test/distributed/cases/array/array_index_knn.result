@@ -228,11 +228,13 @@ a    b
 create index idx4 using ivfflat on t4(b) lists=3 op_type "vector_l2_ops";
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 a    b
+9    null
 7    [111, 111, 111, 0]
 8    [112, 112, 112, 0]
 insert into t4 values(10, "[114,114,114,0]", "10");
 select a, b from t4 order by l2_distance(b, "[111,111,111,0]") limit 4;
 a    b
+9    null
 7    [111, 111, 111, 0]
 8    [112, 112, 112, 0]
 10    [114, 114, 114, 0]

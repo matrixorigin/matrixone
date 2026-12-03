@@ -58,6 +58,22 @@ test('test dependencies preserve variant identity through the reverse closure', 
   assert.deepEqual(selectPackages([file('pkg/b/b.go')], [...variantGraph, bVariant, aTest], root), ['./pkg/a', './pkg/b']);
 });
 
+test('race runner edits select optools and preserve other package closures', () => {
+  const graph = [...records, { id: 'example.org/project/optools', dir: root + '/optools', imports: [] }];
+  const runner = ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_inventory_test.go'].map(name => file(name));
+  assert.deepEqual(selectPackages(runner, graph, root), ['./optools']);
+  for (const script of ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_process.bash', 'optools/ut_link_gate.sh']) {
+    assert.deepEqual(selectPackages([file(script)], graph, root), ['./optools']);
+  }
+  assert.deepEqual(selectPackages([...runner, file('pkg/a/a.go')], graph, root),
+    ['./optools', './pkg/a', './pkg/b', './pkg/c']);
+  for (const other of [file('optools/utilities.sh'), file('optools/testdata/x_test.go'),
+    file('optools/run_ut.sh', 'A'), file('optools/run_ut.sh', 'T'), file('optools/run_ut.sh', 'D'), file('Makefile')]) {
+    assert.deepEqual(selectPackages([file('optools/ut_inventory_test.go'), other], graph, root), ['./...']);
+  }
+  assert.deepEqual(selectPackages(runner, records, root), ['./...']);
+});
+
 test('uncertain inputs and broad changes retain full analysis', () => {
   for (const files of [null, [], [file('README.md')], [file('go.mod')], [file('cgo/x.c')],
     [file('.golangci.yml')], [file('pkg/a/testdata/input.go')], [file('pkg/gone/x.go', 'D')],
@@ -176,8 +192,10 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const realGo = execFileSync('which', ['go'], { encoding: 'utf8' }).trim();
   const tools = {
     go: '#!/bin/sh\nexec "$REAL_GO" "$@"\n',
-    'golangci-lint': '#!/bin/sh\nprintf "lint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_LINT:-0}"\n',
-    molint: '#!/bin/sh\nprintf "molint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_MOLINT:-0}"\n',
+    'golangci-lint': '#!/bin/sh\nprintf "lint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\n' +
+      '[ -z "$EXPECT_LINT_GOMEMLIMIT" ] || [ "$GOMEMLIMIT" = "$EXPECT_LINT_GOMEMLIMIT" ] || exit 90\nexit "${FAIL_LINT:-0}"\n',
+    molint: '#!/bin/sh\nprintf "molint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\n' +
+      '[ -z "$EXPECT_MOLINT_GOMEMLIMIT" ] || [ "$GOMEMLIMIT" = "$EXPECT_MOLINT_GOMEMLIMIT" ] || exit 90\nexit "${FAIL_MOLINT:-0}"\n',
   };
   for (const [name, contents] of Object.entries(tools)) fs.writeFileSync(path.join(bin, name), contents, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REAL_GO: realGo, COMMAND_LOG: log,
@@ -189,13 +207,21 @@ test('real Make consumer shares selection, keeps full override, and propagates a
       { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', timeout: 60000 });
     return { result, commands: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
   }
-  const first = run();
+  const goenv = path.join(dir, 'go.env');
+  const savedFlags = '-trimpath -gcflags=all=-l';
+  fs.writeFileSync(goenv, `GOFLAGS=${savedFlags}\n`);
+  const first = run({ GOENV: goenv, GOMEMLIMIT: '5GiB', EXPECT_MOLINT_GOMEMLIMIT: '2GiB', EXPECT_LINT_GOMEMLIMIT: '5GiB' });
   assert.equal(first.result.status, 0, first.result.stderr + first.result.stdout);
   assert.equal(first.commands.length, 2);
-  assert.ok(first.commands[0].startsWith('molint check -mod=readonly '));
+  const ciFlags = `-gcflags=github.com/matrixorigin/matrixone/...=-dwarf=false ${savedFlags}`;
+  assert.ok(first.commands[0].startsWith(`molint ${ciFlags} -p=2 check -mod=readonly `));
+  assert.ok(first.commands[1].startsWith(`lint ${ciFlags} -p=2 run `));
   assert.match(first.result.stderr, /SCA selection: 3\/8 packages/);
   for (const command of first.commands) assert.ok(command.endsWith('./pkg/a ./pkg/b ./pkg/c'), command);
   assert.ok(first.commands[1].includes('--concurrency 1'));
+  const warmer = run({ GOENV: goenv }, ['static-check-golangci']);
+  assert.equal(warmer.result.status, 0, warmer.result.stderr + warmer.result.stdout);
+  assert.deepEqual(warmer.commands, [`lint ${ciFlags} -p=1 run -v --concurrency 1 -c .golangci.yml ./...`]);
   const ignored = path.join(repo, 'pkg/h/ignored.go');
   fs.writeFileSync(ignored, 'package h\nvar GeneratedInput = 1\n');
   const generated = run();
@@ -230,9 +256,10 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const missingNodeLintFailure = run({ PATH: noNode, FAIL_LINT: '9' });
   assert.notEqual(missingNodeLintFailure.result.status, 0);
   assert.equal(missingNodeLintFailure.commands.length, 2);
-  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false' });
+  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false', GOENV: goenv });
   assert.equal(local.result.status, 0, local.result.stderr);
   assert.match(local.result.stderr, /full graph \(local invocation\)/);
+  assert.ok(local.commands[0].startsWith(`molint ${savedFlags} -p=1 check `));
   assert.ok(local.commands.every(command => command.endsWith('./...')));
   const localEnv = { GITHUB_ACTIONS: 'false' };
   const changed = run(localEnv, ['static-check-changed', `STATIC_CHECK_BASE=${base}`]);

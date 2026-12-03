@@ -35,10 +35,8 @@ type ScanOptions struct {
 	BucketExpandStep uint32 `json:"bucket_expand_step,omitempty"`
 	// Iterative is set for mode=iterative: a membership search on a reader that holds
 	// the whole search widens in rounds.
-	Iterative bool `json:"iterative,omitempty"`
-	// ExpandShortPage probes more lists if explicit PRE cannot fill the SQL window.
-	ExpandShortPage bool  `json:"expand_short_page,omitempty"`
-	ThreadsSearch   int64 `json:"threads_search,omitempty"`
+	Iterative     bool  `json:"iterative,omitempty"`
+	ThreadsSearch int64 `json:"threads_search,omitempty"`
 }
 
 // EncodeScanOptions returns the algo_options bytes of opts.
@@ -70,7 +68,7 @@ func MultiRound(spec *plan.IndexSearchScan) (bool, error) {
 		}
 	}
 	opts, err := DecodeScanOptions(spec.AlgoOptions)
-	return opts.BucketExpandStep > 0 || opts.ExpandShortPage, err
+	return opts.BucketExpandStep > 0, err
 }
 
 // FirstRoundLimit returns the evaluated first-round limit of req.
