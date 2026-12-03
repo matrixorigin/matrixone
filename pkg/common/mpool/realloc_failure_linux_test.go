@@ -130,10 +130,6 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			require.NoError(t, err)
 			var limit unix.Rlimit
 			require.NoError(t, unix.Getrlimit(unix.RLIMIT_AS, &limit))
-			// Leave room for Go runtime mappings, including race instrumentation.
-			// The replacement still exceeds that headroom and keeps the pool
-			// below the first GiB boundary, where it logs the new high watermark.
-			const replacementSize = 768 << 20
 			restricted := limit
 			restricted.Cur = pages*uint64(os.Getpagesize()) + physicalFailureHeadroom
 			require.NoError(t, unix.Setrlimit(unix.RLIMIT_AS, &restricted))
