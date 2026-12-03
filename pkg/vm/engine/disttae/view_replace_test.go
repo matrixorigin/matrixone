@@ -34,7 +34,7 @@ func TestValidateReplaceDefVersion(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
 
-func TestGuardedReplaceDefIsTheOnlyOwnershipPreservingRequest(t *testing.T) {
+func TestGuardedReplaceDefCarriesExplicitCatalogOwnership(t *testing.T) {
 	ordinary := api.NewReplaceDefReq(1, 2, &planpb.TableDef{})
 	require.False(t, ordinary.GetReplaceDef().GetCheckVersion())
 	require.False(t, ordinary.GetReplaceDef().GetPreserveOwnership())

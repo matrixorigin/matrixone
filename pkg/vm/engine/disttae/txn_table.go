@@ -2030,6 +2030,23 @@ func validateReplaceDefVersion(current uint32, replaceDef *api.AlterTableReplace
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+	return tbl.alterTable(ctx, c, reqs, tbl.owner)
+}
+
+// RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
+func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	original := unwrapTxnTable(source)
+	if original == nil {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY requires a disttae source relation, got %T", source)
+	}
+	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
+		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
+	}
+	req := api.NewRenameTableReq(tbl.db.databaseId, tbl.tableId, tbl.tableName, original.tableName)
+	return tbl.alterTable(ctx, nil, []*api.AlterTableReq{req}, original.owner)
+}
+
+func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	tbl.getTxn().beginCatalogMutation()
 	defer tbl.getTxn().endCatalogMutation()
 	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
@@ -2065,6 +2082,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
+	oldOwner := tbl.owner
 	oldCreateSQL := tbl.createSql
 	olddefs := tbl.defs
 	oldVersion := tbl.version
@@ -2084,6 +2102,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	txn := tbl.getTxn()
 	restore := func() {
+		tbl.owner = oldOwner
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -2270,9 +2289,9 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	var preservedOwnership *tableCatalogOwnership
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: owner}
 	if replaceDefReq != nil && replaceDefReq.GetReplaceDef().GetPreserveOwnership() {
-		preservedOwnership = &tableCatalogOwnership{
+		ownership = tableCatalogOwnership{
 			creator:     replaceDefReq.GetReplaceDef().GetPreservedCreator(),
 			owner:       replaceDefReq.GetReplaceDef().GetPreservedOwner(),
 			createdTime: types.Timestamp(replaceDefReq.GetReplaceDef().GetPreservedCreatedTime()),
@@ -2283,10 +2302,11 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	// the hidden-table name would leave the old row and insert a duplicate.
 	if err := tbl.db.createWithID(
 		ctx, tbl.tableName, tbl.tableId, tbl.logicalId, true,
-		tbl.defs, !createdInTxn, tbl.extraInfo, preservedOwnership,
+		tbl.defs, !createdInTxn, tbl.extraInfo, ownership,
 	); err != nil {
 		return err
 	}
+	tbl.owner = ownership.owner
 	if createdInTxn {
 		// 3. adjust writes for the table
 		txn.Lock()
@@ -2295,17 +2315,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	}
 
 	return nil
-}
-
-func (tbl *txnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	if tbl.db.op.IsSnapOp() {
-		return moerr.NewInternalErrorNoCtx("cannot rename table in snapshot operation")
-	}
-	req := &api.AlterTableReq{}
-	if err := req.Unmarshal(constraint[0]); err != nil {
-		return err
-	}
-	return tbl.AlterTable(ctx, nil, []*api.AlterTableReq{req})
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {
@@ -2769,6 +2778,14 @@ func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {
 	return tbl.tableId
+}
+
+func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
+	logicalID := tbl.logicalId
+	if logicalID == 0 {
+		logicalID = tbl.tableId
+	}
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.

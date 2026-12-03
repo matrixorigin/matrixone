@@ -602,7 +602,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		}
 
 		if item.Ts.Greater(qry.Ts) {
-			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version {
+			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version ||
+				(qry.Owner != nil && item.Owner != *qry.Owner) {
 				find = true
 			}
 		}
@@ -683,6 +684,7 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
 	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_ACCOUNT_ID_IDX + MO_OFF))
+	owners := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_OWNER_IDX + MO_OFF))
 	names := bat.GetVector(catalog.MO_TABLES_REL_NAME_IDX + MO_OFF)
 	ids := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_REL_ID_IDX + MO_OFF))
 	databaseIds := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_RELDATABASE_ID_IDX + MO_OFF))
@@ -722,6 +724,7 @@ func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 		item.CPKey = append(item.CPKey, pks.GetBytesAt(i)...)
 		item.ExtraInfo = api.MustUnmarshalTblExtra(extraInfos.GetBytesAt(i))
 		item.LogicalId = logicalIds[i]
+		item.Owner = owners[i]
 		f(item)
 	}
 }

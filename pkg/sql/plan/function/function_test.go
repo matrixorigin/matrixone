@@ -1595,6 +1595,8 @@ func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 		{name: "date format can reject a date", fid: DATE_FORMAT, argCount: 2},
 		{name: "time format can reject a time", fid: TIME_FORMAT, argCount: 2},
 		{name: "invalid interval string", fid: TO_INTERVAL, argCount: 2},
+		{name: "ST_Intersects with a valid empty geometry", fid: ST_INTERSECTS, argCount: 2},
+		{name: "ST_Disjoint with a valid empty geometry", fid: ST_DISJOINT, argCount: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			args := make([]*plan.Expr, tt.argCount)
