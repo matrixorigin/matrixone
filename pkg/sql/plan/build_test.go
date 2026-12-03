@@ -5540,15 +5540,17 @@ func TestExactAccountLockScope(t *testing.T) {
 	proc := &process.Process{Ctx: t.Context()}
 	ctx.GetProcessFunc = func() *process.Process { return proc }
 	builder := &QueryBuilder{compCtx: ctx}
-	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	for _, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY} {
-		require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, table))
-		require.False(t, builder.requiresExactCatalogRows("app", table))
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Exclusive))
+		require.False(t, builder.requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, table))
 	}
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
-	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
-	require.False(t, builder.requiresExactCatalogRows("app", catalog.MOAccountTable))
-	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_TABLES))
+	require.True(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	require.False(t, builder.requiresExactAccountRows("app", catalog.MOAccountTable))
+	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MO_TABLES))
 
 	account, index := &plan.LockTarget{RequireExactRows: true}, &plan.LockTarget{}
 	node := &plan.Node{Stats: &plan.Stats{Outcnt: 2}, LockTargets: []*plan.LockTarget{account, index}}
