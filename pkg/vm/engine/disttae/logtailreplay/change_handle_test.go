@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/tidwall/btree"
 )
@@ -396,26 +397,24 @@ func TestAObjectHandleShouldReadBlock_NonEvaluablePlanFallback(t *testing.T) {
 		require.True(t, ok)
 	})
 
-	t.Run("strict non evaluable returns file not found", func(t *testing.T) {
-		handle := &AObjectHandle{
-			p: &baseHandle{changesHandle: &ChangeHandler{
-				enableCommitTSBlockPrune: true,
-				strictCommitTSBlockPrune: true,
-			}},
-			blockPlans: map[string]*aobjBlockPlan{
-				key: {
-					initialized:      true,
-					evaluable:        false,
-					shouldReadByBlks: []bool{true},
-				},
-			},
-		}
-
-		ok, err := handle.shouldReadBlock(context.Background(), obj, 0)
+	for _, policy := range []engine.SnapshotReadPolicy{
+		engine.SnapshotReadPolicyCheckpointReplay,
+		engine.SnapshotReadPolicyVisibleState,
+	} {
+		ctx := engine.WithSnapshotReadPolicy(t.Context(), policy)
+		parent := &baseHandle{changesHandle: &ChangeHandler{
+			enableCommitTSBlockPrune: true, strictCommitTSBlockPrune: true,
+		}}
+		handle := NewAObjectHandle(ctx, parent, false, types.TS{}, types.TS{}, nil, nil, nil)
+		handle.blockPlans[key] = &aobjBlockPlan{initialized: true}
+		ok, err := handle.shouldReadBlock(t.Context(), obj, 0)
 		require.False(t, ok)
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
-	})
+		if policy == engine.SnapshotReadPolicyCheckpointReplay {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+		} else {
+			require.True(t, IsCommitTSBlockNotEvaluable(err), "%v", err)
+		}
+	}
 }
 
 func TestAObjectHandleShouldReadBlock_ShortCircuits(t *testing.T) {
@@ -1781,7 +1780,7 @@ func TestShouldReadBlock(t *testing.T) {
 		ch.strictCommitTSBlockPrune = true
 		ok, err := h.shouldReadBlock(context.Background(), obj, 0)
 		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
 		require.False(t, ok)
 		delete(h.blockPlans, key)
 		ch.strictCommitTSBlockPrune = false

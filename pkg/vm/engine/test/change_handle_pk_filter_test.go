@@ -22,8 +22,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -33,6 +36,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
+
+const catalogRecoveryMemoryBudget = 16 << 20
+
+type catalogRecoveryResources struct {
+	bufferedBytes int64
+}
+
+func (*catalogRecoveryResources) NewVisibleStateStore() (engine.VisibleStateStore, error) {
+	allocator := malloc.NewSizeBoundedAllocator(malloc.GetDefault(nil), catalogRecoveryMemoryBudget, nil)
+	return databranchutils.NewVisibleStateStore(allocator)
+}
+
+func (r *catalogRecoveryResources) ReserveBuffer(bytes int64) error {
+	if bytes > catalogRecoveryMemoryBudget-r.bufferedBytes {
+		return moerr.NewMPoolCapacityNoCtxf("catalog recovery test cannot reserve %d bytes", bytes)
+	}
+	r.bufferedBytes += bytes
+	return nil
+}
+
+func (r *catalogRecoveryResources) ReleaseBuffer(bytes int64) {
+	r.bufferedBytes -= bytes
+}
 
 // Resolving a branch ancestor's creation commit reads mo_tables history with a
 // composite-PK filter. Once that history leaves the CN partition-state window,
@@ -161,6 +187,11 @@ func TestCatalogChangesPKFilterAfterPartitionGC(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := engine.WithSnapshotReadPolicy(engine.WithPKFilter(p.Ctx, filter), policy)
+			if policy == engine.SnapshotReadPolicyVisibleState {
+				resources := &catalogRecoveryResources{}
+				t.Cleanup(func() { require.Zero(t, resources.bufferedBytes) })
+				ctx = engine.WithVisibleStateRecoveryResources(ctx, resources)
+			}
 			versions, deletedKeys := collect(t, ctx)
 			require.NotEmpty(t, versions)
 			for _, version := range versions {

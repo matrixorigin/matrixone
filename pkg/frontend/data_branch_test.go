@@ -45,24 +45,24 @@ import (
 )
 
 func TestDataBranchColumnClassification(t *testing.T) {
-	require.True(t, isDataBranchUserVisibleColumn(&plan.ColDef{Name: "tenant"}))
+	require.True(t, catalog.IsUserVisibleColumn(&plan.ColDef{Name: "tenant"}))
 	require.True(t, isDataBranchWritableColumn(&plan.ColDef{Name: "tenant"}))
-	require.True(t, isDataBranchUserVisibleColumn(&plan.ColDef{
+	require.True(t, catalog.IsUserVisibleColumn(&plan.ColDef{
 		Name: "stored_total", GeneratedCol: &plan.GeneratedCol{IsStored: true},
 	}))
 	require.False(t, isDataBranchWritableColumn(&plan.ColDef{
 		Name: "stored_total", GeneratedCol: &plan.GeneratedCol{IsStored: true},
 	}))
-	require.True(t, isDataBranchUserVisibleColumn(&plan.ColDef{
+	require.True(t, catalog.IsUserVisibleColumn(&plan.ColDef{
 		Name: "virtual_total", GeneratedCol: &plan.GeneratedCol{IsStored: false},
 	}))
 	require.False(t, isDataBranchWritableColumn(&plan.ColDef{
 		Name: "virtual_total", GeneratedCol: &plan.GeneratedCol{IsStored: false},
 	}))
-	require.False(t, isDataBranchUserVisibleColumn(&plan.ColDef{Name: catalog.FakePrimaryKeyColName, Hidden: true}))
-	require.False(t, isDataBranchUserVisibleColumn(&plan.ColDef{Name: catalog.CPrimaryKeyColName, Hidden: true}))
-	require.False(t, isDataBranchUserVisibleColumn(&plan.ColDef{Name: "__mo_cbkey_006tenant003seq", Hidden: true}))
-	require.False(t, isDataBranchUserVisibleColumn(&plan.ColDef{Name: catalog.Row_ID, Hidden: true}))
+	require.False(t, catalog.IsUserVisibleColumn(&plan.ColDef{Name: catalog.FakePrimaryKeyColName, Hidden: true}))
+	require.False(t, catalog.IsUserVisibleColumn(&plan.ColDef{Name: catalog.CPrimaryKeyColName, Hidden: true}))
+	require.False(t, catalog.IsUserVisibleColumn(&plan.ColDef{Name: "__mo_cbkey_006tenant003seq", Hidden: true}))
+	require.False(t, catalog.IsUserVisibleColumn(&plan.ColDef{Name: catalog.Row_ID, Hidden: true}))
 	require.False(t, dataBranchGeneratedColumnsEqual(&plan.GeneratedCol{}, &plan.GeneratedCol{}))
 	require.True(t, dataBranchGeneratedColumnsEqual(
 		&plan.GeneratedCol{OriginString: "tenant * 2", IsStored: true},
@@ -1710,7 +1710,7 @@ func TestDataBranchGeneratedColumnsLogicallyEqualBoundaries(t *testing.T) {
 	}
 	resolveByName := func(def *plan.TableDef) dataBranchEndpointColumnResolver {
 		return func(col *plan.ColDef) *plan.ColDef {
-			return dataBranchColumnDefByLogicalName(def, col)
+			return catalog.FindLineageColumnByName(def, col)
 		}
 	}
 
@@ -2132,7 +2132,7 @@ func TestValidateDataBranchColumnLineage(t *testing.T) {
 		// Endpoint schemas alone are indistinguishable from a rename. The
 		// ALTER producer rejects this DROP+ADD shape before publishing the
 		// lineage edge; this assertion documents the remaining local signal.
-		require.Same(t, previousDef.Cols[1], dataBranchColumnDefByRenameIdentity(
+		require.Same(t, previousDef.Cols[1], catalog.FindRenamedLineageColumn(
 			previousDef, currentDef, currentDef.Cols[1],
 		))
 	})
@@ -2144,7 +2144,7 @@ func TestValidateDataBranchColumnLineage(t *testing.T) {
 		modified := col("a", 1, 0)
 		modified.NotNull = true
 		currentDef := tableDef(renamed, modified)
-		require.Same(t, previousDef.Cols[1], dataBranchColumnDefByRenameIdentity(
+		require.Same(t, previousDef.Cols[1], catalog.FindRenamedLineageColumn(
 			previousDef, currentDef, renamed,
 		))
 	})
@@ -2153,7 +2153,7 @@ func TestValidateDataBranchColumnLineage(t *testing.T) {
 		previousDef := tableDef(col("a", 1, 0), col("b", 2, 1))
 		renamed := col("bb", 1, 0)
 		currentDef := tableDef(col("a", 2, 1), renamed)
-		require.Nil(t, dataBranchColumnDefByRenameIdentity(
+		require.Nil(t, catalog.FindRenamedLineageColumn(
 			previousDef, currentDef, renamed,
 		))
 	})
@@ -2204,7 +2204,7 @@ func TestCheckSchemaCompatibility_AllowsStableIdentityRename(t *testing.T) {
 			if baseCol := endpointColumns[strings.ToLower(targetCol.Name)]; baseCol != nil {
 				return baseCol
 			}
-			return dataBranchColumnDefByLogicalName(baseDef, targetCol)
+			return catalog.FindLineageColumnByName(baseDef, targetCol)
 		},
 	)
 	require.NoError(t, err)
