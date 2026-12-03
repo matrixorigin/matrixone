@@ -298,7 +298,7 @@ func (s *signedHTTPFileService) readEntry(ctx context.Context, target string, en
 	// ReadCloserForRead means the caller has opted into streaming. Transfer
 	// response-body ownership instead of materializing the object in the CN.
 	// The combined writer/cache forms retain their historical eager semantics.
-	if entry.ReadCloserForRead != nil && entry.WriterForRead == nil && entry.ToCacheData == nil {
+	if entry.ReadCloserForRead != nil && entry.WriterForRead == nil && entry.ToCacheData.Decode == nil {
 		entry.Data = nil
 		stream := &signedHTTPResponseReadCloser{reader: reader, body: resp.Body}
 		runtime.SetFinalizer(stream, func(stream *signedHTTPResponseReadCloser) {
@@ -308,7 +308,7 @@ func (s *signedHTTPFileService) readEntry(ctx context.Context, target string, en
 		closeBody = false
 		return nil
 	}
-	if entry.WriterForRead != nil && entry.ReadCloserForRead == nil && entry.ToCacheData == nil {
+	if entry.WriterForRead != nil && entry.ReadCloserForRead == nil && entry.ToCacheData.Decode == nil {
 		entry.Data = nil
 		n, err := io.Copy(entry.WriterForRead, reader)
 		if err != nil {
@@ -404,8 +404,8 @@ func fillReadEntry(ctx context.Context, entry *fileservice.IOEntry, data []byte)
 		// second full-response allocation at the materialization boundary.
 		entry.Data = data
 	}
-	if entry.ToCacheData != nil {
-		cacheData, err := entry.ToCacheData(ctx, bytes.NewReader(data), data, fileservice.DefaultCacheDataAllocator())
+	if entry.ToCacheData.Decode != nil {
+		cacheData, err := entry.ToCacheData.Decode(ctx, bytes.NewReader(data), data, fileservice.DefaultCacheDataAllocator())
 		if err != nil {
 			return err
 		}

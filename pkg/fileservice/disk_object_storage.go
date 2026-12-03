@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -187,9 +188,14 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 	if min != nil {
 		pos, err := f.Seek(*min, io.SeekStart)
 		if err != nil {
-			return nil, err
-		}
-		if pos != *min {
+			// Some filesystems reject very large seek offsets even when the
+			// requested position is known to lie beyond a regular file's EOF.
+			info, statErr := f.Stat()
+			if !errors.Is(err, syscall.EINVAL) || statErr != nil || !info.Mode().IsRegular() || *min <= info.Size() {
+				return nil, err
+			}
+			reader = strings.NewReader("")
+		} else if pos != *min {
 			return nil, moerr.NewEmptyRangeNoCtx(key)
 		}
 	}

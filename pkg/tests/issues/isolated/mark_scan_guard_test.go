@@ -41,6 +41,7 @@ func TestSingleCNQueryPlans(t *testing.T) {
 	require.NoError(t, err)
 	t.Run("MarkScanGuardSQL", func(t *testing.T) { testMarkScanGuardSQL(t, cn) })
 	t.Run("PointIndexSelectionAfterAnalyze", func(t *testing.T) { testPointIndexSelectionAfterAnalyze(t, cn) })
+	t.Run("AnalyzedIndexCorrelation", func(t *testing.T) { testAnalyzedIndexCorrelation(t, cn) })
 	t.Run("ReplaceCompositeKeyPrunesFlushedObjects", func(t *testing.T) { testReplaceCompositeKeyPrunesFlushedObjects(t, cn) })
 }
 

@@ -36,6 +36,64 @@ import (
 // Tests for prepareIvfIndexContext
 // ============================================================================
 
+func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
+	const query = "select id from equi_chunks%s order by l2_distance(v,%s) limit 2%s"
+	for _, tc := range []struct {
+		name, source, probe, hint string
+		indexed                   bool
+	}{
+		{"literal", "", "'[0,0]'", "", true},
+		{"force", "", "'[0,0]'", " by rank with option 'mode=force'", false},
+		{"null_probe", "", "cast(null as vecf32(2))", "", false},
+		{"wrong_width", "", "'[0,0,0]'", "", false},
+		{"historical", " {MO_TS = 1}", "'[0,0]'", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.source, tc.probe, tc.hint), false, false, func(ctx *customMockCompilerContext) {
+				ctx.tables["equi_chunks"].Cols[1].Typ.NotNullable = false
+			})
+			require.Equal(t, tc.indexed, len(equiVectorSearchNodes(q)) != 0)
+		})
+	}
+}
+
+func TestIvfNullableSourceDefaultAutoKeepsOriginalPlan(t *testing.T) {
+	const sql = "select id from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+	q := equiVectorPlanFixture(t, sql, false, true, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ.NotNullable = false
+	})
+	require.Empty(t, equiVectorSearchNodes(q))
+}
+
+func TestIvfNullableSourceCandidateAndScore(t *testing.T) {
+	for _, tc := range []struct {
+		name, projection            string
+		quantized, floatPK, indexed bool
+	}{
+		{"lossless_score", "id, l2_distance(v,'[0,0]')", false, false, true},
+		{"lossy_score", "id, l2_distance(v,'[0,0]')", true, false, false},
+		{"lossy_id_only", "id", true, false, true},
+		{"floating_pk", "id", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := fmt.Sprintf("select %s from equi_chunks order by l2_distance(v,'[0,0]') limit 2", tc.projection)
+			q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+				table := ctx.tables["equi_chunks"]
+				table.Cols[1].Typ.NotNullable = false
+				if tc.floatPK {
+					table.Cols[0].Typ = plan.Type{Id: int32(types.T_float64), NotNullable: true}
+				}
+				if tc.quantized {
+					for _, index := range table.Indexes {
+						index.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1","quantization":"bf16"}`
+					}
+				}
+			})
+			require.Equal(t, tc.indexed, len(equiVectorSearchNodes(q)) != 0)
+		})
+	}
+}
+
 func makeConsistentIvfMultiTableIndexForTest(indexName, idxAlgoParams string, parts []string) *MultiTableIndex {
 	clonedParts := append([]string(nil), parts...)
 	return &MultiTableIndex{

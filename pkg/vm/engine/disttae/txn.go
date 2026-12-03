@@ -2720,8 +2720,15 @@ func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, of
 // Spilled data and tombstone files also have workspace entries. Deletes of
 // uncommitted block rows are covered by the entries that added those blocks.
 func (txn *Transaction) HasTableWrites(tableID uint64) bool {
+	return txn.tableMayHaveWrites(tableID, math.MaxInt)
+}
+
+func (txn *Transaction) tableMayHaveWrites(tableID uint64, maxEntries int) bool {
 	txn.Lock()
 	defer txn.Unlock()
+	if len(txn.writes) > maxEntries {
+		return true
+	}
 	for _, entry := range txn.writes {
 		if entry.tableId == tableID && entry.bat != nil && !entry.bat.IsEmpty() {
 			return true

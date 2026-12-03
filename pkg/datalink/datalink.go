@@ -343,13 +343,7 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 	var r io.ReadCloser
 	vec := fileservice.IOVector{
 		FilePath: readPath,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            d.Offset, //0 - default
-				Size:              d.Size,   //-1 - default
-				ReadCloserForRead: &r,
-			},
-		},
+		Entries:  []fileservice.IOEntry{fileservice.ReadAtMostEntry(d.Offset, d.Size, &r)},
 	}
 	err = etl.Read(ctx, &vec)
 	if err == nil {

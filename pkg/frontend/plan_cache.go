@@ -22,10 +22,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+type cachedStatement struct {
+	stmt       tree.Statement
+	plan       *plan.Plan
+	indexStats []indexPrefixDependency
+}
+
 type cachedPlan struct {
 	sql             string
-	stmts           []tree.Statement
-	plans           []*plan.Plan
+	statements      []cachedStatement
 	protocolVersion int64
 	invalid         bool
 }
@@ -43,55 +48,90 @@ func newPlanCache(capacity int) *planCache {
 	}
 }
 
-func freeStmts(stmts []tree.Statement) {
-	for i, stmt := range stmts {
-		if stmt == nil {
-			continue
+func (cp *cachedPlan) freeStmts() {
+	for i := range cp.statements {
+		if stmt := cp.statements[i].stmt; stmt != nil {
+			stmt.Free()
 		}
-		stmt.Free()
-		stmts[i] = nil
 	}
+	cp.statements = nil
 }
 
-func (pc *planCache) cache(sql string, stmts []tree.Statement, plans []*plan.Plan, versions ...int64) {
-	protocolVersion := currentProtocolVersion(nil)
-	if len(versions) > 0 {
-		protocolVersion = versions[0]
-	}
+func (pc *planCache) cache(cp *cachedPlan) {
 	if pc.cachePool == nil {
 		pc.cachePool = make(map[string]*list.Element)
 		pc.lruList = list.New()
 	}
-	for i := range stmts {
-		if plans[i] == nil {
-			// can not cache and clean all stmts
-			freeStmts(stmts)
-			return
-		}
-	}
-	if element, ok := pc.cachePool[sql]; ok {
-		freeStmts(element.Value.(*cachedPlan).stmts)
-		element.Value = &cachedPlan{
-			sql:             sql,
-			stmts:           stmts,
-			plans:           plans,
-			protocolVersion: protocolVersion,
-		}
+	if element := pc.cachePool[cp.sql]; element != nil {
+		element.Value.(*cachedPlan).freeStmts()
+		element.Value = cp
 		pc.lruList.MoveToFront(element)
 		return
 	}
-	element := pc.lruList.PushFront(&cachedPlan{
-		sql:             sql,
-		stmts:           stmts,
-		plans:           plans,
-		protocolVersion: protocolVersion,
-	})
-	pc.cachePool[sql] = element
+	pc.cachePool[cp.sql] = pc.lruList.PushFront(cp)
 	if pc.lruList.Len() > pc.capacity {
-		toRemove := pc.lruList.Back()
-		pc.lruList.Remove(toRemove)
-		delete(pc.cachePool, toRemove.Value.(*cachedPlan).sql)
-		freeStmts(toRemove.Value.(*cachedPlan).stmts)
+		pc.remove(pc.lruList.Back().Value.(*cachedPlan).sql)
+	}
+}
+
+// Keep the cached ASTs on hits. A reparse can replace a stale entry once the
+// whole request succeeds with its own ASTs and cacheable plans.
+func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, protocolVersion int64) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	pc := ses.planCache
+	if pc == nil || sql == "" {
+		return
+	}
+	if elem := pc.cachePool[sql]; elem != nil {
+		if cached := elem.Value.(*cachedPlan); !cached.invalid {
+			cached.refresh(cws, protocolVersion)
+			return
+		}
+	}
+
+	for _, cw := range cws {
+		tcw, ok := cw.(*TxnComputationWrapper)
+		if !ok || tcw.stmtBorrowed || tcw.protocolVersion != protocolVersion || !checkNodeCanCache(tcw.plan) {
+			return
+		}
+	}
+	entry := &cachedPlan{sql: sql, protocolVersion: protocolVersion, statements: make([]cachedStatement, len(cws))}
+	for i, cw := range cws {
+		tcw := cw.(*TxnComputationWrapper)
+		entry.statements[i] = cachedStatement{stmt: tcw.stmt, plan: tcw.plan, indexStats: tcw.indexStats}
+		tcw.stmtBorrowed = true
+	}
+	pc.cache(entry)
+}
+
+// Each cached AST keeps its ownership and protocol. A cache-only sample
+// cannot replace the last reusable plan.
+func (cp *cachedPlan) refresh(cws []ComputationWrapper, protocolVersion int64) {
+	if cp.protocolVersion != protocolVersion || len(cp.statements) != len(cws) {
+		return
+	}
+	for i, cw := range cws {
+		slot := &cp.statements[i]
+		if len(slot.indexStats) == 0 || slot.plan == cw.Plan() {
+			continue
+		}
+		tcw, ok := cw.(*TxnComputationWrapper)
+		if ok && tcw.stmtBorrowed && tcw.stmt == slot.stmt && tcw.protocolVersion == protocolVersion && checkNodeCanCache(tcw.plan) {
+			slot.plan, slot.indexStats = tcw.plan, tcw.indexStats
+		}
+	}
+}
+
+// The active request may still use this entry's ASTs. Retire them when a
+// successful reparse installs its own ASTs or when the next request looks up the SQL.
+func (ses *Session) invalidateCachedPlan(sql string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if pc := ses.planCache; pc != nil {
+		if elem := pc.cachePool[sql]; elem != nil {
+			elem.Value.(*cachedPlan).invalid = true
+		}
 	}
 }
 
@@ -105,7 +145,7 @@ func (pc *planCache) remove(sql string) {
 	}
 	pc.lruList.Remove(element)
 	delete(pc.cachePool, sql)
-	freeStmts(element.Value.(*cachedPlan).stmts)
+	element.Value.(*cachedPlan).freeStmts()
 }
 
 // get gets a cached plan by its sql
@@ -125,18 +165,12 @@ func (pc *planCache) get(sql string) *cachedPlan {
 	return nil
 }
 
-func (pc *planCache) isCached(sql string) bool {
-	if pc.cachePool == nil {
-		return false
-	}
-	_, isCached := pc.cachePool[sql]
-	return isCached
-}
-
 func (pc *planCache) invalidateForeignKeyDeletePlans() {
 	for _, element := range pc.cachePool {
 		cached := element.Value.(*cachedPlan)
-		if !cached.invalid && slices.ContainsFunc(cached.plans, deletePlanDependsOnForeignKeyChecks) {
+		if !cached.invalid && slices.ContainsFunc(cached.statements, func(stmt cachedStatement) bool {
+			return deletePlanDependsOnForeignKeyChecks(stmt.plan)
+		}) {
 			// Keep the entry resident until lookup so the current request
 			// retains its borrowed ASTs and cannot cache them a second time.
 			cached.invalid = true
@@ -165,7 +199,7 @@ func (pc *planCache) clean() {
 		toRemove := pc.lruList.Front()
 		pc.lruList.Remove(toRemove)
 		delete(pc.cachePool, toRemove.Value.(*cachedPlan).sql)
-		freeStmts(toRemove.Value.(*cachedPlan).stmts)
+		toRemove.Value.(*cachedPlan).freeStmts()
 	}
 	pc.lruList = nil
 	pc.cachePool = nil

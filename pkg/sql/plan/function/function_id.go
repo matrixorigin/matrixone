@@ -837,13 +837,15 @@ const (
 	// IVF_F32_L2_SCORE is built directly by the IVF planner.
 	IVF_F32_L2_SCORE = 641
 
-	FUNCTION_END_NUMBER = 642
+	INDEX_PREFIX_FREQUENCIES = 642
+	FUNCTION_END_NUMBER      = 643
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
+	"_index_prefix_frequencies":    INDEX_PREFIX_FREQUENCIES,
 	"_first_row":                   FIRST_ROW,
 	defines.IvfExactPkInName:       IVF_EXACT_PK_IN,
 	// operators
