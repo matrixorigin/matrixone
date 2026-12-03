@@ -133,22 +133,19 @@ func (i *IOVector) resetCacheAdmission() {
 	}
 }
 
-func (m *MemCache) prepareDecodeAllocation(v *IOVector) {
-	mode := cacheAllocationNormal
-	if v.Policy.Any(MemoryCacheNoEvict) {
-		mode = cacheAllocationNoEvict
+func memoryDecodeMode(policy Policy) cacheAllocationMode {
+	if policy.Any(SkipMemoryCacheWrites) {
+		return cacheAllocationTransient
 	}
-	if v.Policy.Any(SkipMemoryCacheWrites) {
-		mode = cacheAllocationTransient
+	if policy.Any(MemoryCacheNoEvict) {
+		return cacheAllocationNoEvict
 	}
-	if mode == cacheAllocationNormal {
-		return
-	}
-	for idx := range v.Entries {
-		entry := &v.Entries[idx]
-		if !entry.done {
-			entry.cacheAdmissionOwner = m
-			entry.cacheAllocationMode = mode
-		}
+	return cacheAllocationNormal
+}
+
+func (m *MemCache) setDecodeAllocation(entry *IOEntry, mode cacheAllocationMode) {
+	if entry.ToCacheData.Decode != nil && mode != cacheAllocationNormal {
+		entry.cacheAdmissionOwner = m
+		entry.cacheAllocationMode = mode
 	}
 }

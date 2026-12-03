@@ -515,6 +515,66 @@ func testS3FS(
 
 }
 
+func TestS3FSLateReadObservesDeletionByAnotherInstance(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
+			ctx := t.Context()
+			args := ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}
+			newFS := func() *S3FS {
+				t.Helper()
+				cfg := CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}
+				if disk {
+					cfg.DiskCapacity = ptrTo[toml.ByteSize](1 << 20)
+					cfg.DiskPath = ptrTo(t.TempDir())
+				}
+				fs, err := NewS3FS(ctx, args, cfg, nil, false, false)
+				require.NoError(t, err)
+				t.Cleanup(func() { fs.Close(context.Background()) })
+				fs.SetAsyncUpdate(false)
+				return fs
+			}
+			writer, reader := newFS(), newFS()
+			write := func(value string) {
+				t.Helper()
+				require.NoError(t, writer.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{
+					Size: 3, Data: []byte(value),
+				}}}))
+			}
+			read := func(policy Policy) *IOVector {
+				v := &IOVector{FilePath: "object", Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{{
+					Size: 3, ToCacheData: CacheOriginalData,
+				}}}
+				t.Cleanup(v.ReleaseReadResultOnError)
+				return v
+			}
+			write("old")
+			late := read(MemoryCacheNoEvict)
+			require.NoError(t, reader.Read(ctx, late))
+			require.Equal(t, "old", string(late.Entries[0].CachedData.Bytes()))
+			require.Equal(t, Policy(MemoryCacheNoEvict|SkipFullFilePreloads), late.Policy)
+			probe := read(0)
+			require.NoError(t, reader.ReadCache(ctx, probe))
+			// Prime an ordinary entry too. An unprotected late read must
+			// observe storage even if a different reader populated the cache.
+			require.NoError(t, reader.Read(ctx, read(0)))
+			hit := read(0)
+			require.NoError(t, reader.Read(ctx, hit))
+			require.True(t, hit.Entries[0].WasFromCache())
+			require.NoError(t, writer.Delete(ctx, "object"))
+			for _, policy := range []Policy{SkipAllCache, MemoryCacheNoEvict} {
+				err := reader.Read(ctx, read(policy))
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+			}
+			write("new")
+			current := read(MemoryCacheNoEvict)
+			require.NoError(t, reader.Read(ctx, current))
+			require.Equal(t, "new", string(current.Entries[0].CachedData.Bytes()))
+			require.False(t, current.Entries[0].WasFromCache())
+			require.Nil(t, probe.Entries[0].CachedData, "the unprotected read must not publish a decoded value")
+		})
+	}
+}
+
 // Delete can finish while a decoder still holds the old bytes. That reader
 // may finish, but subsequent readers must see the deletion and the new file.
 func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
@@ -532,9 +592,9 @@ func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { fs.Close(context.Background()) })
 
-			for _, policy := range []Policy{0, MemoryCacheNoEvict} {
+			for _, policy := range []Policy{0, MemoryCacheNoEvict | PinnedObjectLifetime} {
 				path := "ordinary"
-				if policy == MemoryCacheNoEvict {
+				if policy.Any(MemoryCacheNoEvict) {
 					path = "late"
 				}
 				t.Run(path, func(t *testing.T) {

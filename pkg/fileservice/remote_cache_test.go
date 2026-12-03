@@ -434,7 +434,7 @@ func TestRemoteCache(t *testing.T) {
 			if mask == 0x30 {
 				descriptor = "" // The converter must run without publishing a value.
 			}
-			src := IOVector{FilePath: "foo", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{
+			src := IOVector{FilePath: "foo", Policy: MemoryCacheNoEvict | PinnedObjectLifetime, Entries: []IOEntry{{
 				Size: 2, CachedDataSize: 2,
 				ToCacheData: CacheDataConstructor{Format: descriptor, Decode: func(ctx context.Context, _ io.Reader, b []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					return alloc.CopyToCacheData(ctx, []byte{b[0] ^ mask, b[1] ^ mask}), nil

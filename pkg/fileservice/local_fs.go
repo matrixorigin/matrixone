@@ -387,6 +387,8 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	defer func() {
 		if err != nil {
 			_ = f.Close()
+		}
+		if !replace || err != nil {
 			_ = os.Remove(f.Name())
 		}
 	}()
@@ -430,15 +432,18 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
-	// move
-	if err := os.Rename(f.Name(), nativePath); err != nil {
+	if replace {
+		if err := os.Rename(f.Name(), nativePath); err != nil {
+			return 0, err
+		}
+		if l.diskCache != nil || l.memCache != nil {
+			defer func() {
+				// The replacement is already visible even if syncing the directory fails.
+				err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
+			}()
+		}
+	} else if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
 		return 0, err
-	}
-	if replace && (l.diskCache != nil || l.memCache != nil) {
-		defer func() {
-			// The replacement is already visible even if syncing the directory fails.
-			err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
-		}()
 	}
 
 	if err := l.syncDir(parentDir); err != nil {
@@ -1087,11 +1092,10 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
+	if _, err := os.Stat(nativePath); err == nil {
 		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 
 	f, err := os.CreateTemp(
@@ -1101,22 +1105,16 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}
-	}()
-
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
 
 	return &writeCloser{
 		w: fileWithChecksum,
-		closeFunc: func() error {
-			// put
+		closeFunc: sync.OnceValue(func() error {
 			defer put.Put()
+			defer os.Remove(f.Name())
 			// sync
 			if err := f.Sync(); err != nil {
+				_ = f.Close()
 				return err
 			}
 			fadviseDontNeed(f, 0, 0)
@@ -1126,21 +1124,25 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 			}
 			// ensure parent dir
 			parentDir, _ := filepath.Split(nativePath)
-			err = l.ensureDir(parentDir)
-			if err != nil {
+			if err := l.ensureDir(parentDir); err != nil {
 				return err
 			}
-			// move
-			if err := os.Rename(f.Name(), nativePath); err != nil {
+			if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
 				return err
 			}
-			// sync parent dir
-			if err := l.syncDir(parentDir); err != nil {
-				return err
-			}
-			return nil
-		},
+			return l.syncDir(parentDir)
+		}),
 	}, nil
+}
+
+// linkLocalFile publishes a complete temporary file without replacing an
+// existing name, using the filesystem's own alias equivalence.
+func linkLocalFile(tempPath, nativePath, logicalPath string) error {
+	err := os.Link(tempPath, nativePath)
+	if os.IsExist(err) {
+		return moerr.NewFileAlreadyExistsNoCtx(logicalPath)
+	}
+	return err
 }
 
 func (l *LocalFS) ensureDir(nativePath string) error {

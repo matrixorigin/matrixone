@@ -38,6 +38,68 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
+	for _, create := range []string{"Write", "NewWriter"} {
+		t.Run(create, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			fs, err := NewLocalFS(ctx, "local", root, CacheConfig{
+				MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+			}, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+
+			read := func(policy Policy) *IOVector {
+				v := &IOVector{FilePath: "dir/object", Policy: policy, Entries: []IOEntry{{
+					Size: 3, ToCacheData: CacheOriginalData,
+				}}}
+				t.Cleanup(v.Release)
+				require.NoError(t, fs.Read(ctx, v))
+				return v
+			}
+			publishWinner := func() {
+				t.Helper()
+				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "dir/object", Entries: []IOEntry{{
+					Size: 3, Data: []byte("old"),
+				}}}))
+				require.Equal(t, "old", string(read(MemoryCacheNoEvict).Entries[0].CachedData.Bytes()))
+			}
+
+			if create == "Write" {
+				reader := strings.NewReader("new")
+				// The losing write has already passed its existence check when
+				// the first input read publishes the winner.
+				publish := sync.OnceFunc(publishWinner)
+				err = fs.Write(ctx, IOVector{FilePath: "local:/dir/./object", Entries: []IOEntry{{
+					Size: 3, ReaderForWrite: readerFunc(func(p []byte) (int, error) {
+						publish()
+						return reader.Read(p)
+					}),
+				}}})
+			} else {
+				writer, openErr := fs.NewWriter(ctx, "local:/dir/./object")
+				require.NoError(t, openErr)
+				closeWriter := sync.OnceValue(writer.Close)
+				t.Cleanup(func() { _ = closeWriter() })
+				n, writeErr := io.WriteString(writer, "new")
+				require.NoError(t, writeErr)
+				require.Equal(t, 3, n)
+				publishWinner()
+				err = closeWriter()
+			}
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			direct := read(SkipAllCache)
+			cached := read(MemoryCacheNoEvict)
+			require.Equal(t, "old", string(direct.Entries[0].CachedData.Bytes()))
+			require.True(t, cached.Entries[0].WasFromCache())
+			require.Equal(t, direct.Entries[0].CachedData.Bytes(), cached.Entries[0].CachedData.Bytes())
+			staging, err := filepath.Glob(filepath.Join(root, ".tmp.*"))
+			require.NoError(t, err)
+			require.Empty(t, staging)
+		})
+	}
+}
+
 func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 	for _, operation := range []string{"replace", "mutate", "partial-mutate"} {
 		t.Run(operation, func(t *testing.T) {

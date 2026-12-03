@@ -30,6 +30,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIneligibleDecodeRetainsWarmMemoryEntry(t *testing.T) {
+	ctx := t.Context()
+	const size = 1 << 20
+	fs, err := NewLocalFS(ctx, "test", t.TempDir(), CacheConfig{
+		MemoryCapacity: ptrTo[toml.ByteSize](size),
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	for _, path := range []string{"warm", "transient"} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: 1, Data: []byte("x"),
+		}}}))
+	}
+	decode := func(ctx context.Context, _ io.Reader, raw []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+		data := alloc.AllocateCacheData(ctx, size)
+		data.Bytes()[0] = raw[0]
+		return data, nil
+	}
+	read := func(path, format string) *IOVector {
+		t.Helper()
+		v := &IOVector{FilePath: path, Entries: []IOEntry{{
+			Size: 1, CachedDataSize: size, ToCacheData: CacheDataConstructor{Format: format, Decode: decode},
+		}}}
+		t.Cleanup(v.ReleaseReadResultOnError)
+		require.NoError(t, fs.Read(ctx, v))
+		require.Equal(t, byte('x'), v.Entries[0].CachedData.Bytes()[0])
+		return v
+	}
+	read("warm", "expanded").ReleaseReadResultOnError()
+	for range 2 {
+		oneShot := read("transient", "")
+		require.False(t, oneShot.Entries[0].WasFromCache())
+		oneShot.ReleaseReadResultOnError()
+		require.True(t, read("warm", "expanded").Entries[0].WasFromCache())
+	}
+}
+
 func TestLocalFSNoEvictScanRetainsFittingPrefix(t *testing.T) {
 	ctx := context.Background()
 	backing := DefaultCacheDataAllocator().(*bytesAllocator).BackingSize(3)
@@ -260,7 +297,8 @@ func TestNoEvictSharedDecodeDiskConversion(t *testing.T) {
 		require.NoError(t, fs.Read(ctx, v))
 		require.Same(t, fs.diskCache, v.Entries[0].fromCache)
 	}
-	first, second := vector(MemoryCacheNoEvict), vector(MemoryCacheNoEvict)
+	const policy Policy = MemoryCacheNoEvict | PinnedObjectLifetime
+	first, second := vector(policy), vector(policy)
 	t.Cleanup(first.Release)
 	t.Cleanup(second.Release)
 	read(first)

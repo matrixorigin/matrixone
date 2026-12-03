@@ -31,6 +31,9 @@ const (
 	ReplayDataForDiskCache
 	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
 	MemoryCacheNoEvict
+	// PinnedObjectLifetime allows S3FS to use caches for a late read. The caller
+	// holds the object's lifetime through the read, and its name is write-once.
+	PinnedObjectLifetime
 )
 
 const (

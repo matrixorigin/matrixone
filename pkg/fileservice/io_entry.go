@@ -45,7 +45,11 @@ func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.Cac
 		}
 	}
 	return fscache.CacheKey{Path: path, Offset: e.Offset, Sz: e.Size, Representation: format},
-		format != "" && len(format) <= maxDecodeCodecBytes
+		cacheableFormat(format)
+}
+
+func cacheableFormat(format string) bool {
+	return format != "" && len(format) <= maxDecodeCodecBytes
 }
 
 func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {

@@ -727,14 +727,23 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
+	skipSharedCaches := vector.Policy.Any(MemoryCacheNoEvict) && !vector.Policy.Any(PinnedObjectLifetime)
+	extraCaches := vector.Caches
+	if skipSharedCaches {
+		// Another FileService can change a shared path without retiring our caches.
+		policy := vector.Policy
+		vector.Policy |= SkipAllCache | SkipFullFilePreloads
+		defer func() { vector.Policy = policy }()
+		extraCaches = nil
+	}
 	var source *cacheRead
 	defer func() { source.release() }()
-	if len(vector.Caches) > 0 {
+	if len(extraCaches) > 0 {
 		source = beginCacheRead(vector, s.memCache, s.diskCache)
 	}
 	vector.resetCacheAdmission()
 
-	for _, cache := range vector.Caches {
+	for _, cache := range extraCaches {
 
 		t0 := time.Now()
 		LogEvent(ctx, str_read_vector_Caches_begin)
@@ -894,7 +903,7 @@ read_disk_cache:
 
 	}
 
-	if s.remoteCache != nil {
+	if s.remoteCache != nil && !skipSharedCaches {
 		t0 := time.Now()
 		LogEvent(ctx, str_read_remote_cache_Caches_begin)
 		err := readCache(ctx, s.remoteCache, vector)

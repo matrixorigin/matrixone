@@ -1051,7 +1051,7 @@ func TestCompressedColumnAndRawExtentUseDistinctCacheKeys(t *testing.T) {
 					require.NoError(t, fs.Write(ctx, fileservice.IOVector{
 						FilePath: first, Entries: []fileservice.IOEntry{{Size: int64(len(raw)), Data: raw}},
 					}))
-					const policy fileservice.Policy = fileservice.MemoryCacheNoEvict
+					const policy fileservice.Policy = fileservice.MemoryCacheNoEvict | fileservice.PinnedObjectLifetime
 					read := func(representation string, hit bool) {
 						t.Helper()
 						var v fileservice.IOVector
