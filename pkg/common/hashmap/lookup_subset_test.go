@@ -31,7 +31,7 @@ func TestLookupSubsetNoExtraOwnership(t *testing.T) {
 	require.NoError(t, e)
 	defer m.Free()
 	typ := types.T_int32.ToType()
-	v := vector.NewVec(typ)
+	v := vector.NewVec(typ, mp)
 	defer v.Free(mp)
 	data := make([]int32, 2*UnitLimit+3)
 	for i := range data {
@@ -41,7 +41,7 @@ func TestLookupSubsetNoExtraOwnership(t *testing.T) {
 	data[24] = math.MaxInt32
 	require.NoError(t, vector.AppendFixedList(v, data, nil, mp))
 	v.GetNulls().Add(2, 20, 29, 49)
-	build := vector.NewVec(typ)
+	build := vector.NewVec(typ, mp)
 	defer build.Free(mp)
 	require.NoError(t, vector.AppendFixedList(build, []int32{-19, -5, 0, 3, 8, 11, math.MinInt32, math.MaxInt32}, nil, mp))
 	b := m.NewIterator()
@@ -77,9 +77,6 @@ func TestLookupSubsetNoExtraOwnership(t *testing.T) {
 	allocations := testing.AllocsPerRun(100, func() { FindInt32Subset(c, v, 1, UnitLimit, mask) })
 	require.Zero(t, allocations)
 	require.Equal(t, before, mp.CurrNB())
-	v.GetGrouping().Add(2)
-	require.False(t, ready(v, 1, 3))
-	v.GetGrouping().Clear()
 	constV, e := vector.NewConstFixed(typ, int32(1), UnitLimit, mp)
 	require.NoError(t, e)
 	require.False(t, ready(constV, 1, 3))

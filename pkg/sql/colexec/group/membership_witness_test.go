@@ -39,8 +39,8 @@ func TestMembershipWitnessRawSpill(t *testing.T) {
 			for b := range 10 {
 				in := batch.NewWithSize(2)
 				inputs = append(inputs, in)
-				in.Vecs[0] = vector.NewVec(types.T_int32.ToType())
-				in.Vecs[1] = vector.NewVec(types.T_date.ToType())
+				in.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+				in.Vecs[1] = vector.NewVec(types.T_date.ToType(), proc.Mp())
 				for i := range 1024 {
 					x, y := int32(i%2), int32(i%4)
 					nul := i%127 == 0

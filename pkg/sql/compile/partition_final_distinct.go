@@ -57,6 +57,7 @@ func finalDistinctKey(n, child *plan.Node) (int32, float64, float64) {
 			key.Typ.Width != in.Typ.Width || key.Typ.Scale != in.Typ.Scale {
 			return -1, 0, 0
 		}
+		// typeswitch:partial only DATE and integer routing keys have a proven hash representation here.
 		switch types.T(key.Typ.Id) {
 		case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_date:

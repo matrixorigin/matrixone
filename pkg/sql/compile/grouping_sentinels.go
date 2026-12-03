@@ -25,7 +25,11 @@ import (
 // NULLs with every plan flag active. This is a local equality-domain check,
 // not an additional wire protocol requirement.
 func queryMayProduceGroupingSentinels(q *plan.Query) bool {
-	return queryNeedsGroupingTransport(q) || slices.ContainsFunc(q.GetNodes(), func(n *plan.Node) bool {
-		return n != nil && plan2.IsSortRollupOption(n.ExtraOptions)
+	return slices.ContainsFunc(q.GetNodes(), func(n *plan.Node) bool {
+		if n == nil {
+			return false
+		}
+		_, expanded := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+		return expanded || slices.Contains(n.GroupingFlag, false) || plan2.IsSortRollupOption(n.ExtraOptions)
 	})
 }

@@ -29,7 +29,7 @@ func FindInt32Subset(iter Iterator, vec *vector.Vector, start, n int, mask []uin
 	i, ok := iter.(*intHashMapIterator)
 	if !ok || i == nil || i.mp == nil || i.mp.hasNull || n <= 0 || n > UnitLimit ||
 		cap(i.keys) < n || cap(i.keyOffs) < n || vec == nil || vec.GetType().Oid != types.T_int32 ||
-		vec.IsConst() || vec.IsDictionary() || vec.HasGrouping() || start < 0 ||
+		vec.IsConst() || start < 0 ||
 		start > vec.Length()-n || (mask != nil && len(mask) < n) {
 		return nil, nil, false
 	}

@@ -65,27 +65,24 @@ func (g *Group) releaseMembership() {
 		return
 	}
 	if m.keyState != nil {
-		m.keyState.Free(g.ctr.mp)
+		m.keyState.Free(g.ctr.groupByMP())
 	}
 	if m.flagState != nil {
-		m.flagState.Free(g.ctr.mp)
+		m.flagState.Free(g.ctr.groupByMP())
 	}
 	if m.compact != nil {
-		m.compact.Clean(g.ctr.mp)
+		m.compact.Clean(g.ctr.groupByMP())
 	}
 	g.membership = nil
 }
 
 func (g *Group) activateMembership() bool {
 	m := g.membership
-	m.keyState = vector.NewOffHeapVecWithType(types.T_uint64.ToType())
-	m.flagState = vector.NewOffHeapVecWithType(types.T_uint8.ToType())
+	mp := g.ctr.groupByMP()
+	m.keyState = vector.NewVec(types.T_uint64.ToType(), mp)
+	m.flagState = vector.NewVec(types.T_uint8.ToType(), mp)
 	for _, v := range []*vector.Vector{m.keyState, m.flagState} {
-		if err := v.SetAllocationAccount(g.ctr.groupByAllocation); err != nil {
-			g.releaseMembership()
-			return false
-		}
-		if err := v.PreExtend(witnessSlots, g.ctr.mp); err != nil {
+		if err := v.PreExtend(witnessSlots, mp); err != nil {
 			g.releaseMembership()
 			return false
 		}
@@ -124,7 +121,7 @@ func (g *Group) observeMembership(offset int, ids []uint64) {
 		return
 	}
 	v := g.ctr.groupByEvaluate.Vec[g.MembershipKeyIndex]
-	if v.IsConst() || v.IsDictionary() || v.GetType().Oid != types.T_int32 {
+	if v.IsConst() || v.GetType().Oid != types.T_int32 {
 		return
 	}
 	x := vector.MustFixedColNoTypeCheck[int32](v)
@@ -178,11 +175,11 @@ func (g *Group) filterMembership(b *batch.Batch) *batch.Batch {
 		return b
 	}
 	n := b.RowCount()
-	if n == 0 || n > witnessSlots || len(b.Vecs) != 2 {
+	if n == 0 || n > witnessSlots || b.HasSelection() || len(b.Vecs) != 2 {
 		return b
 	}
 	for _, v := range b.Vecs {
-		if v == nil || v.IsDictionary() || v.IsConst() || v.HasGrouping() ||
+		if v == nil || v.IsConst() ||
 			(v.GetType().Oid != types.T_int32 && v.GetType().Oid != types.T_date) {
 			return b
 		}
@@ -230,14 +227,10 @@ func (g *Group) filterMembership(b *batch.Batch) *batch.Batch {
 	for i, src := range b.Vecs {
 		dst := m.compact.Vecs[i]
 		if dst == nil {
-			dst = vector.NewOffHeapVecWithType(*src.GetType())
+			dst = vector.NewVec(*src.GetType(), g.ctr.groupByMP())
 			m.compact.Vecs[i] = dst
-			if err := dst.SetAllocationAccount(g.ctr.groupByAllocation); err != nil {
-				g.releaseMembership()
-				return b
-			}
 		}
-		if err := dst.UnionBatch(src, 0, n, flags, g.ctr.mp); err != nil {
+		if err := dst.UnionBatch(src, 0, n, flags, g.ctr.groupByMP()); err != nil {
 			g.releaseMembership()
 			return b
 		}

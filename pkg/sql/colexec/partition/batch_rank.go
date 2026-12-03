@@ -24,7 +24,6 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -276,22 +275,22 @@ func (p *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int
 	} else if p.OrderBySpecs[1].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
 		last = true
 	}
-	oc := compare.NewOrder(ot, desc, last)
-	if oc == nil {
+	oc, err := vector.NewSQLCompare(ot, desc, last)
+	if err != nil {
 		return nil, nil
 	}
-	oc.Set(0, v)
-	order := func(i, j int64) int { return oc.Compare(0, 0, i, j) }
+	orders := vector.NewSQLColumn(v)
+	order := func(i, j int64) int { return oc(orders, i, orders, j) }
 	if g.IsConst() {
 		return func(i, j int64) int { return 0 }, order
 	}
 	if !p.BatchRank.ComparisonCharCast && !byteGroup {
-		gc := compare.New(gt, false, false)
-		if gc == nil {
+		gc, err := vector.NewSQLIdentityCompare(gt, false, false)
+		if err != nil {
 			return nil, nil
 		}
-		gc.Set(0, g)
-		return func(i, j int64) int { return gc.Compare(0, 0, i, j) }, order
+		groups := vector.NewSQLColumn(g)
+		return func(i, j int64) int { return gc(groups, i, groups, j) }, order
 	}
 	group := func(i, j int64) int {
 		ni, nj := g.IsNull(uint64(i)), g.IsNull(uint64(j))
