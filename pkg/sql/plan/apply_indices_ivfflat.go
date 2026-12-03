@@ -52,6 +52,7 @@ type ivfIndexContext struct {
 	nThread         int64
 	nProbe          int64
 	pushdownEnabled bool
+	addNullRows     bool
 
 	// Auto mode support.
 	isAutoMode      bool   // Whether in auto mode
@@ -1213,9 +1214,18 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	scanTag := scanNode.BindingTags[0]
 	partType := scanNode.TableDef.Cols[partPos].Typ
 	ordinarySort := vecCtx.rankOption == nil
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
-		return nil, nil
+	// A synchronous IVF index omits SQL NULL vectors. For a simple Top-K
+	// we can supply these from the same base relation. Do not replay filters,
+	// join providers or historical/async index state on a separate branch.
+	addNullRows := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
+	if addNullRows {
+		async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+		if err != nil || async || vecCtx.vecArgExpr != nil || vecCtx.hasMembership ||
+			scanNode.ScanSnapshot != nil || scanNode.ExtraOptions != "" || len(scanNode.FilterList) != 0 || len(scanNode.BlockFilterList) != 0 ||
+			len(scanNode.RuntimeFilterProbeList) != 0 || len(scanNode.OrderBy) != 0 || scanNode.Limit != nil || scanNode.Offset != nil ||
+			(vecCtx.childNode != nil && (vecCtx.childNode.Limit != nil || vecCtx.childNode.Offset != nil)) {
+			return nil, err
+		}
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
 		return nil, nil
@@ -1240,6 +1250,16 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		lit := vecLitArg.GetLit()
 		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
+		}
+		if addNullRows {
+			// The scalar expression need not run at all on an empty/NULL-only
+			// source. ivf_search validates the dimension eagerly, so never
+			// rewrite a probe whose folded bytes do not fit the indexed type.
+			t := types.T(partType.Id)
+			if !t.IsArrayRelate() || partType.Width <= 0 ||
+				len(lit.GetVecVal()) != int(partType.Width)*t.ToType().GetArrayElementSize() {
+				return nil, nil
+			}
 		}
 	}
 
@@ -1270,6 +1290,10 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
+	if addNullRows && types.T(pkType.Id).IsFloat() {
+		// A row fetch by SQL equality cannot distinguish signed-zero PKs.
+		return nil, nil
+	}
 
 	return &ivfIndexContext{
 		vecCtx:          vecCtx,
@@ -1286,6 +1310,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		nThread:         nThread.(int64),
 		nProbe:          nProbe,
 		pushdownEnabled: (mode == "pre"),
+		addNullRows:     addNullRows,
 
 		// Auto mode fields.
 		isAutoMode:      isAutoMode,
@@ -1446,7 +1471,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	firstRoundLimit := uint64(0)
 	bucketExpandStep := uint64(0)
-	if vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include" && !includeModeFallbackToPre {
+	if ivfCtx.addNullRows {
+		// ANN may approximate the identities, not the size of the SQL page.
+		// Start at the normal probe count and advance the existing cursor
+		// only if a sparse set of lists could not fill LIMIT+OFFSET.
+		bucketExpandStep = uint64(max(int64(1), ivfCtx.nProbe))
+	} else if vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include" && !includeModeFallbackToPre {
 		firstRoundLimit = firstIvfSearchRoundLimit(outerResultNeedExpr, len(serializedPushdownFilters) > 0)
 		firstRoundLimit = ensureIvfIncludeSearchRoundLimitAtLeastK(firstRoundLimit, outerResultNeedExpr)
 		if firstRoundLimit == 0 && outerResultNeedExpr != nil {
@@ -1571,8 +1601,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		scanNode.FilterList = remainingFilters
 	}
 
+	candidateID, candidateTag := tableFuncNodeID, tableFuncTag
+	if ivfCtx.addNullRows {
+		candidateID, candidateTag, err = builder.ivfCandidatesWithNulls(ctx, scanNode, tableFuncNode, ivfCtx, tableFuncIncludeColumns, outerResultNeedExpr)
+		if err != nil {
+			return nodeID, err
+		}
+	}
 	if canIndexOnly {
-		joinRootID = tableFuncNodeID
+		joinRootID = candidateID
 	} else if pushdownEnabled {
 		// secondScanNode: copy original scanNode for JOIN(ivf, table)
 		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, remainingFilters)
@@ -1839,7 +1876,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 				Typ: ivfCtx.pkType,
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
+						RelPos: candidateTag,
 						ColPos: 0, // tf.pkid
 					},
 				},
@@ -1848,7 +1885,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 		joinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
-			Children: []int32{scanNode.NodeId, tableFuncNodeID},
+			Children: []int32{scanNode.NodeId, candidateID},
 			JoinType: plan.Node_INNER,
 			OnList:   []*Expr{wherePkEqPk},
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
@@ -1870,7 +1907,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 				Typ: tableFuncNode.TableDef.Cols[1].Typ, // score column
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
+						RelPos: candidateTag,
 						ColPos: 1, // score column
 					},
 				},
@@ -1893,7 +1930,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	if canIndexOnly {
-		scanToTFMap := buildIvfScanToTableFuncMap(tableFuncTag, tableFuncIncludeColumns, scanNode)
+		scanToTFMap := buildIvfScanToTableFuncMap(candidateTag, tableFuncIncludeColumns, scanNode)
 		if childNode != nil {
 			sortIdx := orderExpr.GetCol().ColPos
 			projMap := make(map[[2]int32]*plan.Expr)
@@ -1923,6 +1960,51 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	return nodeID, nil
+}
+
+const ivfNullRowsScan = "ivfflat_null_rows"
+
+// IVF and the base IS NULL scan are disjoint for a synchronous index and a
+// non-NULL constant probe. All NULL scores tie in this single-key sort: at
+// most LIMIT+OFFSET of them can reach the page. The outer sort owns OFFSET.
+func (builder *QueryBuilder) ivfCandidatesWithNulls(ctx *BindContext, scan, ivf *plan.Node, idx *ivfIndexContext, included []string, budget *plan.Expr) (int32, int32, error) {
+	nullScan := DeepCopyNode(scan)
+	builder.rebindScanNode(nullScan)
+	nullScan.ExtraOptions = ivfNullRowsScan
+	tag := nullScan.BindingTags[0]
+	col := scan.TableDef.Cols[idx.partPos]
+	ref := GetColExpr(col.Typ, tag, idx.partPos)
+	ref.GetCol().Name = col.Name
+	pred, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{ref})
+	if err != nil {
+		return 0, 0, err
+	}
+	nullScan.FilterList = []*plan.Expr{pred}
+	if builder.optimizerHints == nil || builder.optimizerHints.blockFilter != 2 {
+		nullScan.BlockFilterList = []*plan.Expr{DeepCopyExpr(pred)}
+	}
+	nullScan.Limit, nullScan.Offset = DeepCopyExpr(budget), nil
+	nullID := builder.appendNode(nullScan, ctx)
+
+	cols := ivf.TableDef.Cols
+	left, right, out := make([]*plan.Expr, len(cols)), make([]*plan.Expr, len(cols)), make([]*plan.Expr, len(cols))
+	leftTag, rightTag, outTag := builder.genNewBindTag(), builder.genNewBindTag(), builder.genNewBindTag()
+	for i, c := range cols {
+		left[i] = GetColExpr(c.Typ, ivf.BindingTags[0], int32(i))
+		out[i] = GetColExpr(c.Typ, leftTag, int32(i))
+	}
+	right[0] = GetColExpr(idx.pkType, tag, idx.pkPos)
+	scoreType := cols[1].Typ
+	scoreType.NotNullable = false
+	right[1] = &plan.Expr{Typ: scoreType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	out[1].Typ = scoreType
+	for i, name := range included {
+		right[i+2] = GetColExpr(cols[i+2].Typ, tag, scan.TableDef.Name2ColIndex[name])
+	}
+	leftID := builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{ivf.NodeId}, BindingTags: []int32{leftTag}, ProjectList: left}, ctx)
+	rightID := builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{nullID}, BindingTags: []int32{rightTag}, ProjectList: right}, ctx)
+	builder.addNameByColRef(outTag, ivf.TableDef)
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_UNION_ALL, Children: []int32{leftID, rightID}, BindingTags: []int32{outTag}, ProjectList: out}, ctx), outTag, nil
 }
 
 func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type, pkName string) *plan.Expr {

@@ -1687,6 +1687,21 @@ func EvaluateFilterByZoneMap(
 	return
 }
 
+// VectorColumnMayContainNull decides whether a metadata-only IS NULL check can
+// exclude rows. ObjectColumnMetasBuilder records the vector type (even though
+// array min/max are intentionally uninitialized) and counts logical NULLs,
+// including const-NULL vectors. Missing/older columns have no such type tag.
+// Block counters in existing objects count bitmap bits, which are not a proof
+// for const-NULL vectors. Retain those blocks for exact row evaluation.
+func VectorColumnMayContainNull(meta objectio.ColumnMetaFetcher, seq uint16, typ types.T) bool {
+	obj, ok := meta.(objectio.ObjectDataMeta)
+	if !ok || obj.IsEmpty() || seq >= obj.BlockHeader().MetaColumnCount() || seq > obj.BlockHeader().MaxSeqnum() {
+		return true
+	}
+	col := obj.MustGetColumn(seq)
+	return col.ZoneMap().GetType() != typ || col.NullCnt() != 0
+}
+
 func GetExprZoneMap(
 	ctx context.Context,
 	proc *process.Process,
@@ -1721,8 +1736,17 @@ func GetExprZoneMap(
 			case "isnull", "is_null":
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					nullCnt := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)])).NullCnt()
-					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], nullCnt > 0)
+					seq, ok := columnMap[int(exprImpl.Col.ColPos)]
+					if typ := types.T(args[0].Typ.Id); typ.IsArrayRelate() {
+						if !ok || seq < 0 || seq > math.MaxUint16 || VectorColumnMayContainNull(meta, uint16(seq), typ) {
+							// Unknown is not a constant TRUE in a surrounding boolean expression.
+							zms[expr.AuxId].Reset()
+						} else {
+							zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], false)
+						}
+					} else {
+						zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], meta.MustGetColumn(uint16(seq)).NullCnt() > 0)
+					}
 					return zms[expr.AuxId]
 				default:
 					zms[expr.AuxId].Reset()

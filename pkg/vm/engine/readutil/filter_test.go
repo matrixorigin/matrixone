@@ -31,8 +31,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -135,6 +139,79 @@ func TestRawDecimal256FiltersKeepBlocksWithoutZoneMaps(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, (op == "isnull") == (nullCount == 2), selected)
 				}
+			}
+		})
+	}
+}
+
+func TestVectorIsNullUsesOnlyKnownObjectCounts(t *testing.T) {
+	ctx := context.Background()
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := types.T_array_float32
+	writer := ioutil.ConstructWriter(0, []uint16{0, 1, 2}, -1, false, false, fs)
+	func() {
+		b := batch.NewWithSize(3)
+		defer b.Clean(proc.Mp())
+		b.Vecs[0], b.Vecs[1] = vector.NewVec(typ.ToType()), vector.NewVec(typ.ToType())
+		b.Vecs[2] = vector.NewConstNull(typ.ToType(), 2, proc.Mp())
+		for i := range 2 {
+			value := types.ArrayToBytes([]float32{float32(i)})
+			require.NoError(t, vector.AppendBytes(b.Vecs[0], value, false, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(b.Vecs[1], value, i == 1, proc.Mp()))
+		}
+		b.SetRowCount(2)
+		_, err := writer.WriteBatch(b)
+		require.NoError(t, err)
+	}()
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats()
+	location := stats.ObjectLocation()
+	meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
+	require.NoError(t, err)
+	obj := meta.MustDataMeta()
+	require.EqualValues(t, 2, obj.MustGetColumn(2).NullCnt(), "the aggregate counts both logical NULLs")
+	block := obj.GetBlockMeta(0)
+
+	for seq, name := range []string{"no_nulls", "mixed", "const_null", "absent"} {
+		t.Run(name, func(t *testing.T) {
+			col := MakeColExprForTest(0, typ, "embedding")
+			filter := MakeFunctionExprForTest("isnull", []*plan.Expr{col})
+			tbl := &plan.TableDef{Name2ColIndex: map[string]int32{"embedding": 0},
+				Cols: []*plan.ColDef{{Name: "embedding", Seqnum: uint32(seq), Typ: col.Typ}}}
+			_, _, objectOp, blockOp, _, ok, _ := CompileFilterExpr(filter, tbl, fs)
+			require.True(t, ok)
+			keep, err := objectOp(meta, nil)
+			require.NoError(t, err)
+			require.Equal(t, seq != 0, keep)
+			stop, keep, err := blockOp(0, block, nil)
+			require.NoError(t, err)
+			require.False(t, stop)
+			require.True(t, keep, "an old block alone cannot prove the absence of NULLs")
+
+			for _, exact := range []bool{false, true} {
+				expr := filter
+				if exact {
+					expr = MakeFunctionExprForTest("=", []*plan.Expr{filter, plan2.MakePlan2BoolConstExprWithType(false)})
+				}
+				n := plan2.AssignAuxIdForExpr(expr, 0)
+				zms, vecs := make([]objectio.ZoneMap, n), make([]*vector.Vector, n)
+				defer func() {
+					for _, v := range vecs {
+						if v != nil {
+							v.Free(proc.Mp())
+						}
+					}
+				}()
+				slow := func(m objectio.ColumnMetaFetcher) bool {
+					return colexec.EvaluateFilterByZoneMap(ctx, proc, expr, m, map[int]int{0: seq}, zms, vecs)
+				}
+				require.Equal(t, exact || seq != 0, slow(obj))
+				require.True(t, slow(block), "reset a previously conclusive object result before testing an unknown block")
 			}
 		})
 	}

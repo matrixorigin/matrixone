@@ -26,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -1482,23 +1484,25 @@ func compileFilterExpr(
 			}
 			// ok
 		case "isnull", "is_null":
-			colExpr, _, ok := mustColConstValueFromBinaryFuncExpr(exprImpl)
-			if !ok {
+			args := exprImpl.F.Args
+			if len(args) != 1 || args[0].GetCol() == nil || !types.T(args[0].Typ.Id).IsArrayRelate() || tableDef == nil {
 				canCompile = false
 				return
 			}
-			colDef := getColDefByName(expr, colExpr.Col, tableDef)
-			fastFilterOp = nil
-			loadOp = loadMetadataOnlyOpFactory(fs)
-			seqNum := colDef.Seqnum
-			objectFilterOp = func(meta objectio.ObjectMeta, _ objectio.BloomFilter) (bool, error) {
-				dataMeta := meta.MustDataMeta()
-				return dataMeta.MustGetColumn(uint16(seqNum)).NullCnt() != 0, nil
+			pos, ok := tableDef.Name2ColIndex[plan2.ColRefColumnName(args[0].GetCol())]
+			if !ok || pos < 0 || int(pos) >= len(tableDef.Cols) || tableDef.Cols[pos] == nil || tableDef.Cols[pos].Typ.Id != args[0].Typ.Id ||
+				tableDef.Cols[pos].Seqnum > math.MaxUint16 {
+				canCompile = false
+				return
 			}
-			blockFilterOp = func(
-				_ int, blkMeta objectio.BlockObject, bf objectio.BloomFilter,
-			) (bool, bool, error) {
-				return false, blkMeta.MustGetColumn(uint16(seqNum)).NullCnt() != 0, nil
+			typ, seq := types.T(args[0].Typ.Id), uint16(tableDef.Cols[pos].Seqnum)
+			loadOp = loadMetadataOnlyOpFactory(fs)
+			objectFilterOp = func(meta objectio.ObjectMeta, _ objectio.BloomFilter) (bool, error) {
+				return colexec.VectorColumnMayContainNull(meta.MustDataMeta(), seq, typ), nil
+			}
+			// Keep an explicit may-match operand for composite OR filters.
+			blockFilterOp = func(int, objectio.BlockObject, objectio.BloomFilter) (bool, bool, error) {
+				return false, true, nil
 			}
 
 			// ok

@@ -1366,6 +1366,11 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				}
 			}
 		}
+		// In a rolling upgrade older readers can mistake absent vector-column
+		// metadata for zero NULLs. Evaluate this branch on the planning CN.
+		if node.ExtraOptions == ivfNullRowsScan && node.Stats != nil {
+			node.Stats.ForceOneCN = true
+		}
 
 	case plan.Node_FILTER:
 		node.Stats.Cost = childStats.Cost
@@ -1772,7 +1777,8 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。
 		// 简单比较和索引表过滤仍下推；其余表达式保留既有成本策略。
 		// 所有过滤仍须通过 ZoneMap 语义安全检查。
-		admit := isSimpleZoneMapFilter(filter) || strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix)
+		admit := isSimpleZoneMapFilter(filter) || strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) ||
+			(node.ExtraOptions == ivfNullRowsScan && filter.GetF().GetFunc().GetObjName() == "isnull")
 		if s != nil {
 			admit = admit || hint == 1 || currentBlockSel < 1
 		}

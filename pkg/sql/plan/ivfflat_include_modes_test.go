@@ -210,7 +210,7 @@ func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
 		explicitRank bool
 		wantIVF      bool
 	}{
-		{name: "nullable", predicateCol: -1},
+		{name: "nullable", predicateCol: -1, wantIVF: true},
 		{name: "another column is not null", predicateCol: 4},
 		{name: "embedding is not null", predicateCol: 1, wantIVF: true},
 		{name: "not null schema", notNull: true, predicateCol: -1, wantIVF: true},
@@ -223,6 +223,7 @@ func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
 				scan.FilterList = []*plan.Expr{makeIvfIncludeModeIsNotNullFilter(scan, tc.predicateCol)}
 			}
 			vecCtx := newIvfIncludeModeVectorSortContext(scan, scanID, "pre", 0, 2)
+			setIvfNullableOrderingTestLiteral(scan, vecCtx)
 			if !tc.explicitRank {
 				vecCtx.rankOption = nil
 			}
@@ -235,9 +236,95 @@ func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
 			require.NoError(t, err)
 			child := vecCtx.projNode.Children[0]
 			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, child) != nil)
+			if tc.name == "nullable" {
+				candidates := builder.qry.Nodes[builder.qry.Nodes[child].Children[0]]
+				require.Equal(t, plan.Node_UNION_ALL, candidates.NodeType)
+				nullScan := builder.qry.Nodes[builder.qry.Nodes[candidates.Children[1]].Children[0]]
+				require.Equal(t, "isnull", nullScan.FilterList[0].GetF().Func.ObjName)
+				require.Len(t, nullScan.BlockFilterList, 1)
+				require.Equal(t, uint64(2), nullScan.Limit.GetLit().GetU64Val())
+				require.Nil(t, nullScan.Offset)
+			}
 			if !tc.wantIVF {
 				require.Equal(t, scanID, child)
 			}
+		})
+	}
+}
+
+func setIvfNullableOrderingTestLiteral(scan *plan.Node, vc *vectorSortContext) {
+	scan.TableDef.Cols[1].Typ.Width = 3
+	vc.distFnExpr.Args[1].GetLit().Value = &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 1, 1}))}
+}
+
+func TestIvfNullableRowsStayOutsideNarrowingAndInsidePagination(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		columns   []int32
+		wantFetch bool
+	}{
+		{"covered payload", []int32{0, 2}, false},
+		{"noncovered payload", []int32{0, 4}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "", tc.columns...)
+			setIvfNullableOrderingTestLiteral(scan, vc)
+			vc.rankOption = nil
+			setIvfIncludeModeTestPagination(vc, 2, 3)
+			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, vc, index, nil, nil)
+			require.NoError(t, err)
+			sort := builder.qry.Nodes[vc.projNode.Children[0]]
+			require.Equal(t, uint64(3), sort.Offset.GetLit().GetU64Val())
+			root := builder.qry.Nodes[sort.Children[0]]
+			if tc.wantFetch {
+				require.Equal(t, plan.Node_JOIN, root.NodeType)
+				root = builder.qry.Nodes[root.Children[1]]
+			}
+			require.Equal(t, plan.Node_UNION_ALL, root.NodeType)
+			nullProject := builder.qry.Nodes[root.Children[1]]
+			right := builder.qry.Nodes[nullProject.Children[0]]
+			require.NotEqual(t, scan.BindingTags[0], right.BindingTags[0])
+			require.Equal(t, right.BindingTags[0], right.FilterList[0].GetF().Args[0].GetCol().RelPos)
+			require.True(t, nullProject.ProjectList[1].GetLit().Isnull)
+			require.Equal(t, uint64(5), right.Limit.GetLit().GetU64Val())
+			require.Nil(t, right.Offset)
+			ReCalcNodeStats(right.NodeId, builder, false, true, true)
+			require.True(t, right.GetStats().GetForceOneCN())
+			require.Len(t, right.BlockFilterList, 1)
+			require.Equal(t, root.BindingTags[0], sort.OrderBy[0].Expr.GetCol().RelPos)
+		})
+	}
+}
+
+func TestIvfNullableOrderingKeepsUnsafeInputsRelational(t *testing.T) {
+	for _, change := range []string{"async", "historical", "membership", "float-pk", "runtime-filter", "wrong-width", "inner-limit"} {
+		t.Run(change, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0)
+			setIvfNullableOrderingTestLiteral(scan, vc)
+			vc.rankOption = nil
+			switch change {
+			case "async":
+				for _, def := range index.IndexDefs {
+					def.IndexAlgoParams = `{"op_type":"vector_l2_ops","async":"true"}`
+				}
+			case "historical":
+				scan.ScanSnapshot = &plan.Snapshot{}
+			case "membership":
+				vc.hasMembership = true
+			case "float-pk":
+				scan.TableDef.Cols[0].Typ.Id = int32(types.T_float64)
+			case "runtime-filter":
+				scan.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{}}
+			case "wrong-width":
+				scan.TableDef.Cols[1].Typ.Width++
+			case "inner-limit":
+				scan.Limit = makePlan2Uint64ConstExprWithType(1)
+			}
+			ctx, err := builder.prepareIvfIndexContext(vc, index)
+			require.NoError(t, err)
+			require.Nil(t, ctx)
 		})
 	}
 }
