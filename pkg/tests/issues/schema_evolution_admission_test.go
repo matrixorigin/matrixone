@@ -22,7 +22,12 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,4 +97,130 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
+	require.NoError(t, embed.CloseBaseClusterTests())
+	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithTestAdmissionContext(t.Context()), embed.WithPreStart(func(svc embed.ServiceOperator) {
+		if svc.ServiceType() == metadata.ServiceType_CN {
+			svc.Adjust(func(cfg *embed.ServiceConfig) {
+				cfg.CN.Txn.Mode = txn.TxnMode_Optimistic.String()
+				cfg.CN.Txn.Isolation = txn.TxnIsolation_SI.String()
+			})
+		}
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cluster.Close()) })
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	service := cn.RawService().(cnservice.Service)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	require.Eventually(t, func() bool {
+		_, ok := service.GetTaskService()
+		return ok
+	}, 30*time.Second, 20*time.Millisecond)
+
+	port := cn.GetServiceConfig().CN.Frontend.Port
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "set session "+taskservice.CDCAdmissionSessionVariable+" = 1")
+	require.ErrorContains(t, err, "CDC task admission mode requires an internal task connection")
+	execSQLRequire(t, ctx, db, "create database cdc_admission_src")
+	execSQLRequire(t, ctx, db, "create table cdc_admission_src.t (id int primary key)")
+	execSQLRequire(t, ctx, db, "create database cdc_admission_dst")
+	execSQLRequire(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
+	uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
+	readTasks := func(t *testing.T) (covered, registered int) {
+		t.Helper()
+		require.NoError(t, db.QueryRowContext(ctx, "select "+
+			"(select count(*) from mo_catalog.mo_cdc_task), "+
+			"(select count(*) from mo_task.sys_daemon_task where task_type = 'CreateCdc')").
+			Scan(&covered, &registered))
+		return
+	}
+
+	for i, endpoint := range []struct{ name, suffix string }{
+		{"frontend", ""}, {"engine", " internal"},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			release := make(chan struct{})
+			lockCtx, stopLock := context.WithCancel(ctx)
+			locked := make(chan struct{})
+			holderDone := make(chan struct{})
+			var holderErr error
+			go func() {
+				defer close(holderDone)
+				holderErr = service.GetSQLExecutor().ExecTxn(lockCtx, func(tx executor.TxnExecutor) error {
+					result, err := tx.Exec(catalog.SchemaEvolutionAdmissionSQL+" for update", executor.StatementOption{})
+					if err != nil {
+						return err
+					}
+					defer result.Close()
+					close(locked)
+					select {
+					case <-release:
+						return nil
+					case <-lockCtx.Done():
+						return lockCtx.Err()
+					}
+				}, executor.Options{}.WithAccountID(catalog.System_Account).
+					WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC))
+			}()
+			defer func() {
+				stopLock()
+				<-holderDone
+			}()
+			select {
+			case <-locked:
+			case <-holderDone:
+				t.Fatalf("exclusive admission transaction ended before acquiring the lock: %v", holderErr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			taskName := "cdc_admission_" + endpoint.name
+			statement := fmt.Sprintf("create cdc %s '%s' 'matrixone' '%s' 'cdc_admission_src:cdc_admission_dst' {'Level'='database'}%s", taskName, uri, uri, endpoint.suffix)
+			createCtx, stopCreate := context.WithTimeout(ctx, 25*time.Second)
+			defer stopCreate()
+			createDone := make(chan error, 1)
+			go func() {
+				_, err := db.ExecContext(createCtx, statement)
+				createDone <- err
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+		waiting:
+			for {
+				select {
+				case err := <-createDone:
+					t.Fatalf("CREATE CDC finished while the exclusive admission lock was held: %v", err)
+				case <-ticker.C:
+					if catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS) {
+						break waiting
+					}
+				case <-createCtx.Done():
+					t.Fatal("CREATE CDC did not wait on the admission key")
+				}
+			}
+			covered, registered := readTasks(t)
+			require.Equal(t, i, covered)
+			require.Equal(t, i, registered)
+			close(release)
+			<-holderDone
+			require.NoError(t, holderErr)
+			require.NoError(t, <-createDone)
+
+			var matches int
+			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_cdc_task c "+
+				"join mo_task.sys_daemon_task d on d.task_metadata_id = c.task_id and d.account_id = c.account_id "+
+				"where c.account_id = 0 and c.task_name = ?", taskName).Scan(&matches))
+			require.Equal(t, 1, matches)
+			covered, registered = readTasks(t)
+			require.Equal(t, i+1, covered)
+			require.Equal(t, i+1, registered)
+		})
+	}
 }

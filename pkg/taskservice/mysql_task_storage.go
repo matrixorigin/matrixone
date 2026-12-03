@@ -268,8 +268,13 @@ var (
 	countSQLTaskTrigger = "select trigger_count from sql_task where task_id=?"
 )
 
+// CDCAdmissionSessionVariable configures the task connections whose explicit
+// transactions hold the schema evolution admission lock.
+const CDCAdmissionSessionVariable = "mo_cdc_task_admission"
+
 type mysqlTaskStorage struct {
-	db *sql.DB
+	db             *sql.DB
+	cdcAdmissionDB *sql.DB
 }
 
 func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
@@ -289,8 +294,24 @@ func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(3)
 
+	// The driver applies this option on each new connection before BEGIN.
+	// Keeping these connections in their own pool prevents the override from
+	// leaking to scheduler transactions or other task writes.
+	if config.Params == nil {
+		config.Params = make(map[string]string)
+	}
+	config.Params[CDCAdmissionSessionVariable] = "1"
+	cdcAdmissionDB, err := sql.Open("mysql", config.FormatDSN())
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	cdcAdmissionDB.SetMaxOpenConns(5)
+	cdcAdmissionDB.SetMaxIdleConns(3)
+
 	return &mysqlTaskStorage{
-		db: db,
+		db:             db,
+		cdcAdmissionDB: cdcAdmissionDB,
 	}, nil
 }
 
@@ -299,6 +320,7 @@ func (m *mysqlTaskStorage) Close() error {
 	// connections. The MySQL driver also cleans up each connection even when
 	// writing COM_QUIT fails, so there is no remaining cleanup to retry here.
 	_ = m.db.Close()
+	_ = m.cdcAdmissionDB.Close()
 	return nil
 }
 
@@ -1873,7 +1895,11 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, c
 		return 0, nil
 	}
 
-	tx, err := m.db.BeginTx(ctx, nil)
+	db := m.db
+	if callback != nil {
+		db = m.cdcAdmissionDB
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}

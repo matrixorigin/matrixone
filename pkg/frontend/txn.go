@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -935,12 +936,22 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
 	)
 	backSes, forceBackgroundPessimistic := execCtx.ses.(*backSession)
-	if execCtx.txnOpt.forcePessimisticObjectLifecycle ||
+	forceCDCAdmission := false
+	if ses, ok := execCtx.ses.(*Session); ok && execCtx.txnOpt.byBegin {
+		value, err := ses.GetSessionSysVar(taskservice.CDCAdmissionSessionVariable)
+		if err != nil {
+			return err
+		}
+		forceCDCAdmission = value == int8(1)
+	}
+	if forceCDCAdmission || execCtx.txnOpt.forcePessimisticObjectLifecycle ||
 		(forceBackgroundPessimistic && backSes.forcePessimisticRC) {
 		// DROP, CREATE OR REPLACE VIEW, and object-scoped GRANT must
 		// participate in one catalog-row lock protocol even when the deployment
 		// default is optimistic/SI. The selector above still consumes a pending
 		// one-shot isolation setting for this transaction generation.
+		// CDC task admission also needs an effective locking read and a fresh
+		// snapshot for the callback writes after any conflicting writer commits.
 		opts = append(opts,
 			txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic),
 			txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
