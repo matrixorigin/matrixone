@@ -263,6 +263,21 @@ func (bc *BindContext) displacedVisibleCandidate(name string, cte *CTERef) *CTER
 	return nil
 }
 
+// declaredInside reports whether this WITH declaration was authored in the
+// body region of owner. A nested declaration cannot bypass that owner's
+// later-sibling mask, while an enclosing declaration may still be visible.
+func (cte *CTERef) declaredInside(owner *CTERef) bool {
+	if cte.declarationCtx == nil {
+		return false
+	}
+	for region := cte.declarationCtx.cteOwnerChain; region != nil; region = region.next {
+		if region.cte == owner {
+			return true
+		}
+	}
+	return false
+}
+
 func (bc *BindContext) findCTE(name string) *CTERef {
 
 	// the cte is masked already, we don't go further
@@ -279,8 +294,8 @@ func (bc *BindContext) findCTE(name string) *CTERef {
 		// visible instead of failing the lookup: walk the frame chain — a map
 		// entry declared by the same WITH clause as the CTE currently being
 		// bound is the pending later declaration, so serve the enclosing
-		// definition it displaced; any other entry is an enclosing-scope
-		// definition that is already visible here.
+		// definition it displaced. Other entries can serve only when
+		// declared outside the masked body and already visible here.
 		cur := bc.cteState.cte
 		for frame := bc; frame != nil; frame = frame.parent {
 			if frame != bc && frame.cteState.masked(name) && frame.cteState.cte != cur {
@@ -307,12 +322,7 @@ func (bc *BindContext) findCTE(name string) *CTERef {
 					// The displaced link served nothing: an older lexically
 					// visible definition of this name may still live in an
 					// enclosing frame, so keep walking instead of failing here.
-				} else if !bc.displacedCandidateVisible(name, cte) {
-					// An enclosing-scope declaration serves only when it is not
-					// itself still pending in this binding; pending ones are
-					// skipped and the walk continues toward older scopes.
-					continue
-				} else {
+				} else if !cte.declaredInside(cur) && bc.displacedCandidateVisible(name, cte) {
 					return cte
 				}
 			}
