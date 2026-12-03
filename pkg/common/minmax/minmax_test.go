@@ -42,8 +42,9 @@ func testInteger[T IntegerT](t *testing.T, lowest, highest T) {
 	t.Run(fmt.Sprintf("%T", lowest), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T, wantLo, wantHi T) {
-			t.Helper()
 			if lo, hi := Integer(col); lo != wantLo || hi != wantHi {
+				// The helper runs for every lane; register it only when reporting a failure.
+				t.Helper()
 				t.Fatalf("n=%d: got %v, %v, want %v, %v in %v", len(col), lo, hi, wantLo, wantHi, col)
 			}
 		}
@@ -99,7 +100,6 @@ func testFloat[T FloatT](t *testing.T) {
 	t.Run(fmt.Sprintf("%T", inf), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T) {
-			t.Helper()
 			refLo, refHi := inf, -inf
 			for _, v := range col {
 				if v < refLo {
@@ -119,6 +119,7 @@ func testFloat[T FloatT](t *testing.T) {
 				}
 				// == equates +0 and -0; a NaN bound fails.
 				if lo, hi := Float(col, from, -from); lo != wantLo || hi != wantHi {
+					t.Helper()
 					t.Fatalf("n=%d, bounds=%v,%v: got %v, %v, want %v, %v in %v", len(col), from, -from, lo, hi, wantLo, wantHi, col)
 				}
 			}
@@ -211,7 +212,6 @@ func testIntegerValid[T IntegerT](t *testing.T, lowest, highest T) {
 	t.Run(fmt.Sprintf("%T", lowest), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T, valid []uint64) {
-			t.Helper()
 			var wantLo, wantHi T
 			wantOK := false
 			for row, v := range col {
@@ -225,6 +225,7 @@ func testIntegerValid[T IntegerT](t *testing.T, lowest, highest T) {
 			}
 			lo, hi, ok := IntegerValid(col, valid)
 			if ok != wantOK || lo != wantLo || hi != wantHi {
+				t.Helper()
 				t.Fatalf("n=%d: got %v, %v, %v, want %v, %v, %v, valid %x in %v",
 					len(col), lo, hi, ok, wantLo, wantHi, wantOK, valid, col)
 			}
@@ -270,7 +271,6 @@ func testFloatValid[T FloatT](t *testing.T) {
 	t.Run(fmt.Sprintf("%T", inf), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T, valid []uint64) {
-			t.Helper()
 			refLo, refHi := inf, -inf
 			for row, v := range col {
 				if valid[row/64]>>(row%64)&1 == 0 {
@@ -292,6 +292,7 @@ func testFloatValid[T FloatT](t *testing.T) {
 					wantHi = refHi
 				}
 				if lo, hi := FloatValid(col, valid, from, -from); lo != wantLo || hi != wantHi {
+					t.Helper()
 					t.Fatalf("n=%d: got %v, %v, want %v, %v, valid %x in %v", len(col), lo, hi, wantLo, wantHi, valid, col)
 				}
 			}
