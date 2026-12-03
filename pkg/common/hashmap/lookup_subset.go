@@ -15,7 +15,7 @@
 package hashmap
 
 import (
-	"unsafe"
+	"encoding/binary"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -42,15 +42,16 @@ func FindInt32Subset(iter Iterator, vec *vector.Vector, start, n int, mask []uin
 		if mask != nil && mask[j] == 0 || hasNull && nulls.Contains(uint64(start+j)) {
 			continue
 		}
-		i.keys[k] = 0
-		*(*uint32)(unsafe.Pointer(&i.keys[k])) = uint32(vals[start+j]) // identical to fillKeys[uint32]
+		// Match fillKeys[uint32]: native-order bytes followed by zero padding.
+		var key [8]byte
+		binary.NativeEndian.PutUint32(key[:], uint32(vals[start+j]))
+		i.keys[k] = binary.NativeEndian.Uint64(key[:])
 		i.keyOffs[k] = uint32(j)
 		k++
 	}
 	clear(i.values)
 	if k != 0 {
-		clear(i.hashes[:k])
-		i.mp.hashMap.FindBatch(k, i.hashes[:k], unsafe.Pointer(&i.keys[0]), i.values[:k])
+		i.findEncodedKeys(k)
 		for j := k - 1; j >= 0; j-- {
 			dst := int(i.keyOffs[j])
 			if j != dst {

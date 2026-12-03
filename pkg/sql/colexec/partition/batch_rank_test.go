@@ -77,13 +77,13 @@ func TestBatchRankBackoff(t *testing.T) {
 	require.NoError(t, err)
 	defer g.Close()
 	require.NoError(t, p.SetExecutionResourceBudgetForTesting(g))
-	var inputs []*batch.Batch
-	for i := 0; i < 16; i++ {
+	inputs := make([]*batch.Batch, 16)
+	for i := range inputs {
 		keys := []int32{2, 1}
 		if i >= 10 {
 			keys[1] = 2
 		}
-		inputs = append(inputs, makeTopNBatch(t, p, keys, []int64{1, 2}, []int64{10, 20}, nil))
+		inputs[i] = makeTopNBatch(t, p, keys, []int64{1, 2}, []int64{10, 20}, nil)
 	}
 	child := colexec.NewMockOperator().WithBatchs(inputs)
 	defer child.Free(p, false, nil)
