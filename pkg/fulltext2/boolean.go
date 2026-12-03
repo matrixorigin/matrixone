@@ -110,7 +110,7 @@ type BoolQuery struct {
 // A pure disjunction of single terms (bare/>/< SHOULD terms, no MUST/MUST-NOT/~,
 // no phrase/prefix/group) is routed to the WAND top-k (searchWAND), which
 // early-terminates via term max-impact bounds and returns the identical ranking
-// as the full scan. Pure term conjunctions and single required exact phrases
+// as the full scan. Pure term conjunctions and single exact phrases
 // also have bounded top-k paths.
 func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
 	// A query with no clauses at all returns nothing. A ~-only query (adjust, no MUST/
@@ -120,10 +120,10 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil, nil
 	}
-	// A single required phrase emits each matching ordinal once. With no other
+	// A single MUST or SHOULD phrase emits each matching ordinal once. With no other
 	// clauses to combine, feed those scores directly into the filtered top-k.
-	if c, ok := requiredExactPhrase(q); ok {
-		return s.searchRequiredPhrase(c, algo, k, allow, gs), nil
+	if c, ok := singleExactPhrase(q); ok {
+		return s.searchExactPhrase(c, algo, k, allow, gs), nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
 		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
@@ -134,11 +134,15 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	return s.searchBooleanFull(q, algo, k, allow, gs)
 }
 
-func requiredExactPhrase(q BoolQuery) (clause, bool) {
-	if len(q.must) != 1 || len(q.should) != 0 || len(q.mustNot) != 0 || len(q.adjust) != 0 {
+func singleExactPhrase(q BoolQuery) (clause, bool) {
+	if len(q.must)+len(q.should) != 1 || len(q.mustNot) != 0 || len(q.adjust) != 0 {
 		return clause{}, false
 	}
-	c := q.must[0]
+	clauses := q.must
+	if len(clauses) == 0 {
+		clauses = q.should
+	}
+	c := clauses[0]
 	return c, c.kind == clausePhrase && exactPhraseSlots(c.phrase)
 }
 
@@ -147,11 +151,10 @@ func (c clause) canDeferPhraseIDF() bool {
 	return c.weight > 0 && c.weight <= math.MaxFloat32
 }
 
-func (s *Segment) searchRequiredPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchExactPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
 	if gs == nil && c.canDeferPhraseIDF() {
-		top := exactPhraseTopK{k: min(k, int(s.N)), algo: algo, avg: s.avgDocLenOrMean()}
-		top.collect(s, 0, c.phrase, nil, allow)
-		return top.results([]*Segment{s}, s.N, c.weight)
+		top := s.collectExactPhraseTopK(c.phrase, algo, k, allow)
+		return top.booleanResults([]*Segment{s}, s.N, c.weight)
 	}
 
 	var localDF int

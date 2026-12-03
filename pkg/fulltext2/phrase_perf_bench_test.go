@@ -73,8 +73,8 @@ func loadedBooleanPhraseCorpus(t testing.TB, nseg, docsPerSegment int) *Index {
 	return idx
 }
 
-// BenchmarkLoadedBooleanPhraseTopK compares both query modes on the same
-// loaded corpus. Run it at the base revision to measure the old Boolean route.
+// BenchmarkLoadedBooleanPhraseTopK compares bounded MUST, SHOULD and NL queries
+// on the same loaded corpus.
 func BenchmarkLoadedBooleanPhraseTopK(b *testing.B) {
 	idx := loadedBooleanPhraseCorpus(b, 8, 4096)
 	for _, tc := range []struct {
@@ -84,15 +84,20 @@ func BenchmarkLoadedBooleanPhraseTopK(b *testing.B) {
 		{"broad", "alpha beta"},
 		{"one_slot", "alpha"},
 	} {
-		for _, boolean := range []bool{true, false} {
-			mode, pattern := "NL", []byte(tc.phrase)
-			if boolean {
-				mode, pattern = "MUST", []byte(fmt.Sprintf("+%q", tc.phrase))
-			}
-			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+		quoted := fmt.Sprintf("%q", tc.phrase)
+		for _, query := range []struct {
+			mode, pattern string
+			boolean       bool
+		}{
+			{"MUST", "+" + quoted, true},
+			{"SHOULD", quoted, true},
+			{"NL", tc.phrase, false},
+		} {
+			pattern := []byte(query.pattern)
+			b.Run(tc.name+"/"+query.mode, func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					res, err := idx.SearchQuery(pattern, boolean, ParserDefault, BM25, 10, nil)
+					res, err := idx.SearchQuery(pattern, query.boolean, ParserDefault, BM25, 10, nil)
 					if err != nil || len(res) != 10 {
 						b.Fatalf("expected 10 hits, got %d, error %v", len(res), err)
 					}

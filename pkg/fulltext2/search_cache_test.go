@@ -56,6 +56,7 @@ func TestConcurrentSearchQuery(t *testing.T) {
 	queries := []query{
 		{"quick brown fox", false}, // NL exact phrase (FST get)
 		{`+"quick brown"`, true},   // Boolean required exact phrase
+		{`"quick brown"`, true},    // Boolean optional exact phrase
 		{"fox", false},             // single term
 		{"+quick +fox", true},      // boolean AND
 		{"+quick -fox", true},      // boolean AND-NOT

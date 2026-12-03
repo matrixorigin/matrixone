@@ -65,7 +65,44 @@ func requireExactPhraseTopK(t *testing.T, got, all []Result, k int) {
 	}
 }
 
-func TestRequiredExactPhraseTopKParity(t *testing.T) {
+// The NL references use matchPhrase and retain each entry point's original
+// scoring order. The index rounds the partial score before applying IDF.
+func fullIndexNLResults(idx *Index, slots []phraseSlot, algo ScoreAlgo, filter *prefilter) []Result {
+	var results []Result
+	df := 0
+	for si, seg := range idx.segments {
+		allow := mkAllow(seg, filter)
+		for _, hit := range seg.matchPhrase(slots) {
+			if !idx.isLive(si, hit.ord) {
+				continue
+			}
+			df++
+			if allowed(allow, hit.ord) {
+				score := seg.scoreTerm(algo, float64(hit.tf), 1, hit.ord, idx.globalAvgDocLen)
+				results = append(results, Result{Pk: seg.pk(hit.ord), Score: score, Include: seg.decodeInclude(hit.ord)})
+			}
+		}
+	}
+	idf := float32(idfSquared(idx.globalN, df))
+	for i := range results {
+		results[i].Score *= idf
+	}
+	return results
+}
+
+func fullSegmentNLResults(seg *Segment, slots []phraseSlot, algo ScoreAlgo) []Result {
+	hits := seg.matchPhrase(slots)
+	idf := idfSquared(seg.N, len(hits))
+	avg := seg.avgDocLenOrMean()
+	results := make([]Result, len(hits))
+	for i, hit := range hits {
+		score := seg.scoreTerm(algo, float64(hit.tf), idf, hit.ord, avg)
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score, Include: seg.decodeInclude(hit.ord)}
+	}
+	return results
+}
+
+func TestSingleExactPhraseTopKParity(t *testing.T) {
 	for _, lang := range []struct {
 		parser, multi, single, gap, other string
 	}{
@@ -116,47 +153,37 @@ func TestRequiredExactPhraseTopKParity(t *testing.T) {
 				idx := NewIndex(segments, map[any]int64{int64(102): 2, int64(107): 2})
 				idx.threadsSearch = 8
 				for _, phrase := range []string{lang.multi, lang.single} {
-					q, err := buildBooleanQuery(fmt.Sprintf("+%q", phrase), lang.parser)
+					slots, err := phraseSlots(phrase, lang.parser)
 					require.NoError(t, err)
-					require.Len(t, q.must, 1)
-					require.Equal(t, clausePhrase, q.must[0].kind)
-					require.True(t, exactPhraseSlots(q.must[0].phrase))
+					require.True(t, exactPhraseSlots(slots))
+					included := []any{int64(101), int64(103), int64(106), int64(107)}
 					if phrase == lang.single {
-						require.Len(t, q.must[0].phrase, 1)
+						require.Len(t, slots, 1)
+						included = append(included, int64(105))
 					} else {
-						require.Greater(t, len(q.must[0].phrase), 1)
+						require.Greater(t, len(slots), 1)
 					}
-					for _, weight := range []float32{1, 1.35, 0.65, 0, -1} {
-						q.must[0].weight = weight
+					t.Run(phrase, func(t *testing.T) {
+						checkBooleanPhraseTopK(t, idx, &local, lang.parser, phrase, filter, included)
+						checkNLPhraseTopK(t, idx, &local, lang.parser, phrase, slots, filter, included)
+					})
+				}
+				if lang.parser == ParserNgram {
+					for _, prefix := range []string{"中", "中华"} {
+						slots, err := phraseSlots(prefix, lang.parser)
+						require.NoError(t, err)
+						require.False(t, exactPhraseSlots(slots))
+						checkNLPhraseTopK(t, idx, &local, lang.parser, prefix, slots, filter,
+							[]any{int64(101), int64(103), int64(105), int64(106), int64(107)})
+						q, err := buildBooleanQuery(prefix, lang.parser)
+						require.NoError(t, err)
+						require.Len(t, q.should, 1)
+						require.False(t, exactPhraseSlots(q.should[0].phrase))
 						for _, algo := range []ScoreAlgo{BM25, TfIdf} {
-							t.Run(fmt.Sprintf("%s/weight=%g/algo=%d", phrase, weight, algo), func(t *testing.T) {
-								included := []any{int64(101), int64(103), int64(106), int64(107)}
-								if phrase == lang.single {
-									included = append(included, int64(105))
-								}
-								for _, pf := range []*prefilter{nil, filter} {
-									want := fullIndexPhraseResults(t, idx, q, algo, pf)
-									wantPKs := slices.Clone(included)
-									if pf == nil {
-										wantPKs = append(wantPKs, int64(104), int64(109))
-									}
-									require.ElementsMatch(t, wantPKs, pkslice(want))
-									for _, k := range []int{-1, 0, 1, 3, 8, math.MaxInt32} {
-										got, err := idx.SearchBoolean(q, algo, k, pf)
-										require.NoError(t, err)
-										requireExactPhraseTopK(t, got, want, k)
-									}
-								}
-
-								allow := mkAllow(&local, filter)
-								want, err := local.searchBooleanFull(q, algo, local.numDocs(), allow, nil)
-								require.NoError(t, err)
-								for _, k := range []int{0, 1, 3, math.MaxInt32} {
-									got, err := local.SearchBoolean(q, algo, k, allow, nil)
-									require.NoError(t, err)
-									requireExactPhraseTopK(t, got, want, k)
-								}
-							})
+							want := fullIndexPhraseResults(t, idx, q, algo, filter)
+							got, err := idx.SearchBoolean(q, algo, 3, filter)
+							require.NoError(t, err)
+							requireExactPhraseTopK(t, got, want, 3)
 						}
 					}
 				}
@@ -165,7 +192,103 @@ func TestRequiredExactPhraseTopKParity(t *testing.T) {
 	}
 }
 
-func TestRequiredExactPhraseScalesBeforeFloat32(t *testing.T) {
+func checkBooleanPhraseTopK(t *testing.T, idx *Index, local *Segment, parser, phrase string, filter *prefilter, included []any) {
+	t.Helper()
+	quoted := fmt.Sprintf("%q", phrase)
+	should := quoted
+	if parser == ParserNgram {
+		should = phrase
+	}
+	for _, tc := range []struct {
+		pattern string
+		weights []float32
+	}{
+		{"+" + quoted, []float32{1, 1.35, 0.65, 0, -1}},
+		{should, []float32{1, 0, -1}},
+		{">" + quoted, []float32{1.1}},
+		{"<" + quoted, []float32{0.9}},
+	} {
+		q, err := buildBooleanQuery(tc.pattern, parser)
+		require.NoError(t, err)
+		clauses := q.should
+		if tc.pattern[0] == '+' {
+			require.Empty(t, q.should)
+			clauses = q.must
+		} else {
+			require.Empty(t, q.must)
+		}
+		require.Len(t, clauses, 1)
+		require.Equal(t, clausePhrase, clauses[0].kind)
+		require.True(t, exactPhraseSlots(clauses[0].phrase))
+		require.Equal(t, tc.weights[0], clauses[0].weight)
+		_, wand := disjunctiveTerms(q)
+		require.False(t, wand)
+		q.dfCutoff = 0.01
+		for _, weight := range tc.weights {
+			clauses[0].weight = weight
+			for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+				t.Run(fmt.Sprintf("boolean/%s/weight=%g/algo=%d", tc.pattern, weight, algo), func(t *testing.T) {
+					for _, pf := range []*prefilter{nil, filter} {
+						want := fullIndexPhraseResults(t, idx, q, algo, pf)
+						wantPKs := slices.Clone(included)
+						if pf == nil {
+							wantPKs = append(wantPKs, int64(104), int64(109))
+						}
+						require.ElementsMatch(t, wantPKs, pkslice(want))
+						for _, k := range []int{-1, 0, 1, 3, 8, math.MaxInt32} {
+							got, err := idx.SearchBoolean(q, algo, k, pf)
+							require.NoError(t, err)
+							requireExactPhraseTopK(t, got, want, k)
+						}
+					}
+
+					for _, gs := range []*globalStats{nil, idx.newGlobalStats()} {
+						seg := local
+						allow := mkAllow(seg, filter)
+						if gs != nil {
+							seg = idx.segments[0]
+							allow = andAllow(&livenessMembership{idx: idx, si: 0}, mkAllow(seg, filter))
+						}
+						want, err := seg.searchBooleanFull(q, algo, seg.numDocs(), allow, gs)
+						require.NoError(t, err)
+						for _, k := range []int{0, 1, 3, math.MaxInt32} {
+							got, err := seg.SearchBoolean(q, algo, k, allow, gs)
+							require.NoError(t, err)
+							requireExactPhraseTopK(t, got, want, k)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func checkNLPhraseTopK(t *testing.T, idx *Index, local *Segment, parser, phrase string, slots []phraseSlot, filter *prefilter, included []any) {
+	t.Helper()
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		t.Run(fmt.Sprintf("NL/%s/algo=%d", phrase, algo), func(t *testing.T) {
+			for _, pf := range []*prefilter{nil, filter} {
+				want := fullIndexNLResults(idx, slots, algo, pf)
+				wantPKs := slices.Clone(included)
+				if pf == nil {
+					wantPKs = append(wantPKs, int64(104), int64(109))
+				}
+				require.ElementsMatch(t, wantPKs, pkslice(want))
+				for _, k := range []int{0, 1, 3, 8, math.MaxInt32} {
+					got, err := idx.SearchQuery([]byte(phrase), false, parser, algo, k, pf)
+					require.NoError(t, err)
+					requireExactPhraseTopK(t, got, want, k)
+				}
+			}
+			want := fullSegmentNLResults(local, slots, algo)
+			for _, k := range []int{0, 1, 3, math.MaxInt32} {
+				requireExactPhraseTopK(t, local.SearchPhrase(slots, algo, k), want, k)
+			}
+		})
+	}
+}
+
+func TestExactPhraseTopKScoreRounding(t *testing.T) {
 	// N=5, DF=1, TF=3, dl=6 and avgdl=2. Both scorers differ by one
 	// float32 ULP if the unscaled factor and IDF are converted separately.
 	docs := []Doc{
@@ -184,6 +307,7 @@ func TestRequiredExactPhraseScalesBeforeFloat32(t *testing.T) {
 	idx := NewIndex([]*Segment{build(docs[:2]), build(docs[2:])}, nil)
 	q, err := buildBooleanQuery(`+"alpha beta"`, ParserDefault)
 	require.NoError(t, err)
+	slots := q.must[0].phrase
 	require.Equal(t, int32(6), local.docLen[0])
 	require.Equal(t, 2.0, local.avgDocLenOrMean())
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
@@ -191,7 +315,8 @@ func TestRequiredExactPhraseScalesBeforeFloat32(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, want, 1)
 		earlyRounded := local.scoreTerm(algo, 3, 1, 0, 2) * float32(idfSquared(5, 1))
-		require.NotEqual(t, math.Float32bits(want[0].Score), math.Float32bits(earlyRounded))
+		lateBits, earlyBits := math.Float32bits(want[0].Score), math.Float32bits(earlyRounded)
+		require.Equal(t, uint32(1), max(lateBits, earlyBits)-min(lateBits, earlyBits))
 
 		got, err := local.SearchBoolean(q, algo, 1, nil, nil)
 		require.NoError(t, err)
@@ -199,6 +324,10 @@ func TestRequiredExactPhraseScalesBeforeFloat32(t *testing.T) {
 		got, err = idx.SearchBoolean(q, algo, 1, nil)
 		require.NoError(t, err)
 		requireExactPhraseTopK(t, got, want, 1)
+
+		requireExactPhraseTopK(t, local.SearchPhrase(slots, algo, 1), want, 1)
+		want[0].Score = earlyRounded
+		requireExactPhraseTopK(t, idx.SearchPhrase(slots, algo, 1, nil), want, 1)
 	}
 
 	// Both terms exist, but the phrase never occurs in this order.
@@ -212,7 +341,7 @@ func TestRequiredExactPhraseScalesBeforeFloat32(t *testing.T) {
 	require.Empty(t, got)
 }
 
-func TestRequiredExactPhraseCorruptLaterSlot(t *testing.T) {
+func TestExactPhraseTopKCorruptLaterSlot(t *testing.T) {
 	badBuild, err := BuildSegmentFromDocsParser("bad", int32(types.T_int64), []Doc{
 		{int64(1), []byte("alpha beta")},
 		{int64(2), []byte("alpha beta")},
@@ -232,26 +361,64 @@ func TestRequiredExactPhraseCorruptLaterSlot(t *testing.T) {
 	}, ParserDefault)
 	require.NoError(t, err)
 	idx := NewIndex([]*Segment{bad, roundtrip(t, good)}, nil)
-	q, err := buildBooleanQuery(`+"alpha beta"`, ParserDefault)
+	slots, err := phraseSlots("alpha beta", ParserDefault)
 	require.NoError(t, err)
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
-		got, err := idx.SearchBoolean(q, algo, 10, nil)
-		require.NoError(t, err)
-		require.Equal(t, []any{int64(3)}, pkslice(got))
-		require.Equal(t, math.Float32bits(float32(idfSquared(3, 1))), math.Float32bits(got[0].Score))
-		requireExactPhraseTopK(t, got, fullIndexPhraseResults(t, idx, q, algo, nil), 10)
+		want := []Result{{Pk: int64(3), Score: float32(idfSquared(3, 1))}}
+		for _, pattern := range []string{`+"alpha beta"`, `"alpha beta"`} {
+			got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, 10, nil)
+			require.NoError(t, err)
+			requireExactPhraseTopK(t, got, want, 10)
+		}
+		requireExactPhraseTopK(t, idx.SearchPhrase(slots, algo, 10, nil), want, 10)
+		require.Empty(t, bad.SearchPhrase(slots, algo, 10))
 	}
 }
 
-func TestRequiredExactPhraseTopKAllocation(t *testing.T) {
-	measure := func(docsPerSegment int, pattern string, k, want int) int64 {
-		idx := loadedBooleanPhraseCorpus(t, 4, docsPerSegment)
-		q, err := buildBooleanQuery(pattern, ParserDefault)
+func TestBooleanPhraseTopKFallbacks(t *testing.T) {
+	seg, err := BuildSegmentFromDocsParser("fallbacks", int32(types.T_int64), []Doc{
+		{int64(1), []byte("alpha beta gamma delta")},
+		{int64(2), []byte("alpha beta")},
+		{int64(3), []byte("gamma delta")},
+		{int64(4), []byte("other")},
+	}, ParserDefault)
+	require.NoError(t, err)
+	seg = roundtrip(t, seg)
+	idx := NewIndex([]*Segment{seg}, nil)
+	for _, tc := range []struct {
+		pattern string
+		pks     []any
+	}{
+		{`~"alpha beta"`, []any{int64(1), int64(2)}},
+		{`"alpha beta" "gamma delta"`, []any{int64(1), int64(2), int64(3)}},
+		{`+"alpha beta" -"gamma delta"`, []any{int64(2)}},
+		{`+"alpha beta" ~"gamma delta"`, []any{int64(1), int64(2)}},
+	} {
+		q, err := buildBooleanQuery(tc.pattern, ParserDefault)
 		require.NoError(t, err)
+		for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+			want := fullIndexPhraseResults(t, idx, q, algo, nil)
+			require.ElementsMatch(t, tc.pks, pkslice(want))
+			for _, k := range []int{1, 8} {
+				got, err := idx.SearchBoolean(q, algo, k, nil)
+				require.NoError(t, err)
+				requireExactPhraseTopK(t, got, want, k)
+				got, err = seg.SearchBoolean(q, algo, k, nil, nil)
+				require.NoError(t, err)
+				requireExactPhraseTopK(t, got, want, k)
+			}
+		}
+	}
+}
+
+func TestExactPhraseTopKAllocation(t *testing.T) {
+	measure := func(t *testing.T, idx *Index, pattern string, boolean bool, k, want int) int64 {
+		t.Helper()
+		query := []byte(pattern)
 		var count int
 		result := testing.Benchmark(func(b *testing.B) {
 			for b.Loop() {
-				hits, err := idx.SearchBoolean(q, BM25, k, nil)
+				hits, err := idx.SearchQuery(query, boolean, ParserDefault, BM25, k, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -261,14 +428,29 @@ func TestRequiredExactPhraseTopKAllocation(t *testing.T) {
 		require.Equal(t, want, count)
 		return result.AllocedBytesPerOp()
 	}
-	// Increase the corpus and match count 32x at fixed k. Both fixtures fill
-	// the same-size cursor blocks, including the buffer space for positions.
-	// Allow for sync.Pool dropping some buffers when the race detector is on.
-	small := measure(512, `+"alpha beta"`, 3, 3)
-	big := measure(16384, `+"alpha beta"`, 3, 3)
-	require.LessOrEqual(t, big, small+4096, "broad phrase grew from %d to %d B/op", small, big)
-	// A huge LIMIT with only 64 hits must not eagerly reserve for 16,384 docs.
-	sparse := measure(4096, `+"rare match"`, math.MaxInt32, 64)
-	require.Less(t, sparse, int64(32<<10), "oversized LIMIT used %d B/op", sparse)
-	t.Logf("broad 2048 docs: %d B/op, broad 65536 docs: %d B/op, sparse oversized LIMIT: %d B/op", small, big, sparse)
+	smallIdx := loadedBooleanPhraseCorpus(t, 4, 512)
+	bigIdx := loadedBooleanPhraseCorpus(t, 4, 16384)
+	sparseIdx := loadedBooleanPhraseCorpus(t, 4, 4096)
+	for _, tc := range []struct {
+		name, broad, sparse string
+		boolean             bool
+	}{
+		{"must/multi", `+"alpha beta"`, `+"rare match"`, true},
+		{"should/multi", `"alpha beta"`, `"rare match"`, true},
+		{"should/single", `"alpha"`, `"rare"`, true},
+		{"NL/multi", "alpha beta", "rare match", false},
+		{"NL/single", "alpha", "rare", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Increase both document and hit counts 32x. Both fixtures fill
+			// the cursor blocks so pool churn under -race is comparable.
+			small := measure(t, smallIdx, tc.broad, tc.boolean, 3, 3)
+			big := measure(t, bigIdx, tc.broad, tc.boolean, 3, 3)
+			require.LessOrEqual(t, big, small+4096, "broad phrase grew from %d to %d B/op", small, big)
+			// A huge LIMIT with only 64 hits must not reserve for 16,384 docs.
+			sparse := measure(t, sparseIdx, tc.sparse, tc.boolean, math.MaxInt32, 64)
+			require.Less(t, sparse, int64(32<<10), "oversized LIMIT used %d B/op", sparse)
+			t.Logf("broad 2048 docs: %d B/op, broad 65536 docs: %d B/op, sparse oversized LIMIT: %d B/op", small, big, sparse)
+		})
+	}
 }
