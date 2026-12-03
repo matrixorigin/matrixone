@@ -93,7 +93,7 @@ func consumeEntry(
 		if err != nil {
 			return err
 		}
-		if shouldDelay && lc.delayAccountCacheApply(accountID, detachedCatalogApply(cache, e)) {
+		if shouldDelay && lc.delayAccountCacheApply(accountID, e.ProtoSize()+idleEntryOverhead, func() func() { return detachedCatalogApply(cache, e) }) {
 			return nil
 		}
 	}

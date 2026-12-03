@@ -90,13 +90,12 @@ const (
 
 	logTag = "[logtail-consumer]"
 
-	// maxActivationReconnectRetries is the number of times ActivateTenantCatalog
-	// retries when the in-flight request is interrupted by a reconnect cycle.
-	maxActivationReconnectRetries = 4
+	maxActivationRetries = 4
 )
 
 // ActivateTenantCatalog retries an attempt interrupted by transport loss or reset.
 var errActivationInterruptedByReconnect = moerr.NewInternalErrorNoCtx("tenant catalog activation interrupted by reconnect")
+var errActivationDCAFull = moerr.NewInternalErrorNoCtx("tenant catalog activation exceeded its DCA budget")
 
 type SubscribeState int32
 
@@ -228,9 +227,8 @@ func (c *PushClient) dcaTryDelay(isSub bool, f func()) (delayed bool) {
 	}
 	c.dca.Lock()
 	defer c.dca.Unlock()
-	if c.dca.phase.Load() == dcaPhaseReplayed {
-		// replay finished, no need to delay
-		return false
+	if phase := c.dca.phase.Load(); phase != dcaPhaseBuffering {
+		return phase == dcaPhaseDraining && isSub
 	}
 	if isSub {
 		return true
@@ -268,28 +266,23 @@ func detachTableLogtail(tail *logtail.TableLogtail) {
 }
 
 func (c *PushClient) dcaConfirmAndApply() {
-	for {
+	c.applyCatalogCacheChange(func() {
 		c.dca.Lock()
-		if c.dca.phase.Load() == dcaPhaseReplayed {
+		if c.dca.phase.Load() != dcaPhaseBuffering {
 			c.dca.Unlock()
 			return
 		}
+		// Finite handoff: new deltas go through catalogCacheMu behind this
+		// batch. Readiness no longer depends on a pause in incoming DDL.
 		c.dca.phase.Store(dcaPhaseDraining)
-		if len(c.dca.flist) == 0 {
-			c.dca.phase.Store(dcaPhaseReplayed)
-			c.dca.Unlock()
-			return
-		}
 		fns := c.dca.flist
 		c.dca.flist = nil
 		c.dca.Unlock()
-
-		c.applyCatalogCacheChange(func() {
-			for _, f := range fns {
-				f()
-			}
-		})
-	}
+		for _, f := range fns {
+			f()
+		}
+		c.dca.phase.Store(dcaPhaseReplayed)
+	})
 }
 
 func (c *PushClient) applyCatalogCacheChange(fn func()) {
@@ -1435,10 +1428,7 @@ func (c *PushClient) replayCatalogCacheInto(ctx context.Context, e *Engine, ts t
 // sends an activation request to TN, waits for the response, replays the
 // catalog from storage, and marks the account ready.
 //
-// If an in-flight activation is interrupted by a reconnect cycle, the
-// method retries up to maxActivationReconnectRetries times with exponential
-// backoff (500ms, 1s, 2s, 4s) so that a transient reconnect does not
-// surface as a frontend error.
+// A reconnect or a full delta queue restarts the attempt with bounded backoff.
 func (c *PushClient) ActivateTenantCatalog(ctx context.Context, e *Engine, accountID uint32) error {
 	if s := c.lazyCatalog; s != nil && s.idle != nil {
 		release, err := c.acquireTenantCatalog(ctx, e, accountID)
@@ -1496,20 +1486,20 @@ func (c *PushClient) activateCatalog(ctx context.Context, e *Engine, accountID u
 	if c.lazyCatalog.isAccountReady(accountID) {
 		return nil
 	}
-	if c.lazyCatalog.idle != nil && c.lazyCatalog.idle.evict {
-		if handled, err := c.recoverIdleCatalog(ctx, ownerCtx, e, accountID); handled {
-			return err
-		}
-	}
+	s := c.lazyCatalog
 	// Subscription is CN state. Even the first caller only waits for it;
 	// losing the last waiter must not abandon a request already sent to TN.
-	inflight := &c.lazyCatalog.inflightActivations
-	actual, loaded := inflight.LoadOrStore(accountID, &inflightActivation{done: make(chan struct{})})
-	act := actual.(*inflightActivation)
+	act, loaded := s.joinColdActivation(accountID)
+	for act == nil {
+		if handled, err := c.recoverIdleCatalog(ctx, ownerCtx, e, accountID, false); handled {
+			return err
+		}
+		act, loaded = s.joinColdActivation(accountID)
+	}
 	if !loaded {
 		finish := func(err error) {
 			act.err = err
-			inflight.Delete(accountID)
+			s.inflightActivations.Delete(accountID)
 			close(act.done)
 		}
 		if !c.runOwned(func() { finish(c.activateTenantCatalogWithRetry(ownerCtx, e, accountID)) }) {
@@ -1532,18 +1522,26 @@ func (c *PushClient) activateTenantCatalogWithRetry(ctx context.Context, e *Engi
 	backoff := 500 * time.Millisecond
 
 	for attempt := 0; ; attempt++ {
+		if s := c.lazyCatalog; attempt > 0 && s.idle != nil && s.idle.evict {
+			// DCA overflow can cancel cold replay after the subscription ACK.
+			// Rebuild locally in that case rather than submitting the tail twice.
+			if handled, err := c.recoverIdleCatalog(ctx, ctx, e, accountID, false); handled {
+				return err
+			}
+		}
 		err := c.doActivateTenantCatalog(ctx, e, accountID)
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, errActivationInterruptedByReconnect) ||
-			attempt >= maxActivationReconnectRetries {
+		if (!errors.Is(err, errActivationInterruptedByReconnect) && !errors.Is(err, errActivationDCAFull)) ||
+			attempt >= maxActivationRetries {
 			return err
 		}
-		logutil.Info("logtail.consumer.activation.reconnect.retry",
+		logutil.Info("logtail.consumer.activation.retry",
 			zap.Uint32("account-id", accountID),
 			zap.Int("attempt", attempt+1),
 			zap.Duration("backoff", backoff),
+			zap.Error(err),
 		)
 		select {
 		case <-ctx.Done():
@@ -1556,7 +1554,7 @@ func (c *PushClient) activateTenantCatalogWithRetry(ctx context.Context, e *Engi
 
 // Reconnect sets the subscriber not-ready before it clears pending activations.
 // Register under that same lock so reset cannot miss a request on the old client.
-func (c *PushClient) beginCatalogActivation(ctx context.Context, accountID uint32) (
+func (c *PushClient) beginCatalogActivation(ctx context.Context, accountID uint32, cancel context.CancelCauseFunc) (
 	*service.LogtailClient, uint64, chan *logtail.ActivateAccountForCatalogResponse, error,
 ) {
 	s := c.subscriber
@@ -1569,13 +1567,15 @@ func (c *PushClient) beginCatalogActivation(ctx context.Context, accountID uint3
 	if c.lazyCatalog.isAccountReady(accountID) {
 		return nil, 0, nil, nil // Already restored while waiting.
 	}
-	seq, responses := c.lazyCatalog.beginCatchingUp(accountID)
+	seq, responses := c.lazyCatalog.beginCatchingUp(accountID, cancel)
 	return client, seq, responses, nil
 }
 
-func (c *PushClient) doActivateTenantCatalog(ctx context.Context, e *Engine, accountID uint32) error {
+func (c *PushClient) doActivateTenantCatalog(owner context.Context, e *Engine, accountID uint32) error {
 	startedAt := time.Now()
-	client, seq, respCh, err := c.beginCatalogActivation(ctx, accountID)
+	ctx, cancel := context.WithCancelCause(owner)
+	defer cancel(nil)
+	client, seq, respCh, err := c.beginCatalogActivation(ctx, accountID, cancel)
 	if err != nil || client == nil {
 		return err
 	}
@@ -1597,9 +1597,28 @@ func (c *PushClient) doActivateTenantCatalog(ctx context.Context, e *Engine, acc
 		c.lazyCatalog.recordActivationEvent(evt)
 	}
 
+	currentCache := func() *cache.CatalogCache {
+		c.lazyCatalog.mu.RLock()
+		defer c.lazyCatalog.mu.RUnlock()
+		if c.lazyCatalog.pendingSeq[accountID] != seq {
+			return nil
+		}
+		return e.catalog.Load()
+	}
+	var appliedAt *timestamp.Timestamp
 	fail := func(phase string, err error, targetTS *timestamp.Timestamp) error {
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		// Even before snapshot replay, discarding queued deletes can leave an
+		// older cache row behind. Purge this generation before lifting the fence.
+		if cc := currentCache(); cc != nil {
+			if cleanErr := cc.EvictAccount(owner, accountID); cleanErr != nil {
+				err = errors.Join(err, cleanErr)
+			}
+		}
 		c.lazyCatalog.cleanupFailedActivation(accountID, seq)
-		record(phase, "error", err, targetTS, nil, 0)
+		record(phase, "error", err, targetTS, appliedAt, 0)
 		return err
 	}
 
@@ -1646,19 +1665,14 @@ func (c *PushClient) doActivateTenantCatalog(ctx context.Context, e *Engine, acc
 	if err != nil {
 		return fail("wait_logtail", err, targetTSCopy)
 	}
+	appliedAt = &replayTS
 
-	c.lazyCatalog.mu.RLock()
-	cc := e.catalog.Load()
-	current := c.lazyCatalog.pendingSeq[accountID] == seq
-	c.lazyCatalog.mu.RUnlock()
-	if !current || cc == nil {
+	cc := currentCache()
+	if cc == nil {
 		return fail("replay_catalog", errActivationInterruptedByReconnect, targetTSCopy)
 	}
 	if err := c.replayCatalogCacheInto(ctx, e, replayTS, []uint32{accountID}, cc, false); err != nil {
-		c.lazyCatalog.cleanupFailedActivation(accountID, seq)
-		replayTSCopy := replayTS
-		record("replay_catalog", "error", err, targetTSCopy, &replayTSCopy, 0)
-		return err
+		return fail("replay_catalog", err, targetTSCopy)
 	}
 
 	delayedApplyCount := 0
@@ -1683,8 +1697,7 @@ func (c *PushClient) doActivateTenantCatalog(ctx context.Context, e *Engine, acc
 		return fail("publish_ready", errActivationInterruptedByReconnect, targetTSCopy)
 	}
 
-	replayTSCopy := replayTS
-	record("complete", "ok", nil, targetTSCopy, &replayTSCopy, delayedApplyCount)
+	record("complete", "ok", nil, targetTSCopy, appliedAt, delayedApplyCount)
 
 	logutil.Info("logtail.consumer.activation.complete",
 		zap.Uint32("account-id", accountID),

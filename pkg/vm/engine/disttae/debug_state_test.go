@@ -80,7 +80,7 @@ func TestLazyCatalogDebugState(t *testing.T) {
 		state: accountCatchingUp,
 	}
 	state.pendingSeq[10] = 7
-	state.accountDCA[10] = []func(){func() {}, func() {}}
+	state.accountDCA[10] = &activationQueue{apply: []func(){func() {}, func() {}}}
 	state.catchingUpCount.Store(1)
 	state.wantedAccounts[0] = struct{}{}
 	state.wantedAccounts[20] = struct{}{}

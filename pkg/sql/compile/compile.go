@@ -10464,9 +10464,15 @@ func (c *Compile) handleDbRelContext(node *plan.Node, onRemoteCN bool) (engine.R
 
 	// A restore may write as a recreated tenant while reading the snapshot
 	// of its old account ID. The remote pipeline admitted only the writer.
-	if onRemoteCN && (node.ScanSnapshot.GetTenant() != nil || node.ObjRef.PubInfo != nil) {
-		if err := c.activateRemoteTenantCatalog(ctx); err != nil {
-			return nil, nil, nil, err
+	if onRemoteCN {
+		at := node.ScanSnapshot.GetTS()
+		if at != nil && (at.IsEmpty() || !at.Equal(txnOp.SnapshotTS())) {
+			at = nil // scanSnapshotTxn did not select this read point.
+		}
+		if at != nil || node.ObjRef.PubInfo != nil {
+			if err = c.prepareRemoteTenantCatalog(ctx, at); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 	}
 	db, err = c.e.Database(ctx, node.ObjRef.SchemaName, txnOp)

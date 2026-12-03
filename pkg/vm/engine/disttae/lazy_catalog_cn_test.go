@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -40,7 +41,7 @@ func TestLazyCatalogCNState_BasicStateTransitions(t *testing.T) {
 	_, ok := s.getAccountReadyTS(10)
 	assert.False(t, ok)
 
-	seq, _ := s.beginCatchingUp(10)
+	seq, _ := s.beginCatchingUp(10, nil)
 	assert.True(t, seq > 0)
 	assert.False(t, s.isAccountReady(10))
 	assert.True(t, s.hasCatchingUp())
@@ -68,7 +69,10 @@ func TestLazyCatalogIdleFilterCount(t *testing.T) {
 		s.setAccountReady(id, ts)
 		p.usage[id].last.Store(1)
 	}
+	s.setAccountReady(11, ts.Next())
+	p.usage[11].last.Store(1)
 	s.scanIdleCatalog(t.Context())
+	require.True(t, s.isAccountReady(11), "last complete catalog frame predates activation")
 	require.EqualValues(t, 2, p.filteredAccounts.Load())
 	s.setAccountReady(7, ts)
 	require.EqualValues(t, 1, p.filteredAccounts.Load())
@@ -97,10 +101,10 @@ func TestLazyCatalogCNState_CatchingUpCount(t *testing.T) {
 
 	assert.False(t, s.hasCatchingUp())
 
-	s.beginCatchingUp(1)
+	s.beginCatchingUp(1, nil)
 	assert.True(t, s.hasCatchingUp())
 
-	s.beginCatchingUp(2)
+	s.beginCatchingUp(2, nil)
 	assert.True(t, s.hasCatchingUp())
 
 	s.setAccountReady(1, timestamp.Timestamp{PhysicalTime: 100})
@@ -110,11 +114,92 @@ func TestLazyCatalogCNState_CatchingUpCount(t *testing.T) {
 	assert.False(t, s.hasCatchingUp())
 }
 
+func TestLazyCatalogHistorySharesStreamSubscription(t *testing.T) {
+	const id uint32 = 42
+	s := newLazyCatalogCNState()
+	s.enable()
+	s.idle = newCatalogIdlePolicy("evict", time.Hour, nil)
+	s.bindIdleCache(cache.NewCatalog())
+	c := &PushClient{lazyCatalog: s}
+	flight, joined := s.joinColdActivation(id)
+	require.NotNil(t, flight)
+	require.False(t, joined)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.recoverIdleCatalog(ctx, t.Context(), nil, id, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, s.idle.intents)
+	s.inflightActivations.Delete(id)
+
+	// A live recovery lost its stream and is resubscribing. The history
+	// reader needs the ACK, not the completion of live replay.
+	r := &catalogIdleIntent{done: make(chan struct{}), subSeq: 7}
+	s.idle.intents[id] = r
+	s.setStateLocked(s.getOrCreateEntry(id), accountResubscribing)
+	flight, _ = s.joinColdActivation(id)
+	require.Nil(t, flight)
+	require.False(t, s.hasCatalogHistoryLocked(id))
+	ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.recoverIdleCatalog(ctx, t.Context(), nil, id, true)
+		done <- err
+	}()
+	at := timestamp.Timestamp{PhysicalTime: 93}
+	require.False(t, s.deliverActivationResponse(&logtail.ActivateAccountForCatalogResponse{AccountId: id, Seq: 6, TargetTs: &at}))
+	require.True(t, s.deliverActivationResponse(&logtail.ActivateAccountForCatalogResponse{AccountId: id, Seq: 7, TargetTs: &at}))
+	require.NoError(t, <-done)
+	require.False(t, s.isAccountReady(id))
+	require.Equal(t, at, s.accounts[id].readyTS)
+	require.Empty(t, s.snapshotWantedAccounts())
+	s.resetAllStates()
+	require.False(t, s.hasCatalogHistoryLocked(id))
+}
+
+func TestLazyCatalogFailedActivationSubscriptionCut(t *testing.T) {
+	const id uint32 = 10
+	at := timestamp.Timestamp{PhysicalTime: 123}
+	s := newLazyCatalogCNState()
+	s.enable()
+	s.idle = newCatalogIdlePolicy("evict", time.Hour, nil)
+	s.bindIdleCache(cache.NewCatalog())
+	ack := func(seq uint64) bool {
+		return s.deliverActivationResponse(&logtail.ActivateAccountForCatalogResponse{AccountId: id, Seq: seq, TargetTs: &at})
+	}
+
+	old, _ := s.beginCatchingUp(id, nil)
+	require.True(t, s.cleanupFailedActivation(id, old))
+	require.False(t, s.hasCatalogHistoryLocked(id))
+	require.False(t, s.needsIdleRecoveryLocked(id), "unconfirmed subscriptions retry cold")
+	require.EqualValues(t, 1, s.idle.filteredAccounts.Load())
+	require.False(t, ack(old))
+
+	seq, _ := s.beginCatchingUp(id, nil)
+	require.False(t, s.cleanupFailedActivation(id, old))
+	require.True(t, ack(seq))
+	// The ACK has been delivered but deliberately not received by the caller.
+	require.True(t, s.cleanupFailedActivation(id, seq))
+	require.True(t, s.hasCatalogHistoryLocked(id))
+	require.True(t, s.needsIdleRecoveryLocked(id))
+	require.Equal(t, at, s.accounts[id].readyTS)
+	require.False(t, s.isAccountReady(id))
+	require.Empty(t, s.snapshotWantedAccounts())
+	require.EqualValues(t, 1, s.idle.filteredAccounts.Load())
+
+	s.resetAllStates()
+	newSeq, _ := s.beginCatchingUp(id, nil)
+	require.False(t, ack(seq))
+	require.False(t, s.cleanupFailedActivation(id, seq))
+	require.Equal(t, newSeq, s.pendingSeq[id])
+	require.True(t, s.accounts[id].readyTS.IsEmpty())
+}
+
 func TestLazyCatalogCNState_CleanupFailedActivation(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
 
-	seq, _ := s.beginCatchingUp(10)
+	seq, _ := s.beginCatchingUp(10, nil)
 	assert.True(t, s.hasCatchingUp())
 	assert.True(t, s.isAccountCatchingUp(10))
 
@@ -130,8 +215,8 @@ func TestLazyCatalogCNState_CleanupFailedActivation(t *testing.T) {
 func TestLazyCatalogCNState_StaleSeqCleanup(t *testing.T) {
 	s := newLazyCatalogCNState()
 
-	seq1, _ := s.beginCatchingUp(10)
-	seq2, _ := s.beginCatchingUp(10)
+	seq1, _ := s.beginCatchingUp(10, nil)
+	seq2, _ := s.beginCatchingUp(10, nil)
 	assert.NotEqual(t, seq1, seq2)
 
 	ok := s.cleanupFailedActivation(10, seq1)
@@ -145,14 +230,14 @@ func TestLazyCatalogCNState_DelayAccountCacheApply(t *testing.T) {
 	s := newLazyCatalogCNState()
 
 	called := false
-	f := func() { called = true }
+	f := func() func() { return func() { called = true } }
 
-	delayed := s.delayAccountCacheApply(10, f)
+	delayed := s.delayAccountCacheApply(10, 1, f)
 	assert.False(t, delayed)
 
-	seq, _ := s.beginCatchingUp(10)
+	seq, _ := s.beginCatchingUp(10, nil)
 
-	delayed = s.delayAccountCacheApply(10, f)
+	delayed = s.delayAccountCacheApply(10, 1, f)
 	assert.True(t, delayed)
 	assert.False(t, called)
 
@@ -168,16 +253,16 @@ func TestLazyCatalogCNState_DelayAccountCacheApply(t *testing.T) {
 func TestLazyCatalogCNState_ReadyTransitionDrainsAccountDCA(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
-	seq, _ := s.beginCatchingUp(10)
+	seq, _ := s.beginCatchingUp(10, nil)
 
 	count := 0
 	for i := 0; i < 5; i++ {
-		s.delayAccountCacheApply(10, func() { count++ })
+		s.delayAccountCacheApply(10, 1, func() func() { return func() { count++ } })
 	}
 
 	fns, current := s.beginAccountReadyTransition(10, seq)
 	require.True(t, current)
-	assert.False(t, s.delayAccountCacheApply(10, func() { count = 999 }))
+	assert.False(t, s.delayAccountCacheApply(10, 1, func() func() { return func() { count = 999 } }))
 	_, ok := s.getAccountReadyTS(10)
 	assert.False(t, ok)
 	for _, fn := range fns {
@@ -191,18 +276,42 @@ func TestLazyCatalogCNState_ReadyTransitionDrainsAccountDCA(t *testing.T) {
 	assert.Equal(t, int64(200), readyTS.PhysicalTime)
 }
 
+func TestActivationQueueBudgetIsolatesAccounts(t *testing.T) {
+	s := newLazyCatalogCNState()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	seq, _ := s.beginCatchingUp(10, cancel)
+	other, _ := s.beginCatchingUp(11, nil)
+	owned := func() func() { return func() {} }
+	require.True(t, s.delayAccountCacheApply(11, idleAttemptBytes, owned))
+	require.True(t, s.delayAccountCacheApply(10, idleTotalBytes-idleAttemptBytes, owned))
+	require.True(t, s.delayAccountCacheApply(10, 1, func() func() {
+		t.Fatal("over-budget entry must not be copied")
+		return nil
+	}))
+	require.ErrorIs(t, context.Cause(ctx), errActivationDCAFull)
+	_, ok := s.beginAccountReadyTransition(10, seq)
+	require.False(t, ok)
+	require.True(t, s.cleanupFailedActivation(10, seq))
+	list, ok := s.beginAccountReadyTransition(11, other)
+	require.True(t, ok)
+	require.Len(t, list, 1)
+	require.True(t, s.finishAccountReady(11, other, timestamp.Timestamp{}))
+	require.Zero(t, s.dcaBytes)
+}
+
 func TestLazyCatalogCNState_RejectsCompletionAfterReconnect(t *testing.T) {
 	for _, phase := range []string{"before drain", "during drain"} {
 		t.Run(phase, func(t *testing.T) {
 			s := newLazyCatalogCNState()
 			s.enable()
-			seq, _ := s.beginCatchingUp(10)
+			seq, _ := s.beginCatchingUp(10, nil)
 			if phase == "during drain" {
 				_, current := s.beginAccountReadyTransition(10, seq)
 				require.True(t, current)
 			}
 			s.resetAllStates()
-			newSeq, _ := s.beginCatchingUp(10)
+			newSeq, _ := s.beginCatchingUp(10, nil)
 			if phase == "before drain" {
 				_, current := s.beginAccountReadyTransition(10, seq)
 				require.False(t, current)
@@ -242,7 +351,7 @@ func TestLazyCatalogCNState_ResetAllStates(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
 
-	s.beginCatchingUp(10)
+	s.beginCatchingUp(10, nil)
 	s.setAccountReady(20, timestamp.Timestamp{PhysicalTime: 100})
 	s.inflightActivations.Store(uint32(30), &inflightActivation{done: make(chan struct{})})
 
@@ -268,7 +377,7 @@ func TestLazyCatalogCNState_ResetAllStates(t *testing.T) {
 
 func TestLazyCatalogCNState_ResetAllStatesNotifiesPendingResponses(t *testing.T) {
 	s := newLazyCatalogCNState()
-	_, ch := s.beginCatchingUp(10)
+	_, ch := s.beginCatchingUp(10, nil)
 
 	s.resetAllStates()
 
@@ -279,7 +388,7 @@ func TestLazyCatalogCNState_ResetAllStatesNotifiesPendingResponses(t *testing.T)
 func TestLazyCatalogCNState_BeginPublishesReconnectWaiter(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
-	seq, response := s.beginCatchingUp(10)
+	seq, response := s.beginCatchingUp(10, nil)
 	s.mu.RLock()
 	registeredResponse, registered := s.pendingActivationResponses[activationResponseKey{accountID: 10, seq: seq}]
 	s.mu.RUnlock()
@@ -299,7 +408,7 @@ func TestLazyCatalogCNState_BeginPublishesReconnectWaiter(t *testing.T) {
 func TestLazyCatalogCNState_PendingResponse(t *testing.T) {
 	s := newLazyCatalogCNState()
 
-	seq, ch := s.beginCatchingUp(10)
+	seq, ch := s.beginCatchingUp(10, nil)
 	require.NotNil(t, ch)
 
 	resp := &logtail.ActivateAccountForCatalogResponse{
@@ -320,11 +429,11 @@ func TestLazyCatalogCNState_PendingResponse(t *testing.T) {
 func TestLazyCatalogCNState_PendingResponseIgnoresStaleSeq(t *testing.T) {
 	s := newLazyCatalogCNState()
 
-	seq1, ch1 := s.beginCatchingUp(10)
+	seq1, ch1 := s.beginCatchingUp(10, nil)
 	require.NotNil(t, ch1)
 	require.True(t, s.cleanupFailedActivation(10, seq1))
 
-	seq2, ch2 := s.beginCatchingUp(10)
+	seq2, ch2 := s.beginCatchingUp(10, nil)
 	require.NotNil(t, ch2)
 
 	ok := s.deliverActivationResponse(&logtail.ActivateAccountForCatalogResponse{
@@ -382,7 +491,7 @@ func TestReconnectInitialActiveAccounts(t *testing.T) {
 func TestLazyCatalogCNStateShouldDelayCatalogCacheApplyEntryInsert(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
-	s.beginCatchingUp(10)
+	s.beginCatchingUp(10, nil)
 
 	accountID, shouldDelay, err := s.shouldDelayCatalogCacheApplyEntry(mustCatalogColumnInsertEntry(t, []uint32{10, 10}))
 	require.NoError(t, err)
@@ -398,7 +507,7 @@ func TestLazyCatalogCNStateShouldDelayCatalogCacheApplyEntryInsert(t *testing.T)
 func TestLazyCatalogCNStateShouldDelayCatalogCacheApplyEntryDelete(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
-	s.beginCatchingUp(10)
+	s.beginCatchingUp(10, nil)
 
 	accountID, shouldDelay, err := s.shouldDelayCatalogCacheApplyEntry(mustCatalogTableDeleteEntry(t, []uint32{10, 10}))
 	require.NoError(t, err)
@@ -414,7 +523,7 @@ func TestLazyCatalogCNStateShouldDelayCatalogCacheApplyEntryDelete(t *testing.T)
 func TestLazyCatalogCNStateShouldDelayCatalogCacheApplyEntryUsesSummary(t *testing.T) {
 	s := newLazyCatalogCNState()
 	s.enable()
-	s.beginCatchingUp(10)
+	s.beginCatchingUp(10, nil)
 
 	entry := api.Entry{
 		EntryType:  api.Entry_Insert,

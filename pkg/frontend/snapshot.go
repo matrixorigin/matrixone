@@ -925,6 +925,15 @@ func acquireAccountCatalog(ctx context.Context, ses FeSession, accountID uint32)
 	return func() {}, nil
 }
 
+func ensureAccountCatalogHistory(ctx context.Context, ses FeSession, id uint32, at timestamp.Timestamp) error {
+	if id != 0 {
+		if h := ses.GetTxnHandler(); h != nil {
+			return engine.EnsureTenantCatalogHistory(ctx, h.GetStorage(), id, at)
+		}
+	}
+	return nil
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	bh.SetRestore(true)
@@ -1026,11 +1035,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	defer releaseTarget()
 
 	if restoreAccount != toAccountId {
-		var releaseSource func()
-		if releaseSource, err = acquireAccountCatalog(ctx, ses, restoreAccount); err != nil {
+		if err = ensureAccountCatalogHistory(ctx, ses, restoreAccount, timestamp.Timestamp{PhysicalTime: snapshot.ts}); err != nil {
 			return
 		}
-		defer releaseSource()
 	}
 
 	if stmt.Level == tree.RESTORELEVELTABLE {
@@ -4041,19 +4048,10 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 	defer releaseTarget()
 
-	// Activate the source (from) account's catalog so restore queries
-	// (SHOW DATABASES, SHOW TABLES, CLONE TABLE, etc.) can discover the
-	// from-account's databases and tables in the partition state.
-	// If TN checkpoint has compacted the dropped account's data, the
-	// activation will return empty data — the restore will find no
-	// databases/tables and effectively do nothing for that account.
-	// The downstream FK and table-resolution code handles that gracefully.
 	if uint64(fromAccount) != toAccountId {
-		var releaseSource func()
-		if releaseSource, err = acquireAccountCatalog(ctx, ses, uint32(fromAccount)); err != nil {
+		if err = ensureAccountCatalogHistory(ctx, ses, uint32(fromAccount), timestamp.Timestamp{PhysicalTime: snapshotTs}); err != nil {
 			return
 		}
-		defer releaseSource()
 	}
 
 	// drop foreign key related tables first

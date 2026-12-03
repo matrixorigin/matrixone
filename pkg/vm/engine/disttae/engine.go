@@ -1523,6 +1523,35 @@ func (e *Engine) ActivateTenantCatalog(ctx context.Context, accountID uint32) er
 	return e.pClient.ActivateTenantCatalog(ctx, e, accountID)
 }
 
+func (e *Engine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at timestamp.Timestamp) error {
+	c := &e.pClient
+	if c.lazyCatalog == nil || !c.lazyCatalog.isEnabled() || id == 0 {
+		return nil
+	}
+	if c.lazyCatalog.idle == nil || !c.lazyCatalog.idle.evict {
+		return c.ActivateTenantCatalog(ctx, e, id)
+	}
+	if c.LatestLogtailAppliedTime().Less(at) {
+		if _, err := e.cli.WaitLogTailAppliedAt(ctx, at); err != nil {
+			return err
+		}
+	}
+	c.lifecycleMu.Lock()
+	owner := c.ctx
+	c.lifecycleMu.Unlock()
+	if owner == nil || c.closed.Load() {
+		return context.Canceled
+	}
+	if err := owner.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := c.recoverIdleCatalog(ctx, owner, e, id, true)
+	return err
+}
+
 func (e *Engine) TracksTenantCatalog() bool {
 	return e.config.lazyCatalogSubscription && e.config.idleTTL > 0 && (e.config.idleMode == "observe" || e.config.idleMode == "evict")
 }

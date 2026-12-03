@@ -2596,12 +2596,8 @@ func (tcc *TxnCompilerContext) ResolveSnapshotWithSnapshotName(snapshotName stri
 		return nil, err
 	}
 
-	// Lazy catalog: if the snapshot targets a non-sys tenant account,
-	// activate its catalog on this CN so that cross-account snapshot
-	// reads (show databases/tables {snapshot = 'xxx'}) can see the
-	// target account's metadata.
-	if snap != nil && snap.GetTenant() != nil && snap.Tenant.TenantID != 0 {
-		if err = tcc.holdCatalog(tenantCtx, snap.Tenant.TenantID); err != nil {
+	if snap.GetTenant() != nil && snap.GetTS() != nil {
+		if err = ensureAccountCatalogHistory(tenantCtx, tcc.GetSession(), snap.Tenant.TenantID, *snap.TS); err != nil {
 			return nil, err
 		}
 	}

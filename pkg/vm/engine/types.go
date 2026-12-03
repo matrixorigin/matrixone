@@ -1911,6 +1911,23 @@ type TenantCatalogActivator interface {
 	ActivateTenantCatalog(ctx context.Context, accountID uint32) error
 }
 
+// EnsureTenantCatalogHistory makes the account's catalog logtail available to
+// snapshot readers. It does not require that the account still exists today.
+func EnsureTenantCatalogHistory(ctx context.Context, eng Engine, id uint32, at timestamp.Timestamp) error {
+	if id == 0 {
+		return nil
+	}
+	if h, ok := eng.(interface {
+		EnsureTenantCatalogHistory(context.Context, uint32, timestamp.Timestamp) error
+	}); ok {
+		return h.EnsureTenantCatalogHistory(ctx, id, at)
+	}
+	if a, ok := eng.(TenantCatalogActivator); ok {
+		return a.ActivateTenantCatalog(ctx, id)
+	}
+	return nil
+}
+
 type TenantCatalogHolder interface {
 	TracksTenantCatalog() bool
 	AcquireTenantCatalog(context.Context, uint32) (func(), error)

@@ -1061,8 +1061,12 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
+		sourceAccount := uint32(accountRecord.accountId)
+		if err = ensureAccountCatalogHistory(ctx, ses, sourceAccount, timestamp.Timestamp{PhysicalTime: ts}); err != nil {
+			return stats, err
+		}
 		if err = preflightRestorePitrEntry(
-			ctx, ses.GetService(), bh, pitrName, ts, stmt.Level, "", uint32(accountRecord.accountId),
+			ctx, ses.GetService(), bh, pitrName, ts, stmt.Level, "", sourceAccount,
 		); err != nil {
 			return stats, err
 		}
@@ -1070,7 +1074,12 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return stats, err
 		}
-		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
+		releaseTarget, err := acquireExistingRestoreTarget(ctx, ses, targetAccount, targetExists)
+		if err != nil {
+			return stats, err
+		}
+		defer releaseTarget()
+		if err = preflightIcebergAccountRestore(ctx, bh, ts, sourceAccount, targetAccount, targetExists); err != nil {
 			return stats, err
 		}
 
