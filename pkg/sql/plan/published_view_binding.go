@@ -124,8 +124,8 @@ func publishedViewBindingUnsupported(ctx context.Context) error {
 	return moerr.NewNotSupported(ctx, "published view definition or source is not supported")
 }
 
-func (b *QueryBuilder) addPublishedViewOccurrence(parent int32, mapping PublishedViewBindingMapping, ref *ObjectRef, def *TableDef, named bool) int32 {
-	reqs := &b.publishedViews.requirements
+func (builder *QueryBuilder) addPublishedViewOccurrence(parent int32, mapping PublishedViewBindingMapping, ref *ObjectRef, def *TableDef, named bool) int32 {
+	reqs := &builder.publishedViews.requirements
 	id := int32(len(*reqs))
 	*reqs = append(*reqs, PublishedViewBindingRequirement{
 		Parent: parent, Node: -1, Step: -1, Consumer: -1, Mapping: mapping, Publisher: uint32(ref.PubInfo.TenantId),
@@ -146,21 +146,21 @@ func publishedViewBindingIdentity(ref *ObjectRef, def *TableDef, alias, db, name
 			def.TableType == catalog.SystemViewRel && def.GetViewSql().GetView() != "")
 }
 
-func (b *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *SubscriptionMeta, schema, name string, ref *ObjectRef, def *TableDef) (node int32, handled bool, err error) {
-	if b.publishedViews == nil || len(ctx.viewChain) != 0 || ctx.snapshot != nil || b.isForUpdate || meta == nil || ref == nil || ref.PubInfo == nil ||
+func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *SubscriptionMeta, schema, name string, ref *ObjectRef, def *TableDef) (node int32, handled bool, err error) {
+	if builder.publishedViews == nil || len(ctx.viewChain) != 0 || ctx.snapshot != nil || builder.isForUpdate || meta == nil || ref == nil || ref.PubInfo == nil ||
 		!publishedViewBindingIdentity(ref, def, schema, ref.SchemaName, name) {
 		return 0, false, nil
 	}
 	root := &publishedViewRoot{}
 	var candidate *QueryBuilder
 	var views []string
-	entryErr := b.publishedViews.entry(schema, name, meta, ref, def, func(mapping PublishedViewBindingMapping, access PublishedViewBindingAccess) error {
+	entryErr := builder.publishedViews.entry(schema, name, meta, ref, def, func(mapping PublishedViewBindingMapping, access PublishedViewBindingAccess) error {
 		if handled || access.Resolve == nil || access.Named == nil {
-			return publishedViewBindingUnsupported(b.GetContext())
+			return publishedViewBindingUnsupported(builder.GetContext())
 		}
 		handled = true
 		var definitionErr error
-		candidate, node, views, definitionErr = b.draftPublishedView(ctx, schema, name, ref, def, mapping, access, root)
+		candidate, node, views, definitionErr = builder.draftPublishedView(ctx, schema, name, ref, def, mapping, access, root)
 		if root.requestedPrivate || root.failedSourceCheck {
 			return definitionErr
 		}
@@ -169,7 +169,7 @@ func (b *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subscripti
 		// can finish that occurrence. This is not an entry check failure.
 		return nil
 	})
-	if err := b.GetContext().Err(); err != nil {
+	if err := builder.GetContext().Err(); err != nil {
 		return 0, true, err
 	}
 	if entryErr != nil {
@@ -178,7 +178,7 @@ func (b *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subscripti
 	if !root.requestedPrivate {
 		return 0, false, nil
 	}
-	b.commitPublishedViewDraft(candidate)
+	builder.commitPublishedViewDraft(candidate)
 	ctx.recordViews(views)
 	return node, true, nil
 }
@@ -187,11 +187,11 @@ func (b *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subscripti
 // admitted definition has no outer bindings or rewrites and hence cannot
 // reference the prefix of Nodes, Steps, or binding tags. Give the draft only
 // its own mutable bind-time indexes; the existing slices keep the ID offsets
-// without copying the prefix. The binder keeps the address of b throughout.
-func (b *QueryBuilder) draftPublishedView(ctx *BindContext, schema, name string, ref *ObjectRef, def *TableDef, mapping PublishedViewBindingMapping, access PublishedViewBindingAccess, root *publishedViewRoot) (*QueryBuilder, int32, []string, error) {
-	saved := *b
-	defer func() { *b = saved }()
-	*b = QueryBuilder{
+// without copying the prefix. The binder keeps the address of builder throughout.
+func (builder *QueryBuilder) draftPublishedView(ctx *BindContext, schema, name string, ref *ObjectRef, def *TableDef, mapping PublishedViewBindingMapping, access PublishedViewBindingAccess, root *publishedViewRoot) (*QueryBuilder, int32, []string, error) {
+	saved := *builder
+	defer func() { *builder = saved }()
+	*builder = QueryBuilder{
 		qry:     &Query{StmtType: saved.qry.StmtType, Nodes: saved.qry.Nodes, Steps: saved.qry.Steps},
 		compCtx: saved.compCtx, ctxByNode: saved.ctxByNode,
 		publishedViews: &publishedViewBuild{requirements: saved.publishedViews.requirements},
@@ -207,48 +207,48 @@ func (b *QueryBuilder) draftPublishedView(ctx *BindContext, schema, name string,
 	}
 
 	caller := &BindContext{remapOption: ctx.remapOption, directView: ctx.directView}
-	id := b.addPublishedViewOccurrence(-1, mapping, ref, def, true)
-	node, err := b.bindViewDefinition(caller, def, nil, ref, schema, name, &publishedViewScope{access: access, root: root, occurrence: id, depth: 1})
+	id := builder.addPublishedViewOccurrence(-1, mapping, ref, def, true)
+	node, err := builder.bindViewDefinition(caller, def, nil, ref, schema, name, &publishedViewScope{access: access, root: root, occurrence: id, depth: 1})
 	if err != nil || !root.requestedPrivate {
-		clear(b.qry.Nodes[len(saved.qry.Nodes):])
-		clear(b.ctxByNode[len(saved.ctxByNode):])
-		clear(b.publishedViews.requirements[len(saved.publishedViews.requirements):])
+		clear(builder.qry.Nodes[len(saved.qry.Nodes):])
+		clear(builder.ctxByNode[len(saved.ctxByNode):])
+		clear(builder.publishedViews.requirements[len(saved.publishedViews.requirements):])
 		return nil, 0, nil, err
 	}
-	draft := *b
+	draft := *builder
 	return &draft, node, caller.views, nil
 }
 
-func (b *QueryBuilder) commitPublishedViewDraft(draft *QueryBuilder) {
-	b.qry.Nodes, b.qry.Steps = draft.qry.Nodes, draft.qry.Steps
-	b.ctxByNode = draft.ctxByNode
-	b.publishedViews.requirements = draft.publishedViews.requirements
-	b.nextBindTag, b.nextMsgTag = draft.nextBindTag, draft.nextMsgTag
-	maps.Copy(b.nameByColRef, draft.nameByColRef)
-	maps.Copy(b.tag2Table, draft.tag2Table)
-	maps.Copy(b.tag2NodeID, draft.tag2NodeID)
-	if b.preserveSinkProjection == nil {
-		b.preserveSinkProjection = draft.preserveSinkProjection
+func (builder *QueryBuilder) commitPublishedViewDraft(draft *QueryBuilder) {
+	builder.qry.Nodes, builder.qry.Steps = draft.qry.Nodes, draft.qry.Steps
+	builder.ctxByNode = draft.ctxByNode
+	builder.publishedViews.requirements = draft.publishedViews.requirements
+	builder.nextBindTag, builder.nextMsgTag = draft.nextBindTag, draft.nextMsgTag
+	maps.Copy(builder.nameByColRef, draft.nameByColRef)
+	maps.Copy(builder.tag2Table, draft.tag2Table)
+	maps.Copy(builder.tag2NodeID, draft.tag2NodeID)
+	if builder.preserveSinkProjection == nil {
+		builder.preserveSinkProjection = draft.preserveSinkProjection
 	} else {
-		maps.Copy(b.preserveSinkProjection, draft.preserveSinkProjection)
+		maps.Copy(builder.preserveSinkProjection, draft.preserveSinkProjection)
 	}
-	b.cteRefs = append(b.cteRefs, draft.cteRefs...)
+	builder.cteRefs = append(builder.cteRefs, draft.cteRefs...)
 }
 
-func (b *QueryBuilder) bindPublishedViewRelation(ctx *BindContext, schema, name string) (int32, error) {
+func (builder *QueryBuilder) bindPublishedViewRelation(ctx *BindContext, schema, name string) (int32, error) {
 	scope := ctx.publishedView
-	parent := b.publishedViews.requirements[scope.occurrence]
+	parent := builder.publishedViews.requirements[scope.occurrence]
 	if schema != parent.Database || name == "" || catalog.IsHiddenTable(strings.ToLower(name)) {
-		return 0, publishedViewBindingUnsupported(b.GetContext())
+		return 0, publishedViewBindingUnsupported(builder.GetContext())
 	}
-	if err := b.GetContext().Err(); err != nil {
+	if err := builder.GetContext().Err(); err != nil {
 		return 0, err
 	}
 	named := scope.access.Named(name)
 	if !named {
 		scope.root.requestedPrivate = true
 	}
-	ref, def, childAccess, checkedNamed, err := scope.access.Resolve(b.GetContext(), name)
+	ref, def, childAccess, checkedNamed, err := scope.access.Resolve(builder.GetContext(), name)
 	if err != nil {
 		scope.root.failedSourceCheck = !named || !errors.Is(err, ErrPublishedViewPublicOnly)
 		return 0, err
@@ -256,21 +256,21 @@ func (b *QueryBuilder) bindPublishedViewRelation(ctx *BindContext, schema, name 
 	if named != checkedNamed || !publishedViewBindingIdentity(ref, def, parent.Alias, parent.Database, name) ||
 		uint32(ref.PubInfo.TenantId) != parent.Publisher || def.DbId != parent.DatabaseID {
 		scope.root.failedSourceCheck = true
-		return 0, publishedViewBindingUnsupported(b.GetContext())
+		return 0, publishedViewBindingUnsupported(builder.GetContext())
 	}
 	if def.TableType == catalog.SystemViewRel {
-		for id := scope.occurrence; id >= 0; id = b.publishedViews.requirements[id].Parent {
-			if b.publishedViews.requirements[id].TableID == def.TblId {
-				return 0, moerr.NewParseErrorf(b.GetContext(), "view %s reference itself", name)
+		for id := scope.occurrence; id >= 0; id = builder.publishedViews.requirements[id].Parent {
+			if builder.publishedViews.requirements[id].TableID == def.TblId {
+				return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s reference itself", name)
 			}
 		}
 		if scope.depth >= 32 || childAccess.Resolve == nil || childAccess.Named == nil {
-			return 0, publishedViewBindingUnsupported(b.GetContext())
+			return 0, publishedViewBindingUnsupported(builder.GetContext())
 		}
-		id := b.addPublishedViewOccurrence(scope.occurrence, parent.Mapping, ref, def, named)
-		return b.bindViewDefinition(ctx, def, nil, ref, parent.Alias, name, &publishedViewScope{access: childAccess, root: scope.root, occurrence: id, depth: scope.depth + 1})
+		id := builder.addPublishedViewOccurrence(scope.occurrence, parent.Mapping, ref, def, named)
+		return builder.bindViewDefinition(ctx, def, nil, ref, parent.Alias, name, &publishedViewScope{access: childAccess, root: scope.root, occurrence: id, depth: scope.depth + 1})
 	}
-	id := b.addPublishedViewOccurrence(scope.occurrence, parent.Mapping, ref, def, named)
+	id := builder.addPublishedViewOccurrence(scope.occurrence, parent.Mapping, ref, def, named)
 	// Do not let binding-time stats or index admission do an unchecked reopen.
 	def.Name2ColIndex = make(map[string]int32, len(def.Cols))
 	for i, col := range def.Cols {
@@ -278,8 +278,8 @@ func (b *QueryBuilder) bindPublishedViewRelation(ctx *BindContext, schema, name 
 	}
 	def.OriginalName = name
 	def.Indexes = nil
-	node := b.appendNode(&Node{NodeType: pb.Node_TABLE_SCAN, ObjRef: ref, TableDef: def, BindingTags: []int32{b.genNewBindTag()}}, ctx)
-	b.publishedViews.requirements[id].Node = node
+	node := builder.appendNode(&Node{NodeType: pb.Node_TABLE_SCAN, ObjRef: ref, TableDef: def, BindingTags: []int32{builder.genNewBindTag()}}, ctx)
+	builder.publishedViews.requirements[id].Node = node
 	return node, nil
 }
 
