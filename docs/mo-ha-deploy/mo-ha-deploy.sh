@@ -1213,67 +1213,24 @@ stage_teardown(){
 
 # ----------------------------- 阶段 check ----------------------------------
 check_query(){ LC_ALL=C timeout -k 1 "$CHECK_QUERY_TIMEOUT" "$@"; }
-get_crm_prop(){
-  local value
-  # 先保留查询退出码，避免管道末端的 tail 把超时或查询失败吞掉。
-  value="$(check_query crm_attribute --type crm_config --query --name "$1" 2>/dev/null)" || return
-  value="$(sed -n 's/.*value=\(.*\)/\1/p' <<< "$value" | tail -1)" || return
-  case "$value" in ""|"(null)"|unset) value="$2" ;; esac
-  printf '%s\n' "$value"
-}
-
-# 在线 pcs status 在资源和历史失败记录之后才出现 Daemon Status。
-# 只有集群名和该标题并不能确认资源段完整：必须看到资源列表中的资源行，或明确的空列表。
-# Failed Actions 与资源就绪共用这一规则，避免后一次查询放进无法识别的快照。
-pcs_status_is_recognized(){
-  awk '
-    { line = tolower($0) }
-    line ~ /^cluster name:[[:space:]]*[^[:space:]]/ { named = 1; next }
-    named && line ~ /^full list of resources:[[:space:]]*$/ { in_list = 1; next }
-    named && line ~ /^[[:space:]]*([*][[:space:]]+)?no resources[[:space:]]*$/ { has_resources_section = 1; next }
-    in_list && (line ~ /^[[:space:]]+[^[:space:]]/ || line ~ /\([^()]+\)[[:space:]]*:/) { has_resources_section = 1 }
-    line ~ /^[^[:space:]]/ { in_list = 0 }
-    has_resources_section && line ~ /^daemon status:[[:space:]]*$/ { complete = 1 }
-    END { exit !complete }
-  '
-}
-
-# 历史失败记录和“资源当前已停止”是两件事。pcs 2.1 的标题可能是
-# “Failed Resource Actions”或“Failed Fencing Actions”，旧版是 “Failed Actions”。
-# 只匹配最后一种时，前两种都会被写成没有失败。读不到状态同样不能记成通过。
-check_failed_resource_actions(){
-  local xml text trc=0 n
-  if xml="$(check_query pcs status xml 2>/dev/null)"; then
-    n="$(grep -cE '<failure([[:space:]/>]|$)' <<< "$xml" || true)"
-    if [ "${n:-0}" -gt 0 ]; then
-      bad "存在 ${n} 条 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
-      return
-    fi
+check_crm_prop(){
+  local name="$1" expected="$2" mismatch="$3" value
+  if ! value="$(check_query crm_attribute --type crm_config --query --name "$name" 2>/dev/null |
+    sed -n 's/.*value=\(.*\)/\1/p' | tail -1)"; then
+    bad "$name 查询失败或超时"
+    return
   fi
-  text="$(check_query pcs status 2>/dev/null)" || trc=$?
-  case "$trc" in
-    0) ;;
-    124|137) bad "不能确认 Failed Actions：pcs status 查询超时"; return ;;
-    *) bad "不能确认 Failed Actions：pcs status 退出码 ${trc}，读不到状态不能当成没有失败"; return ;;
-  esac
-  if grep -qiE '^[[:space:]]*Failed Fencing Actions:[[:space:]]*$' <<< "$text"; then
-    bad "存在 Failed Fencing Actions（历史隔离失败记录；不表示 fencing 设备当前已停止）"
-  elif grep -qiE '^[[:space:]]*Failed (Resource )?Actions:[[:space:]]*$' <<< "$text"; then
-    bad "存在 Failed Resource Actions（历史失败记录；不表示资源当前已停止，需 pcs resource cleanup 后复查）"
-  elif pcs_status_is_recognized <<< "$text"; then
-    ok "无 Failed Actions"
-  else
-    bad "不能确认 Failed Actions：pcs status 输出为空、不完整或无法识别"
-  fi
+  case "$value" in ""|"(null)"|unset) value="$expected" ;; esac
+  if [ "$value" = "$expected" ]; then ok "$name=$value"; else "$mismatch" "$name=$value"; fi
 }
 
-# 只有连接已建立且双方都能核对为 UpToDate，才是双副本一致。
-# “没看到正在同步”包含对端 Connecting、状态缺失和查询失败，那些都不是一致。
-drbd_is_syncing(){
-  grep -qE 'replication:Sync(Source|Target)|replication:(StartingSync|PausedSync|WFBitMap|WFSyncUUID)|peer-disk:Inconsistent|out-of-sync:[[:space:]]*[1-9]|oos:[[:space:]]*[1-9]' <<< "$1"
-}
-drbd_sync_sample(){
-  awk '
+drbd_check_sample(){
+  awk -v best_pct="$2" -v best_pending="$3" '
+    /connection:(Connecting|StandAlone|Disconnecting|Unconnected|Timeout|BrokenPipe|NetworkFailure|ProtocolError|TearDown|WFConnection|WFReportParams)/ { down = 1 }
+    /replication:(SyncSource|SyncTarget|StartingSync|PausedSync|WFBitMap|WFSyncUUID)|peer-disk:Inconsistent|(out-of-sync|oos):[[:space:]]*[1-9]/ { syncing = 1 }
+    /(^|[[:space:]])disk:UpToDate/ { local_ok = 1 }
+    /peer-disk:UpToDate/ { peer_ok = 1 }
+    /replication:Established/ { established = 1 }
     pct == "" && match($0, /(^|[[:space:]])done:[[:space:]]*[0-9]+([.][0-9]+)?/) {
       pct = substr($0, RSTART, RLENGTH)
       sub(/^[^:]*:[[:space:]]*/, "", pct)
@@ -1282,16 +1239,35 @@ drbd_sync_sample(){
       pending = substr($0, RSTART, RLENGTH)
       sub(/^[^:]*:[[:space:]]*/, "", pending)
     }
-    END { print (pct == "" ? "-" : pct), (pending == "" ? "-" : pending) }
+    END {
+      if (down) { print "incomplete"; exit }
+      if (!syncing) {
+        print (local_ok && peer_ok && established ? "consistent" : "incomplete")
+        exit
+      }
+      # 只提高最佳进度，回退或恢复到旧值均不重置计时。待同步量优先。
+      progress = 0
+      if (pending != "" && (best_pending == "-" || pending + 0 < best_pending + 0)) {
+        best_pending = pending
+        progress = 1
+      }
+      if (pct != "" && (best_pct == "-" || pct + 0 > best_pct + 0)) {
+        best_pct = pct
+        if (pending == "") progress = 1
+      }
+      message = (pct == "" ? "DRBD 同步进度未知" : "DRBD 同步进度 " pct "%")
+      if (pending != "") message = message "（待同步 " pending "）"
+      print "sync", progress, best_pct, best_pending, message
+    }
   ' <<< "$1"
 }
 check_drbd_consistency(){
   local step="$DRBD_SYNC_INTERVAL" stall="$DRBD_SYNC_STALL_TIMEOUT"
-  local shown=0 stalled_since=$SECONDS best_pct=- best_pending=- pct pending progress remaining
+  local shown=0 stalled_since=$SECONDS best_pct=- best_pending=- state advanced message remaining
   [[ "$step" =~ ^[1-9][0-9]{0,8}$ ]] || step=5
   [[ "$stall" =~ ^[1-9][0-9]{0,8}$ ]] || stall=300
   while true; do
-    local _dstat="" _drc=0 down=0
+    local _dstat="" _drc=0
     _dstat="$(check_query drbdadm status "$DRBD_RESOURCE" 2>/dev/null)" || _drc=$?
     if [ "$_drc" = 124 ] || [ "$_drc" = 137 ]; then
       bad "DRBD 状态查询超时，不能确认双端一致"
@@ -1305,41 +1281,20 @@ check_drbd_consistency(){
       sed 's/^/    /' <<< "$_dstat"
       shown=1
     fi
-    if grep -qE 'connection:(Connecting|StandAlone|Disconnecting|Unconnected|Timeout|BrokenPipe|NetworkFailure|ProtocolError|TearDown|WFConnection|WFReportParams)' <<< "$_dstat"; then
-      down=1
-    fi
-    if [ "$down" = 0 ] && drbd_is_syncing "$_dstat"; then
-      read -r pct pending <<< "$(drbd_sync_sample "$_dstat")"
-      # 有待同步量时优先使用该计数。只提高最佳进度，回退或恢复到旧值均不重置计时。
-      if [ "$pending" != - ] && awk -v cur="$pending" -v best="$best_pending" 'BEGIN { exit !(best == "-" || cur + 0 < best + 0) }'; then
-        best_pending="$pending"
-        stalled_since=$SECONDS
-      fi
-      if [ "$pct" != - ] && awk -v cur="$pct" -v best="$best_pct" 'BEGIN { exit !(best == "-" || cur + 0 > best + 0) }'; then
-        best_pct="$pct"
-        if [ "$pending" = - ]; then stalled_since=$SECONDS; fi
-      fi
-      remaining=$((stall - (SECONDS - stalled_since)))
-      if [ "$remaining" -le 0 ]; then
-        bad "DRBD 同步超过 $stall 秒没有进展，不能确认双端一致"
-        return
-      fi
-      progress="DRBD 同步进度未知"
-      if [ "$pct" != - ]; then progress="DRBD 同步进度 ${pct}%"; fi
-      if [ "$pending" != - ]; then progress="$progress（待同步 $pending）"; fi
-      printf "  ${Y}[SYNC]${N} %s\n" "$progress"
-      if [ "$step" -lt "$remaining" ]; then sleep "$step"; else sleep "$remaining"; fi
-      continue
-    fi
-    if [ "$down" = 0 ] &&
-       grep -qE '(^|[[:space:]])disk:UpToDate' <<< "$_dstat" &&
-       grep -q 'peer-disk:UpToDate' <<< "$_dstat" &&
-       grep -q 'replication:Established' <<< "$_dstat"; then
-      ok "DRBD 两侧数据已一致（连接 Established，双方 disk UpToDate）"
+    read -r state advanced best_pct best_pending message <<< "$(drbd_check_sample "$_dstat" "$best_pct" "$best_pending")"
+    case "$state" in
+      consistent) ok "DRBD 两侧数据已一致（连接 Established，双方 disk UpToDate）"; return ;;
+      sync) ;;
+      *) bad "DRBD 未确认双端一致（需要 replication:Established，且本端 disk:UpToDate、对端 peer-disk:UpToDate）。当前为降级或状态不足，不具备双副本保护"; return ;;
+    esac
+    if [ "$advanced" = 1 ]; then stalled_since=$SECONDS; fi
+    remaining=$((stall - (SECONDS - stalled_since)))
+    if [ "$remaining" -le 0 ]; then
+      bad "DRBD 同步超过 $stall 秒没有进展，不能确认双端一致"
       return
     fi
-    bad "DRBD 未确认双端一致（需要 replication:Established，且本端 disk:UpToDate、对端 peer-disk:UpToDate）。当前为降级或状态不足，不具备双副本保护"
-    return
+    printf "  ${Y}[SYNC]${N} %s\n" "$message"
+    if [ "$step" -lt "$remaining" ]; then sleep "$step"; else sleep "$remaining"; fi
   done
 }
 # wait_for <secs> <command> [args...]：轮询命令直到成功或超时；rc=2 表示无需重试的终态。
@@ -1379,24 +1334,28 @@ fencing_target_ready(){
   ' <<< "$status"
 }
 
-# 更新 stage_check 的 pcs_readiness，保留最后一次快照供等待结束后报告。
-pcs_resources_ready(){
-  local status rc=0
-  status="$(check_query pcs status 2>/dev/null)" || rc=$?
-  # 单次查询失败可重试。结构识别和 Failed Actions 使用同一条规则。
-  case "$rc" in
-    0) ;;
-    124|137) pcs_readiness=timeout; return 1 ;;
-    *) pcs_readiness=unknown; return 1 ;;
-  esac
-  pcs_readiness=unknown
-  pcs_status_is_recognized <<< "$status" || return 1
-  pcs_readiness="$(awk -v self="$SELF" -v peer="$PEER" -v no_mo="$NO_MO" -v vip="$VIP" '
-    function state(resource) {
-      if (unmanaged[resource]) return "unmanaged"
-      if (started[resource] != 1) return "stopped"
-      if (active != "-" && node[resource] != active) return "misplaced"
-      return "ready"
+# 历史失败和资源就绪使用相同的文本解析。轮询只报告最后一次查询的结果。
+pcs_status_report(){
+  local mode="$1" status rc
+  status="$(check_query pcs status 2>/dev/null)" || {
+    rc=$?
+    case "$mode:$rc" in
+      history:124|history:137) echo "fail 不能确认 Failed Actions：pcs status 查询超时" ;;
+      history:*) echo "fail 不能确认 Failed Actions：pcs status 退出码 ${rc}，读不到状态不能当成没有失败" ;;
+      resources:124|resources:137) echo "fail PCS 资源状态查询超时" ;;
+      *) echo "fail 不能确认 PCS 资源状态" ;;
+    esac
+    return 1
+  }
+  awk -v mode="$mode" -v self="$SELF" -v peer="$PEER" -v no_mo="$NO_MO" -v vip="$VIP" '
+    function fail(message) { print "fail", message; failed = 1 }
+    function check_resource(resource, label) {
+      if (unmanaged[resource]) {
+        fail(label " 未受 Pacemaker 管理")
+        permanent = 1
+      } else if (started[resource] != 1) fail(label " 未 Started")
+      else if (active != "-" && node[resource] != active) fail(label " 与 DRBD Promoted 节点 " active " 不在同一侧")
+      else print "pass-" resource, label " Started（" active "）"
     }
     function read_nodes(line, nodes) {
       sub(/^[^[]*\[[[:space:]]*/, "", line)
@@ -1405,9 +1364,20 @@ pcs_resources_ready(){
     }
     {
       lower = tolower($0)
+      if (lower ~ /^cluster name:[[:space:]]*[^[:space:]]/) named = 1
+      if (named && lower ~ /^full list of resources:[[:space:]]*$/) { in_list = 1; next }
+      if (named && lower ~ /^[[:space:]]*([*][[:space:]]+)?no resources[[:space:]]*$/) has_resources = 1
+      if (in_list && (lower ~ /^[[:space:]]+[^[:space:]]/ || lower ~ /\([^()]+\)[[:space:]]*:/)) has_resources = 1
+      if (lower ~ /^[^[:space:]]/) in_list = 0
+      if (has_resources && lower ~ /^daemon status:[[:space:]]*$/) complete = 1
+      if (lower ~ /^[[:space:]]*failed (resource |fencing )?actions:[[:space:]]*$/) {
+        if (lower ~ /failed fencing actions:/) fence_failed = 1
+        else resource_failed = 1
+      }
+      if (mode == "history") next
+
       if (lower ~ /^[[:space:]*]*resource management is disabled([[:space:]*]|$)/) maintenance = 1
       unmanaged_line = lower ~ /[(,][[:space:]]*(unmanaged|maintenance)[[:space:]]*[,)]/
-      if (lower ~ /^[[:space:]]*failed (resource |fencing )?actions:[[:space:]]*$/) failures = 1
       match($0, /^[[:space:]]*/)
       indent = RLENGTH
       sub(/^[[:space:]]*[*]?[[:space:]]*/, "")
@@ -1434,46 +1404,63 @@ pcs_resources_ready(){
         promoted += read_nodes($0, listed)
         promoted_node = listed[1]
       } else if ($1 == "Unpromoted:" || $1 == "Slaves:") {
-        count = read_nodes($0, listed)
-        standby_count += count
-        standby_node = (count == 1 ? listed[1] : "-")
+        standby_count += read_nodes($0, listed)
+        standby_node = listed[1]
       }
     }
     END {
-      if (maintenance) { print "maintenance"; exit 2 }
-      if (failures) { print "failures"; exit 2 }
-      active = (promoted == 1 && (promoted_node == self || promoted_node == peer)) ? promoted_node : "-"
-      if (clone_unmanaged) { print "unmanaged"; exit 2 }
-      # 同一份快照里核对成员、备端和同侧资源，避免把切换前后的结果拼成通过。
-      fs = state("p_fs")
-      mo = (no_mo == 1) ? "skip" : state("p_mo")
-      addr = (vip == "") ? "skip" : state("p_vip")
-      # 明确脱离管理不会随等待恢复。Stopped 等状态仍可在就绪窗口内重试。
-      if (fs == "unmanaged" || mo == "unmanaged" || addr == "unmanaged") {
-        print "valid", active, fs, mo, addr, "skip", "skip"
-        exit 2
+      if (mode == "history") {
+        if (fence_failed) fail("存在 Failed Fencing Actions（历史隔离失败记录）")
+        else if (resource_failed) fail("存在 Failed Resource Actions（历史失败记录，需 pcs resource cleanup 后复查）")
+        else if (!complete) fail("不能确认 Failed Actions：pcs status 输出为空、不完整或无法识别")
+        else print "pass", "无 Failed Actions"
+        exit (failed + 0)
       }
-      nodes_state = (online[self] && online[peer]) ? "online" : "offline"
+      if (!complete) { fail("不能确认 PCS 资源状态"); exit 1 }
+      if (maintenance) { fail("PCS 集群处于维护模式，资源管理已禁用"); exit 2 }
+      if (fence_failed || resource_failed) { fail("PCS 资源状态包含历史失败记录"); exit 2 }
+      if (clone_unmanaged) { fail("p_drbd-clone 未受 Pacemaker 管理"); exit 2 }
+
+      active = (promoted == 1 && (promoted_node == self || promoted_node == peer)) ? promoted_node : "-"
       other = (active == self) ? peer : self
-      # 没有唯一 Promoted 节点时，备端角色还无法对照；节点是否 Online 单独判断。
-      if (active == "-") standby_state = "skip"
-      else if (standby_count == 1 && standby_node == other) standby_state = "ready"
-      else standby_state = "down"
-      print "valid", active, fs, mo, addr, nodes_state, standby_state
-      exit !(nodes_state == "online" && standby_state == "ready" && active != "-" && fs == "ready" &&
-             (mo == "skip" || mo == "ready") && (addr == "skip" || addr == "ready"))
+      if (active == "-") fail("DRBD 未确认唯一 Promoted 节点，节点必须为 " self " 或 " peer)
+      else print "pass", "DRBD 已提升为 Primary(Promoted)（" active "）"
+      if (!online[self] || !online[peer]) fail("配置节点 " self " 与 " peer " 必须同时 Online")
+      if (active != "-" && (standby_count != 1 || standby_node != other)) fail("DRBD 备端未处于受管的 Unpromoted/Slave 状态")
+      check_resource("p_fs", "p_fs")
+      if (no_mo != 1) check_resource("p_mo", "p_mo")
+      if (vip != "") check_resource("p_vip", "VIP 资源 p_vip")
+      exit (permanent ? 2 : failed + 0)
     }
-  ' <<< "$status")"
+  ' <<< "$status"
 }
 
-report_pcs_resource(){
-  case "$2" in
-    ready) ok "$1 Started（$3）" ;;
-    skip) ;;
-    misplaced) bad "$1 与 DRBD Promoted 节点 $3 不在同一侧" ;;
-    unmanaged) bad "$1 未受 Pacemaker 管理" ;;
-    *) bad "$1 未 Started" ;;
-  esac
+# XML 只用于确认确实存在的失败。确认没有失败仍需完整的文本状态。
+check_failed_resource_actions(){
+  local xml report n
+  if xml="$(check_query pcs status xml 2>/dev/null)"; then
+    n="$(grep -cE '<failure([[:space:]/>]|$)' <<< "$xml" || true)"
+    if [ "${n:-0}" -gt 0 ]; then
+      bad "存在 ${n} 条 Failed Resource Actions（历史失败记录，需 pcs resource cleanup 后复查）"
+      return
+    fi
+  fi
+  report="$(pcs_status_report history)" || true
+  report_pcs_checks "$report"
+}
+
+pcs_resources_ready(){ pcs_report="$(pcs_status_report resources)"; }
+
+report_pcs_checks(){
+  local result message
+  while read -r result message; do
+    case "$result" in
+      pass-p_mo) mo_ready=1; ok "$message" ;;
+      pass-p_vip) vip_ready=1; ok "$message" ;;
+      pass|pass-p_fs) ok "$message" ;;
+      *) bad "${message:-不能确认 PCS 资源状态}" ;;
+    esac
+  done <<< "$1"
 }
 
 tcp_port_open(){ check_query bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$@"; }
@@ -1504,22 +1491,11 @@ stage_check(){
     if [ "$_s" -lt "$settle" ]; then info "资源已稳定（约 ${_s}s）"; else wrn "等待资源稳定超时（${settle}s）"; fi
   fi
 
-  local quorum en nq
-  if quorum="$(check_query corosync-quorumtool -s 2>/dev/null)" && grep -qE "Quorate:[[:space:]]+Yes" <<< "$quorum"; then
-    ok "quorum 就绪"
-  else
-    bad "未确认 quorum 就绪"
-  fi
-  if en="$(get_crm_prop stonith-enabled true)"; then
-    [ "$en" = "true" ] && ok "stonith-enabled=true" || bad "stonith-enabled=$en"
-  else
-    bad "stonith-enabled 查询失败或超时"
-  fi
-  if nq="$(get_crm_prop no-quorum-policy stop)"; then
-    [ "$nq" = "stop" ] && ok "no-quorum-policy=stop" || wrn "no-quorum-policy=$nq"
-  else
-    bad "no-quorum-policy 查询失败或超时"
-  fi
+  local quorum
+  quorum="$(check_query corosync-quorumtool -s 2>/dev/null)" &&
+    grep -qE "Quorate:[[:space:]]+Yes" <<< "$quorum" && ok "quorum 就绪" || bad "未确认 quorum 就绪"
+  check_crm_prop stonith-enabled true bad
+  check_crm_prop no-quorum-policy stop wrn
 
   local n
   for n in "$SELF" "$PEER"; do
@@ -1534,39 +1510,16 @@ stage_check(){
     bad "DRBD 逻辑卷 $DRBD_VOLUME 不存在或不是块设备，不能确认双端一致"
   fi
 
-  local pcs_readiness=unknown readiness_wait=180
-  local snapshot active_node fs_state mo_state vip_state nodes_state standby_state
+  local pcs_report="" readiness_wait=180
+  local mo_ready=0 vip_ready=0
   if [ "$NO_MO" != 1 ] && [[ "$CHECK_MO_WAIT" =~ ^[0-9]{1,9}$ ]] &&
      [ "$((10#$CHECK_MO_WAIT))" -gt "$readiness_wait" ]; then
     readiness_wait=$CHECK_MO_WAIT
   fi
   wait_for "$readiness_wait" pcs_resources_ready || true
-  read -r snapshot active_node fs_state mo_state vip_state nodes_state standby_state <<< "$pcs_readiness"
-  case "$snapshot" in
-    timeout) bad "PCS 资源状态查询超时" ;;
-    maintenance) bad "PCS 集群处于维护模式，资源管理已禁用" ;;
-    unmanaged) bad "p_drbd-clone 未受 Pacemaker 管理" ;;
-    failures) bad "PCS 资源状态包含历史失败记录" ;;
-    valid)
-      if [ "$active_node" = - ]; then
-        bad "DRBD 未确认唯一 Promoted 节点，节点必须为 $SELF 或 $PEER"
-      else
-        ok "DRBD 已提升为 Primary(Promoted)（$active_node）"
-      fi
-      if [ "$nodes_state" = offline ]; then
-        bad "配置节点 $SELF 与 $PEER 必须同时 Online"
-      fi
-      if [ "$standby_state" = down ]; then
-        bad "DRBD 备端未处于受管的 Unpromoted/Slave 状态"
-      fi
-      report_pcs_resource p_fs "$fs_state" "$active_node"
-      report_pcs_resource p_mo "$mo_state" "$active_node"
-      report_pcs_resource "VIP 资源 p_vip" "$vip_state" "$active_node"
-      ;;
-    *) bad "不能确认 PCS 资源状态" ;;
-  esac
+  report_pcs_checks "$pcs_report"
 
-  if [ "$mo_state" = ready ]; then
+  if [ "$mo_ready" = 1 ]; then
     # 数据面：docker-compose RA 的 monitor 只看 State.Running，容器 Started
     # 不等于 SQL 已可连接（MO 可能仍在 bootstrap/迁移），单独探一次端口与登录。
     local maddr=127.0.0.1
@@ -1608,7 +1561,7 @@ stage_check(){
   fi
   # --vip 是对外入口：p_vip Started 不代表地址真的在本机网卡上，
   # 若同时把 --mo-bind-ip 指到 VIP，外部会在"检查全绿"的情况下连不上。
-  if [ "$vip_state" = ready ]; then
+  if [ "$vip_ready" = 1 ]; then
     local _va="${VIP%%/*}"
     if command -v ip >/dev/null 2>&1; then
       local local_addresses
