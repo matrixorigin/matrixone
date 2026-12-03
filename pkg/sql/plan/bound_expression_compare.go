@@ -28,6 +28,7 @@ const (
 	boundExpressionHistorical
 	boundExpressionLegacyOrigin
 	boundExpressionCatalogColumnScope
+	boundExpressionPreviousMainRegistry
 )
 
 // sameProjectedBoundExpression compares read-only views instead of cloning whole
@@ -43,6 +44,7 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 	if !boundExpressionHasProjectedChildren(a) && !boundExpressionHasProjectedChildren(b) &&
 		!boundExpressionTypeNeedsNormalization(a.Typ) && !boundExpressionTypeNeedsNormalization(b.Typ) &&
 		!boundExpressionNeedsHistoricalProjection(a, b, projection) &&
+		(projection != boundExpressionPreviousMainRegistry || b.GetF() == nil) &&
 		(projection != boundExpressionCatalogColumnScope || a.Typ.NotNullable == b.Typ.NotNullable) {
 		return proto.Equal(a, b)
 	}
@@ -69,6 +71,15 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 		if ok && x != nil && y != nil && x.F != nil && y.F != nil {
 			lf, rf := *x.F, *y.F
 			leftChildren, rightChildren = lf.Args, rf.Args
+			if projection == boundExpressionPreviousMainRegistry && rf.Func != nil && rf.RoutineCall == nil {
+				// Project only the independently SQL-bound candidate. Protobuf
+				// equality still checks the name, operands, and every other field.
+				if id := previousMainCallID(rf.Func.Obj, rf.Args); id != rf.Func.Obj {
+					ref := *rf.Func
+					ref.Obj = id
+					rf.Func = &ref
+				}
+			}
 			lf.Args, rf.Args = nil, nil
 			if projection == boundExpressionLegacyOrigin {
 				// The old marker recovery did not descend through a missing Func.
