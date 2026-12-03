@@ -468,16 +468,15 @@ func createMysqlSinker2(
 // ordinary writable target column. Generated slots outside this set are
 // fenced at admission with their own error instead of failing mid-stream.
 func CopyDecodeSupported(t types.T) bool {
-	// typeswitch:partial T_decimal256, T_time and T_year stay fenced at
-	// admission: only conversions proven end-to-end by the CDC copy-decode
-	// oracles are admitted, and those three are not part of that proof.
+	// typeswitch:partial T_decimal256 and T_year stay fenced at admission.
+	// The admitted conversions are covered by CDC copy-decode oracles.
 	switch t {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_decimal64, types.T_decimal128,
 		types.T_bool,
 		types.T_char, types.T_varchar, types.T_text,
-		types.T_date, types.T_datetime, types.T_timestamp:
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
 		return true
 	// The binary-string family is named explicitly: extractRowFromEveryVector
 	// decodes all of it through vec.GetBytesAt and convertColIntoSql renders
@@ -769,20 +768,20 @@ func classifyCDCTargetGeneration(
 	return contract, nil
 }
 
-// revalidationError carries the operator context for a guarded CDC target
-// revalidation failure while staying transparent to the retry classifier:
+// targetGenerationError carries the operator context for a guarded CDC target
+// metadata failure while staying transparent to the retry classifier:
 // Unwrap returns the original cause untouched, so ClassifyRetryableError
 // still answers from the driver's or server's own typed error. A joined
 // brand-new moerr would mask the cause's own code (the classifier reads
 // the first moerr it finds), and the repository policy here forbids the
 // ad-hoc wrapping constructors.
-type revalidationError struct {
+type targetGenerationError struct {
 	msg   string
 	cause error
 }
 
-func (e *revalidationError) Error() string { return e.msg + ": " + e.cause.Error() }
-func (e *revalidationError) Unwrap() error { return e.cause }
+func (e *targetGenerationError) Error() string { return e.msg + ": " + e.cause.Error() }
+func (e *targetGenerationError) Unwrap() error { return e.cause }
 
 // revalidateCDCTargetGeneration is the per-DML transaction fence: it re-reads
 // the target's guarded generation signature on the caller's sinker
@@ -804,7 +803,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 				"WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
 			info.SinkDbName, info.SinkTblName)
 		if qErr != nil {
-			return &revalidationError{msg: fmt.Sprintf("CDC target %s.%s generation layout revalidation failed", info.SinkDbName, info.SinkTblName), cause: qErr}
+			return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s generation layout revalidation failed", info.SinkDbName, info.SinkTblName), cause: qErr}
 		}
 		width := len(info.GenerationContract.Copy)
 		seen := make([]bool, width)
@@ -850,7 +849,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 			err = closeErr
 		}
 		if err != nil {
-			return &revalidationError{msg: fmt.Sprintf("CDC target %s.%s generation layout revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
+			return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s generation layout revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
 		}
 		for i := 0; i < width; i++ {
 			if !seen[i] {
@@ -865,7 +864,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 		"CALL mo_cdc_target_generation_signature('%s', '%s')",
 		escapeSQLString(info.SinkDbName), escapeSQLString(info.SinkTblName)))
 	if err != nil {
-		return &revalidationError{msg: fmt.Sprintf("CDC target %s.%s generation signature revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
+		return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s generation signature revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
 	}
 	// Fixed-width, bounded state: no ordinal-driven growth. Every malformed
 	// input fails closed - short, duplicate, out-of-range, empty or unknown
@@ -905,7 +904,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 		err = closeErr
 	}
 	if err != nil {
-		return &revalidationError{msg: fmt.Sprintf("CDC target %s.%s generation signature revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
+		return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s generation signature revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
 	}
 	if columns != width {
 		return moerr.NewInternalErrorf(ctx,

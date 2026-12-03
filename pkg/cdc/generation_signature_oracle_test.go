@@ -16,14 +16,14 @@ package cdc
 
 import (
 	"context"
+	"database/sql"
+	"regexp"
 	"testing"
 
-	"database/sql"
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"regexp"
-
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -684,6 +684,10 @@ func TestCDCGeneratedExprWalkerArms(t *testing.T) {
 		{"cast over a non-int operand rejects", genSigCast(int32(types.T_int32), genSigSval("1")), types.T_int32, -1, false},
 		{"cast nested over an untrusted constant rejects", genSigCast(int32(types.T_int32), genSigCast(int32(types.T_int32), genSigDval(1.5))), types.T_int32, -1, false},
 		{"unknown session-dependent function rejects", genSigFunc("sin", int32(types.T_float64), genSigColRef(0, int32(types.T_float64))), types.T_float64, -1, false},
+		{"absolute value over int admits", genSigFunc("abs", int32(types.T_int32), genSigColRef(0, int32(types.T_int32))), types.T_int32, -1, true},
+		{"absolute value with wrong arity rejects", genSigFunc("abs", int32(types.T_int32), genSigI64(1), genSigI64(2)), types.T_int32, -1, false},
+		{"absolute value over float rejects", genSigFunc("abs", int32(types.T_float64), genSigDval(1.5)), types.T_float64, -1, false},
+		{"absolute value over generated column rejects", genSigFunc("abs", int32(types.T_int32), genSigColRef(2, int32(types.T_int32))), types.T_int32, 2, false},
 		{"unary minus over int admits", genSigFunc("~", int32(types.T_int32), genSigColRef(0, int32(types.T_int32))), types.T_int32, -1, true},
 		{"arithmetic with non-int result rejects", genSigFunc("+", int32(types.T_float64), genSigColRef(0, int32(types.T_int32)), genSigI64(1)), types.T_float64, -1, false},
 		{"arithmetic with wrong arity rejects", genSigFunc("+", int32(types.T_int32), genSigColRef(0, int32(types.T_int32)), genSigI64(1), genSigI64(2)), types.T_int32, -1, false},
@@ -966,6 +970,40 @@ func TestClassifyShowColumnsOrdinaryMatrix(t *testing.T) {
 			tc.check(t, c, err)
 			require.NoError(t, mock.ExpectationsWereMet())
 			_ = db.Close()
+		})
+	}
+}
+
+func TestCDCOrdinaryTargetShowRowErrorPreservesCause(t *testing.T) {
+	visible := genSigVisible(genSigOrdinary("id", int32(types.T_int32)), genSigOrdinary("v", int32(types.T_int32)))
+	info := &DbTableInfo{SinkDbName: "dst", SinkTblName: "t", TargetIdentity: "mo:1:9"}
+	for _, tc := range []struct {
+		name      string
+		cause     error
+		retryable bool
+	}{
+		{"native transaction retry", moerr.NewTxnNeedRetryNoCtx(), true},
+		{"wire deadlock", &mysql.MySQLError{Number: 1213, Message: "deadlock"}, true},
+		{"wire permission denied", &mysql.MySQLError{Number: 1142, Message: "SELECT denied"}, false},
+		{"canceled", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			mock.ExpectQuery(regexp.QuoteMeta("SHOW FULL COLUMNS FROM `dst`.`t`")).
+				WillReturnRows(sqlmock.NewRows([]string{"Field", "Extra"}).
+					AddRow("id", "").AddRow("v", "").RowError(1, tc.cause)).
+				RowsWillBeClosed()
+
+			contract, err := classifyCDCTargetGeneration(t.Context(), db, info, CDCSinkType_MO, visible)
+			require.Nil(t, contract, "partial metadata cannot admit a target")
+			require.ErrorContains(t, err, "CDC target dst.t SHOW metadata cannot be read")
+			require.ErrorIs(t, err, tc.cause)
+			retryable, classified := ClassifyRetryableError(err)
+			require.True(t, classified)
+			require.Equal(t, tc.retryable, retryable)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
