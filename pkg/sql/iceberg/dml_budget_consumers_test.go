@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -431,6 +432,98 @@ func TestReplacementFanoutSharedBudgetRotates(t *testing.T) {
 	}
 	require.Equal(t, int64(8), rows)
 	require.Equal(t, metadata*int64(len(files)), budget.usedBytes())
+}
+
+func TestAppendFanoutRetainsFrozenMetadata(t *testing.T) {
+	ctx := context.Background()
+	const table = "s3://warehouse/orders"
+	const structural = int64(2048 + (8 << 10) + 1024)
+	schema := api.Schema{Fields: []api.SchemaField{{ID: 1, Name: "region", Type: api.IcebergType{Kind: api.TypeString}}}}
+	spec := api.PartitionSpec{Fields: []api.PartitionField{{SourceID: 1, FieldID: 1000, Name: "region", Transform: "identity"}}}
+	initialMetadata := retainedDMLDataFileMetadataBytesForSchema(schema, spec)
+	// Leading spaces are trimmed in the path, but remain in the partition
+	// value. They force a reservation after the file metadata is frozen.
+	longValue := strings.Repeat(" ", 24000) + "x"
+	shortLocation := table + "/data/region=x/part-mo-1.parquet"
+	longValueRetained := structural + 4*int64(len(shortLocation)+len(api.RedactPath(shortLocation))+len(api.PathHash(shortLocation))+len("region")+len(longValue))
+	nearMaxBound := strings.Repeat(" ", 4094) + "x"
+	for _, tc := range []struct {
+		name        string
+		table       string
+		value       string
+		isNull      bool
+		boundLength int
+		limit       int64
+		reject      bool
+	}{
+		{name: "null_partition", table: table, isNull: true, limit: 1 << 20},
+		{name: "near_maximum_bounds", table: table, value: nearMaxBound, boundLength: len(nearMaxBound), limit: 1 << 20},
+		{name: "long_location", table: table + strings.Repeat("p", 20000), isNull: true, limit: 1 << 20},
+		{name: "long_value_without_bounds", table: table, value: longValue, limit: 1 << 20},
+		{name: "reject_before_upload", table: table, value: longValue, limit: longValueRetained + (64 << 10) - 1, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := newDMLMemoryBudget(tc.limit, 0)
+			mp := mpool.MustNewZero()
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+			defer bat.Clean(mp)
+			require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(tc.value), tc.isNull, mp))
+			bat.SetRowCount(1)
+			var uploads int
+			var usedDuringUpload int64
+			writer, err := icebergwritepkg.NewFanoutParquetDataWriter(ctx, icebergwritepkg.FanoutWriterConfig{
+				Schema: schema, PartitionSpec: spec, TableLocation: tc.table,
+			}, bufferedDataFileOutputFactory{
+				Writer: testDeleteObjectWriterFunc(func(_ context.Context, _ string, _ []byte) error {
+					uploads++
+					usedDuringUpload = budget.usedBytes()
+					return nil
+				}),
+				MemoryBudget:           budget,
+				RetainedMetadataBytes:  initialMetadata,
+				metadataStructureBytes: dmlDataFileMetadataBytesForSchema(schema, spec, dmlDataFileMetadataStructurePerColumn),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, writer.Abort(ctx)) })
+			require.NoError(t, writer.WriteBatch(ctx, []string{"region"}, bat))
+			activeReservation := budget.usedBytes()
+			files, err := writer.Close(ctx)
+			if tc.reject {
+				require.Equal(t, initialMetadata+4*int64(len(shortLocation)), activeReservation)
+				assertConsumerBudgetError(t, api.ToMOErr(ctx, err), activeReservation+(64<<10), longValueRetained-activeReservation, tc.limit)
+				require.Empty(t, files)
+				require.Zero(t, uploads)
+				require.Zero(t, budget.usedBytes())
+				require.Empty(t, writer.OrphanPaths(), "pre-publication rejection aborts the sink")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			file := files[0]
+			require.Equal(t, initialMetadata+4*int64(len(file.FilePath)), activeReservation)
+			require.Equal(t, int64(1), file.RecordCount)
+			if tc.isNull {
+				require.Contains(t, file.Partition, "region")
+				require.Nil(t, file.Partition["region"])
+			} else {
+				require.Equal(t, tc.value, file.Partition["region"])
+			}
+			require.Len(t, file.LowerBounds[1], tc.boundLength)
+			require.Len(t, file.UpperBounds[1], tc.boundLength)
+			retained := structural + 4*int64(len(file.FilePath)+len(file.FilePathRedacted)+len(file.FilePathHash)+
+				len("region")+len(tc.value)+cap(file.LowerBounds[1])+cap(file.UpperBounds[1]))
+			require.Equal(t, 1, uploads)
+			require.GreaterOrEqual(t, usedDuringUpload, max(activeReservation, retained)+(64<<10)+file.FileSizeInBytes)
+			require.Equal(t, retained, budget.usedBytes())
+			files, err = writer.Close(ctx)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			require.NoError(t, writer.Abort(ctx))
+			require.Equal(t, 1, uploads)
+			require.Equal(t, retained, budget.usedBytes())
+		})
+	}
 }
 
 func TestFanoutSharedBudgetPartitionedOutput(t *testing.T) {

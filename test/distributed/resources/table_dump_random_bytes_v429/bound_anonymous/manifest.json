@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "source_database": "released_random_backup",
+  "source_table": "historical_plain",
+  "create_sql": "CREATE TABLE `historical_plain` (\n  `id` int NOT NULL,\n  `n` int NOT NULL,\n  PRIMARY KEY (`id`),\n  CHECK (`id` \u003e 0)\n) COMMENT='plain\\\\b'",
+  "schema_hash": "cd02a53a03c111f03442bfe2bddd778d7287de991ef6ceb6f105710f3f99660a",
+  "bound_expressions": "IisSAmlkKiMIFhABICAo////////////ATIQaGlzdG9yaWNhbF9wbGFpbjoAIioSAW4qIwgWEAEgICj///////////8BMhBoaXN0b3JpY2FsX3BsYWluOgAiKBIKX19tb19yb3dpZBgBKhYIZRABMhBoaXN0b3JpY2FsX3BsYWluOgB6hwEKCl9fbW9fY2hrXzESbwoCCAo6aQoJIICAgIAgQgE+EhMKDwgWICAo////////////ASoAEkcKEQgWEAEgICj///////////8BOjIKDSCAgICA0AJCBGNhc3QSCgoECBcQARICKAASFQoRCBYQASAgKP///////////wFaABoIYGlkYCA+IDA=",
+  "expression_hash": "bb76907ad2bc7c9e4d8729bf3e962e6aaa2873df1c5cc0fbf87fd4bafa0bcda5",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "historical_plain",
+      "schema_hash": "cd02a53a03c111f03442bfe2bddd778d7287de991ef6ceb6f105710f3f99660a",
+      "logical_schema_hash": "cd02a53a03c111f03442bfe2bddd778d7287de991ef6ceb6f105710f3f99660a",
+      "objects": [
+        {
+          "name": "01a231b7-04b5-71cf-8ada-023582384c0d_00000",
+          "stats": "AaIxtwS1cc+K2gI1gjhMDQAAMDFhMjMxYjctMDRiNS03MWNmLThhZGEtMDIzNTgyMzg0YzBkXzAwMDAwAXUBAABHAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FvwCAABhBwAAAg==",
+          "tombstone": false,
+          "size": 764,
+          "sha256": "8d0d8e6e676fa92ee3b6a2b1c431a6b69c3020b979d93bb04c4c4b05b1c993da",
+          "fixture_path": "objects/01a231b7-04b5-71cf-8ada-023582384c0d_00000"
+        }
+      ]
+    }
+  ]
+}

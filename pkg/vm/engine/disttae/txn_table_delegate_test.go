@@ -159,19 +159,6 @@ func TestTxnTableDelegate_UpdateConstraint(t *testing.T) {
 	})
 }
 
-func TestTxnTableDelegate_TableRenameInTxn(t *testing.T) {
-	table := &txnTableDelegate{}
-	table.combined.is = true
-	table.combined.tbl = newMockCombinedTxnTable()
-
-	assert.PanicsWithValue(t, "not implemented", func() {
-		table.TableRenameInTxn(
-			context.Background(),
-			[][]byte{},
-		)
-	})
-}
-
 func TestTxnTableDelegate_MaxAndMinValues(t *testing.T) {
 	table := &txnTableDelegate{}
 	table.combined.is = true

@@ -322,7 +322,7 @@ func TestSubscriptionStatisticsUsesResolvedPublisherAccountIdentity(t *testing.T
 		publisherCatalogScans++
 		require.Equal(t, int32(42), node.GetObjRef().GetPubInfo().GetTenantId(), name)
 		if name == catalog.MO_TABLES || name == catalog.MO_COLUMNS {
-			require.Contains(t, FormatExprs(node.GetFilterList(), FormatOption{}), "u32val:42", name)
+			require.Contains(t, util.FormatExprs(node.GetFilterList(), util.FormatOption{}), "u32val:42", name)
 			accountFilteredScans[name] = true
 		}
 	}
@@ -1090,7 +1090,7 @@ func TestInvalidDirectSubscriptionScopeFailsClosed(t *testing.T) {
 			continue
 		}
 		found = true
-		require.Contains(t, FormatExprs(node.GetFilterList(), FormatOption{}),
+		require.Contains(t, util.FormatExprs(node.GetFilterList(), util.FormatOption{}),
 			"bval:false")
 	}
 	require.True(t, found)

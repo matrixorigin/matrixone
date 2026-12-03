@@ -42,11 +42,12 @@ Project  𝄀
         Limit: 1  𝄀
         ->  Project  𝄀
               ->  Table Scan on vec_search_target.t_ivf
-prepare p_ivf from 'select id, l2_distance(v, ?) d from t_ivf order by d limit 1';
+prepare p_ivf from 'select id, l2_distance(v, ?) d from t_ivf order by d limit ?';
 prepare p_hnsw from 'select id, l2_distance(v, ?) d from t_hnsw order by d limit 1';
 prepare p_scan from 'select id, l2_distance(v, ?) d from t_ivf order by d, id limit 1';
+set @k = 1;
 set @q = '[1,1,1]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 ➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
 1  ¦  0.0
 execute p_hnsw using @q;
@@ -56,42 +57,42 @@ execute p_scan using @q;
 ➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
 1  ¦  0.0
 set @q = '';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 invalid input: malformed vector input: 
 execute p_hnsw using @q;
 invalid input: malformed vector input: 
 execute p_scan using @q;
 invalid input: malformed vector input: 
 set @q = 'abc';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 invalid input: malformed vector input: abc
 execute p_hnsw using @q;
 invalid input: malformed vector input: abc
 execute p_scan using @q;
 invalid input: malformed vector input: abc
 set @q = '[1,1';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 invalid input: malformed vector input: [1,1
 execute p_hnsw using @q;
 invalid input: malformed vector input: [1,1
 execute p_scan using @q;
 invalid input: malformed vector input: [1,1
 set @q = '[1,a,1]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 invalid input: error while casting a to FLOAT
 execute p_hnsw using @q;
 invalid input: error while casting a to FLOAT
 execute p_scan using @q;
 invalid input: error while casting a to FLOAT
 set @q = '[1,0]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 invalid input: expected vector dimension 3 != actual dimension 2.
 execute p_hnsw using @q;
 invalid input: expected vector dimension 3 != actual dimension 2.
 execute p_scan using @q;
 invalid input: vector ops between different dimensions (3, 2) is not permitted.
 set @q = '[3,3,3]';
-execute p_ivf using @q;
+execute p_ivf using @q, @k;
 ➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
 3  ¦  0.0
 execute p_hnsw using @q;
@@ -101,13 +102,22 @@ execute p_scan using @q;
 ➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
 3  ¦  0.0
 set @q = null;
-execute p_ivf using @q;
-➤ id[-5,64,0]  ¦  d[8,9,0]
+set @k = 3;
+execute p_ivf using @q, @k;
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null
 execute p_hnsw using @q;
 ➤ id[-5,64,0]  ¦  d[8,9,0]
 execute p_scan using @q;
 ➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
 1  ¦  null
+set @q = '[2,2,2]';
+set @k = 1;
+execute p_ivf using @q, @k;
+➤ id[-5,64,0]  ¦  d[8,9,0]  𝄀
+2  ¦  0.0
 deallocate prepare p_ivf;
 deallocate prepare p_hnsw;
 deallocate prepare p_scan;

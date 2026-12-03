@@ -26,6 +26,18 @@ func TestIndependentWindowFusion(t *testing.T) {
 		name, sql          string
 		windows, functions int
 	}{
+		{"five value functions", `select lag(o_custkey,3,42) over w, lead(o_custkey,4,42) over w,
+first_value(o_custkey) over w,last_value(o_custkey) over w,nth_value(o_custkey,2) over w
+from orders window w as (partition by mod(o_orderkey,7) order by o_orderkey
+rows between unbounded preceding and unbounded following)`, 1, 5},
+		{"row-dependent offset", `select first_value(o_custkey) over w, lag(o_custkey,o_orderkey) over w
+from orders window w as (partition by o_custkey order by o_orderkey rows unbounded preceding)`, 2, 2},
+		{"fallible source cast", `select first_value(cast(o_comment as signed)) over w, last_value(o_orderkey) over w from orders
+window w as (partition by o_custkey order by o_orderkey rows unbounded preceding)`, 2, 2},
+		{"row-dependent divisor", `select first_value(o_orderkey) over w, last_value(o_orderkey) over w from orders
+window w as (partition by mod(o_orderkey,o_custkey) order by o_orderkey rows unbounded preceding)`, 2, 2},
+		{"different divisors", `select first_value(o_custkey) over (partition by mod(o_orderkey,7) order by o_orderkey rows unbounded preceding),
+last_value(o_custkey) over (partition by mod(o_orderkey,3) order by o_orderkey rows unbounded preceding) from orders`, 2, 2},
 		{"same layout", `select max(o_totalprice) over w, min(o_orderkey) over w from orders
 window w as (partition by o_custkey order by o_orderdate rows unbounded preceding)`, 1, 2},
 		{"three outputs and post filter", `select x.b, x.a, x.c from

@@ -1020,6 +1020,12 @@ func makePlan2AssignmentCastExprForColumn(ctx context.Context, expr *Expr, targe
 	}
 	if targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary) ||
 		targetType.Id == int32(types.T_blob) || targetType.Id == int32(types.T_text) {
+		if targetType.Id != int32(types.T_text) && function.ReleasedRandomBytesForTableDump(ctx) {
+			// Released binary generated columns used an ordinary cast and
+			// carried no charset annotation on the assignment target.
+			targetType.Charset = uint32(types.CharsetLegacy)
+			return makePlan2CastExpr(ctx, expr, targetType)
+		}
 		return forceAssignmentCastExprWithName(ctx, expr, targetType, funcName)
 	}
 	return makePlan2CastExprWithName(ctx, expr, targetType, funcName)

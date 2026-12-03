@@ -135,6 +135,35 @@ func TestCorruptLoadedDirectoryWithReadableHeader(t *testing.T) {
 		require.False(t, math.IsNaN(float64(got[0].Score)))
 		require.False(t, math.IsInf(float64(got[0].Score), 0))
 	}
+
+	t.Run("single_exact_phrase", func(t *testing.T) {
+		badBlock := roundtrip(t, badBuild)
+		// A valid directory header can still reference a missing block payload.
+		badBlock.positions = nil
+		for _, tc := range []struct {
+			name string
+			seg  *Segment
+		}{
+			{"bad_block_count", bad},
+			{"bad_position_span", badBlock},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				idx := NewIndex([]*Segment{tc.seg, healthy}, nil)
+				require.Nil(t, idx.liveOrd[0], "all documents in the damaged segment are live")
+				// N=8, phrase DF=1, tf=1 and dl=avgdl=1, so both scorers
+				// give the sole healthy hit the same squared IDF.
+				idf := math.Log10(8)
+				want := math.Float32bits(float32(idf * idf))
+				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+					got, err := idx.SearchQuery([]byte(`+"term"`), true, ParserDefault, algo, 10, nil)
+					require.NoError(t, err)
+					require.Len(t, got, 1)
+					require.Equal(t, int64(100), got[0].Pk)
+					require.Equal(t, want, math.Float32bits(got[0].Score), "scorer %v", algo)
+				}
+			})
+		}
+	})
 }
 
 func TestCorruptEntryDoesNotDisableHealthyTerms(t *testing.T) {

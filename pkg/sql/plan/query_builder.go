@@ -90,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -316,12 +319,12 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 			}
 			if expr != nil {
 				// Format the expression using FormatExpr for better readability
-				option := FormatOption{
+				option := util.FormatOption{
 					ExpandVec:       false,
 					ExpandVecMaxLen: 0,
 					MaxDepth:        7, // Limit depth to avoid overly long output
 				}
-				exprStr = FormatExpr(expr, option)
+				exprStr = util.FormatExpr(expr, option)
 			}
 		}
 		if exprStr != "" {

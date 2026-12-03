@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -108,4 +109,126 @@ func TestExactKeysFloatNullAndCancellation(t *testing.T) {
 	_, err = NewExactKeys(ctx, keys, types.T_float64.ToType(), admission)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ElementsMatch(t, admission.acquired, admission.released)
+}
+
+func TestExactSerialFloatKeysPreserveStoredIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		typ  types.T
+		bits [4]uint64 // +0, -0, and two different NaN payloads
+	}{
+		{types.T_float32, [4]uint64{0, 0x80000000, 0x7fc00001, 0x7fc00002}},
+		{types.T_float64, [4]uint64{0, 0x8000000000000000, 0x7ff8000000000001, 0x7ff8000000000002}},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			ctx := context.Background()
+			mp := mpool.MustNewZero()
+			packedType := types.T_varchar.ToType()
+			packedType.Charset = types.CharsetBinary
+			keys := vector.NewVec(packedType, mp)
+			defer keys.Free(mp)
+			var scratch [9]byte
+			packer := types.NewPackerWithFixedBuffer(scratch[:])
+			// The candidate's raw FLOAT/DOUBLE bytes and the producer's SERIAL(pk)
+			// representation are deliberately different inputs to the same filter.
+			for _, i := range []int{1, 2} {
+				packer.Reset()
+				if tc.typ == types.T_float32 {
+					packer.EncodeFloat32(math.Float32frombits(uint32(tc.bits[i])))
+				} else {
+					packer.EncodeFloat64(math.Float64frombits(tc.bits[i]))
+				}
+				require.NoError(t, vector.AppendBytes(keys, packer.GetBuf(), false, mp))
+			}
+			data, err := keys.MarshalBinary()
+			require.NoError(t, err)
+			payload, err := keycodec.NewKeyPayload(ctx, [][]byte{data}, 0, nil)
+			require.NoError(t, err)
+			defer payload.Release()
+			f, err := NewExactSerialFloatKeys(ctx, payload, tc.typ, nil)
+			require.NoError(t, err)
+			defer f.Free()
+			require.True(t, f.Exact())
+			for i, bits := range tc.bits {
+				raw := types.EncodeFixed(bits)
+				if tc.typ == types.T_float32 {
+					raw = types.EncodeFixed(uint32(bits))
+				}
+				require.Equalf(t, i == 1 || i == 2, f.Test(raw), "stored bits: %x", bits)
+				require.Zero(t, testing.AllocsPerRun(10, func() { f.Test(raw) }))
+			}
+			require.False(t, f.Test([]byte{0}), "wrong physical width")
+		})
+	}
+}
+
+func TestExactSerialFloatKeysAcrossChunksAndMalformed(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	packedType := types.T_varchar.ToType()
+	packedType.Charset = types.CharsetBinary
+	encodeChunk := func(t *testing.T, rows int, key func(int) []byte) []byte {
+		t.Helper()
+		v := vector.NewVec(packedType, mp)
+		defer v.Free(mp)
+		for i := range rows {
+			require.NoError(t, vector.AppendBytes(v, key(i), false, mp))
+		}
+		data, err := v.MarshalBinary()
+		require.NoError(t, err)
+		return data
+	}
+	var scratch [9]byte
+	packer := types.NewPackerWithFixedBuffer(scratch[:])
+	encodeBits := func(bits uint64) []byte {
+		packer.Reset()
+		packer.EncodeFloat64(math.Float64frombits(bits))
+		return packer.GetBuf()
+	}
+	const n = keycodec.KeyChunkRows
+	const negativeZero = uint64(1) << 63
+	t.Run("mixed chunks", func(t *testing.T) {
+		// Sort and merge reversed unsigned values, then cross the output chunk
+		// boundary with the raw sign bit and a negative normal value.
+		second := []uint64{negativeZero, 1, math.Float64bits(-1)}
+		chunks := [][]byte{
+			encodeChunk(t, n, func(i int) []byte { return encodeBits(uint64(2 * (n - i))) }),
+			encodeChunk(t, len(second), func(i int) []byte { return encodeBits(second[i]) }),
+		}
+		keys, err := keycodec.NewKeyPayload(ctx, chunks, 0, nil)
+		require.NoError(t, err)
+		defer keys.Release()
+		f, err := NewExactSerialFloatKeys(ctx, keys, types.T_float64, nil)
+		require.NoError(t, err)
+		defer f.Free()
+		for bits := uint64(1); bits <= 2*n; bits++ {
+			require.Equal(t, bits == 1 || bits&1 == 0, f.Test(types.EncodeFixed(bits)))
+		}
+		for _, bits := range second {
+			require.True(t, f.Test(types.EncodeFixed(bits)))
+		}
+		require.False(t, f.Test(types.EncodeFixed(uint64(0))))
+	})
+
+	t.Run("malformed key releases admission", func(t *testing.T) {
+		badTag := bytes.Clone(encodeBits(1))
+		badTag[0] = 0xff
+		data := encodeChunk(t, 3, func(i int) []byte {
+			if i == 1 {
+				return badTag
+			}
+			return encodeBits(uint64(i))
+		})
+		released := 0
+		keys, err := keycodec.NewKeyPayload(ctx, [][]byte{data}, 0, func() { released++ })
+		require.NoError(t, err)
+		admission := &recordingMemoryAdmission{grant: true}
+		f, err := NewExactSerialFloatKeys(ctx, keys, types.T_float64, admission)
+		keys.Release()
+		require.ErrorContains(t, err, "malformed serialized float key")
+		require.Nil(t, f)
+		require.Equal(t, 1, released)
+		require.NotEmpty(t, admission.acquired)
+		require.ElementsMatch(t, admission.acquired, admission.released)
+	})
+	require.Zero(t, mp.CurrNB())
 }
