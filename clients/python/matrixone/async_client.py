@@ -46,7 +46,7 @@ from ._utils import (
     discard_unrestored_connection,
     is_non_transactional_statement,
     result_returns_rows,
-    sets_session_autocommit,
+    preserves_session_autocommit,
 )
 from .restore import AsyncRestoreManager
 from .account import AsyncAccountManager
@@ -1306,7 +1306,7 @@ class AsyncClient(BaseMatrixOneClient):
                         applied = apply(**{STATEMENT_AUTOCOMMIT: True})
                         if inspect.isawaitable(applied):
                             await applied
-                    if connection_uses_mysql_autocommit(conn) and not sets_session_autocommit(sql_or_stmt):
+                    if connection_uses_mysql_autocommit(conn) and not preserves_session_autocommit(sql_or_stmt):
                         prev_autocommit = (await conn.exec_driver_sql("SELECT @@autocommit")).scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()

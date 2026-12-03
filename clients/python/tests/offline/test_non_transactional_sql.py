@@ -1621,6 +1621,8 @@ async def test_async_admin_ddl_uses_connect_not_begin(sql):
         ("SET @probe = 1, autocommit = 1", True),
         ("set autocommit = 0, @probe = 1", True),
         ("SET NAMES utf8mb4, autocommit = 1", True),
+        ("SET `autocommit` = 1", True),
+        ("SET @@session.`AUTOCOMMIT` = 1", True),
         ("SET @x = (1, 2), @@session.autocommit := 1", True),
         ("SET @x = 1, /* c */ LOCAL autocommit = 1", True),
         ("SET @x = 'a, autocommit = 1'", False),
@@ -1636,3 +1638,13 @@ def test_sets_session_autocommit_checks_every_assignment(sql, expected):
     from matrixone._utils import sets_session_autocommit
 
     assert sets_session_autocommit(sql) is expected
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pooled_client", ["sync", "async"], indirect=True)
+async def test_show_variables_preserves_autocommit(pooled_client):
+    client, engine, created = pooled_client
+    try:
+        await _pooled_execute(client, "SHOW VARIABLES LIKE 'autocommit'")
+        assert "SET autocommit = 1" not in created[0].executed
+    finally:
+        await _dispose_pool(engine)

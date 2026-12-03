@@ -5,6 +5,8 @@ import asyncio
 import ssl
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+from inspect import signature
+from sqlalchemy.orm import Session as OrmSession
 import pytest
 
 from matrixone import Client
@@ -856,7 +858,8 @@ def test_session_does_not_begin_over_caller_owned_connection(tmp_path):
 
 
 @pytest.mark.parametrize('listener', ['session', 'session_class'])
-def test_session_begins_on_fresh_caller_bound_connection(tmp_path, listener):
+@pytest.mark.parametrize('mode', [None, 'control_fully'] if 'join_transaction_mode' in signature(OrmSession).parameters else [None])
+def test_session_begins_on_fresh_caller_bound_connection(tmp_path, listener, mode):
     """#32572 P1: a Session bound to an idle caller checkout must still BEGIN."""
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import Session
@@ -872,7 +875,7 @@ def test_session_begins_on_fresh_caller_bound_connection(tmp_path, listener):
         options.install_engine_session_transactions(sdk)
     with sdk.connect() as conn:
         assert not conn.in_transaction()
-        session = Session(bind=conn)
+        session = Session(bind=conn, **({'join_transaction_mode': mode} if mode else {}))
         if listener == 'session':
             options.start_server_transactions(session, sdk)
         session.execute(text('INSERT INTO t VALUES (1)'))

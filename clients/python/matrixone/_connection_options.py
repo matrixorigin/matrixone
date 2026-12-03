@@ -172,7 +172,7 @@ def _session_owns_checkout(transaction, connection, session=None):
     root transaction: joining an active caller transaction yields
     should_commit=False (1.4, and 2.0's default join mode) or a savepoint.
     2.0's join_transaction_mode="control_fully" also reports should_commit
-    on a joined transaction, so that mode keeps the conservative no-BEGIN.
+    on a joined transaction, so that mode needs a fresh server status.
     """
     for entry in getattr(transaction, '_connections', {}).values():
         if isinstance(entry, tuple) and len(entry) >= 4 and entry[0] is connection:
@@ -183,7 +183,19 @@ def _session_owns_checkout(transaction, connection, session=None):
             if not getattr(entry[1], '_is_root', True):
                 return False
             mode = getattr(session, 'join_transaction_mode', None)
-            return mode != 'control_fully'
+            if mode != 'control_fully':
+                return True
+            driver = _driver_connection(connection)
+            if connection.dialect.name in ('mysql', 'matrixone') and connection.dialect.driver in ('pymysql', 'aiomysql'):
+                # COM_PING returns current transaction flags without changing
+                # the server transaction. Never reconnect a borrowed checkout.
+                adapter = connection.connection.dbapi_connection
+                if hasattr(adapter, 'run_async'):
+                    adapter.run_async(lambda raw: raw.ping(False))
+                else:
+                    driver.ping(False)
+                return not connection_has_server_transaction(connection)
+            return hasattr(driver, 'in_transaction') and not connection_has_server_transaction(connection)
     return True
 
 

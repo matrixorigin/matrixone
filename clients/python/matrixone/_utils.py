@@ -201,6 +201,15 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     return not is_transactional_dml(sql)
 
 
+def _set_identifier(sql, pos):
+    if sql.startswith('`', pos):
+        word, end = _read_word(sql, pos + 1)
+        if sql.startswith('`', end):
+            return word, end + 1
+        return '', pos
+    return _read_word(sql, pos)
+
+
 def _set_target_is_session_autocommit(sql: str, pos: int) -> bool:
     """True when the SET-list item at *pos* assigns the session autocommit."""
     system_variable = sql.startswith('@@', pos)
@@ -208,14 +217,14 @@ def _set_target_is_session_autocommit(sql: str, pos: int) -> bool:
         pos = _skip_space_and_comments(sql, pos + 2)
     elif sql.startswith('@', pos):
         return False  # user variable, e.g. SET @autocommit = 1
-    name, pos = _read_word(sql, pos)
+    name, pos = _set_identifier(sql, pos)
     pos = _skip_space_and_comments(sql, pos)
     if name.lower() in ('local', 'session'):
         if system_variable:
             if not sql.startswith('.', pos):
                 return False
             pos = _skip_space_and_comments(sql, pos + 1)
-        name, pos = _read_word(sql, pos)
+        name, pos = _set_identifier(sql, pos)
         pos = _skip_space_and_comments(sql, pos)
     return name.lower() == 'autocommit' and sql.startswith(('=', ':='), pos)
 
@@ -325,3 +334,10 @@ def stage_file_uri(name, filename):
     sql_identifier(name)  # Shared identifier bounds/NUL validation.
     root = 'stage://' + name if re.fullmatch(r'[A-Za-z0-9_.-]+', name) else 'stage:///' + quote(name, safe='')
     return root + '/' + filename
+
+def preserves_session_autocommit(sql):
+    """Run variable inspection and explicit assignments with the checkout's setting."""
+    words = _leading_sql_words(sql, 3) or []
+    return (words[:2] == ['show', 'variables']
+            or words[:3] in (['show', 'session', 'variables'], ['show', 'local', 'variables'])
+            or sets_session_autocommit(sql))

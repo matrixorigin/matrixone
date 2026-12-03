@@ -99,17 +99,18 @@ def test_adopted_autocommit_engine_keeps_caller_session_semantics(table):
     assert "BEGIN" not in sent
 
 
-@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1", text("SET autocommit = :mode")])
+@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1", "SET `autocommit` = 1", text("SET autocommit = :mode")])
 def test_explicit_set_autocommit_is_not_restored(table, statement):
     client, _ = table
     client.execute("SET autocommit = 0")
     assert str(client.execute("SELECT @@autocommit").fetchall()[0][0]) in ("0", "OFF", "off")
+    assert str(client.execute("SHOW VARIABLES LIKE 'autocommit'").fetchall()[0][1]).lower() in ("0", "off")
     client.execute(statement, {"mode": 1} if not isinstance(statement, str) else None)
     assert str(client.execute("SELECT @@autocommit").fetchall()[0][0]) in ("1", "ON", "on")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1", text("SET autocommit = :mode")])
+@pytest.mark.parametrize("statement", ["SET autocommit = 1", "SET /* trace */ autocommit = 1", "SET `autocommit` = 1", text("SET autocommit = :mode")])
 async def test_async_explicit_set_autocommit_is_not_restored(table, statement):
     _, database = table
     host, port, user, password = _params()
@@ -117,8 +118,39 @@ async def test_async_explicit_set_autocommit_is_not_restored(table, statement):
     await client.connect(host=host, port=port, user=user, password=password, database=database)
     try:
         await client.execute("SET autocommit = 0")
+        shown = await client.execute("SHOW SESSION VARIABLES LIKE 'autocommit'")
+        assert str(shown.fetchall()[0][1]).lower() in ("0", "off")
         await client.execute(statement, {"mode": 1} if not isinstance(statement, str) else None)
         rows = (await client.execute("SELECT @@autocommit")).fetchall()
         assert str(rows[0][0]) in ("1", "ON", "on")
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [False, True])
+async def test_async_borrowed_control_fully_rollback(table, active):
+    from inspect import signature
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    if "join_transaction_mode" not in signature(Session).parameters:
+        pytest.skip("join_transaction_mode requires SQLAlchemy 2")
+    observer, database = table
+    host, port, user, password = _params()
+    client = AsyncClient(pool_size=1, max_overflow=0)
+    await client.connect(host=host, port=port, user=user, password=password, database=database)
+    try:
+        engine = client.get_sqlalchemy_engine()
+        async with engine.connect() as conn:
+            if active:
+                await conn.exec_driver_sql("BEGIN")
+                await conn.exec_driver_sql("INSERT INTO t VALUES (1)")
+                await conn.exec_driver_sql("SELECT id FROM t")
+            async with AsyncSession(bind=conn, join_transaction_mode="control_fully") as session:
+                await session.execute(text("INSERT INTO t VALUES (2)"))
+                await session.rollback()
+        async with engine.connect() as reused:
+            assert (await reused.exec_driver_sql("SELECT COUNT(*) FROM t")).scalar() == 0
+        assert _count(observer) == 0
     finally:
         await client.disconnect()
