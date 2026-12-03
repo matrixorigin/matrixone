@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "temporal",
+  "create_sql": "CREATE TABLE temporal (id INT PRIMARY KEY, d DOUBLE, stamp DATE, elapsed TIME(6), local_at DATETIME(6),\n        instant_at TIMESTAMP(6) NULL, b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED)",
+  "schema_hash": "b810e1a4aa13a86a9a90826b56ddbb874cd57c9da7f6c0d7b5dee6a220d026f8",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "temporal",
+      "schema_hash": "b810e1a4aa13a86a9a90826b56ddbb874cd57c9da7f6c0d7b5dee6a220d026f8",
+      "objects": [
+        {
+          "name": "01a2379a-8704-7a77-8bac-98e4df4ef03e_00000",
+          "stats": "AaI3mocEeneLrJjk307wPgAAMDFhMjM3OWEtODcwNC03YTc3LThiYWMtOThlNGRmNGVmMDNlXzAwMDAwAZwDAABNAgAADwoAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FikGAACjDwAAAg==",
+          "tombstone": false,
+          "size": 1577,
+          "sha256": "6aee5a350016c7e7aeadef284942d8b92d798d5b9ccaf1af80879733d83355bf",
+          "fixture_path": "objects/01a2379a-8704-7a77-8bac-98e4df4ef03e_00000"
+        }
+      ]
+    }
+  ]
+}
