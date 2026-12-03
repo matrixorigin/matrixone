@@ -14,6 +14,11 @@
 
 package engine
 
+import "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+
+// IndexPrefixFrequencies contains the immutable measurements from one table scan.
+type IndexPrefixFrequencies map[string]*statsinfo.IndexPrefixStats
+
 const (
 	MaxPointSampleCandidates = 4
 	MaxPointSampleColumns    = 4
