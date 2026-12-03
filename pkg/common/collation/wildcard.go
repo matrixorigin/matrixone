@@ -251,6 +251,12 @@ func (b *likeSearchBudget) charge() error {
 	return nil
 }
 
+type runeLikeResourceLimitError int64
+
+func (limit runeLikeResourceLimitError) Error() string {
+	return fmt.Sprintf("LIKE pattern resource limit exceeded: rune match work bound of %d steps", int64(limit))
+}
+
 // MatchRuneLike reports whether value matches a LIKE pattern under a
 // collation with one comparison rune per character. A nil fold compares
 // code points directly. Callers with expanding weights use MatchLikePattern.
@@ -268,7 +274,7 @@ func MatchRuneLike(ctx context.Context, value, pattern []byte, escape rune, esca
 	retryPattern, retryValue := -1, 0
 	for {
 		if budget.total >= limit {
-			return false, fmt.Errorf("LIKE pattern resource limit exceeded: rune match work bound of %d steps", limit)
+			return false, runeLikeResourceLimitError(limit)
 		}
 		if err := budget.charge(); err != nil {
 			return false, err
