@@ -26,6 +26,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -1882,9 +1883,13 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, c
 		}
 	}()
 
-	//run callback in same transaction
 	var cdcTaskRowsAffected int
 	if callback != nil {
+		// Both SQL entry points write coverage through this callback. Its
+		// reads and writes are protected through the task transaction's commit.
+		if err = lockCDCSchemaEvolution(ctx, tx); err != nil {
+			return 0, err
+		}
 		cdcTaskRowsAffected, err = callback(ctx, tx)
 		if err != nil {
 			return 0, err
@@ -1904,6 +1909,21 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, c
 		return 0, err
 	}
 	return daemonTaskRowsAffected, nil
+}
+
+func lockCDCSchemaEvolution(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for share")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+	}
+	return rows.Close()
 }
 
 func (m *mysqlTaskStorage) UpdateCDCTask(

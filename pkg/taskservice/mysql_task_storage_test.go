@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -590,12 +591,22 @@ func newInsertDaemonTaskExpect(t *testing.T, mock sqlmock.Sqlmock) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 }
 
+func expectCDCSchemaEvolutionLock(mock sqlmock.Sqlmock) *sqlmock.ExpectedQuery {
+	return mock.ExpectQuery(regexp.QuoteMeta(catalog.SchemaEvolutionAdmissionSQL + " for share"))
+}
+
+func expectCDCSchemaEvolutionGrant(mock sqlmock.Sqlmock) {
+	expectCDCSchemaEvolutionLock(mock).
+		WillReturnRows(sqlmock.NewRows([]string{"rel_id"}).AddRow(1)).RowsWillBeClosed()
+}
+
 func TestAddCdcTask(t *testing.T) {
 	storage, mock := newMockStorage(t)
 
 	dt := newCdcInfo(t)
 
 	mock.ExpectBegin()
+	expectCDCSchemaEvolutionGrant(mock)
 	newInsertDaemonTaskExpect(t, mock)
 
 	callback := func(context.Context, SqlExecutor) (int, error) {
@@ -2047,9 +2058,25 @@ func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
 		require.NoError(t, storage.Close())
 	})
 
+	t.Run("missing admission row rolls back before callback", func(t *testing.T) {
+		storage, mock := newMockStorage(t)
+		mock.ExpectBegin()
+		expectCDCSchemaEvolutionLock(mock).WillReturnRows(sqlmock.NewRows([]string{"rel_id"})).RowsWillBeClosed()
+		mock.ExpectRollback()
+		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
+			t.Error("called task writer before acquiring the admission lock")
+			return 1, nil
+		})
+		require.ErrorContains(t, err, "schema evolution admission row is missing")
+		mock.ExpectClose()
+		require.NoError(t, storage.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("callback rollback join error", func(t *testing.T) {
 		storage, mock := newMockStorage(t)
 		mock.ExpectBegin()
+		expectCDCSchemaEvolutionGrant(mock)
 		mock.ExpectRollback().WillReturnError(errors.New("rollback failed"))
 		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
 			return 0, errors.New("callback failed")
@@ -2064,6 +2091,7 @@ func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
 	t.Run("rows affected mismatch", func(t *testing.T) {
 		storage, mock := newMockStorage(t)
 		mock.ExpectBegin()
+		expectCDCSchemaEvolutionGrant(mock)
 		newInsertDaemonTaskExpect(t, mock)
 		mock.ExpectRollback()
 		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
@@ -2078,6 +2106,7 @@ func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
 	t.Run("commit error", func(t *testing.T) {
 		storage, mock := newMockStorage(t)
 		mock.ExpectBegin()
+		expectCDCSchemaEvolutionGrant(mock)
 		newInsertDaemonTaskExpect(t, mock)
 		mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
 		_, err := storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
@@ -2091,6 +2120,7 @@ func TestAddCDCTaskBranchesInSqlMock(t *testing.T) {
 	t.Run("callback panic rolls back", func(t *testing.T) {
 		storage, mock := newMockStorage(t)
 		mock.ExpectBegin()
+		expectCDCSchemaEvolutionGrant(mock)
 		mock.ExpectRollback()
 		require.PanicsWithValue(t, "callback panic", func() {
 			_, _ = storage.AddCDCTask(ctx, d, func(context.Context, SqlExecutor) (int, error) {
