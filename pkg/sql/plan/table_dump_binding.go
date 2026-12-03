@@ -983,16 +983,15 @@ type releasedBitCountProof struct {
 	defaultType *planpb.Type
 }
 
-func releasedBitCountExpressionIsBounded(table *planpb.TableDef, item tableDumpExpression, expr tree.Expr) bool {
-	proof := releasedBitCountProof{table: table}
+func (proof releasedBitCountProof) matches(ctx context.Context, item tableDumpExpression, expr tree.Expr, bound *planpb.Expr) bool {
 	switch item.kind {
 	case "generated":
 		return proof.arithmeticIsBounded(expr)
 	case "check":
-		return proof.checkIsBounded(expr)
+		return releasedV1CheckMatches(ctx, proof.table, expr, bound, proof.boundedCheckLeaf)
 	case "default":
 		typ := item.col.Typ
-		if item.expr.GetLit() == nil || !releasedBitCountNativeNumericType(types.T(typ.Id)) || isAttributedDecimalPlanType(typ) {
+		if bound.GetLit() == nil || !releasedBitCountNativeNumericType(types.T(typ.Id)) || isAttributedDecimalPlanType(typ) {
 			return false
 		}
 		proof.defaultType = &typ
@@ -1002,26 +1001,13 @@ func releasedBitCountExpressionIsBounded(table *planpb.TableDef, item tableDumpE
 	}
 }
 
-// A boolean combination is provable only when every operand is provable.
-// The recovered CHECK still binds the complete tree, including SQL NULLs.
-func (proof releasedBitCountProof) checkIsBounded(expr tree.Expr) bool {
+func (proof releasedBitCountProof) boundedCheckLeaf(expr tree.Expr, _ *planpb.Expr) bool {
 	switch e := unwrapParenExpr(expr).(type) {
-	case *tree.AndExpr:
-		return proof.checkIsBounded(e.Left) && proof.checkIsBounded(e.Right)
-	case *tree.OrExpr:
-		return proof.checkIsBounded(e.Left) && proof.checkIsBounded(e.Right)
-	case *tree.XorExpr:
-		return proof.checkIsBounded(e.Left) && proof.checkIsBounded(e.Right)
-	case *tree.NotExpr:
-		return proof.checkIsBounded(e.Expr)
 	case *tree.NumVal:
 		return e.ValType == tree.P_bool || e.ValType == tree.P_null
 	case *tree.ComparisonExpr:
-		switch e.Op {
-		case tree.EQUAL, tree.NOT_EQUAL, tree.LESS_THAN, tree.LESS_THAN_EQUAL,
-			tree.GREAT_THAN, tree.GREAT_THAN_EQUAL, tree.NULL_SAFE_EQUAL:
-			return proof.arithmeticIsBounded(e.Left) && proof.arithmeticIsBounded(e.Right)
-		}
+		_, comparison := releasedV1ComparisonIDs[e.Op]
+		return comparison && e.SubOp == 0 && e.Escape == nil && proof.arithmeticIsBounded(e.Left) && proof.arithmeticIsBounded(e.Right)
 	case *tree.IsNullExpr:
 		return proof.checkUsesNumericColumn(e.Expr)
 	case *tree.IsNotNullExpr:
@@ -1036,13 +1022,6 @@ func (proof releasedBitCountProof) checkIsBounded(expr tree.Expr) bool {
 func (proof releasedBitCountProof) checkUsesNumericColumn(expr tree.Expr) bool {
 	col, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
 	return ok && col.NumParts == 1 && proof.columnOperandType(col) != types.T_any
-}
-
-func releasedBitCountBytewiseCheckMatches(table *planpb.TableDef, origin tree.Expr, expr *planpb.Expr) bool {
-	proof := releasedBitCountProof{table: table}
-	return releasedV1BytewiseCheckMatches(table, origin, expr, func(ast tree.Expr, _ *planpb.Expr) bool {
-		return proof.checkIsBounded(ast)
-	})
 }
 
 type releasedBitCountBounds struct {
@@ -1639,14 +1618,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// v1 records neither SQL mode nor the resolved operand type. Recover
 			// only a mode-independent floating binding. Integer bindings must
 			// still round-trip through an ordinary v1 dump.
-			proveBitCount, proveBytewiseCheck := false, false
-			if recovery != nil && recovery.verifiedBitCountRelease && visit.hasBitCount && ordinaryParserModes == 1 {
-				proveBitCount = releasedBitCountExpressionIsBounded(target, item, ast)
-				if !proveBitCount && item.kind == "check" {
-					proveBytewiseCheck = releasedBitCountBytewiseCheckMatches(target, ast, item.expr)
-					proveBitCount = proveBytewiseCheck
-				}
-			}
+			bitCountProof := releasedBitCountProof{table: target}
+			proveBitCount := recovery != nil && recovery.verifiedBitCountRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
+				bitCountProof.matches(ctx.GetContext(), item, ast, item.expr)
 			if proveBitCount {
 				dependency = tableDumpDefaultSession{observeBitCount: true}
 				_, err := bind(0, tableDumpBindingCurrent, zone, locale)
@@ -1826,10 +1800,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						// proves current-target reachability below and never
 						// supplies the ancient recovered tree.
 						releasedWitness := mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay
-						// For a qualified DEFAULT, accept only the literal produced
-						// by the released default binder's assignment and fold.
-						if err != nil || proveBitCount && item.kind == "default" && candidate.GetLit() == nil ||
-							proveBitCount && proveBytewiseCheck && !releasedBitCountBytewiseCheckMatches(target, ast, candidate) {
+						// Check the released binding under the same owner rules as the target.
+						if err != nil || proveBitCount && !bitCountProof.matches(ctx.GetContext(), item, ast, candidate) {
 							if releasedWitness {
 								proof.ambiguous = true
 							}

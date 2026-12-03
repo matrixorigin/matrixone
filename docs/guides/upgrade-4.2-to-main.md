@@ -146,8 +146,10 @@ default and independently encoded keys. A CHECK may test a bytewise VARCHAR
 column with `IS NULL` or `IS NOT NULL` and their `IS UNKNOWN` equivalents.
 It may also compare that column to an ordinary string literal using `=`
 or `<>`. Both the original SQL and the bound expression must prove the
-predicate reads the column directly. Boolean combinations can include
-these and other independently verified predicates. Composite primary
+predicate reads the column directly. A CHECK can also compare a native
+integer column with an integer literal in either operand order when the
+literal fits the declared column type and the comparison preserves its
+full integer range. Boolean combinations can include these verified predicates. Composite primary
 keys must reproduce the released key order and schema fingerprint.
 Secondary indexes also require matching relation fingerprints and object
 checksums. Differences in historical schema rendering can prevent a match,

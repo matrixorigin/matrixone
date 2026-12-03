@@ -485,7 +485,7 @@ func TestLoadReleasedBitCountBytewiseNullChecks(t *testing.T) {
 		{name: "text_not_null", checksum: "e2c2d09493e3a10a87b6a45cb7ae45b9969bd061a1ec538ba588e1e8853aec1f", want: "2"},
 		{name: "reported_text_null", checksum: "1a90a0844a26a17e28e733569529c58e8f5dec499f7d906e4bb51b8f5f4c5437", want: "2"},
 		{name: "compound_text_null", checksum: "56595ceef1b563234ba7bbc10f71c015d49c86dd0c0d7c055c4a7c656ff044f6", want: "4"},
-		{name: "text_null_aliases", checksum: "67662c44b3a177313e0ee9061e9ca47684b8fa0ccdbb9cc2acbf6b94e46e907f", refusal: "legacy table dump cannot verify persisted expression bindings"},
+		{name: "text_null_aliases", checksum: "67662c44b3a177313e0ee9061e9ca47684b8fa0ccdbb9cc2acbf6b94e46e907f", want: "2"},
 		{name: "null_with_cast", checksum: "d027f7b600e1381975fa41f6773963644b0952cc38c8c06862483317e2f1f275", refusal: "requires a collation-independent schema"},
 		{name: "null_with_function", checksum: "f26d327270730e772d605c67b8e94cb0caf95913890e4fe2d00c4bd172b78031", refusal: "requires a collation-independent schema"},
 		{name: "text_null_alias_ops", checksum: "c16dbb86ccfd0d9ee90bbd01b88f0a27cf33c9ce92080ff4956be82594fafad3", want: "2"},
@@ -528,11 +528,52 @@ func TestLoadReleasedBitCountBytewiseNullChecks(t *testing.T) {
 		_, err = s.conn.ExecContext(s.ctx, "insert into compound_text_null(id,d,payload) values (12,-0.6,'ok')")
 		require.ErrorContains(t, err, "constraint violation")
 
+		s.exec("insert into text_null_aliases(id,d,payload) values (10,-0.6,null),(-1,3.9,'ok')")
+		s.scalar("select b from text_null_aliases where id=10", "64")
+		s.scalar("select b from text_null_aliases where id=-1", "1")
+		_, err = s.conn.ExecContext(s.ctx, "insert into text_null_aliases(id,d,payload) values (0,3.9,null)")
+		require.ErrorContains(t, err, "constraint violation")
+		_, err = s.conn.ExecContext(s.ctx, "update text_null_aliases set payload=null where id=-1")
+		require.ErrorContains(t, err, "constraint violation")
+		s.scalar("select payload from text_null_aliases where id=-1", "ok")
+
 		s.exec("insert into text_null_alias_ops(id,d,payload) values (10,3.9,'ok'),(11,-0.6,null)")
 		s.scalar("select b from text_null_alias_ops where id=10", "1")
 		s.scalar("select b from text_null_alias_ops where id=11", "64")
 		_, err = s.conn.ExecContext(s.ctx, "insert into text_null_alias_ops(id,d,payload) values (12,-0.6,'ok')")
 		require.ErrorContains(t, err, "constraint violation")
+	})
+}
+
+func TestLoadReleasedBitCountIntegerComparisons(t *testing.T) {
+	dir, err := filepath.Abs(filepath.Join("testdata", "bit_count_release_integer_checks"))
+	require.NoError(t, err)
+	withBitCountDumpSession(t, "bit_count_integer_checks", func(s bitCountDumpSession) {
+		for _, tc := range []struct{ name, checksum string }{
+			{"integer_peers", "6610e2327c8f59e3e2b6583e17b3a6405db906c1d32f05e531b796b028847130"},
+			{"out_of_range", "92d0e054027140a363614c2afd0e3bdabfd4eba5ff71c874a5d45b38351458e8"},
+		} {
+			path := filepath.Join(dir, tc.name)
+			manifest := readBitCountArchive(t, path, tc.checksum)
+			s.exec(manifest.CreateSQL)
+			load := fmt.Sprintf("load table %s from '%s' with release 'v4.2.9' checksum '%s'", tc.name, path, tc.checksum)
+			if tc.name == "out_of_range" {
+				_, err := s.conn.ExecContext(s.ctx, load)
+				require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+				s.scalar("select count(*) from out_of_range", "0")
+				continue
+			}
+			s.exec(load)
+		}
+		s.scalar("select count(*) from integer_peers", "3")
+		s.exec("insert into integer_peers(id,s,u,d) values (10,-2,0,3.9),(11,2,18446744073709551615,3.9),(12,null,null,null)")
+		s.scalar("select count(*) from integer_peers where id in (10,11) and b=1", "2")
+		s.scalar("select count(*) from integer_peers where id=12 and b is null", "1")
+		for _, values := range []string{"1,0,3.9", "-3,0,3.9", "3,0,3.9", "-32768,0,3.9", "32767,0,3.9", "0,4,3.9", "0,0,-0.6"} {
+			_, err := s.conn.ExecContext(s.ctx, "insert into integer_peers(id,s,u,d) values (13,"+values+")")
+			require.ErrorContains(t, err, "constraint violation")
+		}
+		s.scalar("select count(*) from integer_peers where id=13", "0")
 	})
 }
 
