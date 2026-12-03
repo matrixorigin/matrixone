@@ -1713,20 +1713,18 @@ func (builder *QueryBuilder) normalizeColumnDomain(filters []*plan.Expr) []*plan
 		}
 	}
 	propagatedChanged := false
-	if len(inheritedDomains) > 0 {
-		for idx, conjunct := range conjuncts {
-			if _, drop := toDrop[idx]; drop {
-				continue
-			}
-			if kinds[idx] != domainOther {
-				continue
-			}
-			rewritten, rewritten2 := builder.rewriteExprByInDomains(conjunct, inheritedDomains)
-			if rewritten2 {
-				conjuncts[idx] = rewritten
-				changed = true
-				propagatedChanged = true
-			}
+	for idx, conjunct := range conjuncts {
+		if _, drop := toDrop[idx]; drop {
+			continue
+		}
+		if kinds[idx] != domainOther {
+			continue
+		}
+		rewritten, rewritten2 := builder.rewriteExprByInDomains(conjunct, inheritedDomains)
+		if rewritten2 {
+			conjuncts[idx] = rewritten
+			changed = true
+			propagatedChanged = true
 		}
 	}
 
@@ -2070,9 +2068,9 @@ func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr) (*plan.Expr, bool) {
 	return newExpr, true
 }
 
-// mergeEqualsInOr collapses `col = v1 OR col = v2 ...` into `col IN (...)`.
-// It runs after cast-aware rewrites, where a cast IN list may have been
-// represented as many equality disjuncts by the binder.
+// mergeEqualsInOr collapses same-column equality and literal IN arms into
+// one IN containing their union. It runs after cast-aware rewrites, where a
+// cast IN list may have been represented as equality disjuncts by the binder.
 func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.Expr) (*plan.Expr, bool) {
 	if len(disjuncts) < 2 {
 		return expr, false
@@ -2093,11 +2091,21 @@ func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.
 			changed = true
 			continue
 		}
-		colExpr, value, ok := extractEqualConst(disjunct)
-		if !ok {
-			continue
+		colExpr, value, equal := extractEqualConst(disjunct)
+		var values []*plan.Expr
+		if equal {
+			values = []*plan.Expr{value}
+		} else {
+			var ok bool
+			colExpr, values, ok = extractInListFilter(disjunct)
+			if !ok || len(values) == 0 {
+				continue
+			}
+			if isJSONNumericComparisonArgs(disjunct.GetF().Args) {
+				continue
+			}
 		}
-		key, ok := constLiteralKey(value)
+		unique, _, ok := constLiteralListValues(values)
 		if !ok {
 			continue
 		}
@@ -2108,9 +2116,16 @@ func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.
 			group = &equalGroup{colExpr: DeepCopyExpr(colExpr), values: newOrderedValueSet()}
 			groups[colKey] = group
 			groupOrder = append(groupOrder, colKey)
+		} else if !isSameColumnType(group.colExpr.Typ, colExpr.Typ) ||
+			group.colExpr.Typ.PadSpace != colExpr.Typ.PadSpace ||
+			group.colExpr.Typ.CollationVersion != colExpr.Typ.CollationVersion {
+			continue
 		}
 		group.positions = append(group.positions, idx)
-		group.values.add(key, DeepCopyExpr(value))
+		for _, item := range unique {
+			key, _ := constLiteralKey(item)
+			group.values.add(key, item)
+		}
 	}
 
 	extras := make([]*plan.Expr, 0)
