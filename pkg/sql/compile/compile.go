@@ -362,6 +362,7 @@ func (c *Compile) clear() {
 	c.hasMergeOp = false
 	c.needBlock = false
 	c.ignorePublish = false
+	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0

@@ -550,10 +550,11 @@ func LockRowsForSnapshotRefreshWithContext(
 	rel engine.Relation,
 	bat *batch.Batch,
 	pkType types.Type,
+	mode lock.LockMode,
 	group uint32,
 ) error {
 	return lockRowsWithContext(ctx, eng, proc, rel, rel.GetTableID(ctx), bat, 0, pkType,
-		lock.LockMode_Exclusive, lock.Sharding_None, group, true, false)
+		mode, lock.Sharding_None, group, true, false)
 }
 
 func lockRowsWithContext(

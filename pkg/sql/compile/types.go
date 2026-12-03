@@ -403,6 +403,8 @@ type Compile struct {
 	disableLock               bool
 	skipIndexTaskRegistration bool
 
+	alterCopyLineageReplacement bool
+
 	icebergScanPlanner icebergapi.ScanPlanner
 	icebergScanPlans   map[int32]*icebergapi.IcebergScanPlan
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 )
@@ -137,8 +138,12 @@ func (l Lock) tryHold(
 		return false, false, errEmptyLock
 	}
 
-	// txn already hold the lock
 	if l.holders.contains(c.txn.txnID) {
+		// A shared holder cannot publish an exclusive mutation alongside
+		// another reader. Fail the promotion without joining a waiter cycle.
+		if l.isShared() && c.opts.Mode == pb.LockMode_Exclusive && l.holders.size() > 1 {
+			return false, false, moerr.NewLockConflict(c.ctx)
+		}
 		return true, false, nil
 	}
 

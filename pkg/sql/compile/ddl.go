@@ -2447,12 +2447,7 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 		})
 		return databranchutils.NewBranchReclaimDag(rows), nil
 	}
-	markDeleted := func() error {
-		return c.runSqlWithSystemTenant(fmt.Sprintf(
-			"update %s.%s set table_deleted = true where table_id in (%s)",
-			catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, idList.String(),
-		))
-	}
+	markDeleted := func() error { return c.markBranchTablesDeleted(idList.String()) }
 	execDelete := func(snames []string) error {
 		sql := databranchutils.BuildBranchSnapshotDeleteSQL(snames)
 		return c.runSqlWithSystemTenant(sql)
@@ -2460,6 +2455,13 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 	return true, databranchutils.MarkAndReclaimBranchSnapshotsCore(
 		deadTIDs, loadDAG, markDeleted, execDelete,
 	)
+}
+
+func (c *Compile) markBranchTablesDeleted(ids string) error {
+	return c.runSqlWithSystemTenant(fmt.Sprintf(
+		"update %s.%s set table_deleted = true where table_id in (%s)",
+		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, ids,
+	))
 }
 
 func (s *Scope) CreateView(c *Compile) error {
@@ -3958,27 +3960,31 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
-	// Branch Protect Snapshot reclaim: lock the complete metadata DAG before
-	// flipping table_deleted=true for this tid, then check whether any subtree
-	// has become fully deleted and release the corresponding
-	// `__mo_branch_*` snapshots. This must run synchronously so drop paths have
-	// identical semantics in the frontend and compile-layer paths (design
-	// §5.3 / §9.2).
-	var branchParticipates bool
-	if branchParticipates, err = c.reclaimBranchProtectSnapshots([]uint64{tblID}); err != nil {
-		logutil.Error("reclaim branch protect snapshots failed",
-			zap.Uint64("tblID", tblID),
-			zap.Error(err),
-		)
-		return err
-	}
-	if branchParticipates {
-		if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
-			logutil.Error("compact historical ALTER lineage failed",
+	if c.alterCopyLineageReplacement {
+		// The successor and its retention snapshot are already in this
+		// transaction. Its live edge retains every ancestor of this source.
+		if err = c.markBranchTablesDeleted(strconv.FormatUint(tblID, 10)); err != nil {
+			return err
+		}
+	} else {
+		// A true drop can remove the last descendant. Reclaim synchronously
+		// under the graph lock, as in the frontend data branch delete path.
+		var branchParticipates bool
+		if branchParticipates, err = c.reclaimBranchProtectSnapshots([]uint64{tblID}); err != nil {
+			logutil.Error("reclaim branch protect snapshots failed",
 				zap.Uint64("tblID", tblID),
 				zap.Error(err),
 			)
 			return err
+		}
+		if branchParticipates {
+			if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
+				logutil.Error("compact historical ALTER lineage failed",
+					zap.Uint64("tblID", tblID),
+					zap.Error(err),
+				)
+				return err
+			}
 		}
 	}
 

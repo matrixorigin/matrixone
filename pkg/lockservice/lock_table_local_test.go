@@ -2279,6 +2279,47 @@ func TestExclusiveHolderMustBlockSharedRequests(t *testing.T) {
 	)
 }
 
+func TestSharedRowLockPromotion(t *testing.T) {
+	const table = uint64(10)
+	getRunner(false)(t, table, func(ctx context.Context, s *service, _ *localLockTable) {
+		rows := newTestRows(1)
+		a, b, c := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		shared := pb.LockOptions{
+			Granularity: pb.Granularity_Row,
+			Mode:        pb.LockMode_Shared,
+			Policy:      pb.WaitPolicy_FastFail,
+		}
+		exclusive := shared
+		exclusive.Mode = pb.LockMode_Exclusive
+		unlock := func(txn []byte) {
+			require.NoError(t, s.Unlock(ctx, txn, timestamp.Timestamp{}))
+		}
+
+		_, err := s.Lock(ctx, table, rows, a, shared)
+		require.NoError(t, err)
+		defer unlock(a)
+		_, err = s.Lock(ctx, table, rows, b, shared)
+		require.NoError(t, err)
+		defer unlock(b)
+
+		_, err = s.Lock(ctx, table, rows, a, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "promotion while another reader holds the key: %v", err)
+		unlock(b)
+
+		_, err = s.Lock(ctx, table, rows, a, exclusive)
+		require.NoError(t, err)
+		_, err = s.Lock(ctx, table, rows, a, shared)
+		require.NoError(t, err)
+		_, err = s.Lock(ctx, table, rows, c, shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "a shared re-entry must preserve exclusivity: %v", err)
+		unlock(a)
+
+		_, err = s.Lock(ctx, table, rows, c, shared)
+		require.NoError(t, err)
+		unlock(c)
+	})
+}
+
 // TestSharedAfterExclusiveRelease verifies that when an Exclusive holder
 // releases and a Shared waiter is promoted, the lock entry's mode is correctly
 // updated from Exclusive to Shared, so subsequent Shared requests are allowed.

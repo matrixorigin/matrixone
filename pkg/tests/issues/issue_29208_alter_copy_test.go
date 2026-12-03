@@ -28,6 +28,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -138,6 +139,188 @@ func TestIssue29208IndependentCopyAlters(t *testing.T) {
 	})
 }
 
+func TestIssue29208ExplicitTenantCopyAlters(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		port0 := cn0.GetServiceConfig().CN.Frontend.Port
+		port1 := cn1.GetServiceConfig().CN.Frontend.Port
+		root := openIssue29715DB(t, port0)
+		t.Cleanup(func() { root.Close() })
+
+		newTenant := func(account string, port int64) *sql.DB {
+			t.Helper()
+			execSQLRequire(t, ctx, root, "create account "+account+" admin_name 'admin' identified by '111'")
+			t.Cleanup(func() {
+				cleanupCtx, done := context.WithTimeout(context.Background(), 20*time.Second)
+				defer done()
+				if _, err := root.ExecContext(cleanupCtx, "drop account "+account); err != nil {
+					t.Errorf("drop test account: %v", err)
+				}
+			})
+			syncAuthenticatedClusterCommit(t, ctx, cluster)
+
+			dsn := fmt.Sprintf("%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", account, port)
+			db, err := sql.Open("mysql", dsn)
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+			execSQLRequire(t, ctx, db, "create database migration")
+			execSQLRequire(t, ctx, db,
+				"create table migration.outbox (id int primary key, status int, attempts int, index idx_status(status))")
+			execSQLRequire(t, ctx, db, "insert into migration.outbox values (1, 7, 3)")
+			return db
+		}
+
+		const secondAccount = "issue29208_tenant_b"
+		const cloudNonUser = "/* cloud_nonuser */ "
+		first := newTenant("issue29208_tenant_a", port0)
+		second := newTenant(secondAccount, port1)
+		const clusterSnapshot = "issue29208_cluster_snapshot"
+		execSQLRequire(t, ctx, root, "create snapshot "+clusterSnapshot+" for cluster")
+		defer execSQLMaybe(t, ctx, root, "drop snapshot if exists "+clusterSnapshot)
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+		holder, err := first.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer holder.Rollback()
+		_, err = holder.ExecContext(ctx, cloudNonUser+"alter table migration.outbox add column work_id int default 11")
+		require.NoError(t, err)
+
+		conn, err := second.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set session lock_wait_timeout = 2")
+		require.NoError(t, err)
+		worker, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer worker.Rollback()
+		for _, query := range []string{
+			"update migration.outbox set status = 8 where id = 1",
+			"alter table migration.outbox add column work_id int default 12",
+			"alter table migration.outbox drop column attempts",
+		} {
+			_, err := worker.ExecContext(ctx, cloudNonUser+query)
+			require.NoError(t, err, "independent tenant migration blocked by the open transaction: %s", query)
+		}
+		require.NoError(t, worker.Commit())
+		require.NoError(t, holder.Rollback())
+
+		var status, workID, attempts int
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"select status, work_id from migration.outbox where id = 1").Scan(&status, &workID))
+		require.Equal(t, 8, status)
+		require.Equal(t, 12, workID)
+		require.NoError(t, first.QueryRowContext(ctx,
+			"select attempts from migration.outbox where id = 1").Scan(&attempts))
+		require.Equal(t, 3, attempts)
+		var snapTS int64
+		require.NoError(t, root.QueryRowContext(ctx, "select ts from mo_catalog.mo_snapshots where sname=?", clusterSnapshot).Scan(&snapTS))
+		require.NoError(t, conn.QueryRowContext(ctx,
+			fmt.Sprintf("select status, attempts from migration.outbox {MO_TS = %d} where id = 1", snapTS)).Scan(&status, &attempts))
+		require.Equal(t, 7, status)
+		require.Equal(t, 3, attempts)
+
+		t.Run("live_logical_branch", func(t *testing.T) {
+			execSQLRequire(t, ctx, first, "data branch create table migration.outbox_branch from migration.outbox")
+			defer execSQLMaybe(t, ctx, first, "drop table migration.outbox_branch")
+			transaction, err := first.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer transaction.Rollback()
+			_, err = transaction.ExecContext(ctx, cloudNonUser+"alter table migration.outbox drop column attempts")
+			require.ErrorContains(t, err, "ALTER on a data-branch lineage is not supported inside an explicit transaction")
+		})
+		execSQLRequire(t, ctx, root, "drop snapshot "+clusterSnapshot)
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+
+		t.Run("snapshot_commits_before_shared_admission", func(t *testing.T) {
+			var registryID uint64
+			require.NoError(t, root.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&registryID))
+			const outboxID = "select rel_id from mo_catalog.mo_tables where reldatabase='migration' and relname='outbox'"
+			var sourceID uint64
+			require.NoError(t, conn.QueryRowContext(ctx, outboxID).Scan(&sourceID))
+			worker, err := conn.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer worker.Rollback()
+			_, err = worker.ExecContext(ctx, cloudNonUser+"update migration.outbox set status = 9 where id = 1")
+			require.NoError(t, err)
+
+			beforeGate, release := make(chan struct{}), make(chan struct{})
+			var pause sync.Once
+			tc := moruntime.MustGetTestingContext(cn1.ServiceID())
+			tc.SetAdjustLockResultFunc(func(_ []byte, _ uint64, _ *pblock.Result) {})
+			tc.SetBeforeLockFunc(func(_ []byte, tableID uint64) {
+				if tableID == registryID {
+					pause.Do(func() {
+						close(beforeGate)
+						<-release
+					})
+				}
+			})
+			defer tc.SetAdjustLockResultFunc(nil)
+			defer tc.SetBeforeLockFunc(nil)
+
+			alterCtx, stopAlter := context.WithCancel(ctx)
+			done := make(chan struct{})
+			var alterErr error
+			const dropColumn = cloudNonUser + "alter table migration.outbox drop column work_id"
+			go func() {
+				defer close(done)
+				_, alterErr = worker.ExecContext(alterCtx, dropColumn)
+			}()
+			var resumeOnce sync.Once
+			resume := func() { resumeOnce.Do(func() { close(release) }) }
+			defer func() {
+				stopAlter()
+				resume()
+				<-done
+			}()
+
+			select {
+			case <-beforeGate:
+			case <-done:
+				t.Fatalf("ALTER finished before acquiring the publication gate: %v", alterErr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			const snapshot = "issue29208_explicit_snapshot"
+			execSQLRequire(t, ctx, root, "create snapshot "+snapshot+" for account "+secondAccount)
+			defer func() {
+				cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stop()
+				_, err := root.ExecContext(cleanupCtx, "drop snapshot "+snapshot)
+				require.NoError(t, err)
+			}()
+			resume()
+			<-done
+			require.NoError(t, alterErr)
+			require.NoError(t, worker.Commit())
+			require.NoError(t, root.QueryRowContext(ctx,
+				"select status, work_id from migration.outbox{snapshot='"+snapshot+"'} where id = 1").Scan(&status, &workID))
+			require.Equal(t, 8, status)
+			require.Equal(t, 12, workID)
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select status from migration.outbox where id = 1").Scan(&status))
+			require.Equal(t, 9, status)
+			var replacementID, lineageParent uint64
+			var cloneTS, snapshotTS int64
+			require.NoError(t, conn.QueryRowContext(ctx, outboxID).Scan(&replacementID))
+			require.NoError(t, root.QueryRowContext(ctx,
+				"select p_table_id, clone_ts from mo_catalog.mo_branch_metadata where table_id=? and level='alter'", replacementID).
+				Scan(&lineageParent, &cloneTS))
+			require.Equal(t, sourceID, lineageParent)
+			require.NoError(t, root.QueryRowContext(ctx, "select ts from mo_catalog.mo_snapshots where sname=?", snapshot).Scan(&snapshotTS))
+			require.GreaterOrEqual(t, cloneTS, snapshotTS, "the snapshot must keep the original table generation alive")
+			var columnName string
+			require.ErrorIs(t, conn.QueryRowContext(ctx,
+				"select column_name from information_schema.columns where table_schema = 'migration' and table_name = 'outbox' and column_name = 'work_id'").Scan(&columnName), sql.ErrNoRows)
+
+		})
+	})
+}
+
 func TestIssue29208CopyPublication(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -164,7 +347,7 @@ func TestIssue29208CopyPublication(t *testing.T) {
 		original, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 		require.True(t, ok)
 
-		for _, name := range []string{"publish_late_snapshot", "cancel_before_publication", "reject_late_fk"} {
+		for _, name := range []string{"publish_late_snapshot", "cancel_before_publication", "reject_late_fk", "reject_late_fk_in_explicit_txn"} {
 			t.Run(name, func(t *testing.T) {
 				table := database + "." + name
 				execSQLRequire(t, ctx, db0, "create table "+table+" (id int primary key, v int)")
@@ -195,7 +378,19 @@ func TestIssue29208CopyPublication(t *testing.T) {
 				defer stopAlter()
 				done := make(chan error, 1)
 				go func() {
-					_, err := alterConn.ExecContext(alterCtx, "alter table "+table+" modify column v bigint, algorithm=copy")
+					query := "alter table " + table + " modify column v bigint, algorithm=copy"
+					if name == "reject_late_fk_in_explicit_txn" {
+						tx, err := alterConn.BeginTx(alterCtx, nil)
+						if err != nil {
+							done <- err
+							return
+						}
+						_, alterErr := tx.ExecContext(alterCtx, query)
+						_ = tx.Rollback()
+						done <- alterErr
+						return
+					}
+					_, err := alterConn.ExecContext(alterCtx, query)
 					done <- err
 				}()
 				var unlockCopy sync.Once
@@ -236,7 +431,7 @@ func TestIssue29208CopyPublication(t *testing.T) {
 					execSQLRequire(t, ctx, db0, "update "+table+" set v=8 where id=1")
 					assertSourceKept()
 					return
-				case "reject_late_fk":
+				case "reject_late_fk", "reject_late_fk_in_explicit_txn":
 					child := database + ".late_fk_child"
 					execSQLRequire(t, ctx, db0, "create table "+child+" (id int primary key, pid int, foreign key(pid) references "+table+"(id))")
 					resume()

@@ -548,6 +548,7 @@ func (exec *txnExecutor) Exec(
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()
+	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()
 	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
 	c.disableLock = statementOption.DisableLock()
 	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()

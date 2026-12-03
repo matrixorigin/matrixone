@@ -140,6 +140,8 @@ type StatementOption struct {
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool
+
+	alterCopyLineageReplacement bool
 }
 
 // Result exec sql result

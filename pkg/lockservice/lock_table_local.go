@@ -768,9 +768,10 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 					l.removeOwnerLocalWaitEdgeLocked(c.w)
 					c.w = nil
 				}
-				// only new holder can added lock into txn.
-				// newHolder is false means prev op of txn has already added lock into txn
-				if newHolder {
+				// Re-entry retains ownership, but a sole shared holder may
+				// promote to exclusive. A later shared request keeps an
+				// already-exclusive lock.
+				if newHolder || c.opts.Mode == pb.LockMode_Exclusive {
 					if updated, changed := lock.setMode(c.opts.Mode); changed {
 						l.mu.store.Add(key, updated)
 						// Range lock is stored as two entries (start + end) with
@@ -780,6 +781,8 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 						// correct mode.
 						l.setModePairedRangeLock(key, updated, c.opts.Mode)
 					}
+				}
+				if newHolder {
 					c.result.NewLockAdd = true
 				}
 				continue

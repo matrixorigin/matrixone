@@ -557,6 +557,17 @@ func (opts StatementOption) IgnorePublish() bool {
 	return opts.ignorePublish
 }
 
+// WithAlterCopyLineageReplacement is used for COPY's source drop after the
+// same transaction inserted a live successor and its retention snapshot.
+func (opts StatementOption) WithAlterCopyLineageReplacement() StatementOption {
+	opts.alterCopyLineageReplacement = true
+	return opts
+}
+
+func (opts StatementOption) AlterCopyLineageReplacement() bool {
+	return opts.alterCopyLineageReplacement
+}
+
 func (opts StatementOption) WithIgnoreCheckExperimental() StatementOption {
 	opts.ignoreCheckExperimental = true
 	return opts
