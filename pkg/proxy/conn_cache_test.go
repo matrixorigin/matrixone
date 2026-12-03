@@ -1573,7 +1573,7 @@ func TestPreparedShortConnectionQuitProductionPath(t *testing.T) {
 			}
 			initialDatabase = database
 			client.mysqlProto.SetDatabaseName(database)
-			backendConn, err := client.connectToBackendContext(ctx, "")
+			backendConn, err := client.connectToBackendContext(ctx, transferSource{})
 			require.NoError(t, err)
 			require.Same(t, sc, backendConn)
 			client.sc = backendConn
