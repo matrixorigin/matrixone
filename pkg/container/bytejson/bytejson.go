@@ -1806,14 +1806,19 @@ func parseJsonByte(data []byte, maxDepth int) ([]byte, error) {
 }
 
 func parseJsonByteWithContext(ctx context.Context, data []byte, maxDepth int) ([]byte, error) {
-	n, err := parseNodeWithContext(ctx, data, maxDepth)
+	p := parser{ctx: ctx, src: data, maxDepth: maxDepth}
+	return p.writeBinary()
+}
+
+func (p *parser) writeBinary() ([]byte, error) {
+	n, err := p.do()
 	if err != nil {
 		return nil, err
 	}
 	w := byteJsonWriter{
-		buf: make([]byte, 0, len(data)*2),
+		buf: make([]byte, 0, len(p.src)*2),
 	}
-	_, _, err = w.writeNodeWithContext(ctx, true, n)
+	_, _, err = w.writeNodeWithContext(p.ctx, true, n)
 	n.Free()
 	if err != nil {
 		return nil, err
@@ -1839,14 +1844,16 @@ func parseNodeWithContext(ctx context.Context, data []byte, maxDepth int) (Node,
 }
 
 type parser struct {
-	ctx      context.Context
-	src      []byte
-	stack    []*Group
-	tz       *json2.Tokenizer
-	state    func(*parser) int
-	top      Node
-	maxDepth int
-	depthErr error
+	ctx          context.Context
+	src          []byte
+	stack        []*Group
+	tz           *json2.Tokenizer
+	state        func(*parser) int
+	top          Node
+	maxDepth     int
+	depthErr     error
+	mysqlNumbers bool
+	numberErr    error
 }
 
 func (p *parser) do() (Node, error) {
@@ -1868,6 +1875,9 @@ func (p *parser) do() (Node, error) {
 			}
 			if p.depthErr != nil {
 				return z, p.depthErr
+			}
+			if p.numberErr != nil {
+				return z, p.numberErr
 			}
 			if errors.Is(p.tz.Err, io.EOF) {
 				return z, io.ErrUnexpectedEOF
@@ -1922,7 +1932,17 @@ func (p *parser) stateBeginValue() int {
 	case json2.String:
 		n = Node{string(p.tz.String())}
 	case json2.Num:
-		n = Node{json.Number(p.tz.Value)}
+		text := string(p.tz.Value)
+		n = Node{json.Number(text)}
+		if p.mysqlNumbers && !isJSONValueInteger(text) {
+			value, ok := parseJSONValueDouble(text)
+			if !ok {
+				pos := len(p.src) - p.tz.Remaining() - len(p.tz.Value)
+				p.numberErr = moerr.NewJSONValueInvalidDocument(p.ctx, "Number too big to be stored in double.", pos)
+				return scanError
+			}
+			n = Node{jsonValueDouble(value)}
+		}
 	case json2.Bool:
 		n = Node{p.tz.Bool()}
 	case json2.Null:
@@ -2291,6 +2311,12 @@ func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, no
 			w.buf = append(w.buf, byte(TpCodeLiteral), LiteralNull)
 		}
 		return TpCodeLiteral, uint32(LiteralNull), nil
+	case jsonValueDouble:
+		if root {
+			w.buf = append(w.buf, byte(TpCodeFloat64))
+		}
+		w.buf = endian.AppendUint64(w.buf, math.Float64bits(float64(val)))
+		return TpCodeFloat64, uint32(len(w.buf) - start), nil
 	case json.Number:
 		if w.cancel != nil && len(val) > jsonParseChunk {
 			short, err := shortJSONFloat(ctx, string(val))

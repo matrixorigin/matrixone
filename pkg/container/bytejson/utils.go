@@ -121,10 +121,17 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (p Path, err error) {
+	p, _, err = ParseJSONPathWithErrorPosition(path)
+	return
+}
+
+// ParseJSONPathWithErrorPosition also returns the parser's byte position when
+// a path is invalid. Existing callers keep their original error.
+func ParseJSONPathWithErrorPosition(path string) (p Path, position int, err error) {
 	pg := newPathGenerator(path)
 	pg.trimSpace()
 	if !pg.hasNext() || pg.next() != '$' {
-		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
+		return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
 	pg.trimSpace()
 	subPaths := make([]subPath, 0, 8)
@@ -141,15 +148,13 @@ func ParseJsonPath(path string) (p Path, err error) {
 			ok = false
 		}
 		if !ok {
-			err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
-			return
+			return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 		}
 		pg.trimSpace()
 	}
 
 	if len(subPaths) > 0 && subPaths[len(subPaths)-1].tp == subPathDoubleStar {
-		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
-		return
+		return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
 	p.init(subPaths)
 	return

@@ -264,3 +264,38 @@ select json_value('"bad"', '$' returning signed default 7 on error) as v from js
 show count(*) warnings;
 select json_value('bad', '$' returning signed error on error) as v;
 drop table json_value_warning_rows;
+
+-- MySQL 8.0.46 argument, conversion, and diagnostic boundaries.
+select json_value(123, '$' returning signed default -7 on error) as invalid_doc_type;
+select json_value(x'3132', '$' returning signed default -7 on error) as binary_doc;
+select json_value(x'3132', '$' returning signed) as unused_binary_doc where 1=0;
+select json_value(cast(null as binary), '$' returning signed) as null_binary_doc;
+select json_value('{}', '$[' returning signed) as invalid_path where 1=0;
+select json_value('"900:00:00"', '$' returning time default '00:00:01' on error) as ranged_time, json_value('"420101"', '$' returning date) as compact_date;
+select json_value('1', '$' returning time default time '900:00:00' on error) as invalid_typed_time;
+select json_value('{}', '$.x' returning time default date '2020-01-02' on empty) as midnight;
+select json_value(concat('"', repeat('9', 38), '.5"'), '$' returning decimal(38,0) default -7 on error) as decimal_carry;
+select json_value('1.234567890123456789', '$' returning decimal(30,18)) as raw_number, json_value('"1.234567890123456789"', '$' returning decimal(30,18)) as exact_text;
+select json_value('1.25', '$' returning float(25)) as float_precision;
+select json_value('1', '$' returning float(54)) as float_precision_range;
+select json_value('1', '$' returning float(10,2)) as float_display_width;
+select json_value(repeat('[',101), '$' returning signed default -7 on error) as too_deep;
+select json_value(' ', '$' returning signed default -7 on error) as empty_document;
+show warnings;
+select json_value('{"n":1e999}', '$.n' returning signed default -7 on error) as document_number_overflow;
+show warnings;
+
+set time_zone = '+00:00';
+set timestamp = 1700000000;
+prepare json_value_temporal_default from 'select json_value(''{}'', ''$.x'' returning datetime default time ''12:34:56'' on empty) as prepared_datetime';
+set timestamp = 1700100000;
+execute json_value_temporal_default;
+deallocate prepare json_value_temporal_default;
+create view json_value_calendar_view as select json_value('{}', '$.x' returning datetime default time '12:34:56' on empty) as view_datetime;
+set timestamp = 1700200000;
+select view_datetime from json_value_calendar_view;
+drop view json_value_calendar_view;
+set time_zone = '+03:00';
+select json_value('{}', '$.x' returning datetime default timestamp '2020-01-02 12:34:56+01:00' on empty) as zoned_datetime;
+set time_zone = default;
+set timestamp = default;

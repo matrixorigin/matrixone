@@ -3980,15 +3980,14 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 			return nil, err
 		}
 		target = makeTypeByPlan2Type(planTarget)
-		// FLOAT/DOUBLE omit a display width when no precision is written. The
-		// parser records that omission as -1; keep the plan metadata's neutral
-		// zero width instead of exposing a sentinel through protocol/CTAS.
-		// typeswitch:partial JSON_VALUE supports FLOAT/DOUBLE, not low-precision float targets.
-		if (target.Oid == types.T_float32 || target.Oid == types.T_float64) && target.Width < 0 {
-			target.Width = 0
-		}
 		astType := spec.Returning.Type.InternalType
+		// JSON_VALUE FLOAT(p) stays FLOAT for all accepted p. The shared
+		// type grammar uses DOUBLE for FLOAT(p) with p > 24 in declarations.
 		switch strings.ToLower(astType.FamilyString) {
+		case "float":
+			target = types.New(types.T_float32, 0, tree.NotDefineDec)
+		case "double", "real":
+			target.Width = 0
 		case "char", "varchar", "binary":
 			if err := setJSONValueStringTarget(b.GetContext(), &target, astType, spec.Returning.Charset); err != nil {
 				return nil, err
@@ -4020,9 +4019,20 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 	if err != nil {
 		return nil, err
 	}
+	if err := function.ValidateJSONValueDocumentType(b.GetContext(), makeTypeByPlan2Expr(document)); err != nil {
+		return nil, err
+	}
 	path, err := b.impl.BindExpr(astExpr.Exprs[1], depth, false)
 	if err != nil {
 		return nil, err
+	}
+
+	if lit := path.GetLit(); lit != nil && !lit.Isnull {
+		if text, ok := lit.Value.(*plan.Literal_Sval); ok {
+			if _, err := function.ParseJSONValuePath(b.GetContext(), text.Sval); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	typeExpr := &Expr{Typ: targetArgPlan, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
@@ -4034,7 +4044,7 @@ func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Ex
 		}
 		args = append(args, &Expr{Expr: makePlan2Int64ConstExprWithType(int64(mode)).Expr, Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}})
 		if response.Mode == tree.JsonValueDefaultResponse {
-			defaultExpr, err := bindJSONValueDefaultLiteral(b.GetContext(), response.Default, target, targetPlan)
+			defaultExpr, err := bindJSONValueDefaultLiteral(b.GetContext(), response.Default, target, targetPlan, b.GetProcess())
 			if err != nil {
 				return nil, err
 			}
@@ -4070,8 +4080,8 @@ func setJSONValueStringTarget(ctx context.Context, target *types.Type, astType t
 		charset = uint8(value)
 	}
 	if strings.EqualFold(astType.FamilyString, "binary") {
-		if name != "" && charset != types.CharsetBinary {
-			return moerr.NewInvalidInputf(ctx, "JSON_VALUE BINARY RETURNING type cannot use character set '%s'", name)
+		if name != "" {
+			return moerr.NewParseErrorf(ctx, "JSON_VALUE BINARY RETURNING type cannot use character set '%s'", name)
 		}
 		charset = types.CharsetBinary
 	}
@@ -4092,12 +4102,12 @@ func setJSONValueStringTarget(ctx context.Context, target *types.Type, astType t
 	return nil
 }
 
-func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type, typ plan.Type) (*Expr, error) {
+func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type, typ plan.Type, proc *process.Process) (*Expr, error) {
 	text, temporal, err := jsonValueDefaultLiteralText(ctx, expr)
 	if err != nil {
 		return nil, err
 	}
-	value, err := function.ConvertJSONValueDefault(ctx, text, temporal, target)
+	value, err := function.ConvertJSONValueDefault(ctx, text, temporal, target, proc)
 	if err != nil {
 		return nil, err
 	}
@@ -4233,10 +4243,17 @@ func validateJSONValueTargetSyntax(ctx context.Context, target *tree.T) error {
 	}
 	name := strings.ToLower(target.InternalType.FamilyString)
 	switch name {
-	case "float", "double", "real":
+	case "float":
+		if target.InternalType.Scale != tree.NotDefineDec {
+			return moerr.NewParseError(ctx, "JSON_VALUE RETURNING FLOAT accepts only one precision argument")
+		}
+		if p := target.InternalType.DisplayWith; p > 53 {
+			return moerr.NewErrTooBigPrecision(ctx, int64(p), "CAST", 53)
+		}
+	case "double", "real":
 		if (target.InternalType.DisplayWith != tree.NotDefineDisplayWidth &&
 			target.InternalType.DisplayWith != tree.DefaultDisplayWidth) || target.InternalType.Scale != tree.NotDefineDec {
-			return moerr.NewInvalidInputf(ctx, "JSON_VALUE RETURNING %s does not accept precision or scale", name)
+			return moerr.NewParseErrorf(ctx, "JSON_VALUE RETURNING %s does not accept precision or scale", name)
 		}
 	case "year":
 		if target.InternalType.DisplayWith != 0 {

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -51,7 +52,7 @@ func TestJSONValueBindingContract(t *testing.T) {
 		require.Equal(t, int32(types.T_varchar), expr.Typ.Id)
 		require.Equal(t, types.T_varchar.ToType().Width, expr.Typ.Width)
 		require.Equal(t, uint32(types.T_varchar.ToType().Charset), expr.Typ.Charset)
-		require.False(t, expr.Typ.NotNullable)
+		require.True(t, expr.Typ.NotNullable)
 		require.Len(t, expr.GetF().Args, 2)
 	})
 
@@ -91,6 +92,30 @@ func TestJSONValueBindingContract(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(9007199254740993), expr.GetF().Args[4].GetLit().GetI64Val())
 	}
+
+	for _, tc := range []struct {
+		sql  string
+		code uint16
+	}{
+		{`select json_value(123, '$' returning signed default -7 on error)`, 3146},
+		{`select json_value('{}', '$[' returning signed) where 1=0`, 3143},
+		{`select json_value('1', '$' returning time default time '900:00:00' on error)`, 1525},
+		{`select json_value('1', '$' returning float(54))`, 1426},
+		{`select json_value('1', '$' returning float(10,2))`, 1064},
+	} {
+		for _, prepare := range []bool{false, true} {
+			_, err := bind(tc.sql, prepare)
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr, tc.sql)
+			require.Equal(t, tc.code, sqlErr.MySQLCode(), tc.sql)
+		}
+	}
+	t.Run("typed date default converts to midnight", func(t *testing.T) {
+		expr, err := bind(`select json_value('{}', '$.a' returning time default date '2020-01-02' on empty)`, false)
+		require.NoError(t, err)
+		require.IsType(t, &plan.Literal_Timeval{}, expr.GetF().Args[4].GetLit().Value)
+		require.Zero(t, expr.GetF().Args[4].GetLit().GetTimeval())
+	})
 
 	t.Run("prepared document and path remain parameters", func(t *testing.T) {
 		expr, err := bind(`select json_value(?, ? returning char(12))`, true)
@@ -252,6 +277,8 @@ func TestJSONValueBindingTypeAndDefaultBoundaries(t *testing.T) {
 			{`select json_value('{"a":1}', '$.a' returning unsigned)`, types.T_uint64, 64, -1},
 			{`select json_value('{"a":1}', '$.a' returning decimal(10,2))`, types.T_decimal64, 10, 2},
 			{`select json_value('{"a":1}', '$.a' returning float)`, types.T_float32, 0, -1},
+			{`select json_value('{"a":1}', '$.a' returning float(10))`, types.T_float32, 0, -1},
+			{`select json_value('{"a":1}', '$.a' returning float(53))`, types.T_float32, 0, -1},
 			{`select json_value('{"a":1}', '$.a' returning double)`, types.T_float64, 0, -1},
 			{`select json_value('{"a":1}', '$.a' returning date)`, types.T_date, 0, 0},
 			{`select json_value('{"a":1}', '$.a' returning time(3))`, types.T_time, 3, 3},
@@ -272,7 +299,6 @@ func TestJSONValueBindingTypeAndDefaultBoundaries(t *testing.T) {
 	})
 
 	for _, sql := range []string{
-		`select json_value('{"a":1}', '$.a' returning float(10))`,
 		`select json_value('{"a":1}', '$.a' returning double(10,2))`,
 		`select json_value('{"a":1}', '$.a' returning year(4))`,
 		`select json_value('{"a":1}', '$.a' returning decimal(4,5))`,
@@ -326,7 +352,7 @@ func TestJSONValueDefaultBindingMatrix(t *testing.T) {
 	} {
 		t.Run(tc.target.DescString()+"/"+tc.source, func(t *testing.T) {
 			literal := tree.NewNumVal(tc.source, tc.source, false, tree.P_char)
-			expr, err := bindJSONValueDefaultLiteral(ctx, literal, tc.target, makePlan2Type(&tc.target))
+			expr, err := bindJSONValueDefaultLiteral(ctx, literal, tc.target, makePlan2Type(&tc.target), nil)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -631,9 +657,8 @@ func TestTableDumpLegacyJSONValueFoldedDefault(t *testing.T) {
 	require.NotNil(t, stored.GetLit())
 	require.Equal(t, "100000000000000000000", stored.GetLit().GetSval())
 
-	// Released nullability inference marked this folded constant NOT NULL.
-	// Rebinding must match its bytes even when the current function is nullable.
-	stored.Typ.NotNullable = true
+	// Rebinding must reproduce the released type and value exactly.
+	require.True(t, stored.Typ.NotNullable)
 	reading := context.Background()
 	compiler.SetContext(reading)
 	proc.Ctx = reading

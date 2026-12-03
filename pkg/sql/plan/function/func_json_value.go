@@ -21,6 +21,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -55,11 +56,29 @@ type jsonValueExtracted struct {
 	err   error
 }
 
-// jsonValueInputParameter reads a document or path without assuming that the
-// planner inserted a string cast. The seven-argument internal overload keeps
-// prepared parameters in their runtime domain; a fixed-width value therefore
-// needs the same textual representation that the rest of the expression
-// engine exposes rather than being reinterpreted as a Varlena descriptor.
+// ValidateJSONValueDocumentType is shared by binding and runtime parameter
+// admission for the clause-bearing overload.
+func ValidateJSONValueDocumentType(ctx context.Context, typ types.Type) error {
+	switch typ.Oid {
+	case types.T_any, types.T_json,
+		types.T_char, types.T_varchar, types.T_text,
+		types.T_binary, types.T_varbinary, types.T_blob:
+		return nil
+	default:
+		return moerr.NewJSONValueDocumentType(ctx)
+	}
+}
+
+func ParseJSONValuePath(ctx context.Context, text string) (bytejson.Path, error) {
+	path, position, err := bytejson.ParseJSONPathWithErrorPosition(text)
+	if err != nil {
+		return path, moerr.NewJSONValueInvalidPath(ctx, position)
+	}
+	return path, nil
+}
+
+// jsonValueInputParameter reads a document or expression-valued path.
+
 type jsonValueInputParameter struct{ vec *vector.Vector }
 
 func newJsonValueInputParameter(v *vector.Vector) jsonValueInputParameter {
@@ -104,6 +123,9 @@ func jsonValueContract(
 	}
 	if len(ivecs) != 7 {
 		return moerr.NewInvalidArg(jsonValueContext(proc), "json_value arguments", len(ivecs))
+	}
+	if err := ValidateJSONValueDocumentType(ctx, *ivecs[0].GetType()); err != nil {
+		return err
 	}
 	target := *ivecs[2].GetType()
 	implicitText := target.Oid == types.T_any
@@ -197,15 +219,21 @@ func jsonValueExtractAtPath(doc []byte, docType types.T, path bytejson.Path) jso
 		// example through a test vector or a remote plan).
 		value, err = decodeJSONValueStored(doc)
 		if err != nil {
+			if bytejson.IsJSONDocumentDepthError(err) {
+				err = moerr.NewJSONValueDocumentDepth(moerr.Context())
+			}
 			return jsonValueExtracted{state: jsonValueHardError, err: err}
 		}
 	} else {
-		value, err = types.ParseSliceToByteJsonWithDepthLimit(doc, bytejson.JSONDocumentMaxNestingDepth)
+		value, err = bytejson.ParseJSONValueDocument(moerr.Context(), doc)
 		if err != nil {
 			if bytejson.IsJSONDocumentDepthError(err) {
-				return jsonValueExtracted{state: jsonValueHardError, err: err}
+				return jsonValueExtracted{state: jsonValueHardError, err: moerr.NewJSONValueDocumentDepth(moerr.Context())}
 			}
-			return jsonValueExtracted{state: jsonValueSourceParseError, err: jsonValueDocumentSyntaxError(doc)}
+			if !moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
+				err = jsonValueDocumentSyntaxError(doc)
+			}
+			return jsonValueExtracted{state: jsonValueSourceParseError, err: err}
 		}
 	}
 
@@ -252,7 +280,9 @@ func jsonValueExecuteCore(
 ) error {
 	docParam := newJsonValueInputParameter(ivecs[0])
 	pathParam := newJsonValueInputParameter(ivecs[1])
-	docType := ivecs[0].GetType().Oid
+	docType := ivecs[0].GetType()
+	binaryDoc := docType.Charset == types.CharsetBinary || docType.Oid == types.T_binary ||
+		docType.Oid == types.T_varbinary || docType.Oid == types.T_blob
 	ctx := jsonValueEvaluationContext(proc)
 
 	for row := uint64(0); row < uint64(length); row++ {
@@ -272,10 +302,9 @@ func jsonValueExecuteCore(
 		}
 		// Contract paths are validated even for NULL documents. Keep that
 		// ordering and reuse this parse for extraction within the same row.
-		pathText := string(path)
-		parsedPath, pathParseErr := types.ParseStringToPath(pathText)
+		parsedPath, pathParseErr := ParseJSONValuePath(ctx, util.UnsafeBytesToString(path))
 		if pathParseErr != nil {
-			return moerr.NewInvalidArgNoCtx("json_value", "invalid path expression")
+			return pathParseErr
 		}
 		if docNull {
 			if err := appendNull(); err != nil {
@@ -284,7 +313,12 @@ func jsonValueExecuteCore(
 			continue
 		}
 
-		extracted := jsonValueExtractAtPath(doc, docType, parsedPath)
+		// A binary string is eligible as a SQL string argument, but MySQL
+		// rejects its charset at evaluation only if the row is non-NULL.
+		if docType.Oid != types.T_json && binaryDoc {
+			return moerr.NewInvalidJSONCharset(ctx, "binary")
+		}
+		extracted := jsonValueExtractAtPath(doc, docType.Oid, parsedPath)
 		switch extracted.state {
 		case jsonValueSQLNull:
 			if err := appendNull(); err != nil {
@@ -359,8 +393,13 @@ func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
 	if err := json.Unmarshal(doc, new(struct{})); errors.As(err, &syntax) {
 		pos = max(0, int(syntax.Offset)-1)
 		switch {
+		case len(strings.Trim(util.UnsafeBytesToString(doc), " \t\r\n")) == 0:
+			reason, pos = "The document is empty.", len(doc)
 		case syntax.Error() == "unexpected end of JSON input":
 			pos = len(doc)
+			if len(doc) != 0 && doc[pos-1] == '{' {
+				reason = "Missing a name for object member."
+			}
 		case strings.Contains(syntax.Error(), "after top-level value"):
 			reason = "The document root must not be followed by other values."
 		case strings.Contains(syntax.Error(), "looking for beginning of object key"):
@@ -746,11 +785,16 @@ func convertJSONValueDecimal[T types.Decimal64 | types.Decimal128 | types.Decima
 }
 
 func parseJSONValueDecimal64(e jsonValueExtracted, target types.Type) (types.Decimal64, error) {
-	return parseJSONValueDecimal(e, target, types.ParseDecimal64)
+	value, err := parseJSONValueDecimal(e, target, types.ParseDecimal256)
+	// The pre-rounding precision check allows a single carry digit.
+	// At most 10^18 fits in a signed 64-bit coefficient.
+	return types.Decimal64(value.B0_63), err
 }
 
 func parseJSONValueDecimal128(e jsonValueExtracted, target types.Type) (types.Decimal128, error) {
-	return parseJSONValueDecimal(e, target, types.ParseDecimal128)
+	value, err := parseJSONValueDecimal(e, target, types.ParseDecimal256)
+	// At most 10^38 fits in a signed 128-bit coefficient.
+	return types.Decimal128{B0_63: value.B0_63, B64_127: value.B64_127}, err
 }
 
 func parseJSONValueDecimal256(e jsonValueExtracted, target types.Type) (types.Decimal256, error) {
@@ -762,6 +806,12 @@ func parseJSONValueDate(e jsonValueExtracted, _ types.Type) (types.Date, error) 
 	if err != nil {
 		return 0, err
 	}
+	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
+		s = wall
+	}
+	if len(s) == 6 && strings.Trim(s, "0123456789") == "" {
+		s = jsonValueExpandShortYear(s)
+	}
 	value, err := types.ParseDateCast(s)
 	if err == nil && value == types.ZeroDate {
 		err = moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", s)
@@ -769,19 +819,87 @@ func parseJSONValueDate(e jsonValueExtracted, _ types.Type) (types.Date, error) 
 	return value, err
 }
 
+// Compact YYMMDD and YYMMDDHHMMSS use the MySQL 00–69 / 70–99 year split.
+func jsonValueExpandShortYear(s string) string {
+	if s[:2] >= "70" {
+		return "19" + s
+	}
+	return "20" + s
+}
+
 func parseJSONValueTime(e jsonValueExtracted, target types.Type) (types.Time, error) {
 	s, err := jsonValueTemporalText(e)
 	if err != nil {
 		return 0, err
 	}
-	s = types.TruncateTemporalFractionForParse(s, target.Scale)
-	return types.ParseTime(s, target.Scale)
+	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
+		s = wall
+	}
+	if s == "" {
+		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "time", s)
+	}
+	full, err := types.ParseTime(types.TruncateTemporalFractionForParse(s, 6), 6)
+	if err != nil {
+		return 0, err
+	}
+	if !jsonValueTimeInRange(full) {
+		return 0, moerr.NewPreparedParamOutOfRange(moerr.Context(), "TIME", "json_value")
+	}
+	return full.TruncateToScaleWithoutRounding(target.Scale), nil
+}
+
+func jsonValueTimeInRange(v types.Time) bool {
+	const limit = types.Time((838*3600 + 59*60 + 59) * 1_000_000)
+	return v >= -limit && v <= limit
+}
+
+// jsonValueDatetimeOffset recognizes an offset following a datetime's clock.
+// Offsets on typed TIMESTAMP literals use the session zone. A JSON string
+// being extracted as TIME uses the clock fields directly.
+func jsonValueDatetimeOffset(text string) (wall string, offset int, ok bool) {
+	if len(text) < 25 {
+		return text, 0, false
+	}
+	n := len(text) - 6
+	if (text[n] != '-' && text[n] != '+') || text[n+3] != ':' {
+		return text, 0, false
+	}
+	hourDigits, minuteDigits := text[n+1:n+3], text[n+4:]
+	if strings.Trim(hourDigits, "0123456789") != "" || strings.Trim(minuteDigits, "0123456789") != "" {
+		return text, 0, false
+	}
+	hours, _ := strconv.Atoi(hourDigits)
+	minutes, _ := strconv.Atoi(minuteDigits)
+	if hours > 14 || minutes > 59 || hours == 14 && minutes != 0 || text[n:] == "-00:00" {
+		return text, 0, false
+	}
+	offset = 3600*hours + 60*minutes
+	if text[n] == '-' {
+		offset = -offset
+	}
+	return text[:n], offset, true
 }
 
 func parseJSONValueDatetime(e jsonValueExtracted, target types.Type) (types.Datetime, error) {
 	s, err := jsonValueTemporalText(e)
 	if err != nil {
 		return 0, err
+	}
+	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
+		s = wall
+	}
+	whole, fraction, fractional := strings.Cut(s, ".")
+	if strings.Trim(whole, "0123456789") == "" {
+		if len(whole) == 6 || len(whole) == 12 {
+			whole = jsonValueExpandShortYear(whole)
+		}
+		if len(whole) == 8 {
+			whole += "000000"
+		}
+		s = whole
+		if fractional {
+			s += "." + fraction
+		}
 	}
 	return jsonValueDatetime(s, target.Scale, false)
 }
@@ -824,13 +942,13 @@ func jsonValueYear(v int64) (types.MoYear, error) {
 
 // ConvertJSONValueDefault converts a DEFAULT to the target's native value.
 // Binding stores this value directly so evaluation never casts it again.
-func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target types.Type) (any, error) {
+func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target types.Type, proc *process.Process) (any, error) {
 	if temporal != "" {
-		var err error
-		text, err = jsonValueTypedTemporalDefault(text, temporal)
-		if err != nil {
-			return nil, err
+		value, formatted, err := jsonValueTypedTemporalDefault(ctx, text, temporal, target, proc)
+		if err != nil || value != nil {
+			return value, err
 		}
+		text = formatted
 	}
 	e := jsonValueExtracted{value: bytejson.ByteJson{Type: bytejson.TpCodeString}, text: text}
 	// typeswitch:partial MySQL JSON_VALUE RETURNING has no TIMESTAMP or low-precision float target.
@@ -864,9 +982,15 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		}
 		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, temporal == "date")
 	case types.T_json:
-		value, err := types.ParseSliceToByteJsonWithDepthLimit([]byte(text), bytejson.JSONDocumentMaxNestingDepth)
+		value, err := bytejson.ParseJSONValueDocument(ctx, util.UnsafeStringToBytes(text))
 		if err != nil {
-			return nil, jsonValueDocumentSyntaxError([]byte(text))
+			if bytejson.IsJSONDocumentDepthError(err) {
+				return nil, moerr.NewJSONValueDocumentDepth(ctx)
+			}
+			if moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
+				return nil, err
+			}
+			return nil, jsonValueDocumentSyntaxError(util.UnsafeStringToBytes(text))
 		}
 		encoded, err := value.Marshal()
 		return string(encoded), err
@@ -912,28 +1036,74 @@ func jsonValueIntegerDefault(ctx context.Context, text string, oid types.T) (any
 	}
 }
 
-func jsonValueTypedTemporalDefault(text, temporal string) (string, error) {
+// Use the source calendar or clock value for temporal targets. For other
+// targets MySQL reads the typed literal's formatted value.
+func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, target types.Type, proc *process.Process) (any, string, error) {
+	var wall types.Datetime
+	var clock types.Time
+	var rendered string
+	loc := time.UTC
+	if proc != nil && proc.GetSessionInfo().TimeZone != nil {
+		loc = proc.GetSessionInfo().TimeZone
+	}
 	switch temporal {
 	case "date":
 		v, err := types.ParseDateCastWithoutTime(text)
 		if err != nil || v == types.ZeroDate {
-			return "", moerr.NewTruncatedWrongValue(moerr.Context(), "date", text)
+			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "DATE", text)
 		}
-		return v.String(), nil
+		wall = v.ToDatetime()
+		rendered = v.String()
 	case "time":
 		v, err := types.ParseTimeWithoutDate(text, 6)
-		if err != nil {
-			return "", err
+		if err != nil || strings.TrimSpace(text) == "" || !jsonValueTimeInRange(v) {
+			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "TIME", text)
 		}
-		return v.String2(jsonValueTemporalLiteralScale(text)), nil
+		clock = v
+		rendered = v.String2(jsonValueTemporalLiteralScale(text))
+		// typeswitch:partial Only DATE and DATETIME require a calendar date.
+		if target.Oid == types.T_date || target.Oid == types.T_datetime {
+			// MySQL anchors a typed TIME to the date at binding, including
+			// PREPARE. A view is bound again when its query is opened.
+			now := time.Now()
+			if proc != nil && proc.GetUnixTime() != 0 {
+				now = time.Unix(0, proc.GetUnixTime())
+			}
+			date := types.DatetimeFromUnix(loc, now.Unix()).ToDate()
+			wall = date.ToDatetime() + types.Datetime(v)
+		}
 	case "timestamp":
-		v, err := jsonValueDatetime(strings.TrimSpace(text), 6, false)
-		if err != nil || v == types.ZeroDatetime {
-			return "", moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", text)
+		local := strings.TrimSpace(text)
+		local, offset, hasOffset := jsonValueDatetimeOffset(local)
+		v, err := jsonValueDatetime(local, 6, false)
+		if err != nil {
+			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "DATETIME", text)
 		}
-		return v.String2(jsonValueTemporalLiteralScale(text)), nil
+		wall = v
+		if hasOffset {
+			ts := v.ConvertToGoTime(time.FixedZone("", offset))
+			wall = types.DatetimeFromUnixWithNsec(loc, ts.Unix(), int64(ts.Nanosecond()))
+		}
+		clock = wall.ToTime(6)
+		rendered = wall.String2(jsonValueTemporalLiteralScale(local))
 	default:
-		return "", moerr.NewInvalidInputNoCtx("invalid JSON_VALUE temporal DEFAULT")
+		return nil, "", moerr.NewInvalidInput(ctx, "invalid JSON_VALUE temporal DEFAULT")
+	}
+
+	// typeswitch:partial JSON_VALUE accepts only DATE, TIME and DATETIME here.
+	switch target.Oid {
+	case types.T_date:
+		return wall.ToDate(), "", nil
+	case types.T_time, types.T_datetime:
+		if clock != clock.TruncateToScaleWithoutRounding(target.Scale) {
+			return nil, "", moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
+		}
+		if target.Oid == types.T_time {
+			return clock, "", nil
+		}
+		return wall, "", nil
+	default:
+		return nil, rendered, nil
 	}
 }
 

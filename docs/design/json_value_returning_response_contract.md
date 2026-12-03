@@ -4,14 +4,20 @@ For [issue #28037](https://github.com/matrixorigin/matrixone/issues/28037), a
 call with `RETURNING`, `ON EMPTY`, or `ON ERROR` binds to overload 2 with
 seven internal arguments. They carry the document, path, target type, and
 each response mode with its typed default. The default result type is
-nullable `VARCHAR(512)` in `utf8mb4_bin`. The binder validates DEFAULT literals
-even when no row takes that response.
+nullable `VARCHAR(512)` in `utf8mb4_bin`. Binding checks the document's SQL
+type, parses literal paths, and validates DEFAULT literals before execution.
+The document can be JSON, a SQL string, or NULL. Evaluating a non-NULL
+binary string as a document raises a charset error.
 
 A missing match uses ON EMPTY. Multiple matches and conversion failures use
 ON ERROR. The conversion follows the extracted JSON domain. For example,
 SIGNED rounds a JSON double to the nearest integer with ties to even and
-requires a complete base-ten integer in a JSON string. The binder converts
-each DEFAULT into its target SQL type once and stores that value in the plan.
+requires a complete base-ten integer in a JSON string. Text documents
+use the MySQL 8.0 floating-point decoder for approximate JSON numbers.
+Stored JSON keeps the number domain already present in its binary value.
+The binder converts each DEFAULT once and puts the typed value in the plan.
+A typed TIME default converted to DATE or DATETIME uses the session's
+statement date at binding.
 
 The response behavior is checked against MySQL 8.0.46. Handled malformed JSON
 text reports one warning per evaluated row. Handled type conversion failures
@@ -22,9 +28,11 @@ and validates each non-NULL path before evaluating the document.
 
 Character results use a MatrixOne collation identity. Without a charset
 clause they use `utf8mb4_bin`. With a charset clause they use the requested
-charset's supported default. Scalar comparison follows that identity's
-MatrixOne implementation.
-
+charset's supported default. Charset admission uses MatrixOne's SQL
+collation catalog, where ASCII is currently unavailable. Scalar comparison
+follows that identity's
+MatrixOne implementation. A BINARY result without a length uses the
+existing MatrixOne BLOB field type in the MySQL protocol.
 
 ## Execution and upgrade
 

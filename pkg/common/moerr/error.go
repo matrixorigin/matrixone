@@ -483,6 +483,10 @@ const (
 	ErrMissingJSONValue         uint16 = 22402
 	ErrMultipleJSONValues       uint16 = 22403
 	ErrJSONValueInvalidDocument uint16 = 22404
+	ErrJSONValueDocumentType    uint16 = 22405
+	ErrJSONValueInvalidPath     uint16 = 22406
+	ErrJSONValueDocumentDepth   uint16 = 22407
+	ErrJSONValueTemporalLiteral uint16 = 22408
 
 	// Group 17: Data Branch
 	// ErrDataBranchConflict reports a DATA BRANCH merge/pick write-write
@@ -864,6 +868,18 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 
 	ErrJSONValueInvalidDocument: {
 		ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument 1 to function json_value: \"%s\" at position %d.",
+	},
+	ErrJSONValueDocumentType: {
+		ER_INVALID_TYPE_FOR_JSON, []string{"22032"}, "Invalid data type for JSON data in argument 1 to function json_value; a JSON string or JSON type is required.",
+	},
+	ErrJSONValueInvalidPath: {
+		ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression. The error is around character position %d.",
+	},
+	ErrJSONValueDocumentDepth: {
+		ER_JSON_DOCUMENT_TOO_DEEP, []string{"22032"}, "The JSON document exceeds the maximum depth.",
+	},
+	ErrJSONValueTemporalLiteral: {
+		ER_WRONG_VALUE, []string{"HY000"}, "Incorrect %s value: '%s'",
 	},
 
 	// Group 17: Data Branch. The conflict report is a deterministic data
@@ -1418,6 +1434,22 @@ func NewMultipleJSONValues(ctx context.Context, function string) *Error {
 
 func NewJSONValueInvalidDocument(ctx context.Context, reason string, position int) *Error {
 	return newError(ctx, ErrJSONValueInvalidDocument, reason, position)
+}
+
+func NewJSONValueDocumentType(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONValueDocumentType)
+}
+
+func NewJSONValueInvalidPath(ctx context.Context, position int) *Error {
+	return newError(ctx, ErrJSONValueInvalidPath, position)
+}
+
+func NewJSONValueDocumentDepth(ctx context.Context) *Error {
+	return newError(ctx, ErrJSONValueDocumentDepth)
+}
+
+func NewJSONValueTemporalLiteral(ctx context.Context, typ, value string) *Error {
+	return newError(ctx, ErrJSONValueTemporalLiteral, typ, value)
 }
 
 func NewUnknownStmtHandler(ctx context.Context, name, operation string) *Error {

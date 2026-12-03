@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -172,6 +173,68 @@ func TestJSONValueTemporalConversionBoundaries(t *testing.T) {
 	require.Error(t, err)
 	_, err = parseJSONValueDatetime(jsonValueTestExtracted(t, `"2024-01-02"`), types.New(types.T_datetime, 0, 3))
 	require.Error(t, err)
+}
+
+func TestJSONValueMySQLTemporalAndDecimalBounds(t *testing.T) {
+	timeType := types.New(types.T_time, 0, 6)
+	for _, input := range []string{`"900:00:00"`, `"-838:59:59.000001"`} {
+		_, err := parseJSONValueTime(jsonValueTestExtracted(t, input), timeType)
+		require.Error(t, err, input)
+	}
+	tm, err := parseJSONValueTime(jsonValueTestExtracted(t, `"838:59:59"`), timeType)
+	require.NoError(t, err)
+	require.Equal(t, "838:59:59.000000", tm.String2(6))
+
+	day, err := parseJSONValueDate(jsonValueTestExtracted(t, `"420101"`), types.T_date.ToType())
+	require.NoError(t, err)
+	require.Equal(t, "2042-01-01", day.String())
+
+	decimalType := types.New(types.T_decimal128, 38, 0)
+	for _, sign := range []string{"", "-"} {
+		source := jsonValueTestExtracted(t, `"`+sign+strings.Repeat("9", 38)+`.5"`)
+		got, err := parseJSONValueDecimal128(source, decimalType)
+		require.NoError(t, err)
+		require.Equal(t, sign+"1"+strings.Repeat("0", 38), got.Format(0))
+	}
+}
+
+func TestJSONValueDocumentNumberDomains(t *testing.T) {
+	path, err := ParseJSONValuePath(context.Background(), "$.n")
+	require.NoError(t, err)
+	target := types.New(types.T_decimal128, 30, 18)
+	for _, tc := range []struct {
+		doc, want string
+		docType   types.T
+	}{
+		{`{"n":1.234567890123456789}`, "1.234567890123457000", types.T_varchar},
+		{`{"n":"1.234567890123456789"}`, "1.234567890123456789", types.T_varchar},
+		{`{"n":1.234567890123456789}`, "1.234567890123456700", types.T_json},
+	} {
+		data := []byte(tc.doc)
+		if tc.docType == types.T_json {
+			value, err := types.ParseStringToByteJson(tc.doc)
+			require.NoError(t, err)
+			data, err = value.Marshal()
+			require.NoError(t, err)
+		}
+		extracted := jsonValueExtractAtPath(data, tc.docType, path)
+		require.Equal(t, jsonValueOneValue, extracted.state)
+		decimal, err := parseJSONValueDecimal128(extracted, target)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, decimal.Format(target.Scale))
+	}
+	extracted := jsonValueExtractAtPath([]byte(`{"n":19939729143357036620395143030294.2292022356036}`), types.T_varchar, path)
+	require.Equal(t, jsonValueOneValue, extracted.state)
+	require.Equal(t, uint64(0x466f7597abbe005d), math.Float64bits(extracted.value.GetFloat64()))
+
+	for _, tc := range []struct{ doc, message string }{
+		{" ", "The document is empty.\" at position 1."},
+		{`{"n":1e999}`, "Number too big to be stored in double.\" at position 5."},
+	} {
+		extracted := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+		require.Equal(t, jsonValueSourceParseError, extracted.state)
+		require.ErrorContains(t, extracted.err, tc.message)
+	}
 }
 
 func TestJSONValueTextAndScalarBoundaries(t *testing.T) {
