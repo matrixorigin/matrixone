@@ -554,6 +554,18 @@ func TestBoundedPickForkCapture(t *testing.T) {
 		defer result.Close()
 		require.Len(t, result.Batches, 1)
 		require.EqualValues(t, 1, executor.GetFixedRows[int64](result.Batches[0].Vecs[0])[0])
+
+		exec("data branch create database bounded_fork_copy from bounded_fork_capture")
+		defer exec("drop database bounded_fork_copy")
+		batchResult, err := cn.RawService().(cnservice.Service).GetSQLExecutor().Exec(ctx,
+			"select count(*), count(distinct f.table_id) from mo_catalog.mo_branch_fork_keys f "+
+				"join mo_catalog.mo_tables t on t.rel_id=f.table_id "+
+				"where t.reldatabase='bounded_fork_copy' and t.relname in ('root','part')", executor.Options{})
+		require.NoError(t, err)
+		defer batchResult.Close()
+		require.Len(t, batchResult.Batches, 1)
+		require.EqualValues(t, 2, executor.GetFixedRows[int64](batchResult.Batches[0].Vecs[0])[0])
+		require.EqualValues(t, 2, executor.GetFixedRows[int64](batchResult.Batches[0].Vecs[1])[0])
 	})
 }
 

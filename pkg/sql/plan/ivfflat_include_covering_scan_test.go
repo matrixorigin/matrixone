@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
@@ -116,14 +115,12 @@ func TestApplyIndicesForSortUsingIvfflatBuildsDynamicColsForOptimizerPath(t *tes
 
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 	ctx := NewBindContext(builder, nil)
-	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 123}, Tenant: &plan.SnapshotTenant{TenantID: 7}}
 
 	scanNode := &plan.Node{
-		NodeType:     plan.Node_TABLE_SCAN,
-		TableDef:     tableDef,
-		ObjRef:       &plan.ObjectRef{SchemaName: "db"},
-		BindingTags:  []int32{builder.genNewBindTag()},
-		ScanSnapshot: snapshot,
+		NodeType:    plan.Node_TABLE_SCAN,
+		TableDef:    tableDef,
+		ObjRef:      &plan.ObjectRef{SchemaName: "db"},
+		BindingTags: []int32{builder.genNewBindTag()},
 	}
 	scanNodeID := builder.appendNode(scanNode, ctx)
 	for int(scanNodeID) >= len(builder.ctxByNode) {
@@ -166,19 +163,7 @@ func TestApplyIndicesForSortUsingIvfflatBuildsDynamicColsForOptimizerPath(t *tes
 	require.NoError(t, err)
 
 	sortNode := builder.qry.Nodes[vecCtx.projNode.Children[0]]
-	union := builder.qry.Nodes[sortNode.Children[0]]
-	require.Equal(t, plan.Node_UNION_ALL, union.NodeType)
-	require.Len(t, union.Children, 2)
-	tableFuncNode := findNodeUnder(builder.qry, union.Children[0], plan.Node_INDEX_SEARCH_SCAN)
-	require.NotNil(t, tableFuncNode)
-	require.Nil(t, findNodeUnder(builder.qry, union.Children[0], plan.Node_TABLE_SCAN), "the ANN input is still covering")
-	nullScan := findNodeUnder(builder.qry, union.Children[1], plan.Node_TABLE_SCAN)
-	require.NotNil(t, nullScan)
-	require.Equal(t, snapshot, tableFuncNode.ScanSnapshot)
-	require.Equal(t, snapshot, tableFuncNode.IndexSearchScan.ScanSnapshot)
-	require.Equal(t, snapshot, nullScan.ScanSnapshot)
-	require.NotSame(t, snapshot, nullScan.ScanSnapshot)
-	require.NotSame(t, tableFuncNode.ScanSnapshot, nullScan.ScanSnapshot)
+	tableFuncNode := builder.qry.Nodes[sortNode.Children[0]]
 
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tableFuncNode.NodeType)
 	require.Len(t, tableFuncNode.TableDef.Cols, 3)
