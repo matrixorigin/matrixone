@@ -141,6 +141,14 @@ func WithTxnLockWaitTimeout(timeout time.Duration) TxnOption {
 	}
 }
 
+// WithBoundedTxnUnlock reserves lock cleanup before admitting the transaction.
+// Once the outcome is known, the caller's context bounds its wait for unlock.
+func WithBoundedTxnUnlock() TxnOption {
+	return func(tc *txnOperator) {
+		tc.opts.boundedUnlock = true
+	}
+}
+
 // WithTxnCreateBy set txn create by.
 func WithTxnCreateBy(
 	accountID uint32,
@@ -305,6 +313,7 @@ type txnOperator struct {
 		internalUnknownCommitAdmissionHeld bool
 		tryAcquireUnknownCommit            func() bool
 		unknownCommitResolved              func()
+		deferredUnlock                     *lockservice.TxnUnlockReservation
 		cache                              sync.Map
 	}
 
@@ -316,6 +325,7 @@ type txnOperator struct {
 		snapshotAdmission     *SnapshotAdmission
 		authorizationSnapshot *SnapshotAdmission
 		explicitSnapshot      bool
+		boundedUnlock         bool
 	}
 }
 
@@ -725,6 +735,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 }
 
 func (tc *txnOperator) initReset(sealRunSQL bool) {
+	tc.opts.boundedUnlock = false
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -748,6 +759,7 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.internalUnknownCommitAdmissionHeld = false
 	tc.reset.tryAcquireUnknownCommit = nil
 	tc.reset.unknownCommitResolved = nil
+	tc.reset.deferredUnlock = nil
 	tc.reset.cache = sync.Map{}
 }
 
@@ -2012,7 +2024,13 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 		}
 	}
 
-	err := tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	var err error
+	if reservation := tc.reset.deferredUnlock; reservation != nil {
+		tc.reset.deferredUnlock = nil
+		err = reservation.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	} else {
+		err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	}
 	if err != nil {
 		tc.logger.Error("failed to unlock txn",
 			util.TxnField(tc.mu.txn),
@@ -2048,6 +2066,10 @@ func (tc *txnOperator) closeLocked(ctx context.Context) {
 	if !tc.mu.closed {
 		tc.reset.runSQLTracker.seal()
 		tc.mu.closed = true
+		if reservation := tc.reset.deferredUnlock; reservation != nil {
+			reservation.Release()
+			tc.reset.deferredUnlock = nil
+		}
 		// A missing Commit response only describes the CN's observation. TN may
 		// already have committed, so do not rewrite the status to Aborted.
 		if tc.reset.commitErr != nil &&

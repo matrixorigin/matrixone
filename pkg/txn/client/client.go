@@ -798,6 +798,12 @@ func (client *txnClient) doCreateTxn(
 			return nil, err
 		}
 	}
+	if op.opts.boundedUnlock && op.needUnlockLocked() {
+		op.reset.deferredUnlock, err = lockservice.ReserveTxnUnlock(op.lockService)
+		if err != nil {
+			return nil, err
+		}
+	}
 	admissionComplete = true
 	return op, nil
 }

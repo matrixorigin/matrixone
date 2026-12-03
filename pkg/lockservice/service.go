@@ -75,6 +75,7 @@ type service struct {
 	deadlockDetector      *detector
 	events                *waiterEvents
 	unknownCommitResolver *unknownCommitResolver
+	deferredUnlockSlots   chan struct{}
 	externalTxns          externalTxnLiveness
 	clock                 clock.Clock
 	stopper               *stopper.Stopper
@@ -429,8 +430,10 @@ func NewLockService(
 			stopper.WithLogger(getLogger(cfg.ServiceID).RawLogger())),
 		fetchWhoWaitingListC: make(chan who, 10240),
 		logger:               getLogger(cfg.ServiceID),
+		deferredUnlockSlots:  make(chan struct{}, maxDeferredUnlocks),
 	}
 	s.lifecycle.ctx, s.lifecycle.cancel = context.WithCancel(context.Background())
+	s.option.serverOpts = append(s.option.serverOpts, cfg.ServerOptions...)
 
 	for _, opt := range opts {
 		opt(s)
