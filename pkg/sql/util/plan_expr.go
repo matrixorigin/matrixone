@@ -37,7 +37,7 @@ type FormatOption struct {
 func FormatExprs(exprs []*plan.Expr, option FormatOption) string {
 	var w bytes.Buffer
 	for _, expr := range exprs {
-		w.WriteString(FormatExpr(expr, option))
+		doFormatExpr(expr, &w, 0, option)
 		w.WriteByte('\n')
 	}
 	return w.String()
@@ -119,8 +119,8 @@ func MakeInExpr(ctx context.Context, left *plan.Expr, length int32, data []byte,
 		funcID = function.PrefixInFunctionEncodedID
 		funcName = function.PrefixInFunctionName
 	}
-	args := []types.Type{types.MustTypeFromPlan(left.Typ), types.MustTypeFromPlan(rightArg.Typ)}
-	fGet, err := function.GetFunctionByName(ctx, funcName, args)
+	keyType := types.MustTypeFromPlan(left.Typ)
+	fGet, err := function.GetFunctionByName(ctx, funcName, []types.Type{keyType, keyType})
 	if err == nil {
 		funcID = fGet.GetEncodedOverloadID()
 	}

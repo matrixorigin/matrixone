@@ -159,7 +159,3 @@ func GetSortOrder(tableDef *plan.TableDef, colPos int32) int {
 	colName := tableDef.Cols[colPos].Name
 	return GetSortOrderByName(tableDef, colName)
 }
-
-// ConstantTranspose canonicalizes native comparison direction without moving
-// arithmetic across an equality. Inverse arithmetic does not preserve floating
-// rounding or checked integer/decimal overflow.

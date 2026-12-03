@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +75,7 @@ func TestVectorScanPlacementKeepsObjectOwnersAcrossIngress(t *testing.T) {
 					rsp := &engine.RangesShuffleParam{Node: scope.DataSource.node,
 						CNCNT: scope.NodeInfo.CNCNT, CNIDX: scope.NodeInfo.CNIDX,
 						IsLocalCN: scope.ipAddrMatch(c.addr), ShuffleByObjectID: true}
-					if !engine.ShouldSkipObjByShuffle(rsp, stats) {
+					if !shuffle.ShouldSkipObject(rsp, stats) {
 						require.Empty(t, owner, "object must have exactly one owner")
 						owner = scope.NodeInfo.Id
 					}

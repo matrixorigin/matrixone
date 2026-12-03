@@ -1833,6 +1833,9 @@ func exprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
 	return true
 }
 
+// ConstantTranspose canonicalizes native comparison direction without moving
+// arithmetic across an equality. Inverse arithmetic does not preserve floating
+// rounding or checked integer/decimal overflow.
 func ConstantTranspose(expr *plan.Expr, proc *process.Process) (*plan.Expr, error) {
 	return normalizeNativeRangeDirection(expr, proc)
 }

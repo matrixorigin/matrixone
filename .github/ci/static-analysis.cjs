@@ -59,10 +59,11 @@ function inventory(text) {
   return records;
 }
 
-function assertStoragePlannerBoundary(records) {
+function assertRuntimePlannerBoundary(records) {
   const module = 'github.com/matrixorigin/matrixone';
   const planner = `${module}/pkg/sql/plan`;
-  const queue = [`${module}/pkg/vm/engine/readutil`, `${module}/pkg/vm/engine/disttae/cache`];
+  const queue = ['vm/engine/readutil', 'vm/engine/disttae/cache', 'sql/colexec/shuffle']
+    .map(pkg => `${module}/pkg/${pkg}`);
   const parent = new Map(queue.map(id => [id, null]));
   const imports = new Map(records.map(record => [record.id, record.imports]));
   for (let i = 0; i < queue.length; i++) {
@@ -70,7 +71,7 @@ function assertStoragePlannerBoundary(records) {
     if (id === planner) {
       const chain = [];
       for (let next = id; next; next = parent.get(next)) chain.unshift(next.slice(module.length + 1));
-      throw new Error(`storage imports the SQL planner: ${chain.join(' -> ')}`);
+      throw new Error(`runtime package imports the SQL planner: ${chain.join(' -> ')}`);
     }
     for (const dep of imports.get(id) || []) {
       if (!imports.has(dep) || parent.has(dep)) continue;
@@ -203,7 +204,7 @@ function plan({ cwd = process.cwd(), env = process.env, run = execFileSync } = {
     env: { ...env, GOWORK: 'off' }, stdio: ['ignore', 'pipe', 'inherit'],
   });
   const records = inventory(text);
-  assertStoragePlannerBoundary(records);
+  assertRuntimePlannerBoundary(records);
   const report = reason => console.error(`SCA full-scan reason: ${reason}`);
   const local = env.SCA_LOCAL_BASE;
   let files = null;
@@ -249,4 +250,4 @@ if (require.main === module) {
     process.exitCode = 1;
   }
 }
-module.exports = { assertStoragePlannerBoundary, goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };
+module.exports = { assertRuntimePlannerBoundary, goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };

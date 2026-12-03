@@ -73,10 +73,8 @@ func (mixin *withFilterMixin) tryUpdateTombstoneColumns(cols []string) {
 	mixin.columns.seqnums = []uint16{0, 1}
 	mixin.columns.colTypes = []types.Type{
 		types.T_Rowid.ToType(),
-		types.MustTypeFromPlan(pkCol.Typ)}
-
-	mixin.columns.colTypes[1].Scale = pkCol.Typ.Scale
-	mixin.columns.colTypes[1].Width = pkCol.Typ.Width
+		types.MustTypeFromPlan(pkCol.Typ),
+	}
 
 	if len(cols) == len(objectio.TombstoneAttrs_TN_Created) {
 		mixin.columns.seqnums = append(mixin.columns.seqnums, 2)
@@ -144,8 +142,6 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 				pkPos = i
 			}
 			mixin.columns.colTypes[i] = types.MustTypeFromPlan(colDef.Typ)
-			mixin.columns.colTypes[i].Scale = colDef.Typ.Scale
-			mixin.columns.colTypes[i].Width = colDef.Typ.Width
 		}
 	}
 

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -140,7 +141,7 @@ func FilterObjects(
 	}
 	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
 		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-		if isCommitted && engine.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
+		if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, objStats) {
 			return
 		}
 		var ok bool

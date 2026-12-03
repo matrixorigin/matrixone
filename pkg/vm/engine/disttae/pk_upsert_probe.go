@@ -29,9 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
-
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -73,7 +70,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 	def := tbl.tableDef
 	pkDef := def.Cols[tbl.primaryIdx]
 	pkSeq := uint16(pkDef.Seqnum)
-	pkType := plan2.ExprType2Type(&pkDef.Typ)
+	pkType := types.MustTypeFromPlan(pkDef.Typ)
 	isFakePK := catalog.IsFakePkName(def.Pkey.PkeyColName)
 	statsArePK := !isFakePK && def.ClusterBy == nil && pkDef.Name == def.Pkey.PkeyColName
 	fs := tbl.getTxn().engine.fs
@@ -100,7 +97,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 		if err != nil {
 			return err
 		}
-		col := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), def.Pkey.PkeyColName)
+		col := readutil.NewColumnExpr(0, keys.GetType().PlanType(), def.Pkey.PkeyColName)
 		expr := sqlutil.MakeInExpr(ctx, col, int32(keys.Length()), data, false)
 		base, err := readutil.ConstructBasePKFilter(expr, def, mp)
 		if err != nil {

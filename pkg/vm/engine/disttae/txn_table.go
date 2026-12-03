@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1306,7 +1307,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			//if need to shuffle objects
-			if engine.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			objRelData.AppendObj(&obj.ObjectStats)
@@ -1560,7 +1561,7 @@ func (tbl *txnTable) rangesOnePart(
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-			if isCommitted && engine.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			var meta objectio.ObjectDataMeta

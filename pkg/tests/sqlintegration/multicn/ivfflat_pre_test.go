@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -164,7 +164,7 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 		num, err := strconv.ParseUint(offset, 10, 16)
 		require.NoError(t, err)
 		objectID := objectio.NewObjectidWithSegmentIDAndNum((*objectio.Segmentid)(&id), uint16(num))
-		return engine.IVFObjectIDHashToRange(*objectID, 2)
+		return shuffle.IVFObjectIDHashToRange(*objectID, 2)
 	}
 	flushOwner(0)
 

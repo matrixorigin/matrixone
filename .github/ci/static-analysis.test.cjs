@@ -20,7 +20,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { immutableChanges } = require('./change-scope.cjs');
-const { assertStoragePlannerBoundary, inventory, localChanges, selectPackages } = require('./static-analysis.cjs');
+const { assertRuntimePlannerBoundary, inventory, localChanges, selectPackages } = require('./static-analysis.cjs');
 
 const root = '/repo';
 const records = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(name => ({
@@ -96,22 +96,24 @@ test('Go JSON inventory is framed without interpreting braces inside strings', (
   }
 });
 
-test('storage may use plan types and functions but cannot reach the SQL planner through a helper', () => {
+test('storage and shuffle may use plan types and functions but cannot import the planner through a helper', () => {
   const module = 'github.com/matrixorigin/matrixone';
-  const [reader, cache, helper, proto, functions, planner] = [
-    'vm/engine/readutil', 'vm/engine/disttae/cache', 'sql/util', 'pb/plan', 'sql/plan/function', 'sql/plan',
+  const [reader, cache, shuffle, helper, proto, functions, planner] = [
+    'vm/engine/readutil', 'vm/engine/disttae/cache', 'sql/colexec/shuffle',
+    'sql/util', 'pb/plan', 'sql/plan/function', 'sql/plan',
   ].map(name => `${module}/pkg/${name}`);
-  const production = [
-    { id: reader, imports: [helper] },
-    { id: cache, imports: [proto] },
-    { id: helper, imports: [proto, functions] },
-    { id: planner, imports: [helper] },
-  ];
-  const testOnly = { id: `${reader} [${reader}.test]`, imports: [planner] };
-  assert.doesNotThrow(() => assertStoragePlannerBoundary([...production, testOnly]));
-  production[2].imports.push(planner);
-  assert.throws(() => assertStoragePlannerBoundary(production),
-    /pkg\/vm\/engine\/readutil -> pkg\/sql\/util -> pkg\/sql\/plan/);
+  for (const owner of [reader, cache, shuffle]) {
+    const consumer = { id: owner, imports: [helper] };
+    const utility = { id: helper, imports: [proto, functions] };
+    const graph = [consumer, utility, { id: planner, imports: [] },
+      { id: proto, imports: [] }, { id: functions, imports: [] },
+      { id: `${owner} [${owner}.test]`, imports: [planner] }];
+    assert.doesNotThrow(() => assertRuntimePlannerBoundary(graph));
+    utility.imports.push(planner);
+    assert.throws(() => assertRuntimePlannerBoundary(graph), {
+      message: `runtime package imports the SQL planner: ${owner.slice(module.length + 1)} -> pkg/sql/util -> pkg/sql/plan`,
+    });
+  }
 });
 
 function temporary(t) {

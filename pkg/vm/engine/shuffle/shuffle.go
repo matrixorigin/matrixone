@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package engine
+// Package shuffle maps row keys and storage objects to execution buckets.
+package shuffle
 
 import (
-	"math"
-
 	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // convert first 8 bytes to uint64, slice might be less than 8 bytes
@@ -76,38 +76,29 @@ func SimpleInt64HashToRange(i uint64, upperLimit uint64) uint64 {
 	return hashtable.Int64HashWithFixedSeed(i) % upperLimit
 }
 
-func shuffleByZonemap(rsp *RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) uint64 {
-	if !rsp.Init {
-		rsp.Init = true
-		switch zm.GetType() {
-		case types.T_int64, types.T_int32, types.T_int16:
-			rsp.ShuffleRangeInt64 = ShuffleRangeReEvalSigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, EstimatedRowsInt64(rsp.Node.Stats.TableCnt))
-		case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-			rsp.ShuffleRangeUint64 = ShuffleRangeReEvalUnsigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, EstimatedRowsInt64(rsp.Node.Stats.TableCnt))
-		}
-	}
-
-	var shuffleIDX uint64
-	if len(rsp.ShuffleRangeUint64) > 0 {
-		shuffleIDX = getRangeShuffleIndexForZMUnsignedSlice(rsp.ShuffleRangeUint64, zm)
-	} else if len(rsp.ShuffleRangeInt64) > 0 {
-		shuffleIDX = getRangeShuffleIndexForZMSignedSlice(rsp.ShuffleRangeInt64, zm)
-	} else {
-		shuffleIDX = getRangeShuffleIndexForZM(rsp.Node.Stats.HashmapStats.ShuffleColMin, rsp.Node.Stats.HashmapStats.ShuffleColMax, zm, uint64(bucketNum))
-	}
-	return shuffleIDX
+func initObjectBoundaries(rsp *engine.RangesShuffleParam, typ types.T, buckets int) {
+	rsp.ShuffleRangeInt64, rsp.ShuffleRangeUint64 = RangeBoundaries(typ, rsp.Node.Stats, buckets)
+	rsp.Init = true
 }
 
-func shuffleByValueExtractedFromZonemap(rsp *RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) (uint64, bool) {
+func shuffleByZonemap(rsp *engine.RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) uint64 {
+	if !rsp.Init {
+		initObjectBoundaries(rsp, zm.GetType(), bucketNum)
+	}
+
+	if len(rsp.ShuffleRangeUint64) > 0 {
+		return BucketForBoundaries(rsp.ShuffleRangeUint64, getCenterValueForZMUnsigned(zm))
+	}
+	if len(rsp.ShuffleRangeInt64) > 0 {
+		return BucketForBoundaries(rsp.ShuffleRangeInt64, getCenterValueForZMSigned(zm))
+	}
+	return getRangeShuffleIndexForZM(rsp.Node.Stats.HashmapStats.ShuffleColMin, rsp.Node.Stats.HashmapStats.ShuffleColMax, zm, uint64(bucketNum))
+}
+
+func shuffleByValueExtractedFromZonemap(rsp *engine.RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) (uint64, bool) {
 	t := types.T(rsp.Node.Stats.HashmapStats.ShuffleColIdx) // actually this is specially used for sort key column type
 	if !rsp.Init {
-		rsp.Init = true
-		switch t {
-		case types.T_int64, types.T_int32, types.T_int16:
-			rsp.ShuffleRangeInt64 = ShuffleRangeReEvalSigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, EstimatedRowsInt64(rsp.Node.Stats.TableCnt))
-		case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-			rsp.ShuffleRangeUint64 = ShuffleRangeReEvalUnsigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, EstimatedRowsInt64(rsp.Node.Stats.TableCnt))
-		}
+		initObjectBoundaries(rsp, t, bucketNum)
 	}
 
 	if len(rsp.ShuffleRangeUint64) > 0 {
@@ -124,7 +115,8 @@ func shuffleByValueExtractedFromZonemap(rsp *RangesShuffleParam, zm objectio.Zon
 	)
 }
 
-func CalcRangeShuffleIDXForObj(rsp *RangesShuffleParam, objstats *objectio.ObjectStats, bucketNum int) uint64 {
+// ObjectRangeBucket assigns an object to a range bucket using its sort-key zone map.
+func ObjectRangeBucket(rsp *engine.RangesShuffleParam, objstats *objectio.ObjectStats, bucketNum int) uint64 {
 	zm := objstats.SortKeyZoneMap()
 	if !zm.IsInited() {
 		// an object with all null will send to shuffleIDX 0
@@ -143,7 +135,8 @@ func CalcRangeShuffleIDXForObj(rsp *RangesShuffleParam, objstats *objectio.Objec
 	return SimpleCharHashToRange(objID[:], uint64(bucketNum))
 }
 
-func ShouldSkipObjByShuffle(rsp *RangesShuffleParam, objstats *objectio.ObjectStats) bool {
+// ShouldSkipObject reports whether another CN owns the object for this scan.
+func ShouldSkipObject(rsp *engine.RangesShuffleParam, objstats *objectio.ObjectStats) bool {
 	if rsp == nil || rsp.CNCNT <= 1 || rsp.Node == nil {
 		return false
 	}
@@ -158,7 +151,7 @@ func ShouldSkipObjByShuffle(rsp *RangesShuffleParam, objstats *objectio.ObjectSt
 	}
 	if rsp.Node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Range {
 		//shuffle by range
-		return CalcRangeShuffleIDXForObj(rsp, objstats, int(rsp.CNCNT)) != uint64(rsp.CNIDX)
+		return ObjectRangeBucket(rsp, objstats, int(rsp.CNCNT)) != uint64(rsp.CNIDX)
 	}
 	//shuffle by hash
 	objID := objstats.ObjectLocation().ObjectId()
@@ -280,41 +273,33 @@ func sameExtractedZoneMapType(expected, actual types.T) bool {
 		(expected == types.T_char || expected == types.T_text)
 }
 
-func getRangeShuffleIndexForZM(minVal, maxVal int64, zm objectio.ZoneMap, upplerLimit uint64) uint64 {
+func getRangeShuffleIndexForZM(minVal, maxVal int64, zm objectio.ZoneMap, bucketCount uint64) uint64 {
 	switch zm.GetType() {
 	case types.T_int64, types.T_int32, types.T_int16:
-		return GetRangeShuffleIndexSignedMinMax(minVal, maxVal, getCenterValueForZMSigned(zm), upplerLimit)
+		return GetRangeShuffleIndexSignedMinMax(minVal, maxVal, getCenterValueForZMSigned(zm), bucketCount)
 	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
-		return GetRangeShuffleIndexUnsignedMinMax(uint64(minVal), uint64(maxVal), getCenterValueForZMUnsigned(zm), upplerLimit)
+		return GetRangeShuffleIndexUnsignedMinMax(uint64(minVal), uint64(maxVal), getCenterValueForZMUnsigned(zm), bucketCount)
 	}
 	logutil.Infof("unsupported zm type %v", zm.GetType())
 	panic("unsupported shuffle type!")
 }
 
-func getRangeShuffleIndexForExtractedZM(minVal, maxVal int64, zm objectio.ZoneMap, upplerLimit uint64, t types.T) (uint64, bool) {
+func getRangeShuffleIndexForExtractedZM(minVal, maxVal int64, zm objectio.ZoneMap, bucketCount uint64, t types.T) (uint64, bool) {
 	switch t {
 	case types.T_int64, types.T_int32, types.T_int16:
 		center, ok := getCenterValueExtractFromZMSigned(zm, t)
 		if !ok {
 			return 0, false
 		}
-		return GetRangeShuffleIndexSignedMinMax(minVal, maxVal, center, upplerLimit), true
+		return GetRangeShuffleIndexSignedMinMax(minVal, maxVal, center, bucketCount), true
 	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
 		center, ok := getCenterValueExtractFromZMUnsigned(zm, t)
 		if !ok {
 			return 0, false
 		}
-		return GetRangeShuffleIndexUnsignedMinMax(uint64(minVal), uint64(maxVal), center, upplerLimit), true
+		return GetRangeShuffleIndexUnsignedMinMax(uint64(minVal), uint64(maxVal), center, bucketCount), true
 	}
 	return 0, false
-}
-
-func getRangeShuffleIndexForZMSignedSlice(val []int64, zm objectio.ZoneMap) uint64 {
-	switch zm.GetType() {
-	case types.T_int64, types.T_int32, types.T_int16:
-		return GetRangeShuffleIndexSignedSlice(val, getCenterValueForZMSigned(zm))
-	}
-	panic("wrong type!")
 }
 
 func getRangeShuffleIndexForValuesExtractedFromZMSignedSlice(val []int64, zm objectio.ZoneMap, t types.T) (uint64, bool) {
@@ -324,17 +309,9 @@ func getRangeShuffleIndexForValuesExtractedFromZMSignedSlice(val []int64, zm obj
 		if !ok {
 			return 0, false
 		}
-		return GetRangeShuffleIndexSignedSlice(val, center), true
+		return BucketForBoundaries(val, center), true
 	}
 	return 0, false
-}
-
-func getRangeShuffleIndexForZMUnsignedSlice(val []uint64, zm objectio.ZoneMap) uint64 {
-	switch zm.GetType() {
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
-		return GetRangeShuffleIndexUnsignedSlice(val, getCenterValueForZMUnsigned(zm))
-	}
-	panic("wrong type!")
 }
 
 func getRangeShuffleIndexForValuesExtractedFromZMUnsignedSlice(val []uint64, zm objectio.ZoneMap, t types.T) (uint64, bool) {
@@ -344,120 +321,92 @@ func getRangeShuffleIndexForValuesExtractedFromZMUnsignedSlice(val []uint64, zm 
 		if !ok {
 			return 0, false
 		}
-		return GetRangeShuffleIndexUnsignedSlice(val, center), true
+		return BucketForBoundaries(val, center), true
 	}
 	return 0, false
 }
 
-func GetRangeShuffleIndexSignedMinMax(minVal, maxVal, currentVal int64, upplerLimit uint64) uint64 {
+func GetRangeShuffleIndexSignedMinMax(minVal, maxVal, currentVal int64, bucketCount uint64) uint64 {
 	if currentVal <= minVal {
 		return 0
 	} else if currentVal >= maxVal {
-		return upplerLimit - 1
+		return bucketCount - 1
 	} else {
-		step := uint64(maxVal-minVal) / upplerLimit
+		step := uint64(maxVal-minVal) / bucketCount
 		ret := uint64(currentVal-minVal) / step
-		if ret >= upplerLimit {
-			return upplerLimit - 1
+		if ret >= bucketCount {
+			return bucketCount - 1
 		}
 		return ret
 	}
 }
 
-func GetRangeShuffleIndexUnsignedMinMax(minVal, maxVal, currentVal uint64, upplerLimit uint64) uint64 {
+func GetRangeShuffleIndexUnsignedMinMax(minVal, maxVal, currentVal uint64, bucketCount uint64) uint64 {
 	if currentVal <= minVal {
 		return 0
 	} else if currentVal >= maxVal {
-		return upplerLimit - 1
+		return bucketCount - 1
 	} else {
-		step := (maxVal - minVal) / upplerLimit
+		step := (maxVal - minVal) / bucketCount
 		ret := (currentVal - minVal) / step
-		if ret >= upplerLimit {
-			return upplerLimit - 1
+		if ret >= bucketCount {
+			return bucketCount - 1
 		}
 		return ret
 	}
 }
 
-func GetRangeShuffleIndexSignedSlice(val []int64, currentVal int64) uint64 {
-	return rangeShuffleIndexSlice(val, currentVal)
-}
-
-func GetRangeShuffleIndexUnsignedSlice(val []uint64, currentVal uint64) uint64 {
-	return rangeShuffleIndexSlice(val, currentVal)
-}
-
-func rangeShuffleIndexSlice[T ~int64 | ~uint64](val []T, currentVal T) uint64 {
-	if currentVal <= val[0] {
+// BucketForBoundaries returns the index of the first boundary at or above value,
+// or len(bounds) for the last bucket. The sorted bounds must be nonempty.
+func BucketForBoundaries[T ~int64 | ~uint64](bounds []T, value T) uint64 {
+	if value <= bounds[0] {
 		return 0
 	}
 	left := 0
-	right := len(val) - 1
+	right := len(bounds) - 1
 	for left < right {
 		mid := (left + right) >> 1
-		if currentVal > val[mid] {
+		if value > bounds[mid] {
 			left = mid + 1
 		} else {
 			right = mid
 		}
 	}
-	if currentVal > val[right] {
+	if value > bounds[right] {
 		right += 1
 	}
 	return uint64(right)
 }
 
-func ShuffleRangeReEvalUnsigned(ranges []float64, k2 int, nullCnt int64, tableCnt int64) []uint64 {
-	if k2 <= 1 {
-		return nil
+// RangeBoundaries samples the plan's range histogram for the execution bucket count.
+// A key uses either signed or unsigned boundaries. Empty boundaries select min/max routing.
+func RangeBoundaries(typ types.T, stats *plan.Stats, buckets int) (signed []int64, unsigned []uint64) {
+	switch typ {
+	case types.T_int64, types.T_int32, types.T_int16:
+		return sampleBoundaries[int64](stats, buckets), nil
+	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
+		return nil, sampleBoundaries[uint64](stats, buckets)
+	default:
+		return nil, nil
 	}
-	k1 := len(ranges)
-	if k2 > k1/2 {
-		return nil
-	}
-	result := make([]uint64, k2-1)
-	if tableCnt/int64(k2) <= nullCnt {
-		result[0] = uint64(ranges[0])
-		for i := 1; i <= k2-2; i++ {
-			result[i] = uint64(ranges[(i)*(k1-1)/(k2-1)])
-		}
-	} else {
-		for i := 0; i <= k2-2; i++ {
-			result[i] = uint64(ranges[(i+1)*k1/k2-1])
-		}
-	}
-	return result
 }
 
-func ShuffleRangeReEvalSigned(ranges []float64, k2 int, nullCnt int64, tableCnt int64) []int64 {
-	if k2 <= 1 {
+func sampleBoundaries[T int64 | uint64](stats *plan.Stats, buckets int) []T {
+	histogram := stats.GetHashmapStats()
+	ranges := histogram.GetRanges()
+	if buckets <= 1 || buckets > len(ranges)/2 {
 		return nil
 	}
-	k1 := len(ranges)
-	if k2 > k1/2 {
-		return nil
-	}
-	result := make([]int64, k2-1)
-	if tableCnt/int64(k2) <= nullCnt {
-		result[0] = int64(ranges[0])
-		for i := 1; i <= k2-2; i++ {
-			result[i] = int64(ranges[(i)*(k1-1)/(k2-1)])
+	boundaries := make([]T, buckets-1)
+	if plan.EstimatedRowsInt64(stats.TableCnt)/int64(buckets) <= histogram.Nullcnt {
+		// Start at the minimum sample when NULLs can fill a bucket.
+		for i := range boundaries {
+			boundaries[i] = T(ranges[i*(len(ranges)-1)/(buckets-1)])
 		}
 	} else {
-		for i := 0; i <= k2-2; i++ {
-			result[i] = int64(ranges[(i+1)*k1/k2-1])
+		for i := range boundaries {
+			boundaries[i] = T(ranges[(i+1)*len(ranges)/buckets-1])
 		}
 	}
-	return result
-}
-
-// EstimatedRowsInt64 bounds execution hints before converting a float estimate.
-func EstimatedRowsInt64(rows float64) int64 {
-	if math.IsNaN(rows) || rows <= 0 {
-		return 0
-	}
-	if rows >= float64(math.MaxInt64) {
-		return math.MaxInt64
-	}
-	return int64(rows)
+	return boundaries
 }

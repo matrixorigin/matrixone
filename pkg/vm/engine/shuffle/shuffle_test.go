@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package engine
+package shuffle
 
 import (
 	"bytes"
@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	index2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -191,12 +192,12 @@ func BenchmarkStableCharHashToRange(b *testing.B) {
 }
 
 func TestRangeShuffleSlice(t *testing.T) {
-	require.Equal(t, GetRangeShuffleIndexSignedSlice([]int64{1, 3, 5, 7, 9}, 5), uint64(2))
-	require.Equal(t, GetRangeShuffleIndexSignedSlice([]int64{1, 2, 3, 100}, 101), uint64(4))
-	require.Equal(t, GetRangeShuffleIndexSignedSlice([]int64{-20, -1, 0, 1, 5}, -99), uint64(0))
-	require.Equal(t, GetRangeShuffleIndexUnsignedSlice([]uint64{100, 200, 300}, 150), uint64(1))
-	require.Equal(t, GetRangeShuffleIndexUnsignedSlice([]uint64{10001, 10002, 10003, 10004, 10005, 10006}, 10006), uint64(5))
-	require.Equal(t, GetRangeShuffleIndexUnsignedSlice([]uint64{30, 50, 60, 90, 120}, 61), uint64(3))
+	require.Equal(t, BucketForBoundaries([]int64{1, 3, 5, 7, 9}, 5), uint64(2))
+	require.Equal(t, BucketForBoundaries([]int64{1, 2, 3, 100}, 101), uint64(4))
+	require.Equal(t, BucketForBoundaries([]int64{-20, -1, 0, 1, 5}, -99), uint64(0))
+	require.Equal(t, BucketForBoundaries([]uint64{100, 200, 300}, 150), uint64(1))
+	require.Equal(t, BucketForBoundaries([]uint64{10001, 10002, 10003, 10004, 10005, 10006}, 10006), uint64(5))
+	require.Equal(t, BucketForBoundaries([]uint64{30, 50, 60, 90, 120}, 61), uint64(3))
 }
 
 func TestRangeShuffleSliceBoundaries(t *testing.T) {
@@ -207,23 +208,52 @@ func TestRangeShuffleSliceBoundaries(t *testing.T) {
 	}{
 		{math.MinInt64, 0}, {-1, 1}, {0, 3}, {math.MaxInt64, 4},
 	} {
-		require.Equal(t, tc.want, GetRangeShuffleIndexSignedSlice(signed, tc.value))
+		require.Equal(t, tc.want, BucketForBoundaries(signed, tc.value))
 	}
 	unsigned := []uint64{0, 2, 2, math.MaxUint64 - 1}
 	for _, tc := range []struct{ value, want uint64 }{
 		{0, 0}, {1, 1}, {2, 1}, {3, 3}, {math.MaxUint64, 4},
 	} {
-		require.Equal(t, tc.want, GetRangeShuffleIndexUnsignedSlice(unsigned, tc.value))
+		require.Equal(t, tc.want, BucketForBoundaries(unsigned, tc.value))
 	}
-	require.Panics(t, func() { GetRangeShuffleIndexSignedSlice(nil, 0) })
-	require.Panics(t, func() { GetRangeShuffleIndexUnsignedSlice(nil, 0) })
+	require.Panics(t, func() { BucketForBoundaries[int64](nil, 0) })
+	require.Panics(t, func() { BucketForBoundaries[uint64](nil, 0) })
 }
 
 func shuffleTestStats() *plan.Stats {
 	return &plan.Stats{TableCnt: 1000, HashmapStats: &plan.HashMapStats{}}
 }
 
-func TestShouldSkipObjByShuffle(t *testing.T) {
+func TestRangeBoundaries(t *testing.T) {
+	stats := &plan.Stats{TableCnt: 30, HashmapStats: &plan.HashMapStats{
+		Ranges: []float64{-9, -6, -3, 0, 3, 6}, Nullcnt: 9,
+	}}
+	signed, unsigned := RangeBoundaries(types.T_int64, stats, 3)
+	require.Equal(t, []int64{-6, 0}, signed)
+	require.Nil(t, unsigned)
+
+	stats.HashmapStats.Nullcnt = 10
+	signed, _ = RangeBoundaries(types.T_int64, stats, 3)
+	require.Equal(t, []int64{-9, -3}, signed)
+
+	stats.HashmapStats.Ranges = []float64{1, 2, 3, 4, 5, 6}
+	signed, unsigned = RangeBoundaries(types.T_varchar, stats, 3)
+	require.Nil(t, signed)
+	require.Equal(t, []uint64{1, 3}, unsigned)
+	for _, tc := range []struct {
+		typ     types.T
+		buckets int
+	}{{types.T_uint64, 1}, {types.T_uint64, 4}, {types.T_float64, 3}} {
+		signed, unsigned = RangeBoundaries(tc.typ, stats, tc.buckets)
+		require.Nil(t, signed)
+		require.Nil(t, unsigned)
+	}
+	signed, unsigned = RangeBoundaries(types.T_int64, nil, 3)
+	require.Nil(t, signed)
+	require.Nil(t, unsigned)
+}
+
+func TestShouldSkipObject(t *testing.T) {
 	row := types.RandomRowid()
 	stats := objectio.NewObjectStatsWithObjectID(row.BorrowObjectID(), false, false, true)
 	objectio.SetObjectStatsRowCnt(stats, 100)
@@ -239,19 +269,19 @@ func TestShouldSkipObjByShuffle(t *testing.T) {
 	}
 	node.Stats.HashmapStats.Shuffle = true
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
-	rsp := &RangesShuffleParam{
+	rsp := &engine.RangesShuffleParam{
 		Node:  node,
 		CNCNT: 2,
 		CNIDX: 0,
 		Init:  false,
 	}
-	ShouldSkipObjByShuffle(rsp, stats)
+	ShouldSkipObject(rsp, stats)
 	rsp.CNIDX = 1
-	ShouldSkipObjByShuffle(rsp, stats)
+	ShouldSkipObject(rsp, stats)
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Range
 	node.Stats.HashmapStats.ShuffleColMin = 0
 	node.Stats.HashmapStats.ShuffleColMax = 10000
-	ShouldSkipObjByShuffle(rsp, stats)
+	ShouldSkipObject(rsp, stats)
 	zm := index2.NewZM(types.T_int32, 0)
 	bs := make([]byte, 4)
 	binary.LittleEndian.PutUint32(bs, 0)
@@ -259,7 +289,7 @@ func TestShouldSkipObjByShuffle(t *testing.T) {
 	binary.LittleEndian.PutUint32(bs, 10)
 	index2.UpdateZM(zm, bs)
 	objectio.SetObjectStatsSortKeyZoneMap(stats, zm)
-	ShouldSkipObjByShuffle(rsp, stats)
+	ShouldSkipObject(rsp, stats)
 }
 
 func TestShouldSkipAppendableObjByShuffleUsesReplayMemoryOwner(t *testing.T) {
@@ -269,10 +299,10 @@ func TestShouldSkipAppendableObjByShuffleUsesReplayMemoryOwner(t *testing.T) {
 
 	for _, byObjectID := range []bool{false, true} {
 		for cnidx := int32(0); cnidx < 3; cnidx++ {
-			rsp := &RangesShuffleParam{Node: node, CNCNT: 3, CNIDX: cnidx, ShuffleByObjectID: byObjectID}
-			require.True(t, ShouldSkipObjByShuffle(rsp, stats))
+			rsp := &engine.RangesShuffleParam{Node: node, CNCNT: 3, CNIDX: cnidx, ShuffleByObjectID: byObjectID}
+			require.True(t, ShouldSkipObject(rsp, stats))
 			rsp.IsLocalCN = true
-			require.False(t, ShouldSkipObjByShuffle(rsp, stats))
+			require.False(t, ShouldSkipObject(rsp, stats))
 		}
 	}
 }
@@ -313,14 +343,14 @@ func TestIVFObjectIDShuffleAssignsExactlyOneOwner(t *testing.T) {
 
 	owners := 0
 	for cnidx := int32(0); cnidx < 8; cnidx++ {
-		rsp := &RangesShuffleParam{
+		rsp := &engine.RangesShuffleParam{
 			Node:              node,
 			CNCNT:             8,
 			CNIDX:             cnidx,
 			ShuffleByObjectID: true,
 		}
 		stats := objectio.NewObjectStatsWithObjectID(&objectID, false, false, true)
-		if !ShouldSkipObjByShuffle(rsp, stats) {
+		if !ShouldSkipObject(rsp, stats) {
 			owners++
 		}
 	}
@@ -339,15 +369,15 @@ func TestIVFObjectIDShuffleKeepsImmutableHashWhenReplayOwnerDiffers(t *testing.T
 	hashOwner := int32(IVFObjectIDHashToRange(objectID, count))
 	memoryOwner := (hashOwner + 1) % count
 	for cnidx := int32(0); cnidx < count; cnidx++ {
-		rsp := &RangesShuffleParam{
+		rsp := &engine.RangesShuffleParam{
 			Node:              node,
 			CNCNT:             count,
 			CNIDX:             cnidx,
 			IsLocalCN:         cnidx == memoryOwner,
 			ShuffleByObjectID: true,
 		}
-		require.Equal(t, cnidx != hashOwner, ShouldSkipObjByShuffle(rsp, persisted))
-		require.Equal(t, cnidx != memoryOwner, ShouldSkipObjByShuffle(rsp, appendable))
+		require.Equal(t, cnidx != hashOwner, ShouldSkipObject(rsp, persisted))
+		require.Equal(t, cnidx != memoryOwner, ShouldSkipObject(rsp, appendable))
 	}
 }
 
@@ -360,8 +390,8 @@ func TestIVFObjectIDShuffleDoesNotChangeOrdinaryOwnership(t *testing.T) {
 	const cnCount = int32(4)
 	wantOwner := int32(SimpleCharHashToRange(objectID[:], uint64(cnCount)))
 	for cnidx := int32(0); cnidx < cnCount; cnidx++ {
-		rsp := &RangesShuffleParam{Node: node, CNCNT: cnCount, CNIDX: cnidx}
-		require.Equal(t, cnidx != wantOwner, ShouldSkipObjByShuffle(rsp, stats))
+		rsp := &engine.RangesShuffleParam{Node: node, CNCNT: cnCount, CNIDX: cnidx}
+		require.Equal(t, cnidx != wantOwner, ShouldSkipObject(rsp, stats))
 	}
 }
 
@@ -414,13 +444,18 @@ func TestShuffleByZonemap(t *testing.T) {
 	binary.LittleEndian.PutUint32(bs, 10)
 	index2.UpdateZM(zm, bs)
 
-	rsp := &RangesShuffleParam{
+	rsp := &engine.RangesShuffleParam{
 		Node:  node,
 		CNCNT: 2,
 		CNIDX: 0,
 		Init:  false,
 	}
-	shuffleByZonemap(rsp, zm, 2)
+	require.Equal(t, uint64(0), shuffleByZonemap(rsp, zm, 2))
+	// A later object uses this scan's initialized boundaries. A fresh scan
+	// sees the new histogram and assigns the same zone map to the next bucket.
+	node.Stats.HashmapStats.Nullcnt = 500
+	require.Equal(t, uint64(0), shuffleByZonemap(rsp, zm, 2))
+	require.Equal(t, uint64(1), shuffleByZonemap(&engine.RangesShuffleParam{Node: node}, zm, 2))
 }
 
 func TestShuffleByValueExtractedFromZonemap(t *testing.T) {
@@ -439,7 +474,7 @@ func TestShuffleByValueExtractedFromZonemap(t *testing.T) {
 	bs = []byte{59, 24, 224, 7, 119, 160, 58, 21, 5}
 	index2.UpdateZM(zm, bs)
 
-	rsp := &RangesShuffleParam{
+	rsp := &engine.RangesShuffleParam{
 		Node:  node,
 		CNCNT: 3,
 		CNIDX: 0,
@@ -468,7 +503,7 @@ func TestShuffleByValueExtractedFromZonemap(t *testing.T) {
 	packer.EncodeUint64(1)
 	index2.UpdateZM(zm, packer.Bytes())
 
-	rsp = &RangesShuffleParam{
+	rsp = &engine.RangesShuffleParam{
 		Node:  node,
 		CNCNT: 4,
 		CNIDX: 0,
@@ -614,7 +649,7 @@ func TestShuffleByValueExtractedFromZonemapUsesPresetRanges(t *testing.T) {
 	signedPacker.EncodeInt64(10)
 	signedZM := index2.NewZM(types.T_varchar, 0)
 	index2.UpdateZM(signedZM, signedPacker.Bytes())
-	signedRsp := &RangesShuffleParam{
+	signedRsp := &engine.RangesShuffleParam{
 		Node:              makeNode(types.T_int64),
 		Init:              true,
 		ShuffleRangeInt64: []int64{0, 20},
@@ -627,7 +662,7 @@ func TestShuffleByValueExtractedFromZonemapUsesPresetRanges(t *testing.T) {
 	unsignedPacker.EncodeUint64(10)
 	unsignedZM := index2.NewZM(types.T_varchar, 0)
 	index2.UpdateZM(unsignedZM, unsignedPacker.Bytes())
-	unsignedRsp := &RangesShuffleParam{
+	unsignedRsp := &engine.RangesShuffleParam{
 		Node:               makeNode(types.T_uint64),
 		Init:               true,
 		ShuffleRangeUint64: []uint64{0, 20},
@@ -658,19 +693,19 @@ func TestCompositeKeyZonemapDecodeFailureFallsBackToObjectHash(t *testing.T) {
 	const bucketCount = int32(4)
 	owners := 0
 	for cnidx := int32(0); cnidx < bucketCount; cnidx++ {
-		rsp := &RangesShuffleParam{
+		rsp := &engine.RangesShuffleParam{
 			Node:  node,
 			CNCNT: bucketCount,
 			CNIDX: cnidx,
 		}
-		if !ShouldSkipObjByShuffle(rsp, stats) {
+		if !ShouldSkipObject(rsp, stats) {
 			owners++
 		}
 	}
 	require.Equal(t, 1, owners)
 
-	rsp := &RangesShuffleParam{Node: node, CNCNT: bucketCount}
-	idx := CalcRangeShuffleIDXForObj(rsp, stats, int(bucketCount))
+	rsp := &engine.RangesShuffleParam{Node: node, CNCNT: bucketCount}
+	idx := ObjectRangeBucket(rsp, stats, int(bucketCount))
 	objID := stats.ObjectLocation().ObjectId()
 	require.Equal(t, SimpleCharHashToRange(objID[:], uint64(bucketCount)), idx)
 
@@ -701,16 +736,4 @@ func TestCompositeKeyZonemapDecodeFailureFallsBackToObjectHash(t *testing.T) {
 	require.False(t, ok)
 	_, ok = getRangeShuffleIndexForValuesExtractedFromZMSignedSlice([]int64{1}, zm, types.T_float64)
 	require.False(t, ok)
-}
-
-func TestEstimatedRowsInt64(t *testing.T) {
-	for _, tc := range []struct {
-		rows float64
-		want int64
-	}{
-		{0, 0}, {5.75, 5}, {-1, 0}, {math.NaN(), 0},
-		{float64(^uint64(0)), math.MaxInt64}, {math.Inf(1), math.MaxInt64},
-	} {
-		require.Equal(t, tc.want, EstimatedRowsInt64(tc.rows))
-	}
 }
