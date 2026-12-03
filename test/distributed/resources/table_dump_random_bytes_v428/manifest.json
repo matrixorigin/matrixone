@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "pr33552_legacy",
+  "source_table": "legacy_narrow",
+  "create_sql": "create table legacy_narrow (id int primary key, n tinyint, bytes smallint, constraint len_check check (length(random_bytes(bytes)) \u003e n))",
+  "schema_hash": "f509bff26eb5c6e40a71726bd31fefc6a74935f8cb7c78ffc464a99380018e10",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "legacy_narrow",
+      "schema_hash": "f509bff26eb5c6e40a71726bd31fefc6a74935f8cb7c78ffc464a99380018e10",
+      "objects": [
+        {
+          "name": "01a23539-f80d-719f-ba5c-63b2a58b4e57_00000",
+          "stats": "AaI1OfgNcZ+6XGOypYtOVwAAMDFhMjM1MzktZjgwZC03MTlmLWJhNWMtNjNiMmE1OGI0ZTU3XzAwMDAwAbIBAAB1AQAALwYAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FmcDAAC+CAAAAg==",
+          "tombstone": false,
+          "size": 871,
+          "sha256": "1ab49125ca8c1c41ebc9a3371676e5183e55d3fe4933710892a27e05d86b6f54",
+          "fixture_path": "objects/01a23539-f80d-719f-ba5c-63b2a58b4e57_00000"
+        }
+      ]
+    }
+  ]
+}

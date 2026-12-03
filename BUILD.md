@@ -33,6 +33,10 @@ Before building MatrixOne, ensure you have the following installed:
    - [CMake Installation](https://cmake.org/download)
    - Verify: `cmake --version`
 
+7. **bzip2** (required to extract the jemalloc `.tar.bz2` archive)
+   - On Debian/Ubuntu, run `sudo apt install bzip2`. On Fedora/RHEL, run `sudo dnf install bzip2`.
+   - Verify: `command -v bzip2`
+
 ---
 
 ## Building MatrixOne

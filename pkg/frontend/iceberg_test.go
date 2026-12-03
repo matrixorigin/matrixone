@@ -361,7 +361,9 @@ func TestIcebergP1P2SystemTablesAreInitializedForNewTenants(t *testing.T) {
 	} {
 		require.Contains(t, predefinedTables, table.name)
 		require.Contains(t, createSqls, table.ddl)
-		require.NotContains(t, dropSqls, "drop table if exists mo_catalog."+table.name+";")
-		require.Contains(t, dropIcebergSqls, "drop table if exists mo_catalog."+table.name+";")
+		for _, sql := range dropSqls {
+			require.NotContains(t, sql, "mo_catalog."+table.name)
+		}
+		require.Contains(t, dropIntegrationTables, table.name)
 	}
 }

@@ -16,17 +16,23 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +62,42 @@ func TestWorkspaceAllocationIndependentClose(t *testing.T) {
 	w.Free(wmp)
 	clone.closeWorkspaceAllocation()
 	require.Zero(t, budget.AggregateUsed())
+}
+
+// Engine.New gives every transaction a process with only the SHARED file
+// service. Opening the workspace account there must not look up LOCAL: the
+// failed lookup is reported as an error for every writing transaction.
+func TestWorkspaceAllocationSharedOnlyFileService(t *testing.T) {
+	shared, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	proc := testutil.NewProcess(t, testutil.WithFileService(shared))
+
+	var lookups atomic.Int32
+	reporter := errutil.GetReportErrorFunc()
+	defer errutil.SetErrorReporter(reporter)
+	errutil.SetErrorReporter(func(ctx context.Context, err error, depth int) {
+		// The reported error is wrapped with its context.
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) && moErr.ErrorCode() == moerr.ErrNoService {
+			lookups.Add(1)
+		}
+		reporter(ctx, err, depth)
+	})
+
+	// Prove the reporter observes the failure this test guards against.
+	_, err = fileservice.Get[fileservice.FileService](proc.GetFileService(), defines.LocalFileServiceName)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoService))
+	require.Equal(t, int32(1), lookups.Swap(0))
+
+	txn := &Transaction{proc: proc}
+	defer txn.closeWorkspaceAllocation()
+	v, vmp, err := txn.newWorkspaceVector(types.T_int64.ToType())
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendFixed(v, int64(42), false, vmp))
+	require.Positive(t, txn.workspaceAccount.Snapshot().Used)
+	v.Free(vmp)
+	require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+	require.Zero(t, lookups.Load())
 }
 
 func TestWorkspaceAllocationConcurrentInitialization(t *testing.T) {

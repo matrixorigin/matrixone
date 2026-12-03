@@ -143,7 +143,7 @@ func CompareStringValues(typ Type, left, right []byte) int {
 	)
 }
 
-// CompareStringOrderValues is the comparator used by SQL ORDER BY consumers.
+// StringOrderCompare returns the comparator used by SQL ORDER BY consumers.
 // utf8mb4_general_ci orders by its case-folded weights so mixed-case text
 // interleaves the way MySQL's _ci collation requires; scalar equality for
 // that identity deliberately keeps the historical byte domain. Native Unicode
@@ -151,12 +151,12 @@ func CompareStringValues(typ Type, left, right []byte) int {
 // legacy identities keep the historical raw-byte order so TopN/merge ordering
 // stays aligned with full sort and peer partitioning; physical/storage
 // callers keep their existing raw-byte contract as well.
-func CompareStringOrderValues(typ Type, left, right []byte) int {
+func StringOrderCompare(typ Type) func(left, right []byte) int {
 	if typ.Charset == CharsetUTF8 {
-		return collation.CompareGeneralCI(left, right)
+		return collation.CompareGeneralCI
 	}
 	if !IsUnicodeCollation(typ.Charset) {
-		return bytes.Compare(left, right)
+		return bytes.Compare
 	}
-	return CompareStringValues(typ, left, right)
+	return func(left, right []byte) int { return CompareStringValues(typ, left, right) }
 }

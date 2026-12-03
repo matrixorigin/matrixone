@@ -59,6 +59,34 @@ function inventory(text) {
   return records;
 }
 
+function assertRuntimePlannerBoundary(records) {
+  const module = 'github.com/matrixorigin/matrixone';
+  const planner = `${module}/pkg/sql/plan`;
+  const queue = ['vm/engine/readutil', 'vm/engine/disttae/cache', 'sql/colexec/shuffle']
+    .map(pkg => `${module}/pkg/${pkg}`);
+  const parent = new Map(queue.map(id => [id, null]));
+  const imports = new Map(records.map(record => [record.id, record.imports]));
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i];
+    if (id === planner) {
+      const chain = [];
+      for (let next = id; next; next = parent.get(next)) chain.unshift(next.slice(module.length + 1));
+      throw new Error(`runtime package imports the SQL planner: ${chain.join(' -> ')}`);
+    }
+    for (const dep of imports.get(id) || []) {
+      if (!imports.has(dep) || parent.has(dep)) continue;
+      parent.set(dep, id);
+      queue.push(dep);
+    }
+  }
+}
+
+// The optools Go tests exercise these shell scripts. The SCA Make recipes
+// and analyzers do not source them. Keep other build/CI scripts on full SCA.
+const raceRunnerScripts = new Set([
+  'optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_process.bash', 'optools/ut_link_gate.sh',
+]);
+
 function goChanges(files, report = () => {}) {
   if (!files?.length) { report('no verified changed inputs'); return null; }
   const changed = [];
@@ -66,6 +94,9 @@ function goChanges(files, report = () => {}) {
     if (file.status === 'T') { report(`file type changed: ${JSON.stringify(file.filename.slice(0, 200))}`); return null; }
     if (/^pkg\/.*\.go$/.test(file.filename) &&
         !/(^|\/)(testdata|fixtures)\//i.test(file.filename)) {
+      changed.push(file.filename);
+    } else if (/^optools\/[^/]+_test\.go$/.test(file.filename) ||
+               (file.status === 'M' && raceRunnerScripts.has(file.filename))) {
       changed.push(file.filename);
     } else if (!['docs', 'bvt'].includes(category(file.filename))) {
       report(`input requires full analysis: ${JSON.stringify(file.filename.slice(0, 200))}`);
@@ -173,6 +204,7 @@ function plan({ cwd = process.cwd(), env = process.env, run = execFileSync } = {
     env: { ...env, GOWORK: 'off' }, stdio: ['ignore', 'pipe', 'inherit'],
   });
   const records = inventory(text);
+  assertRuntimePlannerBoundary(records);
   const report = reason => console.error(`SCA full-scan reason: ${reason}`);
   const local = env.SCA_LOCAL_BASE;
   let files = null;
@@ -218,4 +250,4 @@ if (require.main === module) {
     process.exitCode = 1;
   }
 }
-module.exports = { goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };
+module.exports = { assertRuntimePlannerBoundary, goChanges, inventoryFields, inventory, localChanges, selectPackages, plan };

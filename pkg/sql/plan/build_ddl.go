@@ -2734,14 +2734,7 @@ func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
 	}
 	dstChecks := make([]*plan.CheckDef, len(src.Checks))
 	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
-			continue
-		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
-		}
+		dstChecks[i] = deepCopyCheckDef(srcCheck)
 	}
 	ct.GetTableDef().Checks = dstChecks
 }
@@ -2788,7 +2781,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2820,7 +2813,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -4498,7 +4491,20 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
+	ordinals, replayChecks := TableDumpSchemaReplay(ctx.GetContext())
+	checkTableName := createTable.TableDef.Name
+	var checkNames *tableDumpCheckNameAllocator
+	if replayChecks && len(pendingChecks) != 0 {
+		checkNames = newTableDumpCheckNameAllocator(checkTableName, nil)
+		for i, check := range pendingChecks {
+			if check.name == "" || ordinals.IsLegacyGenerated(i, check.name) {
+				checkNames.reserve("", ordinals.ForCheck(i))
+			} else {
+				checkNames.reserve(check.name, 0)
+			}
+		}
+	}
+	for position, check := range pendingChecks {
 		if !check.enforced {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
@@ -4520,14 +4526,20 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 		}
 		checkName := check.name
-		if checkName == "" {
+		var generatedOrdinal uint32
+		if checkName == "" || ordinals.IsLegacyGenerated(position, checkName) {
 			// Unnamed CHECKs are named <table>_chk_<n>, unique to the owning
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
-			checkName = nextUnnamedCheckConstraintName(createTable.TableDef)
+			generatedOrdinal = ordinals.ForCheck(position)
+			if checkNames == nil {
+				checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
+			} else {
+				checkName, generatedOrdinal = checkNames.allocate(generatedOrdinal)
+			}
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {
 			return err
 		}
 	}
@@ -4919,10 +4931,14 @@ func ctasNeedsExplicitSourceProjection(cols, sourceCols []*ColDef) bool {
 	return false
 }
 
-// nextUnnamedCheckConstraintName names an unnamed CHECK the way MySQL does:
-// <table>_chk_<ordinal> counting this table's CHECK definitions from one.
-func nextUnnamedCheckConstraintName(tableDef *TableDef) string {
-	return fmt.Sprintf("%s_chk_%d", tableDef.Name, len(tableDef.Checks)+1)
+// LegacyGeneratedCheckName is the spelling stored by released catalogs.
+func LegacyGeneratedCheckName(ordinal uint32) string {
+	return fmt.Sprintf("__mo_chk_%d", ordinal)
+}
+
+// AutoCheckConstraintName names an unnamed CHECK by its one-based position.
+func AutoCheckConstraintName(tableName string, ordinal int) string {
+	return fmt.Sprintf("%s_chk_%d", tableName, ordinal)
 }
 
 // Ordinary data-branch clones also run through ExecRestore, which sets both
@@ -4962,7 +4978,8 @@ func renameCheckConstraintsForClone(tableDef *plan.TableDef) {
 		if check == nil {
 			continue
 		}
-		check.Name = fmt.Sprintf("%s_chk_%d", tableDef.Name, i+1)
+		check.Name = AutoCheckConstraintName(tableDef.Name, i+1)
+		check.GeneratedNameOrdinal = uint32(i + 1)
 	}
 }
 
@@ -4972,13 +4989,14 @@ func appendCheckDef(
 	name string,
 	astExpr tree.Expr,
 	columnPos int,
+	generatedOrdinal uint32,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
 	}
 	checkName := name
 	if checkName == "" {
-		checkName = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
@@ -4993,7 +5011,7 @@ func appendCheckDef(
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
-			if err := validateCheckExpr(ctx.GetContext(), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
@@ -5003,6 +5021,7 @@ func appendCheckDef(
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
+				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
 				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
@@ -5089,7 +5108,7 @@ func appendCheckDef(
 		}
 	}
 	if name == "" {
-		name = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
 		return err
@@ -5100,9 +5119,10 @@ func appendCheckDef(
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
-		Name:      name,
-		Check:     checkExpr,
-		OriginSql: originSQL,
+		Name:                 name,
+		Check:                checkExpr,
+		OriginSql:            originSQL,
+		GeneratedNameOrdinal: generatedOrdinal,
 	})
 	return nil
 }
@@ -5256,10 +5276,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		// CHECK binding wraps each ENUM/SET column reference with the
-		// deterministic display conversions; exactly those wrapper nodes pass
-		// the gate while every other volatile function keeps its rejection.
-		if err := checkExprForVolatileFuncWithDisplayConversions(ctx, expr, true); err != nil {
+		if err := checkSchemaExprForVolatileFunc(ctx, expr, true); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",
@@ -7690,19 +7707,11 @@ func formatTreeNode(opt tree.NodeFormatter) string {
 	return ft.String()
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef *TableDef) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 	databaseName := string(stmt.Table.SchemaName)
 	if databaseName == "" {
 		databaseName = ctx.DefaultDatabase()
-	}
-
-	_, tableDef, err := ctx.Resolve(databaseName, tableName, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx.GetContext(), databaseName, tableName)
 	}
 
 	if tableDef.IsTemporary {

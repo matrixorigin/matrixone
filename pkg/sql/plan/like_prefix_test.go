@@ -17,19 +17,21 @@ package plan
 import (
 	"bytes"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -810,7 +812,7 @@ func TestRangeAlternativeLiteralStringINTotality(t *testing.T) {
 		data, err := values.MarshalBinary()
 		require.NoError(t, err)
 		left := &planpb.Expr{Typ: makePlan2Type(&typ), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 7}}}
-		expr := MakeInExpr(builder.GetContext(), left, int32(values.Length()), data, false)
+		expr := sqlutil.MakeInExpr(builder.GetContext(), left, int32(values.Length()), data, false)
 		expr.GetF().Args[1].GetVec().StringSource = uint32(types.StringSourceLiteral)
 		return expr
 	}

@@ -44,8 +44,7 @@ Require a design when the feature/refactor does any of the following:
   persistent state, configuration semantics, or compatibility contract;
 - adds or materially changes a distributed protocol, state machine, concurrency
   or lifecycle model, retry/idempotency behavior, or failure-recovery protocol;
-- affects upgrade, migration, restart, backup, or restore of persisted state
-  (shutdown upgrade only; see [upgrade-compatibility.md](upgrade-compatibility.md));
+- affects upgrade, migration, restart, backup, or restore of persisted state;
 - changes authentication, authorization, tenant isolation, secrets, or another
   security boundary;
 - introduces a background worker, cache, queue, scheduler, resource controller,
@@ -142,10 +141,8 @@ following areas that apply.
 
 ### Compatibility, delivery, and operations
 
-- Cover upgrade, migration, backup/restore, and restart where persisted state is
-  involved. Upgrade is shutdown-only: in-cluster mixed-version operation,
-  downgrade, and per-feature protocol gates are out of scope
-  ([upgrade-compatibility.md](upgrade-compatibility.md)).
+- When the design changes a released contract, identify the consumer and the
+  proof needed at implementation review using the [upgrade contract](upgrade-compatibility.md).
 - Define the defaults and applicable rollout, diagnostics, failure containment,
   and recovery. Show what an operator observes on failure and after recovery,
   including bounds on repeated logs or retries where relevant.

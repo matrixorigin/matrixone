@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1092,8 +1093,8 @@ func (t *combinedTxnTable) AlterTable(ctx context.Context, c *engine.ConstraintD
 	return t.primary.AlterTable(ctx, c, reqs)
 }
 
-func (t *combinedTxnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	panic("not implemented")
+func (t *combinedTxnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return t.primary.RenameAsReplacement(ctx, source)
 }
 
 func (t *combinedTxnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
@@ -1126,6 +1127,10 @@ func (t *combinedTxnTable) DelTableDef(context.Context, engine.TableDef) error {
 
 func (t *combinedTxnTable) GetTableID(ctx context.Context) uint64 {
 	return t.primary.GetTableID(ctx)
+}
+
+func (t *combinedTxnTable) GetTableIdentity() defines.TableIdentity {
+	return t.primary.GetTableIdentity()
 }
 
 func (t *combinedTxnTable) GetTableName() string {

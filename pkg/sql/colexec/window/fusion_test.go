@@ -128,3 +128,35 @@ func TestFusedWindowIndependentStateAndReset(t *testing.T) {
 		})
 	}
 }
+
+// A consumer may stop after one chunk. Even a later slot must reject a bad
+// offset at the end of the materialized partition before exposing any rows.
+func TestFusedWindowChecksLaterOffsetBeforeOutput(t *testing.T) {
+	proc := newWindowSpillProcess(t)
+	arg := &Window{WinSpecList: []*plan.Expr{makeFirstValueWindowSpec(), makeLeadWindowSpec()},
+		Aggs: []aggexec.AggFuncExecExpression{
+			makeValueWindowAggExpr("first_value"),
+			aggexec.MakeAggFunctionExpression(0, false, []*plan.Expr{newColExpr(0), newColExpr(1)}, nil),
+		},
+	}
+	child := colexec.NewMockOperator()
+	arg.AppendChild(child)
+	t.Cleanup(func() {
+		arg.Free(proc, true, nil)
+		colexec.FreeMockChildren(arg)
+		child.Free(proc, true, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	input := batch.NewWithSize(2)
+	child.WithBatchs([]*batch.Batch{input})
+	values := make([]int32, colexec.DefaultBatchSize+1)
+	input.Vecs[0] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+	values[len(values)-1] = -1
+	input.Vecs[1] = testutil.MakeInt32Vector(values, nil, proc.Mp())
+	input.SetRowCount(len(values))
+	require.NoError(t, arg.Prepare(proc))
+	result, err := vm.Exec(arg, proc)
+	require.ErrorContains(t, err, "Incorrect arguments")
+	require.Nil(t, result.Batch)
+}

@@ -282,7 +282,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 			if tc.name == "timezone" {
 				col := source.Cols[1]
 				item := tableDumpExpression{kind: "default", name: col.Name, col: col, expr: col.Default.Expr, origin: col.Default.OriginString}
-				stmt, _, visit, err := parseTableDumpExpression(reading, item.origin, tableDumpParserModesForOrigin(item.origin)[0])
+				stmt, _, visit, err := parseTableDumpExpression(reading, item.origin, TableDumpParserModesForOrigin(item.origin)[0])
 				require.NoError(t, err)
 				stmt.Free()
 				// Two cheap era probes fit; the first alternate session must hit

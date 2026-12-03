@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 // applyScanOrder considers a bounded Sort together with its input before filter-only
@@ -125,7 +126,7 @@ func blockTopLimit(limit, offset *plan.Expr) *plan.Expr {
 }
 
 func (builder *QueryBuilder) orderedCoveringIndex(scan, sort *plan.Node, positions []int32, refs map[[2]int32]int) *plan.IndexDef {
-	if len(scan.TableDef.Indexes) == 0 || GetSortOrder(scan.TableDef, positions[0]) == 0 {
+	if len(scan.TableDef.Indexes) == 0 || sqlutil.GetSortOrder(scan.TableDef, positions[0]) == 0 {
 		return nil
 	}
 	n, ok := getLiteralUint64(blockTopLimit(sort.Limit, sort.Offset))

@@ -253,21 +253,23 @@ set experimental_ivf_index = 1;
 set probe_limit = 1;
 set enable_vector_auto_mode_by_default = 1;
 
--- Test 6.1: Default auto mode (should trigger fallback/retry internally)
--- Even though no mode is specified in SQL, it SHOULD return 999 because auto mode is default
+-- Test 6.1: With AUTO enabled, ordinary SQL and ranking without a mode
+-- both return the only qualifying row.
 select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1;
-select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1;
+select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1 by rank with option 'nprobe=1';
 
 -- Test 6.2: Override session default with explicit mode
 -- Explicit 'post' should return empty despite session default being 'auto'
 select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1 by rank with option 'mode=post';
 
 set enable_vector_auto_mode_by_default = 0;
--- Test 6.3: Back to default (post)
-select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1;
+-- Test 6.3: Default ranking returns to POST. Ordinary SQL must still qualify
+-- rows before LIMIT, so it returns 999 regardless of the default rank mode.
+select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1 by rank with option 'nprobe=1';
 select id from t_phase6 where filter_col = 1 order by l2_distance(vec, '[0,0,0]') limit 1;
 
--- The same parameterized handle must follow successful mode changes as well.
+-- The same parameterized SQL handle must preserve eligibility across mode
+-- changes (and repeated execution in each mode).
 set @vector_filter = 1;
 set enable_vector_auto_mode_by_default = 1;
 prepare vector_default_modes from 'select id from t_phase6 where filter_col = ? order by l2_distance(vec, ''[0,0,0]'') limit 1';
@@ -279,6 +281,15 @@ execute vector_default_modes using @vector_filter;
 set enable_vector_auto_mode_by_default = 1;
 execute vector_default_modes using @vector_filter;
 deallocate prepare vector_default_modes;
+
+-- The ranking handle does inherit the changed default: AUTO, POST, AUTO.
+prepare vector_rank_default_modes from 'select id from t_phase6 where filter_col = ? order by l2_distance(vec, ''[0,0,0]'') limit 1 by rank with option ''nprobe=1''';
+execute vector_rank_default_modes using @vector_filter;
+set enable_vector_auto_mode_by_default = 0;
+execute vector_rank_default_modes using @vector_filter;
+set enable_vector_auto_mode_by_default = 1;
+execute vector_rank_default_modes using @vector_filter;
+deallocate prepare vector_rank_default_modes;
 set enable_vector_auto_mode_by_default = 0;
 
 -- =============================================================================

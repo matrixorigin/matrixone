@@ -56,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1306,7 +1307,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			//if need to shuffle objects
-			if plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			objRelData.AppendObj(&obj.ObjectStats)
@@ -1369,8 +1370,8 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 			logutil.Info(
 				"txn.table.ranges.log",
 				zap.String("name", tbl.tableDef.Name),
-				zap.String("exprs", plan2.FormatExprs(
-					rangesParam.BlockFilters, plan2.FormatOption{
+				zap.String("exprs", util.FormatExprs(
+					rangesParam.BlockFilters, util.FormatOption{
 						ExpandVec: false,
 						MaxDepth:  5,
 					},
@@ -1482,9 +1483,9 @@ func (tbl *txnTable) rangesOnePart(
 		logutil.Info(
 			"SLOW-RANGES:",
 			zap.String("table", tbl.tableDef.Name),
-			zap.String("exprs", plan2.FormatExprs(
+			zap.String("exprs", util.FormatExprs(
 				rangesParam.BlockFilters,
-				plan2.FormatOption{
+				util.FormatOption{
 					ExpandVec:       true,
 					ExpandVecMaxLen: 2,
 					MaxDepth:        5,
@@ -1560,7 +1561,7 @@ func (tbl *txnTable) rangesOnePart(
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-			if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			var meta objectio.ObjectDataMeta
@@ -2029,6 +2030,23 @@ func validateReplaceDefVersion(current uint32, replaceDef *api.AlterTableReplace
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+	return tbl.alterTable(ctx, c, reqs, tbl.owner)
+}
+
+// RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
+func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	original := unwrapTxnTable(source)
+	if original == nil {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY requires a disttae source relation, got %T", source)
+	}
+	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
+		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
+	}
+	req := api.NewRenameTableReq(tbl.db.databaseId, tbl.tableId, tbl.tableName, original.tableName)
+	return tbl.alterTable(ctx, nil, []*api.AlterTableReq{req}, original.owner)
+}
+
+func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	tbl.getTxn().beginCatalogMutation()
 	defer tbl.getTxn().endCatalogMutation()
 	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
@@ -2064,6 +2082,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
+	oldOwner := tbl.owner
 	oldCreateSQL := tbl.createSql
 	olddefs := tbl.defs
 	oldVersion := tbl.version
@@ -2083,6 +2102,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	txn := tbl.getTxn()
 	restore := func() {
+		tbl.owner = oldOwner
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -2144,11 +2164,17 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
 			rename := req.GetRenameTable()
-			structuredChecks := false
-			for _, check := range tbl.extraInfo.Checks {
-				structuredChecks = structuredChecks || check != nil
-			}
-			if !structuredChecks && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) {
+			if slices.ContainsFunc(tbl.extraInfo.Checks, func(c *plan.CheckDef) bool { return c != nil }) {
+				// The original CREATE can prove a released anonymous CHECK only
+				// while it still names this table. Persist that proof with the rename.
+				source := &plan.TableDef{
+					Name: tbl.tableName, DbName: tbl.db.databaseName,
+					Createsql: tbl.createSql, Checks: tbl.extraInfo.Checks,
+				}
+				source = plan2.RecoverGeneratedCheckOrdinals(ctx, source)
+				tbl.extraInfo.Checks = plan2.RenameTableCheckConstraintNames(ctx, source, rename.OldName, rename.NewName)
+				rename.Checks = api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
+			} else if tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel {
 				createSQL, err := plan2.RenameLegacyCheckConstraintNames(ctx, tbl.createSql, rename.OldName, rename.NewName)
 				if err != nil {
 					return err
@@ -2163,13 +2189,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
-			// Generated CHECK names (<table>_chk_<n>) follow the table they were
-			// generated for. Without this the renamed table keeps owning the old
-			// table's generated names, and recreating a table under the old name
-			// trips ER_CHECK_CONSTRAINT_DUP_NAME (3822).
-			tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(
-				tbl.extraInfo.Checks, rename.OldName, rename.NewName,
-			)
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
 			replaceDefReq = req
@@ -2270,9 +2289,9 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	var preservedOwnership *tableCatalogOwnership
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: owner}
 	if replaceDefReq != nil && replaceDefReq.GetReplaceDef().GetPreserveOwnership() {
-		preservedOwnership = &tableCatalogOwnership{
+		ownership = tableCatalogOwnership{
 			creator:     replaceDefReq.GetReplaceDef().GetPreservedCreator(),
 			owner:       replaceDefReq.GetReplaceDef().GetPreservedOwner(),
 			createdTime: types.Timestamp(replaceDefReq.GetReplaceDef().GetPreservedCreatedTime()),
@@ -2283,10 +2302,11 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	// the hidden-table name would leave the old row and insert a duplicate.
 	if err := tbl.db.createWithID(
 		ctx, tbl.tableName, tbl.tableId, tbl.logicalId, true,
-		tbl.defs, !createdInTxn, tbl.extraInfo, preservedOwnership,
+		tbl.defs, !createdInTxn, tbl.extraInfo, ownership,
 	); err != nil {
 		return err
 	}
+	tbl.owner = ownership.owner
 	if createdInTxn {
 		// 3. adjust writes for the table
 		txn.Lock()
@@ -2295,17 +2315,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	}
 
 	return nil
-}
-
-func (tbl *txnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	if tbl.db.op.IsSnapOp() {
-		return moerr.NewInternalErrorNoCtx("cannot rename table in snapshot operation")
-	}
-	req := &api.AlterTableReq{}
-	if err := req.Unmarshal(constraint[0]); err != nil {
-		return err
-	}
-	return tbl.AlterTable(ctx, nil, []*api.AlterTableReq{req})
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {
@@ -2769,6 +2778,14 @@ func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {
 	return tbl.tableId
+}
+
+func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
+	logicalID := tbl.logicalId
+	if logicalID == 0 {
+		logicalID = tbl.tableId
+	}
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.
@@ -3476,7 +3493,7 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	bytes, _ := keys.MarshalBinary()
 	colExpr := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), tbl.tableDef.Pkey.PkeyColName)
-	inExpr := plan2.MakeInExpr(
+	inExpr := util.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(keys.Length()),

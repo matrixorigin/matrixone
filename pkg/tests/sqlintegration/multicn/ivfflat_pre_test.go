@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
+
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -31,17 +33,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
+func TestIvfflatPreSingleRoundAcrossCNs(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIvfflatPreSingleRoundAcrossCNs(t, cluster)
+	})
+}
+
+func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(ctx))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	peer, err := cluster.GetCNService(1)
@@ -51,7 +56,7 @@ func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
 	refresher := inventory.(clusterservice.AuthoritativeRefresher)
 	updater := inventory.(clusterservice.CNWorkStateUpdaterWithContext)
 	var peerAddress string
-	waitWorkers := func(want int) {
+	waitWorkers := func(t *testing.T, want int) {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			if refresher.Refresh(ctx) != nil {
@@ -70,13 +75,13 @@ func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
 			return count == want
 		}, 30*time.Second, 100*time.Millisecond)
 	}
-	waitWorkers(2)
+	waitWorkers(t, 2)
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	defer func() { assert.NoError(t, db.Close()) }()
 	conn, err := db.Conn(ctx)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	defer func() { assert.NoError(t, conn.Close()) }()
 
 	exec := func(statement string) {
 		t.Helper()
@@ -89,7 +94,7 @@ func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, statement, args...).Scan(&value), statement)
 		return value
 	}
-	query := func(statement string) []string {
+	query := func(t *testing.T, statement string) []string {
 		t.Helper()
 		rows, err := conn.QueryContext(ctx, statement)
 		require.NoError(t, err, statement)
@@ -104,19 +109,19 @@ func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
 		return values
 	}
 
-	const schema = "ivf_pre_full_page"
+	const schema = "ivf_pre_single_round"
 	exec("create database " + schema)
-	t.Cleanup(func() {
+	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 		defer stop()
 		_, err := conn.ExecContext(cleanup, "drop database "+schema)
-		require.NoError(t, err)
-	})
+		assert.NoError(t, err)
+	}()
 	exec("use " + schema)
 	exec("set experimental_ivf_index=1")
-	exec("create table docs(id bigint primary key, category int not null, v vecf32(2))")
+	exec("create table docs(id bigint primary key, category int not null, eligible int not null, v vecf32(2))")
 	// Train two well-separated centroids without any matching rows.
-	exec("insert into docs select result+100,0,if(result<=128,'[0,0]','[100,0]') from generate_series(1,256,1) g")
+	exec("insert into docs select result+100,0,0,if(result<=128,'[0,0]','[100,0]') from generate_series(1,256,1) g")
 	exec("create index idx using ivfflat on docs(v) lists=2 op_type 'vector_l2_ops' include(category)")
 	entries := scalar("select distinct i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname='docs' and i.name='idx' and i.algo_table_type='entries'")
 	target := schema + "." + entries
@@ -159,50 +164,91 @@ func TestIvfflatPreFullPageAcrossCNs(t *testing.T) {
 		num, err := strconv.ParseUint(offset, 10, 16)
 		require.NoError(t, err)
 		objectID := objectio.NewObjectidWithSegmentIDAndNum((*objectio.Segmentid)(&id), uint16(num))
-		return plan.IVFObjectIDHashToRange(*objectID, 2)
+		return shuffle.IVFObjectIDHashToRange(*objectID, 2)
 	}
 	flushOwner(0)
-	// Both initial matches land in one immutable object. The query is closer
-	// to their centroid, but the other list has better individual matches.
-	exec("insert into docs values (1,1,'[30,0]'),(2,1,'[29,0]')")
-	firstOwner := flushOwner(2)
-	var farMatches []string
+
+	// Match in both lists. The first list must have persisted matches on
+	// both owners, and the second list must have a row that a retry could add.
+	exec("insert into docs values (1000,1,1,'[100,0]')")
+	flushOwner(1)
+	exec("insert into docs values (1,1,1,'[1,0]')")
+	firstOwner := flushOwner(1)
+	want := []string{"1"}
 	split := false
-	for i := range 16 {
-		id := 1000 + i
-		exec(fmt.Sprintf("insert into docs values (%d,1,'[51,%d]')", id, i))
-		farMatches = append(farMatches, strconv.Itoa(id))
+	for id := 2; id <= 33; id++ {
+		exec(fmt.Sprintf("insert into docs values (%d,1,1,'[%d,0]')", id, id))
+		want = append(want, strconv.Itoa(id))
 		if flushOwner(1) != firstOwner {
 			split = true
 			break
 		}
 	}
-	require.True(t, split, "persisted matches from the next list must reach the other CN")
+	require.True(t, split, "the initial list must have matching objects on both CNs")
+
+	// Keep the uncovered predicate above the small-domain exact-search cutoff
+	// without changing the initial list's expected page.
+	exec("insert into docs select result+1000,0,1,'[100,0]' from generate_series(1,101,1) g")
+	flushOwner(0)
+	// Persist the base-table rows so row-fetch costing sees the qualifying data.
+	scalar("select mo_ctl('dn','flush',?)", schema+".docs")
+	require.Equal(t, strconv.Itoa(len(want)+102), scalar("select count(*) from docs where eligible=1"))
 
 	oldForce := plan.GetForceScanOnMultiCN()
 	plan.SetForceScanOnMultiCN(true)
-	t.Cleanup(func() { plan.SetForceScanOnMultiCN(oldForce) })
-	const fullPage = "select id from docs where category=1 order by l2_distance(v,'[49,0]') limit 2 by rank with option 'mode=pre', 'nprobe=1'"
-	const uncapped = "select id from docs order by l2_distance(v,'[49,0]') limit 2 by rank with option 'mode=post', 'nprobe=2'"
-	checkFullPage := func(t *testing.T) {
+	defer plan.SetForceScanOnMultiCN(oldForce)
+	checkPages := func(t *testing.T, workers int) {
 		t.Helper()
-		require.Equal(t, []string{"1", "2"}, query(fullPage))
-		explain := strings.Join(query("explain analyze "+fullPage), "\n")
-		require.Contains(t, explain, "Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1")
+		for _, filter := range []struct {
+			name                string
+			predicate           string
+			requireVectorFilter bool
+		}{
+			{name: "include", predicate: "category=1"},
+			{name: "membership", predicate: "eligible=1", requireVectorFilter: true},
+		} {
+			t.Run(filter.name, func(t *testing.T) {
+				for _, page := range []struct {
+					name  string
+					limit int
+				}{
+					{name: "full", limit: len(want)},
+					{name: "short", limit: len(want) + 1},
+				} {
+					t.Run(page.name, func(t *testing.T) {
+						statement := fmt.Sprintf("select id from docs where %s order by l2_distance(v,'[0,0]') limit %d by rank with option 'mode=pre', 'nprobe=1'", filter.predicate, page.limit)
+						require.Equal(t, want, query(t, statement))
+						explain := strings.Join(query(t, "explain analyze "+statement), "\n")
+						require.Contains(t, explain, fmt.Sprintf("Vector Index Execution: search_count=1 readers=%d ", workers))
+						require.Regexp(t, `NProbe: 1\b`, explain)
+						if filter.requireVectorFilter {
+							require.Regexp(t, `Vector Index Scan on idx[^\n]*\n[^\n]*Analyze:[^\n]*\n[ \t]*Runtime Filter Probe:`, explain)
+						}
+						require.Regexp(t, `Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1 [^\n]*empty_rounds=0\b`, explain)
+						if workers == 2 {
+							physical := strings.Join(query(t, "explain phyplan analyze "+statement), "\n")
+							require.Contains(t, physical, peerAddress)
+						}
+					})
+				}
+			})
+		}
 	}
 
-	// Use the same data and ingress, changing only whether the peer can execute.
-	require.NoError(t, updater.DebugUpdateCNWorkStateWithContext(ctx, peer.ServiceID(), int(metadata.WorkState_Draining)))
-	waitWorkers(1)
-	t.Run("one CN", checkFullPage)
-	require.NoError(t, updater.DebugUpdateCNWorkStateWithContext(ctx, peer.ServiceID(), int(metadata.WorkState_Working)))
-	waitWorkers(2)
+	// Restore the peer before returning the shared fixture, even on failure.
 	require.NotEmpty(t, peerAddress)
-	require.Contains(t, strings.Join(query("explain phyplan analyze "+uncapped), "\n"), peerAddress, "single-round search must still run on the peer")
-	t.Run("two CNs", checkFullPage)
-	shortPage := strings.Replace(fullPage, "limit 2", "limit 3", 1)
-	// Every additional match outranks either first-list match, in insertion order.
-	require.Equal(t, append(farMatches, "1", "2")[:3], query(shortPage))
-	require.Contains(t, strings.Join(query("explain analyze "+shortPage), "\n"),
-		"Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=2 bucket_windows=0:1, 1:2")
+	t.Run("one CN", func(t *testing.T) {
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			assert.NoError(t, updater.DebugUpdateCNWorkStateWithContext(cleanup, peer.ServiceID(), int(metadata.WorkState_Working)))
+		}()
+		require.NoError(t, updater.DebugUpdateCNWorkStateWithContext(ctx, peer.ServiceID(), int(metadata.WorkState_Draining)))
+		waitWorkers(t, 1)
+		checkPages(t, 1)
+	})
+	waitWorkers(t, 2)
+	t.Run("two CNs", func(t *testing.T) {
+		checkPages(t, 2)
+	})
 }

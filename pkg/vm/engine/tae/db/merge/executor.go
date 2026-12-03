@@ -16,7 +16,6 @@ package merge
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -57,13 +56,9 @@ func (e *executor) executeFor(entry *catalog.TableEntry, task mergeTask) (succes
 		return
 	}
 
-	objs := make([]*catalog.ObjectEntry, 0, len(task.objs))
-
-	for _, obj := range task.objs {
-		objEntry, _ := entry.GetObjectByID(obj.ObjectName().ObjectId(), task.isTombstone)
-		if objEntry != nil {
-			objs = append(objs, objEntry)
-		}
+	objs, complete := resolveMergeTaskObjects(entry, task)
+	if !complete {
+		return false
 	}
 
 	for _, o := range objs {
@@ -72,7 +67,27 @@ func (e *executor) executeFor(entry *catalog.TableEntry, task mergeTask) (succes
 		}
 	}
 
-	return e.scheduleMergeObjects(slices.Clone(objs), entry, task.isTombstone, level, note, doneCB)
+	return e.scheduleMergeObjects(objs, entry, task.isTombstone, level, note, task.resolveNamedObjects, doneCB)
+}
+
+func resolveMergeTaskObjects(entry *catalog.TableEntry, task mergeTask) ([]*catalog.ObjectEntry, bool) {
+	objs := make([]*catalog.ObjectEntry, 0, len(task.objs))
+	for _, obj := range task.objs {
+		if obj == nil {
+			if task.resolveNamedObjects {
+				return nil, false
+			}
+			continue
+		}
+		objEntry, _ := entry.GetObjectByID(obj.ObjectName().ObjectId(), task.isTombstone)
+		if task.resolveNamedObjects && (objEntry == nil || objEntry.HasDropIntent()) {
+			return nil, false
+		}
+		if objEntry != nil {
+			objs = append(objs, objEntry)
+		}
+	}
+	return objs, true
 }
 
 func (e *executor) scheduleMergeObjects(
@@ -81,6 +96,7 @@ func (e *executor) scheduleMergeObjects(
 	isTombstone bool,
 	level int8,
 	note string,
+	requireComplete bool,
 	doneCB *taskObserver,
 ) (success bool) {
 	scopes := make([]model.ID, 0, len(mObjs))
@@ -89,7 +105,11 @@ func (e *executor) scheduleMergeObjects(
 	}
 	factory := func(ctx *tasks.Context, txn txnif.AsyncTxn) (tasks.Task, error) {
 		txn.GetMemo().IsFlushOrMerge = true
-		task, err := jobs.NewMergeObjectsTask(ctx,
+		create := jobs.NewMergeObjectsTask
+		if requireComplete {
+			create = jobs.NewMergeObjectsTaskExact
+		}
+		task, err := create(ctx,
 			txn,
 			mObjs,
 			e.rt,
