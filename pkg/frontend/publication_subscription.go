@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -483,10 +484,34 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 // Keep the recipient and physical source locks first. The shared admission
 // lock is held by the background transaction through the catalog write.
 func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) error {
+	locker, ok := bh.(catalogLockBackgroundExec)
+	if !ok {
+		return moerr.NewInternalError(ctx, "publication admission requires a native background executor")
+	}
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	bh.ClearExecResultSet()
 	defer bh.ClearExecResultSet()
-	if err := bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account),
-		catalog.SchemaEvolutionAdmissionSQL+" for share"); err != nil {
+	err := locker.execWithProcessHook(systemCtx, catalog.SchemaEvolutionAdmissionSQL, func(ctx context.Context, proc *process.Process) error {
+		// Cluster restore can already hold a covering mo_tables lock. Reuse
+		// that protection without widening a normal publication's request.
+		eng := proc.GetSessionInfo().StorageEngine
+		db, err := eng.Database(ctx, catalog.MO_CATALOG, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(ctx, catalog.MO_TABLES, nil)
+		if err != nil {
+			return err
+		}
+		keys, err := cloneCatalogLockBatch(proc, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
+		if err != nil {
+			return err
+		}
+		defer keys.Vecs[0].Free(proc.Mp())
+		return lockop.LockSharedRowsWithoutWidening(eng, proc, rel, rel.GetTableID(ctx),
+			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account)
+	})
+	if err != nil {
 		return err
 	}
 	results, err := getResultSet(ctx, bh)

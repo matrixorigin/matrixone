@@ -202,7 +202,7 @@ func Test_doCreatePublication(t *testing.T) {
 		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
 		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 
-		bh := mock_frontend.NewMockBackgroundExec(ctrl)
+		bh := publicationSQLMock{mock_frontend.NewMockBackgroundExec(ctrl)}
 		bh.EXPECT().Close().Return().AnyTimes()
 		bh.EXPECT().ClearExecResultSet().Return().AnyTimes()
 		bh.EXPECT().Service().Return("").AnyTimes()
