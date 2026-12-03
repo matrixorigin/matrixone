@@ -90,7 +90,18 @@ func TestRowWaiterRetryAfterRangeReplacement(t *testing.T) {
 				defer restore()
 				lt.options.afterWait = func(c *lockContext) func() {
 					return func() {
-						if bytes.Equal(c.txn.txnID, requester) {
+						if bytes.Equal(c.w.txn.TxnID, requester) {
+							// The request is still live here. Final cleanup removes every
+							// matching entry and would mask duplicate registrations.
+							c.txn.RLock()
+							registrations := 0
+							for _, blocked := range c.txn.blockedWaiters {
+								if blocked == c.w {
+									registrations++
+								}
+							}
+							c.txn.RUnlock()
+							assert.Equal(t, 1, registrations)
 							afterFirst.Do(func() {
 								close(notified)
 								select {
@@ -171,6 +182,65 @@ func TestRowWaiterRetryAfterRangeReplacement(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A committed range merge transfers the row's wait queue before the request
+// returns. Cancellation must release that queue reference while the holder
+// still owns the range.
+func TestCanceledRowWaiterOnMergedRange(t *testing.T) {
+	getRunner(false)(t, 10, func(ctx context.Context, s *service, lt *localLockTable) {
+		holder, requester := newTestTxnID(1), newTestTxnID(2)
+		row := newTestRows(12)
+		_, err := s.Lock(ctx, 10, row, holder, newTestRowExclusiveOptions())
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, s.Unlock(ctx, holder, timestamp.Timestamp{})) }()
+		defer func() { assert.NoError(t, s.Unlock(ctx, requester, timestamp.Timestamp{})) }()
+
+		queued := make(chan struct{}, 1)
+		restore := SetWaiterEnqueuedHookForTest(func(table uint64, id []byte, _ [][]byte) {
+			if table == 10 && bytes.Equal(id, requester) {
+				queued <- struct{}{}
+			}
+		})
+		defer restore()
+		waitCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.Lock(waitCtx, 10, row, requester, newTestRowExclusiveOptions())
+			done <- err
+		}()
+		defer func() { cancel(); wg.Wait() }()
+		select {
+		case <-queued:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		span := newTestRows(10, 16)
+		_, err = s.Lock(ctx, 10, span, holder, newTestRangeExclusiveOptions())
+		require.NoError(t, err)
+		queueSize := func() int {
+			lt.mu.RLock()
+			defer lt.mu.RUnlock()
+			_, rowExists := lt.mu.store.Get(row[0])
+			require.False(t, rowExists)
+			lock, ok := lt.mu.store.Get(span[1])
+			require.True(t, ok && lock.isLockRangeEnd())
+			return lock.waiters.size()
+		}
+		require.Equal(t, 1, queueSize())
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.Zero(t, queueSize())
+	})
 }
 
 func TestWaiterReleasedWhenNextConflictDetectsDeadlock(t *testing.T) {
