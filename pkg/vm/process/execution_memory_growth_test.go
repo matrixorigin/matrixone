@@ -409,6 +409,60 @@ func TestExecutionMemoryGrowthParticipantLifecycle(t *testing.T) {
 	require.ErrorIs(t, err, ErrExecutionResourceClosed)
 }
 
+// Group-by and other growing operators ask for their retained limit on every
+// input chunk that adds state. With a fresh physical sample the call must need
+// no lock beyond b.mu, or every growing operator of the CN queues on headroomMu.
+func TestExecutionMemoryGrowthLimitReadsFreshSampleWithoutHeadroomLock(t *testing.T) {
+	budget := MustNewExecutionResourceBudget(1_000, 800)
+	var samples atomic.Int32
+	budget.memoryHeadroomProvider = func() (uint64, bool) {
+		samples.Add(1)
+		return 300, true
+	}
+	budget.memoryHeadroomSafety = 100
+	budget.memoryHeadroomTTL = time.Minute
+	now := time.Unix(0, 0)
+	budget.memoryHeadroomNow = func() time.Time { return now }
+	generation, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	participant, err := generation.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer participant.Release()
+
+	// The first call has no sample yet and takes one.
+	limit, err := participant.RetainedLimit(100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(300), limit, "100 retained plus the 200 physical headroom above the safety margin")
+	require.Equal(t, int32(1), samples.Load())
+
+	// While the sample is fresh, a holder of headroomMu must not block it.
+	budget.headroomMu.Lock()
+	done := make(chan uint64, 1)
+	go func() {
+		limit, err := participant.RetainedLimit(100)
+		if err != nil {
+			limit = 0
+		}
+		done <- limit
+	}()
+	select {
+	case limit = <-done:
+	case <-time.After(5 * time.Second):
+		budget.headroomMu.Unlock()
+		t.Fatal("RetainedLimit waited for headroomMu with a fresh sample")
+	}
+	budget.headroomMu.Unlock()
+	require.Equal(t, uint64(300), limit)
+	require.Equal(t, int32(1), samples.Load(), "a fresh sample is reused")
+
+	// An expired sample is refreshed once.
+	now = now.Add(time.Minute)
+	limit, err = participant.RetainedLimit(100)
+	require.NoError(t, err)
+	require.Equal(t, uint64(300), limit)
+	require.Equal(t, int32(2), samples.Load())
+}
+
 func TestExecutionMemoryAdmissionConfirmsPhysicalHeadroom(t *testing.T) {
 	budget := MustNewExecutionResourceBudget(1000, 800)
 	now := time.Unix(1, 0)

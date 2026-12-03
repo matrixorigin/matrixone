@@ -64,14 +64,27 @@ func (ctr *container) ensureRecoveryCapacity(
 	if err != nil {
 		return err
 	}
-	if err = ctr.recoveryCapacity.EnsureCapacity(target); err != nil {
+	// The floor grows with every group, so an exact floor asks the shared CN
+	// budget again for every chunk which adds groups. Reserving 1/8 ahead makes
+	// that logarithmic in the group count; under pressure the exact floor is
+	// still all spill needs.
+	reserve := target
+	if slack := target / 8; slack <= math.MaxUint64-target {
+		reserve = target + slack
+	}
+	err = ctr.recoveryCapacity.EnsureCapacity(reserve)
+	if err != nil && reserve != target {
+		reserve = target
+		err = ctr.recoveryCapacity.EnsureCapacity(reserve)
+	}
+	if err != nil {
 		if analyzer != nil {
 			analyzer.GetOpStats().AddExtraStat(
 				"GroupSpillRecoveryReserveRejects", 1)
 		}
 		return err
 	}
-	ctr.recoveryCapacityFloor = target
+	ctr.recoveryCapacityFloor = reserve
 	return nil
 }
 

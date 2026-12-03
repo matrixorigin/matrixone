@@ -628,6 +628,129 @@ func TestGroupAdaptiveSpillProjectsRecoveryGrowth(t *testing.T) {
 	ctr.hr.TxnItr = nil
 }
 
+// Every chunk that adds groups checks the advisory limit. Well below the last
+// limit it must not ask the shared CN budget again; near the limit it must, and
+// the per-batch check always refreshes the limit.
+func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
+	budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)
+	generation, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer generation.Close()
+	participant, err := generation.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	hash, err := hashmap.NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer func() {
+		hash.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	hash.AddGroups(1)
+	ctr := container{
+		mp:                      mp,
+		budget:                  generation,
+		mtyp:                    H8,
+		autoSpill:               true,
+		memoryGrowthParticipant: participant,
+	}
+	ctr.hr.Hash = hash
+	ctr.hr.TxnItr = hash.NewTransactionalIterator()
+	defer func() {
+		ctr.releaseMemoryGrowthParticipant()
+		require.Zero(t, ctr.adaptiveLimit)
+		ctr.hr.Hash = nil
+		ctr.hr.TxnItr = nil
+	}()
+	analyzer := process.NewAnalyzer(0, false, false, "group")
+	checks := func() int64 {
+		return analyzer.GetOpStats().ExtraStats["GroupAdaptiveSpillChecks"]
+	}
+
+	spill, err := ctr.needAdaptiveSpillForChunk(analyzer, 0)
+	require.NoError(t, err)
+	require.False(t, spill)
+	require.Equal(t, int64(1), checks(), "no limit is known yet")
+	limit := ctr.adaptiveLimit
+	require.NotZero(t, limit)
+	used := uint64(ctr.memUsed())
+	require.Less(t, used, limit-limit/8)
+
+	spill, err = ctr.needAdaptiveSpillForChunk(analyzer, 1<<10)
+	require.NoError(t, err)
+	require.False(t, spill)
+	require.Equal(t, int64(1), checks(), "well below the limit the chunk keeps it")
+
+	spill, err = ctr.needAdaptiveSpillForChunk(analyzer, limit-limit/16-used)
+	require.NoError(t, err)
+	require.False(t, spill)
+	require.Equal(t, int64(2), checks(), "near the limit the chunk asks again")
+
+	spill, err = ctr.needAdaptiveSpillForChunk(analyzer, limit-used)
+	require.NoError(t, err)
+	require.True(t, spill)
+	require.Equal(t, int64(3), checks())
+	require.Zero(t, ctr.adaptiveLimit, "a spill forgets the limit")
+
+	spill, err = ctr.needAdaptiveSpill(analyzer)
+	require.NoError(t, err)
+	require.False(t, spill)
+	require.Equal(t, int64(4), checks(), "the per-batch check always asks")
+}
+
+// The recovery floor grows with the group count. It reserves 1/8 ahead so the
+// next chunks need no new reservation, and falls back to the exact floor when
+// the budget cannot admit the slack.
+func TestGroupRecoveryFloorReservesAheadAndFallsBackToExact(t *testing.T) {
+	exact := uint64(aggBatchSize) * (groupSpillHashBytes + groupSpillRowIDBytes)
+	for _, tc := range []struct {
+		name  string
+		cap   uint64
+		floor uint64
+	}{
+		{name: "room for slack", cap: 1 << 30, floor: exact + exact/8},
+		{name: "only the exact floor fits", cap: exact, floor: exact},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := process.MustNewExecutionResourceBudget(tc.cap, tc.cap)
+			generation, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer generation.Close()
+			recovery, err := process.NewExecutionRecoveryCapacity(generation)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, recovery.Close()) }()
+			ctr := container{recoveryCapacity: recovery}
+
+			require.NoError(t, ctr.ensureRecoveryCapacity(aggBatchSize, nil))
+			require.Equal(t, tc.floor, ctr.recoveryCapacityFloor)
+			reserved, _ := recovery.Snapshot()
+			require.Equal(t, tc.floor, reserved)
+			require.Equal(t, tc.floor, generation.Snapshot().Used)
+		})
+	}
+
+	// Within the slack, later chunks are covered without a reservation.
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	hash, err := hashmap.NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer func() {
+		hash.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	hash.AddGroups(uint64(aggBatchSize))
+	ctr := container{recoveryCapacityFloor: exact + exact/8}
+	ctr.recoveryCapacity = process.NewExecutionRecoveryCapacitySlot()
+	ctr.hr.Hash = hash
+	ctr.hr.TxnItr = hash.NewTransactionalIterator()
+	// Beyond one chunk each group adds only its hash: the 1/8 slack over an
+	// aggBatchSize floor covers exactly aggBatchSize/4 more groups.
+	require.True(t, ctr.recoveryCapacityCovers(aggBatchSize/4))
+	require.False(t, ctr.recoveryCapacityCovers(aggBatchSize/4+1))
+	ctr.hr.Hash = nil
+	ctr.hr.TxnItr = nil
+}
+
 func mustGroupRecoveryAdd(t *testing.T, left, right uint64) uint64 {
 	t.Helper()
 	value, err := groupRecoveryAdd(left, right)
@@ -651,10 +774,8 @@ func TestOptionalSpillBufferDoesNotBorrowRecoveryFloor(t *testing.T) {
 	require.NoError(t, g.ctr.ensureRecoveryCapacity(hashmap.UnitLimit, g.OpAnalyzer))
 
 	reserved, borrowed := g.ctr.recoveryCapacity.Snapshot()
-	require.Equal(t,
-		uint64(hashmap.UnitLimit)*(groupSpillHashBytes+groupSpillRowIDBytes),
-		reserved,
-	)
+	exact := uint64(hashmap.UnitLimit) * (groupSpillHashBytes + groupSpillRowIDBytes)
+	require.Equal(t, exact+exact/8, reserved, "the floor reserves 1/8 ahead")
 	require.Zero(t, borrowed)
 	before := allocation.account.Snapshot().Used
 
