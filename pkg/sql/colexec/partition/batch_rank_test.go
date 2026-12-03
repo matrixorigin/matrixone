@@ -68,3 +68,46 @@ func TestBatchRankBoundaryAndRelease(t *testing.T) {
 	op.Reset(p, false, nil)
 	require.Zero(t, g.Used())
 }
+
+func TestBatchRankBackoff(t *testing.T) {
+	p := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	t.Cleanup(func() { p.Free(); require.Zero(t, p.Mp().CurrNB()) })
+	budget := process.MustNewExecutionResourceBudget(mpool.MB, mpool.MB)
+	g, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	require.NoError(t, p.SetExecutionResourceBudgetForTesting(g))
+	var inputs []*batch.Batch
+	for i := 0; i < 16; i++ {
+		keys := []int32{2, 1}
+		if i >= 10 {
+			keys[1] = 2
+		}
+		inputs = append(inputs, makeTopNBatch(t, p, keys, []int64{1, 2}, []int64{10, 20}, nil))
+	}
+	child := colexec.NewMockOperator().WithBatchs(inputs)
+	defer child.Free(p, false, nil)
+	op := newRankTopNArgument(1)
+	op.PreReduce = true
+	op.BatchRank = &BatchRankSpec{GroupCol: 0, OrderCol: 1, MaxBytes: mpool.MB}
+	op.AppendChild(child)
+	defer op.Free(p, false, nil)
+	require.NoError(t, op.Prepare(p))
+	var trials, pruned int
+	for i, in := range inputs {
+		if i < 10 && op.partial.skip == 0 {
+			trials++
+		}
+		r, err := op.Call(p)
+		require.NoError(t, err)
+		if i < 10 || r.Batch == in {
+			require.Same(t, in, r.Batch)
+			require.Zero(t, g.Used())
+		} else {
+			require.Equal(t, []int64{20}, vector.MustFixedColWithTypeCheck[int64](r.Batch.Vecs[2]))
+			pruned++
+		}
+	}
+	require.Equal(t, 3, trials, "ten unproductive batches must not pay for ten sorts")
+	require.GreaterOrEqual(t, pruned, 2, "a useful retry immediately enables the following batch")
+}
