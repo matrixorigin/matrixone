@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -2093,6 +2094,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	projNode.Children[0] = sortByID
 
+	projectedScore := orderByScore[0].Expr
+	if ordinaryOrder && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+		// Match the SQL distance only in the projection above the final sort.
+		// The unrounded score remains the key for both Top-K stages.
+		projectedScore = &plan.Expr{
+			Typ: makeSimplePlan2Type(types.T_float64),
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{
+					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
+					ObjName: "_ivf_f32_l2_score",
+				},
+				Args: []*plan.Expr{projectedScore},
+			}},
+		}
+	}
+
 	if canIndexOnly {
 		scanToTFMap := buildIvfScanToTableFuncMap(tableFuncTag, tableFuncIncludeColumns, scanNode)
 		if childNode != nil {
@@ -2100,7 +2117,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			projMap := make(map[[2]int32]*plan.Expr)
 			for i, proj := range childNode.ProjectList {
 				if i == int(sortIdx) {
-					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 					continue
 				}
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = replaceColumnsForExpr(DeepCopyExpr(proj), scanToTFMap)
@@ -2114,7 +2131,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projMap := make(map[[2]int32]*plan.Expr)
 		for i, proj := range childNode.ProjectList {
 			if i == int(sortIdx) {
-				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 			} else {
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = proj
 			}
@@ -2124,6 +2141,34 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	return nodeID, nil
+}
+
+func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
+	if async || gpumode.GpuMode || ivf.origFuncName != metric.DistFn_L2Distance ||
+		types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	for _, arg := range ivf.vecCtx.distFnExpr.Args {
+		if types.T(arg.Typ.Id) != types.T_array_float32 {
+			return false
+		}
+	}
+	q, _ := sonic.GetFromString(ivf.params, catalog.Quantization)
+	if !q.Exists() {
+		return true
+	}
+	name, err := q.String()
+	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
+}
+
+func projectsIvfOrderScore(proj, child *plan.Node, order *plan.Expr) bool {
+	orderCol := order.GetCol()
+	if child == nil || orderCol == nil || orderCol.RelPos != child.BindingTags[0] {
+		return false
+	}
+	refs := make(map[[2]int32]int)
+	increaseRefCntForExprList(proj.ProjectList, 1, refs)
+	return refs[[2]int32{orderCol.RelPos, orderCol.ColPos}] != 0
 }
 
 func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type, pkName string) *plan.Expr {

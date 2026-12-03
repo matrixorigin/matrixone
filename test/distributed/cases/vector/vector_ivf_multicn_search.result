@@ -113,4 +113,172 @@ select group_concat(a order by a) as sparse_ids, count(*) as row_count, count(di
 from (select a from t_sparse order by l2_distance(b, '[0,0,0,0]') limit 10) s;
 sparse_ids	row_count	distinct_count
 1,2,3	3	3
+create table t_projected(id int primary key, g int, v vecf32(129));
+insert into t_projected values
+(1, 7, concat('[64,64', repeat(',0',127), ']')),
+(2, 7, concat('[64', repeat(',0',128), ']')),
+(3, 7, concat('[', repeat('32,',128), '44.8]')),
+(4, 7, concat('[512', repeat(',0',128), ']')),
+(5, 8, concat('[0', repeat(',0',128), ']'));
+create index idx_projected using ivfflat on t_projected(v) lists=1 op_type 'vector_l2_ops';
+explain select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3 by rank with option 'mode=force';
+-- @regex("Table Function on ivf_search", false)
+TP QUERY PLAN
+Project
+  ->  Sort
+        Sort Key: l2_distance(t_projected.v, cast(concat([0, repeat(,0, 128), ]) as vecf32(129))) INTERNAL, #[0,2] INTERNAL
+        Limit: 3
+        ->  Project
+              ->  Table Scan on vector_ivf_multicn_search.t_projected
+                    Filter Cond: (t_projected.g = 7), (t_projected.v IS NOT NULL)
+                    Block Filter Cond: (t_projected.g = 7)
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3 by rank with option 'mode=force';
+id	distance
+2	64.0
+1	90.5096664428711
+3	364.8000183105469
+explain select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3;
+-- @regex("(?i)ap query plan on multicn", true)
+-- @regex("Table Function on ivf_search", true)
+AP QUERY PLAN ON MULTICN(3 core)
+Project
+  ->  Sort
+        Sort Key: mo_ivf_alias_0.score INTERNAL
+        Limit: 3
+        ->  Join
+              Join Type: INNER
+              Join Cond: (t_projected.id = mo_ivf_alias_0.pkid)
+              Runtime Filter Build: #[-1,0]
+              ->  Table Scan on vector_ivf_multicn_search.t_projected
+                    Filter Cond: (t_projected.g = 7)
+                    Block Filter Cond: (t_projected.g = 7)
+                    Runtime Filter Probe: t_projected.id
+              ->  Table Function on ivf_search
+                    Index Reader Param:  Limit: 15
+                    Limit: 15
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3;
+id	distance
+2	64.0
+1	90.5096664428711
+3	364.8000183105469
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 1 offset 1;
+id	distance
+1	90.5096664428711
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<cast('90.5096664428711' as double)
+order by distance limit 3;
+id	distance
+2	64.0
+explain select * from (
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('90.5096664428711' as double)
+order by distance limit 3
+) page;
+-- @regex("Table Function on ivf_search", true)
+AP QUERY PLAN ON MULTICN(3 core)
+Project
+  ->  Sort
+        Sort Key: mo_ivf_alias_0.score INTERNAL
+        Limit: 3
+        ->  Join
+              Join Type: INNER
+              Join Cond: (t_projected.id = mo_ivf_alias_0.pkid)
+              Runtime Filter Build: #[-1,0]
+              ->  Table Scan on vector_ivf_multicn_search.t_projected
+                    Filter Cond: (t_projected.g = 7)
+                    Block Filter Cond: (t_projected.g = 7)
+                    Runtime Filter Probe: t_projected.id
+              ->  Table Function on ivf_search
+                    Index Reader Param:  Limit: 15  DistRange: (-Inf,90.5096664428711]
+                    Limit: 15
+select * from (
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('90.5096664428711' as double)
+order by distance limit 3
+) page;
+id	distance
+2	64.0
+1	90.5096664428711
+create table persisted_scores(id int primary key, distance double);
+explain insert into persisted_scores
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('384' as double)
+order by distance limit 3;
+-- @regex("Table Function on ivf_search", true)
+AP QUERY PLAN ON ONE CN(3 core)
+Multi Update
+  ->  Join
+        Join Type: DEDUP (FAIL)
+        Join Cond: (persisted_scores.id = #[1,0])
+        Runtime Filter Build: #[-1,0]
+        ->  Table Scan on vector_ivf_multicn_search.persisted_scores [ForceOneCN]
+              Runtime Filter Probe: persisted_scores.id
+        ->  Lock
+              ->  Project
+                    ->  Sort
+                          Sort Key: mo_ivf_alias_0.score INTERNAL
+                          Limit: 3
+                          ->  Join
+                                Join Type: INNER
+                                Join Cond: (t_projected.id = mo_ivf_alias_0.pkid)
+                                Runtime Filter Build: #[-1,0]
+                                ->  Table Scan on vector_ivf_multicn_search.t_projected [ForceOneCN]
+                                      Filter Cond: (t_projected.g = 7)
+                                      Block Filter Cond: (t_projected.g = 7)
+                                      Runtime Filter Probe: t_projected.id
+                                ->  Table Function on ivf_search
+                                      Index Reader Param:  Limit: 15  DistRange: (-Inf,384]
+                                      Limit: 15
+begin;
+insert into persisted_scores
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('384' as double)
+order by distance limit 3;
+commit;
+select p.id, p.distance=l2_distance(t.v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as exact_score
+from vector_ivf_multicn_search.persisted_scores p join vector_ivf_multicn_search.t_projected t on p.id=t.id
+order by p.distance;
+id	exact_score
+2	1
+1	1
+3	1
+insert into t_projected values
+(6, 9, concat('[1', repeat(',0',128), ']')),
+(7, 9, concat('[1,0.00034526698300124393', repeat(',0',127), ']'));
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=9 and v is not null order by distance, id desc limit 1;
+id	distance
+7	1.0
+create table t_projected_cover(id int primary key, v vecf32(2) not null, title varchar(24));
+insert into t_projected_cover values(1, '[1,1]', 'closest'), (2, '[2,2]', 'other');
+create index idx_projected_cover using ivfflat on t_projected_cover(v) lists=1 op_type 'vector_l2_ops' include(title);
+explain select l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+-- @regex("Table Function on ivf_search", true)
+AP QUERY PLAN ON MULTICN(3 core)
+Project
+  ->  Sort
+        Sort Key: mo_ivf_alias_0.score INTERNAL
+        Limit: 1
+        ->  Table Function on ivf_search
+              Index Reader Param:  Limit: 1
+              Limit: 1
+select l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+distance
+1.4142135381698608
+select title, l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+title	distance
+closest	1.4142135381698608
 drop database vector_ivf_multicn_search;
