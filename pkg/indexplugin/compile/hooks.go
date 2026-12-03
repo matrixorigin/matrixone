@@ -197,8 +197,9 @@ type Hooks interface {
 	//
 	// An algorithm whose ISCP consumer rebuilds the whole index from that ts=0 replay
 	// returns (false, ""): RunHnsw mutates and Save()s the usearch model; IVF-FLAT clones
-	// metadata+centroids and CDC-rebuilds entries; classic fulltext is row-based so the
-	// replay re-inserts its rows.
+	// metadata+centroids and CDC-rebuilds entries, and returns the REINDEX below when
+	// it cloned no centroids (#33280); classic fulltext is row-based so the replay
+	// re-inserts its rows.
 	//
 	// An algorithm whose consumer only APPENDS an event tail returns (true, "ALTER …
 	// REINDEX … FORCE_SYNC") instead, run post-commit by the CDC's first iteration to build

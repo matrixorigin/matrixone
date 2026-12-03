@@ -938,6 +938,55 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	return s.alterTableInplace(c, cleanup)
 }
 
+// reseedRenamedPendingInitSQL gives each plugin index of a table the ALTER renamed, or
+// whose column it renamed, and whose job has not run its InitSQL yet, the InitSQL of the
+// plugin's RestoreInitSQL for the renamed definition.
+func (s *Scope) reseedRenamedPendingInitSQL(
+	c *Compile,
+	qry *plan.AlterTable,
+	reqs []*api.AlterTableReq,
+	dbSource engine.Database,
+	dbName, tblName string,
+	tableID uint64,
+	extra *api.SchemaExtra,
+) error {
+	renamed := false
+	for _, req := range reqs {
+		switch op := req.Operation.(type) {
+		case *api.AlterTableReq_RenameTable:
+			renamed, tblName = true, op.RenameTable.NewName
+		case *api.AlterTableReq_RenameCol:
+			renamed = true
+		}
+	}
+	if !renamed {
+		return nil
+	}
+	source := qry.GetCopyTableDef()
+	if source == nil {
+		source = qry.TableDef
+	}
+	def := plan2.DeepCopyTableDef(source, true)
+	def.Name = tblName
+	cctx := newPluginCompileCtx(s, c, tableID, extra, dbSource, dbName, def, nil)
+	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
+		func(indexName string) (string, error) {
+			group := make(map[string]*plan.IndexDef)
+			var algo string
+			for _, idx := range def.Indexes {
+				if idx.IndexName == indexName && !idx.Unique && indexplugin.IsPluginAlgo(idx.IndexAlgo) {
+					group[idx.IndexAlgoTableType], algo = idx, idx.IndexAlgo
+				}
+			}
+			p, ok := indexplugin.Get(algo)
+			if !ok {
+				return "", nil
+			}
+			_, initSQL, err := p.Compile().RestoreInitSQL(cctx, group)
+			return initSQL, err
+		})
+}
+
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
@@ -1799,6 +1848,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				}
 			}
 		}
+	}
+
+	if err = s.reseedRenamedPendingInitSQL(c, qry, reqs, dbSource, dbName, tblName, tblId, extra); err != nil {
+		return err
 	}
 
 	finalForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)

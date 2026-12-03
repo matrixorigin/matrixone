@@ -15,11 +15,22 @@
 package compile
 
 import (
+	"context"
+	"encoding/base64"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
+	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,4 +99,75 @@ func TestAlterCopyCdcSeed(t *testing.T) {
 		require.False(t, sfn)
 		require.Empty(t, sql)
 	})
+}
+
+// A rename gives the pending InitSQL of an index the plugin's REINDEX of the renamed
+// table; an ALTER without a rename leaves the jobs unread.
+func TestReseedRenamedPendingInitSQL(t *testing.T) {
+	oldExec := iscp.ExecWithResult
+	t.Cleanup(func() { iscp.ExecWithResult = oldExec })
+	proc := testutil.NewProcess(t)
+	proc.Ctx = context.WithValue(proc.Ctx, defines.TenantIDKey{}, uint32(0))
+	c := &Compile{proc: proc}
+	encodeJSON := func(text string) []byte {
+		byteJSON, err := types.ParseStringToByteJson(text)
+		require.NoError(t, err)
+		encoded, err := types.EncodeJson(byteJSON)
+		require.NoError(t, err)
+		return encoded
+	}
+	pendingJob := func() executor.Result {
+		spec, err := iscp.MarshalJobSpec(&iscp.JobSpec{ConsumerInfo: iscp.ConsumerInfo{
+			IndexName: "ivf", InitSQL: base64.StdEncoding.EncodeToString([]byte("ivf_create(old)")),
+		}})
+		require.NoError(t, err)
+		status, err := iscp.MarshalJobStatus(&iscp.JobStatus{Stage: iscp.JobStage_Init})
+		require.NoError(t, err)
+		rows := executor.NewMemResult([]types.Type{
+			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
+		}, proc.Mp())
+		rows.NewBatchWithRowCount(1)
+		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_ivf"}))
+		require.NoError(t, executor.AppendFixedRows(rows, 1, []uint64{1}))
+		require.NoError(t, executor.AppendBytesRows(rows, 2, [][]byte{encodeJSON(spec)}))
+		require.NoError(t, executor.AppendBytesRows(rows, 3, [][]byte{encodeJSON(status)}))
+		return rows.GetResult()
+	}
+	var sqls []string
+	iscp.ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		sqls = append(sqls, sql)
+		if strings.HasPrefix(sql, "SELECT") {
+			return pendingJob(), nil
+		}
+		return executor.Result{}, nil
+	}
+	def := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{
+		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Metadata},
+		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Centroids},
+		{IndexName: "ivf", IndexAlgo: "ivfflat", IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
+	}}
+	for _, tc := range []struct {
+		name    string
+		req     *api.AlterTableReq
+		initSQL string
+	}{
+		{name: "rename table", req: api.NewRenameTableReq(1, 2, "t", "t_new"),
+			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
+		{name: "rename column", req: api.NewRenameColumnReq(1, 2, "v", "v2", 1),
+			initSQL: "ALTER TABLE `db`.`t` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
+		{name: "no rename", req: api.NewRemoveColumnReq(1, 2, 1, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqls = nil
+			qry := &plan.AlterTable{TableDef: def, CopyTableDef: def}
+			err := (&Scope{}).reseedRenamedPendingInitSQL(c, qry, []*api.AlterTableReq{tc.req}, nil, "db", "t", 2, nil)
+			require.NoError(t, err)
+			if tc.initSQL == "" {
+				require.Empty(t, sqls)
+				return
+			}
+			require.Len(t, sqls, 2)
+			require.Contains(t, sqls[1], base64.StdEncoding.EncodeToString([]byte(tc.initSQL)))
+		})
+	}
 }

@@ -145,8 +145,46 @@ alter table ivf4 alter reindex idx01 ivfflat force_sync;
 
 -- end t4
 
+-- start t5: a COPY ALTER while the ASYNC training is pending (#33280)
+
+create table ivf5(id int primary key, v vecf32(2));
+insert into ivf5 values(1, "[1,2]");
+create index idx05 using ivfflat on ivf5(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf5 add column x int default 0;
+insert into ivf5(id, v, x) values(2, "[3,4]", 2);
+-- @wait_expect(5, 60)
+select id from ivf5 order by l2_distance(v, "[5,6]") limit 2 by rank with option 'mode=post';
+select id from ivf5 order by l2_distance(v, "[5,6]") limit 2 by rank with option 'mode=force';
+
+-- end t5
+
+-- start t6: RENAME TABLE and RENAME COLUMN while the ASYNC training is pending (#33278)
+
+create table ivf6(id int primary key, v vecf32(2));
+insert into ivf6 values(1, "[1,2]");
+create index idx06 using ivfflat on ivf6(v) lists=1 op_type "vector_l2_ops" ASYNC;
+rename table ivf6 to ivf6_new;
+insert into ivf6_new values(2, "[2,3]");
+-- @wait_expect(5, 60)
+select id from ivf6_new order by l2_distance(v, "[2,3]") limit 2 by rank with option 'mode=post';
+select id from ivf6_new order by l2_distance(v, "[2,3]") limit 2 by rank with option 'mode=force';
+
+create table ivf7(id int primary key, v vecf32(2));
+insert into ivf7 values(1, "[1,2]"), (2, "[3,4]");
+create index idx07 using ivfflat on ivf7(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf7 rename column v to v2;
+insert into ivf7 values(3, "[5,6]");
+-- @wait_expect(5, 60)
+select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=force';
+
+-- end t6
+
 -- drop tables
 
 drop table ivf1_async;
 drop table ivf3;
 drop table ivf4;
+drop table ivf5;
+drop table ivf6_new;
+drop table ivf7;

@@ -86,10 +86,28 @@ func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[stri
 }
 
 // AlterCopyInitSQL — ivf-flat clones metadata+centroids and rebuilds entries from the
-// CDC ts=0 replay (its per-hidden-table clone policy), so the COPY ALTER unaffected path
-// needs no InitSQL: (false, "") keeps the current behavior (#28837).
-func (Hooks) AlterCopyInitSQL(_ compileplugin.CompileContext, _ map[string]*plan.IndexDef) (bool, string, error) {
-	return false, "", nil
+// CDC ts=0 replay (its per-hidden-table clone policy). With cloned centroids it returns
+// (false, ""); with none it returns the REINDEX FORCE_SYNC of RestoreInitSQL (#33280).
+func (h Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) (bool, string, error) {
+	centroidsDef, ok := indexDefs[catalog.SystemSI_IVFFLAT_TblType_Centroids]
+	if !ok {
+		return false, "", moerr.NewInternalErrorNoCtx("ivfflat centroids index definition not found")
+	}
+	rs, err := ctx.RunSqlWithResult(fmt.Sprintf("SELECT 1 FROM %s LIMIT 1",
+		sqlquote.QualifiedIdent(ctx.QryDatabase(), centroidsDef.IndexTableName)))
+	if err != nil {
+		return false, "", err
+	}
+	defer rs.Close()
+	cloned := false
+	rs.ReadRows(func(rows int, _ []*vector.Vector) bool {
+		cloned = cloned || rows > 0
+		return !cloned
+	})
+	if cloned {
+		return false, "", nil
+	}
+	return h.RestoreInitSQL(ctx, indexDefs)
 }
 
 // ValidateReindexParams handles the IVF-FLAT `lists` update at ALTER

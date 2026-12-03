@@ -16,7 +16,9 @@ package iscp
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -246,4 +248,89 @@ func newTableIDResult(t *testing.T, tableIDBatches, dbIDBatches [][]uint64) (exe
 		require.NoError(t, executor.AppendFixedRows(memRes, 1, dbIDBatches[i]))
 	}
 	return memRes.GetResult(), mp
+}
+
+// A rename reseeds the InitSQL of the jobs that have not run it, and leaves the jobs
+// that did, the jobs without InitSQL and the jobs given no seed as they are.
+func TestReseedPendingInitSQL(t *testing.T) {
+	oldExecWithResult := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
+	ctx := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	mp := mpool.MustNewZero()
+
+	type job struct {
+		name    string
+		index   string
+		initSQL string
+		stage   int8
+	}
+	jobs := []job{
+		{"pending", "ivf", "ivf_create(old)", JobStage_Init},
+		{"built", "ivf2", "ivf_create(old)", JobStage_Running},
+		{"no-init", "hnsw", "", JobStage_Init},
+		{"unseeded", "ft", "build(old)", JobStage_Init},
+	}
+	newRows := func() executor.Result {
+		rows := executor.NewMemResult([]types.Type{
+			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
+		}, mp)
+		rows.NewBatchWithRowCount(len(jobs))
+		encodeJSON := func(text string) []byte {
+			byteJSON, err := types.ParseStringToByteJson(text)
+			require.NoError(t, err)
+			encoded, err := types.EncodeJson(byteJSON)
+			require.NoError(t, err)
+			return encoded
+		}
+		names := make([]string, 0, len(jobs))
+		specs := make([][]byte, 0, len(jobs))
+		statuses := make([][]byte, 0, len(jobs))
+		ids := make([]uint64, 0, len(jobs))
+		for i, j := range jobs {
+			spec := &JobSpec{ConsumerInfo: ConsumerInfo{IndexName: j.index}}
+			if j.initSQL != "" {
+				spec.ConsumerInfo.InitSQL = base64.StdEncoding.EncodeToString([]byte(j.initSQL))
+			}
+			specStr, err := MarshalJobSpec(spec)
+			require.NoError(t, err)
+			statusStr, err := MarshalJobStatus(&JobStatus{Stage: j.stage})
+			require.NoError(t, err)
+			names, specs, statuses, ids = append(names, j.name), append(specs, encodeJSON(specStr)), append(statuses, encodeJSON(statusStr)), append(ids, uint64(i+1))
+		}
+		require.NoError(t, executor.AppendStringRows(rows, 0, names))
+		require.NoError(t, executor.AppendFixedRows(rows, 1, ids))
+		require.NoError(t, executor.AppendBytesRows(rows, 2, specs))
+		require.NoError(t, executor.AppendBytesRows(rows, 3, statuses))
+		return rows.GetResult()
+	}
+
+	var updates []string
+	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		if strings.HasPrefix(sql, "SELECT") {
+			require.Contains(t, sql, "account_id = 7 AND table_id = 42 AND drop_at IS NULL")
+			return newRows(), nil
+		}
+		updates = append(updates, sql)
+		return executor.Result{}, nil
+	}
+	var seeded []string
+	err := ReseedPendingInitSQL(ctx, "", nil, 42, func(index string) (string, error) {
+		seeded = append(seeded, index)
+		if index == "ft" {
+			return "", nil
+		}
+		return "ALTER TABLE `db`.`t_new` ALTER REINDEX `" + index + "` ivfflat FORCE_SYNC", nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"ivf", "ft"}, seeded)
+	require.Len(t, updates, 1)
+	require.Contains(t, updates[0], "'pending'")
+	reseeded := base64.StdEncoding.EncodeToString([]byte("ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"))
+	require.Contains(t, updates[0], reseeded)
+
+	seedErr := moerr.NewInternalErrorNoCtx("no seed")
+	updates = nil
+	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(string) (string, error) { return "", seedErr })
+	require.ErrorIs(t, err, seedErr)
+	require.Empty(t, updates)
 }
