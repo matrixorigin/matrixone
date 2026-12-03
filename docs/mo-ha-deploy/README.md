@@ -46,11 +46,15 @@ sudo ./mo-ha-deploy.sh --config node1.env --bootstrap --format-drbd --yes
 sudo ./mo-ha-deploy.sh --config node1.env --stages check --yes
 ```
 
-双端一致只在 `drbdadm status` 同时出现 `replication:Established`、本端 `disk:UpToDate` 和对端 `peer-disk:UpToDate` 时记为 PASS。对端 `connection:Connecting`、状态缺失或查询失败记为 FAIL：本机可能仍在单端服务，但没有双副本保护，不能把这次检查当成部署通过。
+check 要求 `DRBD_VOLUME` 为块设备，且 `drbdadm status` 确认 `replication:Established`、本端 `disk:UpToDate` 和对端 `peer-disk:UpToDate`。设备或状态缺失、查询失败、对端未连接均记为 FAIL。
 
-正在同步时，check 会一直读取 `done:` 和 `out-of-sync:`，结果里持续显示 `[SYNC] DRBD 同步进度`。只有同步结束，并且状态变成 `replication:Established`、双方 `UpToDate` 之后，同一次检查才显示双端一致和「部署检查通过」。默认每 5 秒采样一次，可用 `DRBD_SYNC_INTERVAL` 调整。对端断开或状态查询失败会停止等待并记为 FAIL。
+同步期间默认每 5 秒采样一次并显示 `[SYNC] DRBD 同步进度`，连续 300 秒无进展记为 FAIL。待同步量低于此前最低值时重置计时。待同步量缺失时，以完成百分比超过此前最高值为准。可通过 `DRBD_SYNC_INTERVAL` 和 `DRBD_SYNC_STALL_TIMEOUT` 调整。
 
-`Failed Actions`、`Failed Resource Actions` 和 `Failed Fencing Actions` 都是历史失败记录。资源或 fencing 设备当前已经 Started 时，检查仍会 FAIL；读不到 `pcs status` 时不会报告“无失败”。
+历史失败和资源就绪检查都要求 `pcs status` 包含资源列表（可以明确为空）以及随后的 `Daemon Status:`。出现 `Failed Actions`、`Failed Resource Actions` 或 `Failed Fencing Actions` 时，即使相关设备当前已 Started，检查仍记为 FAIL。
+
+每个节点须至少有一台 Started 的 fencing 候选设备，支持 Pacemaker 动态发现的 SBD。资源就绪以同一份 PCS 状态为准。两个节点须同时 Online，`p_drbd-clone` 须有唯一 Promoted 节点及受管备端（Unpromoted，旧版为 Slave），`p_fs` 和启用的 `p_mo`、`p_vip` 须在 Promoted 节点 Started。维护模式或资源脱离管理时立即记为 FAIL。
+
+单次查询使用 coreutils 的 `timeout`，默认 10 秒，可通过 `CHECK_QUERY_TIMEOUT` 调整。资源就绪轮询至少有 180 秒，窗口内会重试单次 PCS 查询超时。启用 MatrixOne 时可通过 `CHECK_MO_WAIT` 延长窗口。
 
 `pkg` 阶段在两台节点安装随包提供的 MatrixOne 资源代理和 Python 3。已有集群如果已具备 Python 3 和支持 `config --format json` 的 Docker Compose 插件，可以在两台节点的部署目录单独安装代理。
 

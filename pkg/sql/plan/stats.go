@@ -86,17 +86,6 @@ func StatsCacheEligible(proc *process.Process, snapshot *plan.Snapshot) bool {
 	return true
 }
 
-// EstimatedRowsInt64 bounds execution hints before converting a float estimate.
-func EstimatedRowsInt64(rows float64) int64 {
-	if math.IsNaN(rows) || rows <= 0 {
-		return 0
-	}
-	if rows >= float64(math.MaxInt64) {
-		return math.MaxInt64
-	}
-	return int64(rows)
-}
-
 func estimatedBlocks(blocks float64) int32 {
 	if blocks >= float64(math.MaxInt32-1) || math.IsInf(blocks, 1) {
 		return math.MaxInt32
@@ -325,7 +314,7 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 				info.ColumnNDVs[i] = info.TableRowCount * rate
 				continue
 			}
-			if GetSortOrder(tableDef, int32(i)) != -1 && overlap < overlapThreshold/2 {
+			if util.GetSortOrder(tableDef, int32(i)) != -1 && overlap < overlapThreshold/2 {
 				info.ColumnNDVs[i] = info.TableRowCount * rate
 				continue
 			}
@@ -354,7 +343,7 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 			}
 
 			//don't know how to calc ndv, just guess
-			if GetSortOrder(tableDef, int32(i)) > 0 && overlap > overlapThreshold/2 {
+			if util.GetSortOrder(tableDef, int32(i)) > 0 && overlap > overlapThreshold/2 {
 				if info.AccurateObjectNumber > 100 {
 					info.ColumnNDVs[i] /= 80
 				} else {
@@ -1367,7 +1356,7 @@ func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef
 	}
 	colName := tableDef.Cols[col.ColPos].Name
 	// Row selectivity is already a useful proxy for blocks on ordered data.
-	if GetSortOrder(tableDef, col.ColPos) >= 0 || getOverlap(s, colName) < overlapThreshold/3 ||
+	if util.GetSortOrder(tableDef, col.ColPos) >= 0 || getOverlap(s, colName) < overlapThreshold/3 ||
 		!exprOnlyReferencesColumns(expr, col.RelPos, map[int32]struct{}{col.ColPos: {}}) {
 		return pruning, pruning
 	}
@@ -1468,7 +1457,7 @@ func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableD
 
 func estimateColumnBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, col *plan.ColRef) float64 {
 	if col != nil && col.ColPos >= 0 && int(col.ColPos) < len(tableDef.Cols) {
-		sortOrder := GetSortOrder(tableDef, col.ColPos)
+		sortOrder := util.GetSortOrder(tableDef, col.ColPos)
 		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr, expr.Selectivity)
 		switch sortOrder {
 		case 0:
@@ -2134,7 +2123,7 @@ func literalUint64ForStats(expr *plan.Expr, builder *QueryBuilder) (uint64, bool
 		return 0, false
 	}
 	value, ok := getLiteralUint64(expr)
-	if !ok && !containsDynamicParam(expr) && !defines.IsIndexMaintenanceViewBinding(builder.GetContext()) {
+	if !ok && !containsDynamicParam(expr) && !defines.IsNoEvaluationViewBinding(builder.GetContext()) {
 		folded, err := ConstantFold(
 			batch.EmptyForConstFoldBatch,
 			DeepCopyExpr(expr),

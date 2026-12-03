@@ -451,8 +451,8 @@ func getBranchParentAccountName(
 	return name, nil
 }
 
-// createBranchProtectSnapshot inserts a `kind='branch'` row into mo_snapshots
-// that pins the parent table at the edge's clone_ts. It must run inside the
+// createBranchProtectSnapshot inserts `kind='branch'` rows into mo_snapshots
+// that pin each parent table at the edge's clone_ts. It must run inside the
 // same background-executor txn that produced the matching
 // mo_branch_metadata row so both inserts commit or roll back together
 // (§5.2).
@@ -461,67 +461,52 @@ func getBranchParentAccountName(
 // restore-time clones that bypassed the branch-metadata hook). This mirrors
 // updateBranchMetaTable's short-circuit behaviour.
 func createBranchProtectSnapshot(
-	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
+	ctx context.Context, ses *Session, bh BackgroundExec, receipts ...*cloneReceipt,
 ) error {
-	if receipt == nil || receipt.dstTableID == 0 || receipt.srcTableID == 0 {
+	valid := make([]*cloneReceipt, 0, len(receipts))
+	for _, receipt := range receipts {
+		if receipt != nil && receipt.dstTableID != 0 && receipt.srcTableID != 0 {
+			valid = append(valid, receipt)
+		}
+	}
+	if len(valid) == 0 {
 		return nil
 	}
-
-	parentAccountName, err := getBranchParentAccountName(ctx, bh, receipt)
-	if err != nil {
-		return err
-	}
-
-	newUUID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-
-	sname := branchSnapshotName(receipt.dstTableID)
-	// Branch protect snapshots are written with kind='branch' directly so
-	// they are never visible as kind='user' — not even transiently. The
-	// existing insertIntoMoSnapshots format does not carry the kind column
-	// (it relies on the 'user' default), so this path uses its own insert.
-	//
-	// String values are quoted via quoteSQLStringLiteral to escape any
-	// embedded quotes. Although these identifiers have passed through the
-	// MO parser, they may contain apostrophes when backtick-quoted (e.g.,
-	// `table'name` is a legal identifier that contains a literal apostrophe).
-	insertSQL := fmt.Sprintf(
-		`insert into %s.%s(snapshot_id, sname, ts, level, account_name, database_name, table_name, obj_id, kind) `+
-			`values (%s, %s, %d, %s, %s, %s, %s, %d, %s)`,
+	// Account identity is fixed by the clone admission. Resolve it once for all
+	// table receipts from that source account, rather than once per table.
+	accounts := make(map[uint32]string)
+	prefix := fmt.Sprintf(
+		`insert into %s.%s(snapshot_id, sname, ts, level, account_name, database_name, table_name, obj_id, kind) values`,
 		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-		quoteSQLStringLiteral(newUUID.String()),
-		quoteSQLStringLiteral(sname),
-		receipt.snapshotTS,
-		quoteSQLStringLiteral(dataBranchLevel_Table),
-		quoteSQLStringLiteral(parentAccountName),
-		quoteSQLStringLiteral(receipt.srcDb),
-		quoteSQLStringLiteral(receipt.srcTbl),
-		receipt.srcTableID,
-		quoteSQLStringLiteral(branchSnapshotKind),
 	)
-
-	// Execute as sys so the row can be written into the parent's account
-	// regardless of the caller tenant. Runs under the same BackgroundExec
-	// txn wrap, so it commits atomically with the surrounding CLONE +
-	// mo_branch_metadata insert (§5.2).
-	sysCtx := defines.AttachAccountId(ctx, sysAccountID)
-	bh.ClearExecResultSet()
-	if err := bh.Exec(sysCtx, insertSQL); err != nil {
+	if err := execBranchCloneCatalogBatches(ctx, bh, prefix, valid, func(receipt *cloneReceipt) (string, error) {
+		if receipt.srcAccountName == "" {
+			receipt.srcAccountName = accounts[receipt.srcAccount]
+		}
+		parentAccountName, err := getBranchParentAccountName(ctx, bh, receipt)
+		if err != nil {
+			return "", err
+		}
+		accounts[receipt.srcAccount] = parentAccountName
+		newUUID, err := uuid.NewV7()
+		if err != nil {
+			return "", err
+		}
+		// Keep every child's own protection identity and timestamp; only the SQL
+		// execution is batched. Quote identifiers used as values like the table path.
+		return fmt.Sprintf("(%s, %s, %d, %s, %s, %s, %s, %d, %s)",
+			quoteSQLStringLiteral(newUUID.String()), quoteSQLStringLiteral(branchSnapshotName(receipt.dstTableID)),
+			receipt.snapshotTS, quoteSQLStringLiteral(dataBranchLevel_Table), quoteSQLStringLiteral(parentAccountName),
+			quoteSQLStringLiteral(receipt.srcDb), quoteSQLStringLiteral(receipt.srcTbl), receipt.srcTableID,
+			quoteSQLStringLiteral(branchSnapshotKind)), nil
+	}); err != nil {
 		return err
 	}
-
-	logutil.Info(
-		"DataBranch-ProtectSnapshot-Create",
-		zap.Uint64("child_tid", receipt.dstTableID),
-		zap.Uint64("parent_tid", receipt.srcTableID),
-		zap.String("parent_account", parentAccountName),
-		zap.Int64("clone_ts", receipt.snapshotTS),
-	)
+	for _, receipt := range valid {
+		logutil.Info("DataBranch-ProtectSnapshot-Create", zap.Uint64("child_tid", receipt.dstTableID),
+			zap.Uint64("parent_tid", receipt.srcTableID), zap.String("parent_account", receipt.srcAccountName),
+			zap.Int64("clone_ts", receipt.snapshotTS))
+	}
 	_ = ses
 	return nil
 }

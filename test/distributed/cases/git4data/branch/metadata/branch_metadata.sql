@@ -41,6 +41,18 @@ insert into t2 values (2);
 
 data branch create database dst_db from src_db;
 
+-- Every cloned table retains its own matching lineage and protection edge.
+select t.relname as branch_table, s.table_name as parent_table,
+       b.level as branch_level, s.kind as snapshot_kind, s.level as snapshot_level,
+       s.database_name as parent_database, s.obj_id = b.p_table_id as same_parent,
+       s.ts = b.clone_ts as same_timestamp
+from mo_catalog.mo_tables t
+join mo_catalog.mo_branch_metadata b on b.table_id = t.rel_id
+join mo_catalog.mo_snapshots s on s.sname = concat('__mo_branch_', t.rel_id)
+where t.reldatabase = 'dst_db'
+order by t.relname;
+
+
 set @dst_t1_id = (
   select rel_id from mo_catalog.mo_tables
   where reldatabase = 'dst_db' and relname = 't1'
