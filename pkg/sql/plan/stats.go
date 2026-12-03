@@ -1417,16 +1417,45 @@ func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName strin
 	typ := types.T(fn.Args[0].Typ.Id)
 	lo, hasLo := rangeLiteralAsFloat64(fn.Args[1], typ)
 	hi, hasHi := rangeLiteralAsFloat64(fn.Args[2], typ)
-	if !hasMin || !hasMax || maxValue < minValue || !hasLo || !hasHi || lo >= hi {
+	if !hasMin || !hasMax || maxValue < minValue || !hasLo || !hasHi || lo > hi {
 		return fallback
 	}
 	var open uint32
-	if len(fn.Args) == 4 {
+	if lo == hi {
+		if !rangeLiteralsIncreaseOnFloatTie(fn.Args[1], fn.Args[2]) {
+			return fallback
+		}
+		// Both distinct endpoints fall in one statistics bucket. An open
+		// bound cannot exclude that bucket on the strength of its float64 value.
+	} else if len(fn.Args) == 4 {
 		open = fn.Args[3].GetLit().GetU8Val()
 	}
 	lower := estimateIntervalSelectivity(minValue, maxValue, lo, true, open&1 == 0, 0, false, false)
 	upper := estimateIntervalSelectivity(minValue, maxValue, 0, false, false, hi, true, open&2 == 0)
 	return min(lower, upper)
+}
+
+// Both literals have been decoded in the column domain. Only these types can
+// have distinct ordered values with the same float64 representation.
+func rangeLiteralsIncreaseOnFloatTie(lo, hi *plan.Expr) bool {
+	rhs := hi.GetLit()
+	switch lhs := lo.GetLit().Value.(type) {
+	case *plan.Literal_I64Val:
+		return lhs.I64Val < rhs.GetI64Val()
+	case *plan.Literal_U64Val:
+		return lhs.U64Val < rhs.GetU64Val()
+	case *plan.Literal_Timeval:
+		return lhs.Timeval < rhs.GetTimeval()
+	case *plan.Literal_Datetimeval:
+		return lhs.Datetimeval < rhs.GetDatetimeval()
+	case *plan.Literal_Timestampval:
+		return lhs.Timestampval < rhs.GetTimestampval()
+	case *plan.Literal_Decimal64Val, *plan.Literal_Decimal128Val:
+		l, ls, lok := exactDecimalCoefficient(lo)
+		r, rs, rok := exactDecimalCoefficient(hi)
+		return lok && rok && types.CompareDecimal256WithScale(l, r, ls, rs) < 0
+	}
+	return false
 }
 
 // harsh estimate of block selectivity, will improve it in the future

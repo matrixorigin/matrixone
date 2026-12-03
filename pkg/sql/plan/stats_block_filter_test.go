@@ -105,16 +105,19 @@ func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
 	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats), scan)
 }
 
-func newRangeORPlanContext(tb testing.TB) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
+func newRangeORPlanContext(tb testing.TB, typ types.T, maxValue float64) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
 	tb.Helper()
 	mock := NewMockCompilerContext(false, newPlanTestProcess(tb))
 	table := mock.tables["nation"]
 	table.TblId = 42001
+	pos, ok := resultColumnPositionByName(table, "n_regionkey")
+	require.True(tb, ok)
+	table.Cols[pos].Typ.Id = int32(typ)
 	mock.objects["nation"].Obj = int64(table.TblId)
 	stats := NewStatsInfo()
 	stats.TableCnt, stats.BlockNumber = 10_000_000, 1_228
-	stats.DataTypeMap["n_regionkey"] = uint64(types.T_int32)
-	stats.MinValMap["n_regionkey"], stats.MaxValMap["n_regionkey"] = 0, 1_000_000_000
+	stats.DataTypeMap["n_regionkey"] = uint64(typ)
+	stats.MinValMap["n_regionkey"], stats.MaxValMap["n_regionkey"] = 0, maxValue
 	stats.ShuffleRangeMap["n_regionkey"] = &statsinfo.ShuffleRange{Overlap: 0.99}
 	cache := NewStatsCache()
 	cache.Set(table.TblId, stats)
@@ -126,7 +129,7 @@ func newRangeORPlanContext(tb testing.TB) (*fixedStatsCompilerContext, *statsinf
 func BenchmarkPlanRangeOR(b *testing.B) {
 	for _, arms := range []int{10, 200} {
 		b.Run(fmt.Sprintf("arms=%d", arms), func(b *testing.B) {
-			ctx, _ := newRangeORPlanContext(b)
+			ctx, _ := newRangeORPlanContext(b, types.T_int32, 1e9)
 			ranges := make([]string, arms)
 			for i := range ranges {
 				lo := (1_000_000_000 / (arms + 1)) * (i + 1)
@@ -150,22 +153,32 @@ func BenchmarkPlanRangeOR(b *testing.B) {
 }
 
 func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
-	ctx, stats := newRangeORPlanContext(t)
+	regular, stats := newRangeORPlanContext(t, types.T_int32, 1e9)
+	wide, _ := newRangeORPlanContext(t, types.T_int64, 1<<63)
+	// Each pair of bounds near 2^62 rounds to the same float64.
+	widePredicate := func(width int64) string {
+		const first int64 = 1<<62 + 1
+		return fmt.Sprintf("(n_regionkey between %d and %d) or (n_regionkey between %d and %d)",
+			first, first+width, first+4096, first+4096+width)
+	}
 	for _, tc := range []struct {
+		ctx             *fixedStatsCompilerContext
 		name, predicate string
 		broadScan       bool
 	}{
-		{"open ranges", "(n_regionkey > 499999990 and n_regionkey < 500000000) or (n_regionkey > 749999990 and n_regionkey < 750000000)", true},
-		{"closed ranges", "(n_regionkey between 499999991 and 499999999) or (n_regionkey between 749999991 and 749999999)", true},
-		{"domain edges", "(n_regionkey between 1 and 9) or (n_regionkey between 999999991 and 999999999)", false},
-		{"point ranges", "(n_regionkey between 499999991 and 499999991) or (n_regionkey between 749999991 and 749999991)", false},
-		{"single range", "n_regionkey between 499999991 and 499999999", false},
+		{regular, "open ranges", "(n_regionkey > 499999990 and n_regionkey < 500000000) or (n_regionkey > 749999990 and n_regionkey < 750000000)", true},
+		{regular, "closed ranges", "(n_regionkey between 499999991 and 499999999) or (n_regionkey between 749999991 and 749999999)", true},
+		{regular, "domain edges", "(n_regionkey between 1 and 9) or (n_regionkey between 999999991 and 999999999)", false},
+		{regular, "point ranges", "(n_regionkey between 499999991 and 499999991) or (n_regionkey between 749999991 and 749999991)", false},
+		{regular, "single range", "n_regionkey between 499999991 and 499999999", false},
+		{wide, "distinct BIGINT bounds", widePredicate(8), true},
+		{wide, "point BIGINT bounds", widePredicate(0), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
+			stmt, err := mysql.ParseOne(tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
+			p, err := BuildPlan(tc.ctx, stmt, false, nil)
 			require.NoError(t, err)
 			var scan *planpb.Node
 			for _, node := range p.GetQuery().Nodes {
@@ -185,6 +198,42 @@ func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
 			require.Len(t, scan.FilterList, 1)
 			require.Len(t, scan.BlockFilterList, 1, "object overlap must not discard block zonemap pruning")
 			require.True(t, blockFilterSemanticallyEquivalent(scan.FilterList[0], scan.BlockFilterList[0]))
+		})
+	}
+}
+
+func TestOpenRangeBlockCoverageAtRoundedDomain(t *testing.T) {
+	// Every block can contain a value strictly inside these ranges even
+	// when the recorded column min and max round to the same float64.
+	const unsigned = uint64(1) << 63
+	clock := int64(types.DatetimeFromClock(2026, 12, 3, 0, 0, 0, 0))
+	decimal64 := func(v uint64) *planpb.Expr {
+		return MakePlan2Decimal64ExprWithType(types.Decimal64(v), &planpb.Type{Id: int32(types.T_decimal64), Width: 18, Scale: 1})
+	}
+	decimal128 := func(v uint64) *planpb.Expr {
+		return MakePlan2Decimal128ExprWithType(types.Decimal128{B0_63: v}, &planpb.Type{Id: int32(types.T_decimal128), Width: 20, Scale: 2})
+	}
+	for _, tc := range []struct {
+		name   string
+		bucket float64
+		lo, hi *planpb.Expr
+	}{
+		{"negative bigint", -1 << 62, MakePlan2Int64ConstExprWithType(-1<<62 - 9), MakePlan2Int64ConstExprWithType(-1<<62 - 1)},
+		{"unsigned bigint", 1 << 63, makePlan2Uint64ConstExprWithType(unsigned + 1), makePlan2Uint64ConstExprWithType(unsigned + 9)},
+		{"datetime", float64(clock), makePlan2DateTimeConstExprWithType(clock + 1), makePlan2DateTimeConstExprWithType(clock + 3)},
+		{"decimal scales", 1 << 54, decimal64(180143985094819841), decimal128(1801439850948198490)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewStatsInfo()
+			stats.MinValMap["k"], stats.MaxValMap["k"] = tc.bucket, tc.bucket
+			col := GetColExpr(tc.hi.Typ, 1, 0)
+			const fallback = 0.001
+			coverage := func(lo, hi *planpb.Expr) float64 {
+				return rangeScanBoundSelectivity(makeInRangeExpr(col, lo, hi, 3).GetF(), stats, "k", fallback)
+			}
+			require.Equal(t, 1.0, coverage(tc.lo, tc.hi))
+			require.Equal(t, fallback, coverage(tc.hi, tc.lo))
+			require.Equal(t, fallback, coverage(tc.lo, tc.lo))
 		})
 	}
 }
