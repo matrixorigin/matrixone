@@ -159,9 +159,11 @@ Legacy statements use the existing `main` binding and fallback paths.
 
 ## Error contract
 
-For a subquery in a new row-alias UPDATE RHS, the implementation must use
-`moerr.ErrUnsupportedDML` (internal code `20313`, MySQL code `ER_UNKNOWN_ERROR`,
-SQLSTATE `HY000`) with this exact full text:
+For a subquery in a new row-alias UPDATE RHS, the MySQL client receives
+error number `20313` and SQLSTATE `HY000`. The server raises
+`moerr.ErrUnsupportedDML` (internal code `20313`). Its `MySQLCode()` returns
+`ER_UNKNOWN_ERROR` (`1105`), which tells the frontend to send the internal
+code in the error packet. The client receives this exact message:
 
 ```text
 unsupported DML: row-alias subqueries in on duplicate key update cannot be evaluated before duplicate-key action
