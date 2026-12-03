@@ -345,8 +345,9 @@ func irregularIndexGroupKey(indexdef *plan.IndexDef) string {
 // identity that the irregular-index leaf builder observes. SQL <=> applies the
 // expression collation, so it can incorrectly treat case-only or trailing-space
 // changes as equal even though a tokenizer receives different bytes. Convert
-// the hook-supported text families to an unbounded binary family before
-// binding <=>; binary and non-string inputs retain their existing typed
+// the hook-supported text families (including CHAR document IDs) to a binary
+// family that can hold the full value before binding <=>. Binary and non-string
+// inputs retain their existing typed
 // comparison. The hook is responsible for rejecting types whose stored
 // representation cannot be proven this way.
 func bindStoredValueEquality(ctx context.Context, oldCol, newCol *plan.Expr) (*plan.Expr, error) {
@@ -364,8 +365,8 @@ func bindStoredValueEqualityWithCaster(
 
 	oldType := types.T(oldCol.Typ.Id)
 	newType := types.T(newCol.Typ.Id)
-	if oldType == types.T_varchar || oldType == types.T_text ||
-		newType == types.T_varchar || newType == types.T_text {
+	if oldType == types.T_char || oldType == types.T_varchar || oldType == types.T_text ||
+		newType == types.T_char || newType == types.T_varchar || newType == types.T_text {
 		// CTAS may infer a VARCHAR wider than VARBINARY's limit. A packed
 		// primary key is declared at that limit but can store more bytes.
 		// Compare both cases as BLOB so valid stored values are accepted.

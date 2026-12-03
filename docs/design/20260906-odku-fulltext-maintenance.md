@@ -42,9 +42,9 @@ primary-key value is therefore part of hidden-index identity even when the
 tokenizer reads only the text parts.
 
 The optional `DMLMaintenanceNoOpHook` returns a complete, conservative set of
-stored base-table columns. For hook-supported `VARCHAR` and `TEXT` values, the
-planner casts both old and final expressions to unbounded binary types before
-using NULL-safe equality (`<=>`). This makes the proof depend on the complete
+stored base-table columns. For hook-supported `VARCHAR` and `TEXT` values and
+`CHAR` document IDs, the planner casts both old and final expressions to
+binary types that hold the complete payload before using NULL-safe equality (`<=>`). This makes the proof depend on the complete
 stored payload, including trailing spaces and embedded NUL bytes, rather than
 on a SQL collation's equality relation. The returned set must include row
 identity/doc identity whenever that value is an input. A hook must return
@@ -54,15 +54,19 @@ other dependency can invalidate that implication.
 The FULLTEXT implementation therefore requires a resolvable
 `TableDef.Pkey.PkeyColName`, returns that primary-key column first, and then
 returns each distinct resolvable FULLTEXT part. It supports only `VARCHAR` and
-`TEXT` parts. CHAR, JSON, DATALINK, missing columns, missing primary-key
-metadata, and empty definitions fail closed to the rebuild path.
+`TEXT` parts. CHAR, JSON and DATALINK index parts, missing columns, missing
+primary-key metadata, and empty definitions fall back to the rebuild path.
+A CHAR primary key remains eligible as a document ID because its proof
+compares the original stored bytes, including trailing spaces.
 
 ### R4 stored-value identity revision
 
 The R4 implementation keeps the existing ODKU plan shape and transaction
 ownership. It changes only the proof expression for hook-supported text: the
 old and final values are converted to `VARBINARY`/`BLOB` with their native
-maximum widths, then compared with `<=>`. Non-text columns retain their typed
+maximum widths, then compared with `<=>`. TEXT and VARCHAR at or above
+the VARBINARY width limit use BLOB. This covers packed composite keys whose
+encoded values can exceed their declared width. Non-text columns retain their typed
 comparison. This is deliberately narrower than changing SQL collation
 semantics; the latter belongs to the separate #28164 comparison-identity
 series. The regression BVT exercises real ODKU updates for VARCHAR and TEXT,
@@ -74,9 +78,9 @@ PASS.
 
 ### ODKU row and primary-key preconditions
 
-ODKU rejects an assignment that can change any primary-key column before
-value-change filters are selected. Under that enforced precondition, the old
-and final row identity are equal for a conflicting row. The identity remains
+ODKU rejects unproven primary-key assignments. A runtime-guarded assignment
+returns the old key when its check succeeds, preserving the stored row identity
+for a conflicting row. The identity remains
 in the generic proof contract nonetheless, so a future caller cannot reuse the
 hook while silently omitting a hidden input.
 
@@ -175,3 +179,10 @@ execution without global registry mutation. The PR evidence must additionally
 record exact-head A/B results for equal, changed, mixed, multi-index, and
 long-TEXT workloads, including a changed-heavy regression bound and correctness
 checks for row counts and FULLTEXT search results.
+
+Use the PR merge base as control and the published commit as candidate. A
+bounded single-CN run may use identical public SQL fixtures and fresh embedded
+services in alternating order. Record allocation deltas and a non-sampled
+memory high-water mark over the benchmark window, separately from latency.
+State the scope of those metrics and apply the changed-heavy bound to the
+measured fixture sizes and index counts.

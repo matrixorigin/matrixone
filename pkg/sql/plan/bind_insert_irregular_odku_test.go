@@ -307,6 +307,7 @@ func TestBindStoredValueEqualityUsesStoredBytes(t *testing.T) {
 		newWidth   int32
 		binaryType types.T
 	}{
+		{name: "char document ID", textType: types.T_char, oldWidth: 32, newWidth: 32, binaryType: types.T_varbinary},
 		{name: "varchar", textType: types.T_varchar, oldWidth: 32, newWidth: 32, binaryType: types.T_varbinary},
 		{name: "wide varchar with short replacement", textType: types.T_varchar,
 			oldWidth: int32(types.MaxVarBinaryLen + 19), newWidth: 9, binaryType: types.T_blob},
@@ -461,6 +462,15 @@ func TestBindStoredValueEqualityEvaluatesStoredIdentity(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	t.Run("char document ID preserves trailing spaces", func(t *testing.T) {
+		oldValue := makeStoredTextLiteral("doc ", false, types.T_char)
+		newValue := makeStoredTextLiteral("doc", false, types.T_char)
+		oldValue.Typ.Width = 16
+		newValue.Typ.Width = 16
+		require.True(t, evalStoredValueEquality(t, oldValue, oldValue))
+		require.False(t, evalStoredValueEquality(t, oldValue, newValue))
+	})
 
 	t.Run("wide VARCHAR old value accepts a short final value", func(t *testing.T) {
 		oldValue := makeStoredTextLiteral("wideoldtoken "+strings.Repeat(" ", 65541), false, types.T_varchar)
