@@ -5091,8 +5091,8 @@ func TestIssue25590TerminalAndCloseReturnWhileGCAdmissionStalls(t *testing.T) {
 			}
 
 			// One real orphaned object the terminal path owns.
-			unique := "issue25590-" + uuid.NewString()[:8]
-			orphanPath := unique + "-orphan"
+			unique := uuid.NewString()[:8]
+			orphanPath := "issue25590-" + unique + "-orphan"
 			issue25590WriteRawFile(t, failFS.FileService, orphanPath)
 			issue25590InjectOwnedOrphan(t, txn, orphanPath)
 
@@ -5107,10 +5107,10 @@ func TestIssue25590TerminalAndCloseReturnWhileGCAdmissionStalls(t *testing.T) {
 			// while that real submission is parked, pre-fix gcMu stayed
 			// held; the names need no physical presence because the
 			// deletions park at the wrapper before any storage read.
+			// Keep these synthetic names short: gcFiles logs the full set.
 			batchNames := make([]string, 0, 6*GCBatchOfFileCount)
 			for i := 0; i < 6*GCBatchOfFileCount; i++ {
-				batchNames = append(batchNames,
-					fmt.Sprintf("%s-batch-%05d", unique, i))
+				batchNames = append(batchNames, fmt.Sprintf("%s-%04x", unique, i))
 			}
 			gcReturned := make(chan error, 1)
 			go func() { gcReturned <- gcFiles(txn, cloneGCTxnRollback, batchNames...) }()
