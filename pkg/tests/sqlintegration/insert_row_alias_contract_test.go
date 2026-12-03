@@ -17,18 +17,15 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
 
@@ -193,26 +190,37 @@ func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 			_, err := conn.ExecContext(ctx, query)
 			require.NoError(t, err, query)
 		}
-		check := func(conn *sql.Conn, where string, count, sum int) {
+		type row struct{ id, v int }
+		check := func(conn *sql.Conn, where string, want ...row) {
 			t.Helper()
-			var rows, values int
-			query := "select count(*), sum(v) from " + table + " where " + where
-			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&rows, &values))
-			require.Equal(t, count, rows)
-			require.Equal(t, sum, values)
+			rows, err := conn.QueryContext(ctx, "select id, v from "+table+" where "+where+" order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []row
+			for rows.Next() {
+				var r row
+				require.NoError(t, rows.Scan(&r.id, &r.v))
+				got = append(got, r)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, want, got)
 		}
 
 		exec(conn, "create database "+schema)
 		exec(conn, "create table "+table+" (id int primary key, v int not null)")
+		exec(conn, "create table "+schema+".other_writes (id int primary key)")
 		exec(conn, "insert into "+table+" values (1, 10)")
 		exec(conn, "set sql_mode = 'STRICT_TRANS_TABLES'")
 		var stmt strings.Builder
 		stmt.WriteString("insert into " + table + " values ")
-		for id := 1; id <= 8193; id++ {
+		const batchRows = 8193
+		wantRows := make([]row, 0, batchRows)
+		for id := 1; id <= batchRows; id++ {
 			if id != 1 {
 				stmt.WriteByte(',')
 			}
 			fmt.Fprintf(&stmt, "(%d,%d)", id, id+10)
+			wantRows = append(wantRows, row{id, id + 10})
 		}
 		stmt.WriteString(" as n(k,x) on duplicate key update v=n.x")
 		prepared, err := conn.PrepareContext(ctx, stmt.String())
@@ -223,63 +231,69 @@ func TestInsertRowAliasRollbackAfterWorkspaceWrites(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
 		require.NoError(t, peer.QueryRowContext(ctx,
 			"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='writes'", schema).Scan(&tableID))
-		store := cn.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
-		observe := func(afterWrite func(context.Context) error) func() {
+		require.True(t, fault.Enable())
+		defer fault.Disable()
+		const trigger = objectio.FJ_CNWorkspaceWriteFailed
+		const count = "test/row_alias_workspace_write_count"
+		const fixtureErr = "test workspace write rejected after staging"
+		addFault := func(name, frequency, action string, iarg int64, sarg string) {
+			t.Helper()
+			require.NoError(t, fault.AddFaultPoint(ctx, name, frequency, action, iarg, sarg, false))
+		}
+		addFault(objectio.FJ_CNWorkspaceWriteTargetTable, ":::", "echo", int64(tableID), "")
+		addFault(count, ":::", "getcount", 0, trigger)
+		arm := func(frequency string) {
 			t.Helper()
 			var txnHex string
 			require.NoError(t, peer.QueryRowContext(ctx, "select s.txn_id from mo_sessions() as s where s.conn_id=?", connID).Scan(&txnHex))
-			txnID, err := hex.DecodeString(txnHex)
-			require.NoError(t, err)
-			stop, err := store.ObserveRelationWritesForTesting(txnID, tableID, afterWrite)
-			require.NoError(t, err)
-			return stop
+			require.NotEmpty(t, txnHex)
+			addFault(objectio.FJ_CNWorkspaceWriteTargetTxn, ":::", "echo", 0, txnHex)
+			addFault(trigger, frequency, "echo", 0, fixtureErr)
+		}
+		checkWrites := func(want int64) {
+			t.Helper()
+			got, _, ok := fault.TriggerFault(count)
+			require.True(t, ok)
+			require.Equal(t, want, got)
 		}
 
 		exec(conn, "begin")
 		exec(conn, "insert into "+table+" values (90000, 90)")
-		var observed atomic.Int32
-		const fixtureErr = "test workspace write rejected after staging"
-		stop := observe(func(ctx context.Context) error {
-			if observed.Add(1) == 2 {
-				return moerr.NewInternalError(ctx, fixtureErr)
-			}
-			return ctx.Err()
-		})
-		defer stop()
+		arm("2:2::")
 
-		// A separate transaction on the same table does not enter the observer.
+		// Only writes from the selected transaction to the selected table count.
+		exec(conn, "insert into "+schema+".other_writes values (1)")
 		exec(peer, "insert into "+table+" values (90001, 91)")
-		check(peer, "id=90001", 1, 91)
-		require.Zero(t, observed.Load())
+		check(peer, "id=90001", row{90001, 91})
+		checkWrites(0)
 		_, err = conn.ExecContext(ctx, "insert into "+table+
 			" values (1, NULL), (2, 12) as n(k,x) on duplicate key update v=n.x")
 		var wire *mysql.MySQLError
 		require.ErrorAs(t, err, &wire)
 		require.Equal(t, uint16(1048), wire.Number)
-		require.Zero(t, observed.Load())
+		checkWrites(0)
 
 		_, err = prepared.ExecContext(ctx)
 		require.ErrorAs(t, err, &wire)
 		require.Contains(t, wire.Message, fixtureErr)
-		require.EqualValues(t, 2, observed.Load())
-		check(conn, "id<=90000", 2, 100)
-		check(peer, "id<=90000", 1, 10)
-		stop()
+		checkWrites(2)
+		check(conn, "id<=90000", row{1, 10}, row{90000, 90})
+		check(peer, "id<=90000", row{1, 10})
+		removed, err := fault.RemoveFaultPoint(ctx, trigger)
+		require.NoError(t, err)
+		require.True(t, removed)
 		exec(conn, "rollback")
-		check(conn, "id<=90000", 1, 10)
+		check(conn, "id<=90000", row{1, 10})
 
 		exec(conn, "begin")
-		observed.Store(0)
-		stopRetry := observe(func(ctx context.Context) error {
-			observed.Add(1)
-			return ctx.Err()
-		})
-		defer stopRetry()
+		// The same prepared handle should succeed with exactly two writes.
+		arm("3:3::")
 		_, err = prepared.ExecContext(ctx)
 		require.NoError(t, err)
-		require.EqualValues(t, 2, observed.Load())
-		check(conn, "id<=90000", 8193, 33648651)
+		checkWrites(2)
+		check(conn, "id<=90000", wantRows...)
 		exec(conn, "commit")
-		check(peer, "id<=90000", 8193, 33648651)
+		check(peer, "id<=90000", wantRows...)
+		check(peer, "id=90001", row{90001, 91})
 	})
 }

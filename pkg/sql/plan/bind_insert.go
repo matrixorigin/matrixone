@@ -131,48 +131,16 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	if err := validateTableRegularIndexPrefixMetadata(tableDef); err != nil {
 		return 0, err
 	}
-	var rowAliasBinding *insertRowAliasBinding
-	if stmt.RowAlias != nil {
-		if stmt.Rows == nil {
-			return 0, moerr.NewInvalidInput(builder.GetContext(), "INSERT row alias has no input rows")
-		}
-		values, ok := stmt.Rows.Select.(*tree.ValuesClause)
-		if !ok {
-			return 0, moerr.NewInvalidInput(builder.GetContext(),
-				"INSERT row aliases are supported only for VALUES or SET")
-		}
-		// Validate against the original INSERT column order. Generated columns
-		// written as DEFAULT are removed from the executable source later, but
-		// their names still occupy an alias position and are remapped by target
-		// identity after the final projection is built.
-		insertColumns, aliasErr := builder.getInsertColsForRowAlias(stmt.Columns, tableDef)
-		if aliasErr != nil {
-			return 0, aliasErr
-		}
-		rowAliasBinding, aliasErr = validateInsertRowAlias(
-			builder.GetContext(), stmt.RowAlias, insertColumns, tableDef,
-			targetDB, targetTable, builder.compCtx.GetLowerCaseTableNames(),
-		)
-		if aliasErr != nil {
-			return 0, aliasErr
-		}
-		// Check the original visible tuple before generated-column rewriting or
-		// UPDATE assignment legality. Only an implicit VALUES() tuple uses the
-		// all-default exception; its alias mapping still has full visible width.
-		if len(values.Rows) > 0 {
-			width := len(insertColumns)
-			if stmt.Columns == nil && values.Rows[0] == nil {
-				width = 0
-			}
-			if aliasErr = validateImplicitInsertValuesArity(builder.GetContext(), values.Rows, width); aliasErr != nil {
-				return 0, aliasErr
-			}
-		}
-		if aliasErr = validateOndupUpdateTargets(
+	rowAliasBinding, err := builder.bindInsertRowAlias(stmt, tableDef, targetDB, targetTable)
+	if err != nil {
+		return 0, err
+	}
+	if rowAliasBinding != nil {
+		if err = validateOndupUpdateTargets(
 			builder.GetContext(), stmt.OnDuplicateUpdate, tableDef,
 			targetDB, targetTable, builder.compCtx.GetLowerCaseTableNames(),
-		); aliasErr != nil {
-			return 0, aliasErr
+		); err != nil {
+			return 0, err
 		}
 	}
 	if stmt.HasReturning() {
@@ -5409,6 +5377,49 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 		}
 	}
 	return insertColNames, nil
+}
+
+// bindInsertRowAlias validates the source declaration for both INSERT planners.
+func (builder *QueryBuilder) bindInsertRowAlias(stmt *tree.Insert, tableDef *TableDef, targetDB, targetTable string) (*insertRowAliasBinding, error) {
+	if stmt.RowAlias == nil {
+		return nil, nil
+	}
+	if stmt.Rows == nil {
+		return nil, moerr.NewInvalidInput(builder.GetContext(), "INSERT row alias has no input rows")
+	}
+	values, ok := stmt.Rows.Select.(*tree.ValuesClause)
+	if !ok {
+		return nil, moerr.NewInvalidInput(builder.GetContext(),
+			"INSERT row aliases are supported only for VALUES or SET")
+	}
+	// Validate against the original INSERT column order. Generated columns
+	// written as DEFAULT are removed from the executable source later, but
+	// their names still occupy an alias position and are remapped by target
+	// identity after the final projection is built.
+	insertColumns, aliasErr := builder.getInsertColsForRowAlias(stmt.Columns, tableDef)
+	if aliasErr != nil {
+		return nil, aliasErr
+	}
+	rowAliasBinding, aliasErr := validateInsertRowAlias(
+		builder.GetContext(), stmt.RowAlias, insertColumns, tableDef,
+		targetDB, targetTable, builder.compCtx.GetLowerCaseTableNames(),
+	)
+	if aliasErr != nil {
+		return nil, aliasErr
+	}
+	// Check the original visible tuple before generated-column rewriting or
+	// UPDATE assignment legality. Only an implicit VALUES() tuple uses the
+	// all-default exception; its alias mapping still has full visible width.
+	if len(values.Rows) > 0 {
+		width := len(insertColumns)
+		if stmt.Columns == nil && values.Rows[0] == nil {
+			width = 0
+		}
+		if aliasErr = validateImplicitInsertValuesArity(builder.GetContext(), values.Rows, width); aliasErr != nil {
+			return nil, aliasErr
+		}
+	}
+	return rowAliasBinding, nil
 }
 
 // getInsertColsForRowAlias resolves the source column identities before

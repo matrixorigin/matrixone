@@ -48,6 +48,16 @@ insert into ext_csv select a+20, b, c from src;
 select count(*) from ext_csv;
 ➤ count(*)[-5,64,0]  𝄀
 9
+insert into ext_csv values (1001,'bad',1.5) as n(x,x,z);
+Duplicate column name 'x'
+insert into ext_csv values (1002,'bad',1.5) as n(x,y);
+invalid input: INSERT row alias column list has 2 entries, but the INSERT has 3 columns
+insert into ext_csv values (1003,'bad',1.5) as ext_csv;
+invalid input: row alias 'ext_csv' conflicts with target table 'ext_csv'
+insert into ext_csv values (1000,'valid',1.5) as n(x,y,z);
+select a, b, c from ext_csv where a >= 1000 order by a;
+➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[8,54,0]  𝄀
+1000  ¦  valid  ¦  1.5
 drop table if exists tricky_src;
 create table tricky_src(a int, b varchar(50));
 insert into tricky_src values (1,'with,comma'),(2,'with"quote'),(3,'with\nnewline'),(4,'with\\backslash');

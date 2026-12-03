@@ -260,15 +260,8 @@ func WithMoServerStateChecker(checker func() bool) EngineOptions {
 	}
 }
 
-type relationWriteTestObserver struct {
-	txnID      []byte
-	tableID    uint64
-	afterWrite func(context.Context) error
-}
-
 type Engine struct {
-	rssPressure       *rscthrottler.RSSPressureSource
-	writeTestObserver atomic.Pointer[relationWriteTestObserver]
+	rssPressure *rscthrottler.RSSPressureSource
 	sync.RWMutex
 	service  string
 	mp       *mpool.MPool
