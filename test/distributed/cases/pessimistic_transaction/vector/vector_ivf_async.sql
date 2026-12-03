@@ -3,7 +3,9 @@ SET probe_limit=10;
 
 -- Create ivf1_async
 -- create vector index: create->create index->insert
-create table ivf1_async(a int primary key, b vecf32(128),c int,key c_k(c));
+-- These two search fixtures contain only non-NULL vectors; declare that
+-- invariant so ordinary Top-K can use the asynchronously maintained index.
+create table ivf1_async(a int primary key, b vecf32(128) not null,c int,key c_k(c));
 insert into ivf1_async values(9774 ,"[1, 0, 1, 6, 6, 17, 47, 39, 2, 0, 1, 25, 27, 10, 56, 130, 18, 5, 2, 6, 15, 2, 19, 130, 42, 28, 1, 1, 2, 1, 0, 5, 0, 2, 4, 4, 31, 34, 44, 35, 9, 3, 8, 11, 33, 12, 61, 130, 130, 17, 0, 1, 6, 2, 9, 130, 111, 36, 0, 0, 11, 9, 1, 12, 2, 100, 130, 28, 7, 2, 6, 7, 9, 27, 130, 83, 5, 0, 1, 18, 130, 130, 84, 9, 0, 0, 2, 24, 111, 24, 0, 1, 37, 24, 2, 10, 12, 62, 33, 3, 0, 0, 0, 1, 3, 16, 106, 28, 0, 0, 0, 0, 17, 46, 85, 10, 0, 0, 1, 4, 11, 4, 2, 2, 9, 14, 8, 8]",3),(9775,"[0, 1, 1, 3, 0, 3, 46, 20, 1, 4, 17, 9, 1, 17, 108, 15, 0, 3, 37, 17, 6, 15, 116, 16, 6, 1, 4, 7, 7, 7, 9, 6, 0, 8, 10, 4, 26, 129, 27, 9, 0, 0, 5, 2, 11, 129, 129, 12, 103, 4, 0, 0, 2, 31, 129, 129, 94, 4, 0, 0, 0, 3, 13, 42, 0, 15, 38, 2, 70, 129, 1, 0, 5, 10, 40, 12, 74, 129, 6, 1, 129, 39, 6, 1, 2, 22, 9, 33, 122, 13, 0, 0, 0, 0, 5, 23, 4, 11, 9, 12, 45, 38, 1, 0, 0, 4, 36, 38, 57, 32, 0, 0, 82, 22, 9, 5, 13, 11, 3, 94, 35, 3, 0, 0, 0, 1, 16, 97]",5),(9776,"[10, 3, 8, 5, 48, 26, 5, 16, 17, 0, 0, 2, 132, 53, 1, 16, 112, 6, 0, 0, 7, 2, 1, 48, 48, 15, 18, 31, 3, 0, 0, 9, 6, 10, 19, 27, 50, 46, 17, 9, 18, 1, 4, 48, 132, 23, 3, 5, 132, 9, 4, 3, 11, 0, 2, 46, 84, 12, 10, 10, 1, 0, 12, 76, 26, 22, 16, 26, 35, 15, 3, 16, 15, 1, 51, 132, 125, 8, 1, 2, 132, 51, 67, 91, 8, 0, 0, 30, 126, 39, 32, 38, 4, 0, 1, 12, 24, 2, 2, 2, 4, 7, 2, 19, 93, 19, 70, 92, 2, 3, 1, 21, 36, 58, 132, 94, 0, 0, 0, 0, 21, 25, 57, 48, 1, 0, 0, 1]",3);
 insert into ivf1_async values(9777, " [16, 15, 0, 0, 5, 46, 5, 5, 4, 0, 0, 0, 28, 118, 12, 5, 75, 44, 5, 0, 6, 32, 6, 49, 41, 74, 9, 1, 0, 0, 0, 9, 1, 9, 16, 41, 71, 80, 3, 0, 0, 4, 3, 5, 51, 106, 11, 3, 112, 28, 13, 1, 4, 8, 3, 104, 118, 14, 1, 1, 0, 0, 0, 88, 3, 27, 46, 118, 108, 49, 2, 0, 1, 46, 118, 118, 27, 12, 0, 0, 33, 118, 118, 8, 0, 0, 0, 4, 118, 95, 40, 0, 0, 0, 1, 11, 27, 38, 12, 12, 18, 29, 3, 2, 13, 30, 94, 78, 30, 19, 9, 3, 31, 45, 70, 42, 15, 1, 3, 12, 14, 22, 16, 2, 3, 17, 24, 13]",4),(9778,"[41, 0, 0, 7, 1, 1, 20, 67, 9, 0, 0, 0, 0, 31, 120, 61, 25, 0, 0, 0, 0, 10, 120, 90, 32, 0, 0, 1, 13, 11, 22, 50, 4, 0, 2, 93, 40, 15, 37, 18, 12, 2, 2, 19, 8, 44, 120, 25, 120, 5, 0, 0, 0, 2, 48, 97, 102, 14, 3, 3, 11, 9, 34, 41, 0, 0, 4, 120, 56, 3, 4, 5, 6, 15, 37, 116, 28, 0, 0, 3, 120, 120, 24, 6, 2, 0, 1, 28, 53, 90, 51, 11, 11, 2, 12, 14, 8, 6, 4, 30, 9, 1, 4, 22, 25, 79, 120, 66, 5, 0, 0, 6, 42, 120, 91, 43, 15, 2, 4, 39, 12, 9, 9, 12, 15, 5, 24, 36]",4);
 create index idx01 using ivfflat on ivf1_async(b) lists=5 op_type "vector_l2_ops" ASYNC;
@@ -17,7 +19,7 @@ insert into ivf1_async values(9779, " [10, 15, 0, 0, 5, 46, 5, 5, 4, 0, 0, 0, 28
 
 -- Create ivf3
 
-create table ivf3(a bigint primary key, b vecf32(128));
+create table ivf3(a bigint primary key, b vecf32(128) not null);
 
 load data infile {'filepath'='$resources/vector/sift128_base_10k.csv.gz', 'compression'='gzip'} into table ivf3 fields terminated by ':' parallel 'true';
 
@@ -61,7 +63,8 @@ select count(*) from ivf3;
 -- composite primary key
 create table ivf4(a bigint, b int, c vecf32(3), primary key (a, b));
 
-insert into ivf4 values (0, 1, "[1,2,3]"), (1, 2, "[2,2,3]"), (2, 3, "[1,3,3]"), (3, 4, "[1,2,4]"), (4, 5, "[1,2,5]"), (5,6, NULL);
+-- Distinct finite distances make the ordering deterministic.
+insert into ivf4 values (0, 1, "[1,2,3]"), (1, 2, "[2,2,3]"), (2, 3, "[2,4,3]"), (3, 4, "[1,2,4]"), (4, 5, "[1,2,5]"), (5,6, NULL);
 
 -- empty data
 create index idx01 using ivfflat on ivf4(c) op_type "vector_l2_ops" LISTS=1 ASYNC;
@@ -137,9 +140,24 @@ select case_name, a, b from (select 'base-last' as case_name, a, b from (select 
 -- end ivf3
 
 
--- select ivf4
+-- Ordinary SQL keeps the NULL row, using the exact scan for a nullable
+-- async index. Round only the displayed score, not the sort key.
+-- @regex("Table Scan on .*ivf4", true)
+-- @regex("Vector Index Scan", false)
+explain select a, b, c, round(l2_distance(c, '[2,2,3]'), 6) as distance
+from ivf4 order by l2_distance(c, '[2,2,3]') limit 6;
+-- @sortkey:0,1
+select a, b, c, round(l2_distance(c, '[2,2,3]'), 6) as distance
+from ivf4 order by l2_distance(c, '[2,2,3]') limit 6;
 
-select *, L2_DISTANCE(c, "[2,2,3]") from ivf4 order by L2_DISTANCE(c, "[2,2,3]") LIMIT 6;
+-- Explicit ANN ranking still exercises the async index and composite-key
+-- lookup, and returns only the five indexed vectors.
+-- @regex("Vector Index Scan on idx01", true)
+explain select a, b, c, round(l2_distance(c, '[2,2,3]'), 6) as distance
+from ivf4 order by l2_distance(c, '[2,2,3]') limit 6 by rank with option 'mode=post';
+-- @sortkey:0,1
+select a, b, c, round(l2_distance(c, '[2,2,3]'), 6) as distance
+from ivf4 order by l2_distance(c, '[2,2,3]') limit 6 by rank with option 'mode=post';
 
 alter table ivf4 alter reindex idx01 ivfflat force_sync;
 

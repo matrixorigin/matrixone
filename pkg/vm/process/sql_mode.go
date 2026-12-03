@@ -64,7 +64,7 @@ func IsStrictDivisionByZeroMode(mode any) bool {
 	return strict && errorForDivisionByZero
 }
 
-// IsDivisionByZeroMode is the SELECT warning rule, independent of strict mode.
+// IsDivisionByZeroMode reports whether division by zero produces a diagnostic.
 func IsDivisionByZeroMode(mode any) bool {
 	_, _, enabled := parseStrictSQLMode(mode)
 	return enabled
@@ -164,18 +164,34 @@ func (proc *Process) IsSelectStatement() bool {
 	return strings.EqualFold(strings.TrimSpace(statement), "Select") && strings.EqualFold(strings.TrimSpace(query), "DQL")
 }
 
-// DivisionByZeroWarningsEnabled resolves one execution's SELECT warning policy.
-// A live empty value overrides the remote snapshot. Failure to resolve diagnostic
-// policy does not turn a successful arithmetic result into a new SELECT error.
-func (proc *Process) DivisionByZeroWarningsEnabled() bool {
-	if !proc.IsSelectStatement() {
-		return false
-	}
+// divisionByZeroSQLMode prefers the live mode, including an explicitly empty
+// value. A remote worker has only the coordinator's session snapshot.
+func (proc *Process) divisionByZeroSQLMode() any {
 	if resolve := proc.GetResolveVariableFunc(); resolve != nil {
 		mode, err := resolve("sql_mode", true, false)
-		return err == nil && IsDivisionByZeroMode(mode)
+		if err != nil {
+			return nil
+		}
+		return mode
 	}
-	return proc.GetSessionInfo() != nil && IsDivisionByZeroMode(proc.GetSessionInfo().SqlMode)
+	return proc.GetSessionInfo().SqlMode
+}
+
+// StrictDivisionByZero reports whether a zero divisor aborts the statement.
+func (proc *Process) StrictDivisionByZero() bool {
+	return proc.IsDMLStatement() && !proc.GetStmtProfile().GetStatementIgnore() &&
+		IsStrictDivisionByZeroMode(proc.divisionByZeroSQLMode())
+}
+
+func (proc *Process) DivisionByZeroWarningsEnabled() bool {
+	if proc.IsSelectStatement() {
+		return IsDivisionByZeroMode(proc.divisionByZeroSQLMode())
+	}
+	if !proc.IsDMLStatement() {
+		return false
+	}
+	strict, _, enabled := parseStrictSQLMode(proc.divisionByZeroSQLMode())
+	return enabled && (!strict || proc.GetStmtProfile().GetStatementIgnore())
 }
 
 // IsDMLStatement requires positive outer-statement classification. In particular,

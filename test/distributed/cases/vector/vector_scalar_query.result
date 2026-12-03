@@ -170,19 +170,19 @@ set @id='b';
 set @k=2;
 execute scalar_query using @id, @k;
 ➤ id[12,32,0]  𝄀
-b  𝄀
-a
+null-vector  𝄀
+b
 set @id='c';
 execute scalar_query using @id, @k;
 ➤ id[12,32,0]  𝄀
-c  𝄀
-b
+null-vector  𝄀
+c
 update items set v='[5,0,0]' where id='b';
 set @id='b';
 execute scalar_query using @id, @k;
 ➤ id[12,32,0]  𝄀
-b  𝄀
-c
+null-vector  𝄀
+b
 deallocate prepare scalar_query;
 prepare scalar_null from 'select id from items where id=''a'' order by l2_distance(v, (select v from items ref where ref.id=?)) limit ?';
 set @id='absent';

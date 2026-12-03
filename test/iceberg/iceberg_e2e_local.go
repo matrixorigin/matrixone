@@ -1160,15 +1160,15 @@ func (r *caseRunner) parquetCodecCase(ctx context.Context) caseResult {
 		selectSQL := fmt.Sprintf("SELECT order_id,bucket,amount,region FROM %s ORDER BY order_id", table)
 		sqls = append(sqls, insert, selectSQL)
 		if _, err := r.db.ExecContext(ctx, insert); err != nil {
-			return failedCase("ICE-CI-E2E-026", "parquet-codec", sqls, expected, actual, err.Error())
+			return failedCase("ICE-CI-E2E-024", "parquet-codec", sqls, expected, actual, err.Error())
 		}
 		rows, err := queryLines(ctx, r.db, selectSQL)
 		actual = append(actual, rows...)
 		if err != nil || !sameLines(expected, rows) {
-			return failedCase("ICE-CI-E2E-026", "parquet-codec", sqls, expected, rows, fmt.Sprintf("SQL readback mismatch: %v", err))
+			return failedCase("ICE-CI-E2E-024", "parquet-codec", sqls, expected, rows, fmt.Sprintf("SQL readback mismatch: %v", err))
 		}
 	}
-	return passedCase("ICE-CI-E2E-026", "parquet-codec", sqls, expected, actual, nil)
+	return passedCase("ICE-CI-E2E-024", "parquet-codec", sqls, expected, actual, nil)
 }
 
 func (r *caseRunner) emptyStringReadCase(ctx context.Context) caseResult {

@@ -5281,8 +5281,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 				expr, err = b.bindTimestampAddSecondSourceAst(arg, depth)
-			} else if target, integerContext := function.IntegerArgumentTarget(name, idx); integerContext &&
-				!(function.LegacySpecialConsumers(b.GetContext()) && (name == "format" || name == "makedate" || name == "maketime")) {
+			} else if target, ok := function.IntegerArgumentTarget(name, idx); ok && !usesReleasedIntegerArguments(b.GetContext(), name) {
 				b.numericParamType = nil
 				b.numericSubqueryTarget = nil
 				expr, err = b.bindIntegerArgumentAst(arg, depth, target)
@@ -9116,8 +9115,7 @@ func bindFuncExprImplByPlanExpr(
 	// DUMP/LOAD verifies old SQL origins against their historical physical
 	// signature. AST-level suppression alone is insufficient: this second
 	// binding pass would insert new private INT64 casts into the old tree.
-	if !function.LegacySpecialConsumers(ctx) ||
-		(name != "format" && name != "makedate" && name != "maketime") {
+	if !usesReleasedIntegerArguments(ctx, name) {
 		args, err = bindIntegerFunctionArguments(ctx, name, args)
 		if err != nil {
 			return nil, err
@@ -10123,7 +10121,9 @@ func bindFuncExprImplByPlanExpr(
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(ctx, otherType, colType, otherExpr)
 						}
-						return integerDomainFits(otherOid, colOid)
+						// v4.2 compared an integer expression to a column in the
+						// column's domain even when the expression could be wider.
+						return integerDomainFits(otherOid, colOid) || function.ReleasedRandomBytesForTableDump(ctx)
 					}
 
 					if colOid.IsInteger() && otherOid.IsDecimal() {

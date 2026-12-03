@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "released_random_backup",
+  "source_table": "historical_anon",
+  "create_sql": "create table historical_anon (id int primary key, n int not null,\n check (id \u003e 0 and length(random_bytes(n)) = n))\n comment='a\\b''c' connection='quoted option'",
+  "schema_hash": "088c44cfeafa9c81c15dd84621e2d05987e4311c97129dc3b50b24725ab43879",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "historical_anon",
+      "schema_hash": "088c44cfeafa9c81c15dd84621e2d05987e4311c97129dc3b50b24725ab43879",
+      "objects": [
+        {
+          "name": "01a231a8-0540-73cb-8f4e-ce05d06b11f0_00000",
+          "stats": "AaIxqAVAc8uPTs4F0GsR8AAAMDFhMjMxYTgtMDU0MC03M2NiLThmNGUtY2UwNWQwNmIxMWYwXzAwMDAwAXUBAABHAQAANwUAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FvwCAABhBwAAAg==",
+          "tombstone": false,
+          "size": 764,
+          "sha256": "eda47ced1615b9c998a3b75c28a129e65e424682cb1bba6f9d890f73b191b441",
+          "fixture_path": "objects/01a231a8-0540-73cb-8f4e-ce05d06b11f0_00000"
+        }
+      ]
+    }
+  ]
+}

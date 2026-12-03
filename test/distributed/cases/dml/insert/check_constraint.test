@@ -75,10 +75,16 @@ insert into update_ignore_generated(id, x) values (1, 1);
 update ignore update_ignore_generated set x = 2 where id = 1;
 select id, x, g from update_ignore_generated order by id;
 
-insert into update_check values (1, -5)
-    on duplicate key update v = values(v);
+-- A valid input still fails if the duplicate-key UPDATE violates CHECK.
+insert into update_check values (1, 5)
+    on duplicate key update v = -5;
 select * from update_check order by id;
+-- An invalid input fails even if the duplicate-key UPDATE would be valid.
 insert into update_check values (1, -5)
+    on duplicate key update v = 30;
+select * from update_check order by id;
+
+insert into update_check values (1, 5)
     on duplicate key update v = 30;
 select * from update_check order by id;
 
