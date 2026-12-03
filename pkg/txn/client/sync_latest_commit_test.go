@@ -84,3 +84,54 @@ func TestSyncLatestCommitTSPreservesSelectedSuccess(t *testing.T) {
 		require.EqualValues(t, 1, tc.GetSyncLatestCommitTSTimes())
 	}, WithTimestampWaiter(waiter))
 }
+
+type commitDeadlineWaiter struct {
+	immediateTimestampWaiter
+	observe func(context.Context, timestamp.Timestamp)
+}
+
+func (w commitDeadlineWaiter) GetTimestamp(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+	w.observe(ctx, ts)
+	return ts, nil
+}
+
+func TestSyncLatestCommitTSBoundsVisibilityWait(t *testing.T) {
+	ts := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 6}
+	const limit = 5 * time.Minute
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+	}{
+		{name: "caller without deadline"},
+		{name: "shorter caller deadline", budget: time.Minute},
+		{name: "longer caller deadline", budget: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.budget != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.budget)
+				defer cancel()
+			}
+			var deadline time.Time
+			waiter := commitDeadlineWaiter{observe: func(waitCtx context.Context, wanted timestamp.Timestamp) {
+				require.Equal(t, ts, wanted)
+				var ok bool
+				deadline, ok = waitCtx.Deadline()
+				require.True(t, ok)
+			}}
+
+			RunTxnTests(func(tcClient TxnClient, _ rpc.TxnSender) {
+				start := time.Now()
+				require.NoError(t, tcClient.SyncLatestCommitTS(ctx, ts))
+				if tc.budget > 0 && tc.budget < limit {
+					parentDeadline, _ := ctx.Deadline()
+					require.Equal(t, parentDeadline, deadline)
+				} else {
+					require.False(t, deadline.Before(start.Add(limit)))
+					require.False(t, deadline.After(time.Now().Add(limit)))
+				}
+			}, WithTimestampWaiter(waiter))
+		})
+	}
+}

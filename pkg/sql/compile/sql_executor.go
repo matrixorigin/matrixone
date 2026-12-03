@@ -219,18 +219,23 @@ func (s *sqlExecutor) maybeWaitCommittedLogApplied(
 	ctx context.Context,
 	opts executor.Options,
 ) error {
-	if !opts.WaitCommittedLogApplied() {
+	if opts.ExistsTxn() || !opts.WaitCommittedLogApplied() {
 		return nil
 	}
 	ts := opts.Txn().Txn().CommitTS
-	if !ts.IsEmpty() {
-		// The commit callback has already advanced the transaction client's
-		// latest commit timestamp. Keep the visibility barrier on the same
-		// caller-owned context as the transaction that requested it.
-		_, err := s.txnClient.WaitLogTailAppliedAt(ctx, ts)
-		return err
+	if ts.IsEmpty() {
+		return nil
 	}
-	return nil
+
+	// The client bounds the wait and observes both caller and service cancellation.
+	err := s.txnClient.SyncLatestCommitTS(ctx, ts)
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, cause) {
+		err = errors.Join(err, cause)
+	}
+	return &executor.CommitVisibilityError{CommitTS: ts, Err: err}
 }
 
 func (s *sqlExecutor) getCompileContext(
