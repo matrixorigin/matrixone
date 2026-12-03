@@ -20,10 +20,10 @@ that boundary proceed through the normal workflow.
 - Use the applicable source release specified by the user or the project's
   upgrade policy for the target release line. Otherwise, use the upstream
   latest stable release as the default when it is a supported source for the
-  target. Resolve it at task time, for example with
-  `gh api repos/matrixorigin/matrixone/releases/latest --jq .tag_name`. For a
-  maintenance branch, use the latest published supported predecessor for that
-  line when the upstream latest release is outside its upgrade path.
+  target. Resolve it at task time from the published releases and the supported
+  upgrade path. GitHub's `releases/latest` is a discovery aid because it can
+  point to a hotfix on another line. For a maintenance branch, use the latest
+  published supported predecessor on that line when needed.
 - Verify that the release is published and pin the tag and resolved commit
   (or identify the official binary used) in the task evidence. A newer-dated
   hotfix or prerelease does not automatically replace that baseline. If the
@@ -32,6 +32,20 @@ that boundary proceed through the normal workflow.
 - Check distinct older supported sources only when their data or upgrade paths
   exercise a different contract. Reuse valid author, CI or previous task
   evidence for the same source and affected behavior.
+
+## Check shared ID allocations and overloads
+
+- Compare the candidate with the supported release and the current branches
+  that share its allocation space. Pin the refs used for comparison. Look for
+  names assigned different IDs and IDs assigned different names. Account for
+  retired and reserved slots and distinguish them from an end-of-registry
+  sentinel. Keep pre-existing divergence visible when evaluating a candidate
+  allocation.
+- For released function calls that can be stored, verify each affected encoded
+  overload position and its argument and result types. Trace whether the
+  consumer dispatches by ID, resolves a saved name while retaining the
+  overload ordinal, or rebinds a SQL declaration. Use the repository's
+  registry checker where available and record the signatures it covers.
 
 ## Catalog upgrades follow release boundaries
 
@@ -74,13 +88,21 @@ the actual supported source release.
   any supported artifact can still carry it.
 - Choose the smallest test that distinguishes the two behaviors. For a
   reachable change to released interpretation or migration, exercise a real
-  artifact from the verified release (or reuse equivalent evidence), open it
-  on the target, and check affected reads and new writes or recomputation.
-  Compare with a fresh target definition where semantics differ. Exercise a
-  fresh install if bootstrap changes. Include dump/restore, restart or
-  interrupted upgrade where the changed contract reaches those paths. Use a
-  synthetic fixture for decoder edge cases and release provenance for claims
-  about what a release actually wrote.
+  artifact from the verified release or reuse equivalent evidence. For catalog
+  upgrades, record the final catalog version, offset, and readiness, then
+  exercise the affected old definition. For a saved default, omit the column
+  on a new insert. For a generated expression or constraint, exercise a write
+  that must reevaluate it. Compare with a fresh target definition where
+  semantics differ. Include restart, interruption or fresh bootstrap where
+  those paths are affected. Use synthetic fixtures for decoder edge cases and
+  release artifacts for claims about what a release actually wrote.
+- For affected backup and restore paths, inspect the artifact's format and
+  binding source. A SQL-only archive rebinds declarations while a bound
+  payload can carry numeric identities. Exercise the applicable load or
+  snapshot restore and then use the restored definition. To identify an
+  existing failure, reproduce the same rejection with the same artifact on a
+  verified clean base. Use a control artifact with unchanged identities when
+  needed to distinguish schema validation from function decoding.
 - If changed writes or migrations affect a rollback plan, state when the
   pre-upgrade backup must be taken, how to restore it, and which post-upgrade
   changes that restore would lose. Keep forward-upgrade evidence separate
