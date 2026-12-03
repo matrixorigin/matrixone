@@ -310,7 +310,7 @@ func TestConstructorFactoryReleasesDecompressionDataOnError(t *testing.T) {
 		},
 	}
 
-	cacheData, err := constructorFactory(16, compress.Lz4)(
+	cacheData, err := constructorFactory(16, compress.Lz4).Decode(
 		context.Background(),
 		bytes.NewReader([]byte("not-lz4")),
 		[]byte("not-lz4"),
@@ -335,7 +335,7 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	})...)
 	encoded = append(encoded, payload...)
 
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -884,7 +884,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 			bytes:    encoded,
 		},
 	}
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -902,7 +902,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 
 func TestColumnCacheConstructorRejectsNilCacheData(t *testing.T) {
 	allocator := &trackingCacheDataAllocator{}
-	cacheData, err := columnCacheConstructorFactory(1, compress.None)(
+	cacheData, err := columnCacheConstructorFactory(1, compress.None).Decode(
 		context.Background(),
 		bytes.NewReader([]byte{1}),
 		[]byte{1},
@@ -1002,6 +1002,113 @@ func TestValidatedVectorCacheDataDecodedVectorDoesNotMutateCache(t *testing.T) {
 	require.Equal(t, value, second.GetStringAt(0))
 }
 
+func TestCompressedColumnAndRawExtentUseDistinctCacheKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	intType := types.T_int64.ToType()
+	source := vector.NewVec(intType)
+	t.Cleanup(func() { source.Free(mp) })
+	for i := range 1024 {
+		require.NoError(t, vector.AppendFixed(source, int64(i%4), false, mp))
+	}
+	payload, err := source.MarshalBinary()
+	require.NoError(t, err)
+	encoded := append([]byte(nil), EncodeIOEntryHeader(&IOEntryHeader{
+		Type: IOET_ColData, Version: IOET_ColumnData_V2,
+	})...)
+	encoded = append(encoded, payload...)
+	raw, err := compress.Compress(encoded, make([]byte, len(encoded)), compress.Lz4)
+	require.NoError(t, err)
+	require.NotEmpty(t, raw)
+	require.Less(t, len(raw), len(encoded))
+
+	meta := BuildMetaData(1, 1)
+	block := meta.GetBlockMeta(0)
+	block.BlockHeader().SetRows(1024)
+	block.BlockHeader().SetMetaColumnCount(1)
+	col := block.ColumnMeta(0)
+	col.setDataType(uint8(types.T_int64))
+	col.setLocation(NewExtent(compress.Lz4, 0, uint32(len(raw)), uint32(len(encoded))))
+
+	for _, backend := range []string{"local", "s3"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			capacity := toml.ByteSize(1 << 20)
+			config := fileservice.CacheConfig{MemoryCapacity: &capacity}
+			var fs fileservice.FileService
+			var err error
+			if backend == "local" {
+				fs, err = fileservice.NewLocalFS(ctx, backend, t.TempDir(), config, nil)
+			} else {
+				fs, err = fileservice.NewS3FS(ctx, fileservice.ObjectStorageArguments{
+					Name: backend, Endpoint: "disk", Bucket: t.TempDir(),
+				}, config, nil, false, false)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+
+			for _, first := range []string{"column", "raw"} {
+				t.Run(first, func(t *testing.T) {
+					require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+						FilePath: first, Entries: []fileservice.IOEntry{{Size: int64(len(raw)), Data: raw}},
+					}))
+					const policy fileservice.Policy = fileservice.MemoryCacheNoEvict | fileservice.PinnedObjectLifetime
+					read := func(representation string, hit bool) {
+						t.Helper()
+						var v fileservice.IOVector
+						var err error
+						want := raw
+						if representation == "column" {
+							v, err = ReadOneBlock(ctx, &meta, first, 0, []uint16{0}, []types.Type{intType}, mp, fs, policy)
+							want = encoded
+						} else {
+							v = fileservice.IOVector{FilePath: first, Policy: policy, Entries: []fileservice.IOEntry{{
+								Size: int64(len(raw)), ToCacheData: fileservice.CacheOriginalData,
+							}}}
+							err = fs.Read(ctx, &v)
+						}
+						defer v.ReleaseReadResultOnError()
+						require.NoError(t, err)
+						require.Equal(t, want, v.Entries[0].CachedData.Bytes())
+						require.Equal(t, hit, v.Entries[0].WasFromCache())
+					}
+					second := "column"
+					if first == "column" {
+						second = "raw"
+					}
+					read(first, false)
+					read(second, false)
+					read(first, true)
+					read(second, true)
+
+					// A physical stream has a destination even when the raw value is warm.
+					var out bytes.Buffer
+					stream := fileservice.IOVector{FilePath: first, Entries: []fileservice.IOEntry{{Size: int64(len(raw)), WriterForRead: &out}}}
+					require.NoError(t, fs.Read(ctx, &stream))
+					defer stream.Release()
+					require.Equal(t, raw, out.Bytes())
+
+					req := &query.Request{GetCacheDataRequest: &query.GetCacheDataRequest{
+						MatchRepresentation: true,
+						RequestCacheKey: []*query.RequestCacheKey{
+							{Index: 0, CacheKey: &query.CacheKey{Path: first, Sz: int64(len(raw)), Representation: fileservice.CacheOriginalData.Format}},
+							{Index: 1, CacheKey: &query.CacheKey{
+								Path: first, Sz: int64(len(raw)), Representation: columnCacheConstructorFactory(int64(len(encoded)), compress.Lz4).Format,
+							}},
+						},
+					}}
+					resp := &query.WrappedResponse{Response: &query.Response{}}
+					require.NoError(t, fileservice.HandleRemoteRead(ctx, fs, req, resp))
+					defer resp.ReleaseFunc()
+					require.Equal(t, []*query.ResponseCacheData{
+						{Index: 0, Hit: true, Data: raw},
+						{Index: 1, Hit: true, Data: encoded},
+					}, resp.GetCacheDataResponse.ResponseCacheData)
+				})
+			}
+		})
+	}
+}
+
 func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	mp := mpool.MustNewZero()
 	source := vector.NewVec(types.T_varchar.ToType())
@@ -1024,9 +1131,10 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	write := fileservice.IOVector{
 		FilePath: "object",
 		Entries: []fileservice.IOEntry{{
-			Offset:     0,
-			Size:       int64(len(encoded)),
-			CachedData: cacheData,
+			ToCacheData: columnCacheConstructorFactory(int64(len(encoded)), compress.None),
+			Offset:      0,
+			Size:        int64(len(encoded)),
+			CachedData:  cacheData,
 		}},
 	}
 	require.NoError(t, cache.Update(ctx, &write, false))
@@ -1035,8 +1143,9 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	read := fileservice.IOVector{
 		FilePath: "object",
 		Entries: []fileservice.IOEntry{{
-			Offset: 0,
-			Size:   int64(len(encoded)),
+			ToCacheData: columnCacheConstructorFactory(int64(len(encoded)), compress.None),
+			Offset:      0,
+			Size:        int64(len(encoded)),
 		}},
 	}
 	require.NoError(t, cache.Read(ctx, &read))
@@ -1063,6 +1172,7 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	queryClient := &objectioRemoteCacheClient{
 		response: &query.Response{
 			GetCacheDataResponse: &query.GetCacheDataResponse{
+				MatchedRepresentation: true,
 				ResponseCacheData: []*query.ResponseCacheData{{
 					Index: 0,
 					Hit:   true,
@@ -1101,8 +1211,8 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	var validations atomic.Int32
 	newRead := func() *fileservice.IOVector {
 		entry := newColumnIOEntry(ext, columnCacheConstructorFactory)
-		validate := entry.ValidateCacheData
-		entry.ValidateCacheData = func(data fscache.Data) (fscache.Data, error) {
+		validate := entry.ToCacheData.Validate
+		entry.ToCacheData.Validate = func(data fscache.Data) (fscache.Data, error) {
 			validations.Add(1)
 			return validate(data)
 		}

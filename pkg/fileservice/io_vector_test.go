@@ -99,12 +99,11 @@ func TestIOVectorReadRangeDoesNotMutateReadToEndEntry(t *testing.T) {
 		},
 	}
 
-	min, max, readFull := vector.readRange()
+	batch := planReadBatch(vector.Entries, true)
 
-	require.False(t, readFull)
-	require.NotNil(t, min)
-	require.Equal(t, int64(4), *min)
-	require.Nil(t, max)
+	require.NotNil(t, batch.start)
+	require.Equal(t, int64(4), *batch.start)
+	require.Nil(t, batch.end)
 	require.Equal(t, int64(-1), vector.Entries[0].Size)
 }
 
@@ -193,7 +192,7 @@ func TestIOVectorExpensiveMinimalRangeRead(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			vector := IOVector{Entries: test.entries}
-			_, _, expensive := vector.expensiveMinimalRangeRead()
+			_, expensive := planReadBatch(vector.Entries, true).expensiveSpan()
 			require.Equal(t, test.expensive, expensive)
 		})
 	}

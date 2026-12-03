@@ -13050,6 +13050,24 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: IVF_F32_L2_SCORE,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_float64},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp: func() executeLogicOfOverload {
+				return func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+					return opUnaryFixedToFixed(inputs, result, proc, length, func(score float64) float64 {
+						return float64(float32(score))
+					}, selectList)
+				}
+			},
+		}},
+	},
+
 	// function `internal_char_length`
 	{
 		functionId: INTERNAL_CHAR_LENGTH,

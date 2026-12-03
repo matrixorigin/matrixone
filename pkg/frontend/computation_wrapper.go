@@ -99,6 +99,7 @@ type TxnComputationWrapper struct {
 	// protocolVersion is captured when plan is built. The session plan cache
 	// uses it instead of the version observed later when execution completes.
 	protocolVersion int64
+	indexStats      []indexPrefixDependency
 }
 
 func InitTxnComputationWrapper(
@@ -158,6 +159,7 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 }
 
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
+	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.freeStmt()
 	cwft.stmt = stmt
@@ -182,6 +184,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
+	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.proc = nil
 	cwft.ses = nil
@@ -299,9 +302,11 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	defer RecordStatementTxnID(execCtx.reqCtx, cwft.ses)
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
 
+	if cwft.plan != nil && len(cwft.indexStats) != 0 && cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
+		cwft.plan = nil
+	}
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
-		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
 		cwft.plan, err = withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
 			return buildPlanWithPrepareMode(
 				execCtx.reqCtx,
