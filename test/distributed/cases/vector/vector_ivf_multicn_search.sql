@@ -88,4 +88,93 @@ set probe_limit = 8;
 select group_concat(a order by a) as sparse_ids, count(*) as row_count, count(distinct a) as distinct_count
 from (select a from t_sparse order by l2_distance(b, '[0,0,0,0]') limit 10) s;
 
+-- Ordinary IVF L2 projection must expose the same scores as relational L2.
+-- Row 3 uses 129 nonzero components to exercise rounding before the square root.
+-- The scale makes differences in the exposed score visible to the SQL tester.
+create table t_projected(id int primary key, g int, v vecf32(129));
+insert into t_projected values
+(1, 7, concat('[64,64', repeat(',0',127), ']')),
+(2, 7, concat('[64', repeat(',0',128), ']')),
+(3, 7, concat('[', repeat('32,',128), '44.8]')),
+(4, 7, concat('[512', repeat(',0',128), ']')),
+(5, 8, concat('[0', repeat(',0',128), ']'));
+create index idx_projected using ivfflat on t_projected(v) lists=1 op_type 'vector_l2_ops';
+
+-- @regex("Table Function on ivf_search",false)
+explain select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3 by rank with option 'mode=force';
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3 by rank with option 'mode=force';
+
+-- @regex("(?i)ap query plan on multicn",true)
+-- @regex("Table Function on ivf_search",true)
+explain select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3;
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 3;
+
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null order by distance limit 1 offset 1;
+
+-- The strict edge excludes the score of row 1. The inclusive edge exposes it.
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<cast('90.5096664428711' as double)
+order by distance limit 3;
+
+-- @regex("Table Function on ivf_search",true)
+explain select * from (
+    select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+    from t_projected where g=7 and v is not null and
+    l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('90.5096664428711' as double)
+    order by distance limit 3
+) page;
+-- @sortkey:0
+select * from (
+    select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+    from t_projected where g=7 and v is not null and
+    l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('90.5096664428711' as double)
+    order by distance limit 3
+) page;
+
+create table persisted_scores(id int primary key, distance double);
+-- @regex("Table Function on ivf_search",true)
+explain insert into persisted_scores
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('384' as double)
+order by distance limit 3;
+begin;
+insert into persisted_scores
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=7 and v is not null and
+l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129)))<=cast('384' as double)
+order by distance limit 3;
+commit;
+-- @session:id=1{
+select p.id, p.distance=l2_distance(t.v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as exact_score
+from vector_ivf_multicn_search.persisted_scores p join vector_ivf_multicn_search.t_projected t on p.id=t.id
+order by p.distance;
+-- @session}
+
+-- The unrounded roots differ, while both public VECF32 scores equal 1.
+-- The secondary sort key must therefore choose id 7.
+insert into t_projected values
+(6, 9, concat('[1', repeat(',0',128), ']')),
+(7, 9, concat('[1,0.00034526698300124393', repeat(',0',127), ']'));
+select id, l2_distance(v, cast(concat('[0', repeat(',0',128), ']') as vecf32(129))) as distance
+from t_projected where g=9 and v is not null order by distance, id desc limit 1;
+
+-- Exercise the physical PK and raw-score slots when the SQL result omits both.
+create table t_projected_cover(id int primary key, v vecf32(2) not null, title varchar(24));
+insert into t_projected_cover values(1, '[1,1]', 'closest'), (2, '[2,2]', 'other');
+create index idx_projected_cover using ivfflat on t_projected_cover(v) lists=1 op_type 'vector_l2_ops' include(title);
+-- @regex("Table Function on ivf_search",true)
+explain select l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+select l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+select title, l2_distance(v, cast('[0,0]' as vecf32(2))) as distance
+from t_projected_cover order by distance limit 1;
+
 drop database vector_ivf_multicn_search;
