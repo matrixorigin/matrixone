@@ -1046,6 +1046,13 @@ func (tbl *txnTableDelegate) GetTableID(
 	return tbl.origin.GetTableID(ctx)
 }
 
+func (tbl *txnTableDelegate) GetTableIdentity() defines.TableIdentity {
+	if tbl.combined.is {
+		return tbl.combined.tbl.GetTableIdentity()
+	}
+	return tbl.origin.GetTableIdentity()
+}
+
 func (tbl *txnTableDelegate) GetTableName() string {
 	if tbl.combined.is {
 		return tbl.combined.tbl.GetTableName()

@@ -45,14 +45,38 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 			_, err := conn.ExecContext(ctx, stmt)
 			require.NoError(t, err, stmt)
 		}
-		tableID := func(name string, wantOwner uint32) uint64 {
+		type tableIDs struct{ physical, logical uint64 }
+		identity := func(name string, wantOwner uint32) tableIDs {
 			t.Helper()
-			var id uint64
+			var id tableIDs
 			var owner uint32
-			err := conn.QueryRowContext(ctx, "select rel_id, owner from mo_catalog.mo_tables where account_id=0 and reldatabase='test_alter_owner' and relname=?", name).Scan(&id, &owner)
+			err := conn.QueryRowContext(ctx, `select rel_id, rel_logical_id, owner from mo_catalog.mo_tables
+				where account_id=0 and reldatabase='test_alter_owner' and relname=?`, name).Scan(&id.physical, &id.logical, &owner)
 			require.NoError(t, err)
+			require.NotZero(t, id.logical, name)
 			require.Equal(t, wantOwner, owner, name)
 			return id
+		}
+		replaced := func(before, after tableIDs) {
+			t.Helper()
+			require.NotEqual(t, before.physical, after.physical)
+			require.Equal(t, before.logical, after.logical)
+		}
+		rollback := func(stmt string) {
+			t.Helper()
+			tx, err := conn.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+			require.NoError(t, tx.Rollback())
+		}
+		cleanup := func(stmt string) {
+			t.Helper()
+			cleanupCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer stop()
+			_, err := db.ExecContext(cleanupCtx, stmt)
+			require.NoError(t, err, stmt)
 		}
 		// Restore can supply a catalog owner independently of the administrative execution identity.
 		const storedOwner uint32 = 37
@@ -66,36 +90,95 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 		}
 
 		exec("create database test_alter_owner")
-		defer exec("drop database test_alter_owner")
+		defer cleanup("drop database if exists test_alter_owner")
 		exec("use test_alter_owner")
 		withOwnerHint("create table original (a int)")
-		id := tableID("original", storedOwner)
+		id := identity("original", storedOwner)
 		exec("alter table original rename to renamed")
-		require.Equal(t, id, tableID("renamed", storedOwner))
+		require.Equal(t, id, identity("renamed", storedOwner))
 		exec("alter table renamed algorithm=copy, add column b int")
-		require.NotEqual(t, id, tableID("renamed", storedOwner))
+		replaced(id, identity("renamed", storedOwner))
 		for _, stmt := range []string{
 			"alter table renamed rename column a to value_col",
 			"alter table renamed modify column value_col bigint",
 			"alter table renamed add index idx_value (value_col)",
 		} {
 			exec(stmt)
-			tableID("renamed", storedOwner)
+			identity("renamed", storedOwner)
 		}
 
-		id = tableID("renamed", storedOwner)
-		tx, err := conn.BeginTx(ctx, nil)
-		require.NoError(t, err)
-		defer tx.Rollback()
-		_, err = tx.ExecContext(ctx, "alter table renamed algorithm=copy, add column discarded int")
-		require.NoError(t, err)
-		require.NoError(t, tx.Rollback())
-		require.Equal(t, id, tableID("renamed", storedOwner))
+		id = identity("renamed", storedOwner)
+		rollback("alter table renamed algorithm=copy, add column discarded int")
+		require.Equal(t, id, identity("renamed", storedOwner))
 
 		// Zero is a real owner, including when a surrounding DDL supplies a different hint.
 		exec("create table admin_owned (a int)")
-		id = tableID("admin_owned", 0)
+		id = identity("admin_owned", 0)
 		withOwnerHint("alter table admin_owned rename to still_admin_owned")
-		require.Equal(t, id, tableID("still_admin_owned", 0))
+		require.Equal(t, id, identity("still_admin_owned", 0))
+
+		// TRUNCATE recreates the table directly from its SHOW CREATE output.
+		id = identity("renamed", storedOwner)
+		exec("insert into renamed (value_col) values (23)")
+		exec("truncate table renamed")
+		truncated := identity("renamed", storedOwner)
+		replaced(id, truncated)
+		var index tableIDs
+		err = conn.QueryRowContext(ctx, `select t.rel_id, t.rel_logical_id from mo_catalog.mo_tables t
+			join mo_catalog.mo_indexes i on i.index_table_name=t.relname
+			where i.table_id=? and i.name='idx_value' and t.account_id=0 and t.reldatabase='test_alter_owner'`,
+			truncated.physical).Scan(&index.physical, &index.logical)
+		require.NoError(t, err)
+		require.Equal(t, index.physical, index.logical)
+		require.NotEqual(t, truncated.logical, index.logical)
+		var rows int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from renamed").Scan(&rows))
+		require.Zero(t, rows)
+
+		withOwnerHint("create table items (id int primary key) partition by hash(id) partitions 2")
+		exec("insert into items values (7)")
+		exec("create role test_alter_owner_reader")
+		defer cleanup("drop role if exists test_alter_owner_reader")
+		exec("grant select on table test_alter_owner.items to test_alter_owner_reader")
+		checkPartitions := func(parent tableIDs, count int) {
+			t.Helper()
+			var children, distinctIDs, ownIDs int
+			err := conn.QueryRowContext(ctx, `select count(*), count(distinct t.rel_logical_id),
+				count(case when t.rel_id=t.rel_logical_id then 1 end)
+				from mo_catalog.mo_partition_tables p join mo_catalog.mo_tables t on t.rel_id=p.partition_id
+				where p.primary_table_id=? and t.account_id=0 and t.reldatabase='test_alter_owner'`, parent.physical).
+				Scan(&children, &distinctIDs, &ownIDs)
+			require.NoError(t, err)
+			require.Equal(t, count, children)
+			require.Equal(t, count, distinctIDs)
+			require.Equal(t, count, ownIDs)
+			var rows, value int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*), min(id) from items").Scan(&rows, &value))
+			require.Equal(t, 1, rows)
+			require.Equal(t, 7, value)
+		}
+		checkGrant := func(logicalID uint64, want int) {
+			t.Helper()
+			var grants int
+			err := conn.QueryRowContext(ctx, `select count(*) from mo_catalog.mo_role_privs
+				where role_name='test_alter_owner_reader' and obj_type='table' and obj_id=?`, logicalID).Scan(&grants)
+			require.NoError(t, err)
+			require.Equal(t, want, grants)
+		}
+		parent := identity("items", storedOwner)
+		checkPartitions(parent, 2)
+		checkGrant(parent.logical, 1)
+		const redefine = "alter table items partition by hash(id) partitions 3"
+		rollback(redefine)
+		require.Equal(t, parent, identity("items", storedOwner))
+		checkPartitions(parent, 2)
+		checkGrant(parent.logical, 1)
+		exec(redefine)
+		next := identity("items", storedOwner)
+		replaced(parent, next)
+		checkPartitions(next, 3)
+		checkGrant(next.logical, 1)
+		exec("drop table items")
+		checkGrant(next.logical, 0)
 	})
 }

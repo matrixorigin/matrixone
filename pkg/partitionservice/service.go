@@ -88,7 +88,7 @@ func (s *Service) Redefine(
 	stmt *tree.PartitionOption,
 	txnOp client.TxnOperator,
 ) error {
-	metadata, ok, err := s.store.GetMetadata(
+	_, ok, err := s.store.GetMetadata(
 		ctx,
 		tableID,
 		txnOp,
@@ -100,22 +100,7 @@ func (s *Service) Redefine(
 		return moerr.NewInternalError(ctx, fmt.Sprintf("table %d is not partitioned", tableID))
 	}
 
-	def, err := s.store.GetTableDef(
-		ctx,
-		tableID,
-		txnOp,
-	)
-	if err != nil {
-		return err
-	}
-
-	return s.store.Redefine(
-		ctx,
-		def,
-		stmt,
-		metadata,
-		txnOp,
-	)
+	return s.store.Redefine(ctx, tableID, stmt, txnOp)
 }
 
 func (s *Service) Rename(

@@ -2034,9 +2034,9 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 // RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
 func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
-	original, err := unwrapTxnTable(source)
-	if err != nil {
-		return err
+	original := unwrapTxnTable(source)
+	if original == nil {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY requires a disttae source relation, got %T", source)
 	}
 	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
 		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
@@ -2777,6 +2777,14 @@ func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {
 	return tbl.tableId
+}
+
+func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
+	logicalID := tbl.logicalId
+	if logicalID == 0 {
+		logicalID = tbl.tableId
+	}
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.

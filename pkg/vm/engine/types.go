@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -1140,6 +1141,7 @@ type Relation interface {
 	RenameAsReplacement(ctx context.Context, source Relation) error
 
 	GetTableID(context.Context) uint64
+	GetTableIdentity() defines.TableIdentity
 
 	// GetTableName returns the name of the table.
 	GetTableName() string

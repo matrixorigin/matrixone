@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1122,6 +1123,10 @@ func (t *combinedTxnTable) DelTableDef(context.Context, engine.TableDef) error {
 
 func (t *combinedTxnTable) GetTableID(ctx context.Context) uint64 {
 	return t.primary.GetTableID(ctx)
+}
+
+func (t *combinedTxnTable) GetTableIdentity() defines.TableIdentity {
+	return t.primary.GetTableIdentity()
 }
 
 func (t *combinedTxnTable) GetTableName() string {

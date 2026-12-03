@@ -298,6 +298,13 @@ func makeBatchForTest(
 	return bat
 }
 
+func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
+	tbl := &txnTable{tableId: 42, owner: 7}
+	id := tbl.GetTableIdentity()
+	require.Equal(t, uint64(42), id.LogicalID)
+	require.Equal(t, uint32(7), id.OwnerRoleID)
+}
+
 func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
 	eng := &Engine{}
 	op, txn := newResetTxnForTest(t, eng)

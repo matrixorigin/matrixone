@@ -413,10 +413,7 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	logicalId := tableId
 	replaceLogicalIdIndex := false
 	logicalIdFromCtx := ctx.Value(defines.LogicalIdKey{})
-	// A base-table recreate puts its old logical ID in the statement context. The
-	// same context is also used to create its hidden index tables, which must keep
-	// their own logical IDs instead of inheriting the base table's logical ID.
-	if logicalIdFromCtx != nil && !strings.HasPrefix(name, catalog.IndexTableNamePrefix) {
+	if logicalIdFromCtx != nil {
 		logicalId = logicalIdFromCtx.(uint64)
 		replaceLogicalIdIndex = true
 	}
