@@ -277,6 +277,44 @@ func TestReadRetryRevisitsRecoveredFollower(t *testing.T) {
 	require.Equal(t, len(want), reads)
 }
 
+func TestReadRetryReservesDeadlineForRecoveredPeer(t *testing.T) {
+	originalConnect := connectToLogServiceAddressFn
+	t.Cleanup(func() { connectToLogServiceAddressFn = originalConnect })
+	var closeMu sync.Mutex
+	var closed int
+	conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
+	var reads atomic.Int32
+	var stalledConnects atomic.Int32
+	connectToLogServiceAddressFn = func(ctx context.Context, _, addr string, _ ClientConfig) (*client, error) {
+		if addr == "A" && reads.Load() >= 2 {
+			stalledConnects.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &client{addr: addr, client: conn}, nil
+	}
+	reader := &managedClient{
+		cfg:    ClientConfig{ServiceAddresses: []string{"A", "B"}},
+		client: &client{addr: "A", client: conn},
+	}
+	defer func() { require.NoError(t, reader.Close()) }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	var readAddresses []string
+	err := reader.readWithRetry(ctx, func(cc *client, _ context.Context) error {
+		readAddresses = append(readAddresses, cc.addr)
+		if reads.Add(1) == 3 {
+			return nil
+		}
+		return dragonboat.ErrShardNotFound
+	})
+	require.NoError(t, err)
+	require.NoError(t, ctx.Err())
+	require.Equal(t, []string{"A", "B", "B"}, readAddresses)
+	require.Equal(t, int32(1), stalledConnects.Load())
+}
+
 func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var cfg Config

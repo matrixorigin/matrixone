@@ -393,13 +393,24 @@ func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) e
 			return err
 		}
 	}
-	// Give each failed peer its bounded CONNECT attempt. Hedging here could
-	// keep selecting faster handshakes from peers that still cannot read.
+	// Give each failed peer a CONNECT attempt. Reserve part of a finite caller
+	// deadline for later peers and the read, so an earlier stalled handshake
+	// cannot consume all the time after another peer recovers.
+	retry := make([]string, 0, len(failed))
 	for _, addr := range failed {
-		if !slices.Contains(addresses, addr) {
-			continue
+		if slices.Contains(addresses, addr) {
+			retry = append(retry, addr)
 		}
-		c.client, err = connectToLogServiceAddressWithTimeout(ctx, c.sid, addr, c.cfg)
+	}
+	for i, addr := range retry {
+		attempt := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok && i+1 < len(retry) {
+			remaining := time.Until(deadline)
+			attempt, cancel = context.WithTimeout(ctx, remaining/time.Duration(len(retry)-i+1))
+		}
+		c.client, err = connectToLogServiceAddressWithTimeout(attempt, c.sid, addr, c.cfg)
+		cancel()
 		if err == nil || ctx.Err() != nil {
 			return err
 		}
