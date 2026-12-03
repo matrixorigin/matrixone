@@ -13637,7 +13637,7 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 	}
 	result, ok := bt.sql2result[bt.currentSql]
 	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL+" for share" {
-		return []interface{}{newMrsForSqlForShowDatabases([][]interface{}{{"mo_pubs"}})}
+		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
 	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
