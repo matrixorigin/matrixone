@@ -1432,9 +1432,7 @@ class Client(BaseMatrixOneClient):
                     apply = getattr(conn, 'execution_options', None)
                     if callable(apply):
                         apply(**{STATEMENT_AUTOCOMMIT: True})
-                    if connection_uses_mysql_autocommit(conn) and not (
-                        not typed_statement and sets_session_autocommit(sql_or_stmt)
-                    ):
+                    if connection_uses_mysql_autocommit(conn) and not sets_session_autocommit(sql_or_stmt):
                         prev_autocommit = conn.exec_driver_sql("SELECT @@autocommit").scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()
