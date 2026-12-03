@@ -198,7 +198,7 @@ func TestReadFileOffsetClosesPartialCSVProbes(t *testing.T) {
 					fmt.Fprintf(&content, "%06d,%s%s", i, payload, term)
 				}
 				data := content.String()
-				var starts []int64
+				starts := make([]int64, 0, readers-1)
 				closed := 0
 				fs := boundaryTestFS{read: func(_ context.Context, v *fileservice.IOVector) error {
 					require.Equal(t, len(starts), closed, "close the previous probe before opening another")
@@ -229,7 +229,8 @@ func TestReadFileOffsetClosesPartialCSVProbes(t *testing.T) {
 				offsets, err := ReadFileOffset(param, readers, int64(len(data)), nil)
 				require.NoError(t, err)
 				rowSize := int64(6 + 1 + len(payload) + len(term))
-				var wantOffsets, wantStarts []int64
+				wantOffsets := make([]int64, 0, 2*readers)
+				wantStarts := make([]int64, 0, readers-1)
 				start := int64(0)
 				for range readers - 1 {
 					next := start + int64(len(data))/readers
