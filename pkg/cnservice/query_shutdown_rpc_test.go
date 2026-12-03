@@ -16,7 +16,7 @@ package cnservice
 
 import (
 	"context"
-	"path/filepath"
+	"net"
 	"testing"
 	"time"
 
@@ -34,7 +34,10 @@ func TestQueryShutdownCancelsDecodedRPC(t *testing.T) {
 	moruntime.SetupServiceBasedRuntime(sid, moruntime.DefaultRuntime())
 	moruntime.ServiceRuntime(sid).SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
 	s := &service{}
-	address := "unix://" + filepath.Join(t.TempDir(), "query.sock")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
 	server, err := queryservice.NewQueryService(sid, address, morpc.Config{
 		CodecOptions: []morpc.CodecOption{morpc.WithCodecDecodeContext(s.queryShutdownContext())},
 	})
@@ -48,6 +51,7 @@ func TestQueryShutdownCancelsDecodedRPC(t *testing.T) {
 		return ctx.Err()
 	})
 	require.NoError(t, server.Start())
+	t.Cleanup(func() { require.NoError(t, s.closeQueryService()) })
 	client, err := qclient.NewQueryClient(sid, morpc.Config{})
 	require.NoError(t, err)
 	defer client.Close()

@@ -139,7 +139,10 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 			if err == nil {
 				run.Status = SQLTaskStatusSuccess
 				if _, completeErr := e.finishRun(ctx, &run, nil, false); completeErr != nil {
-					return fmt.Errorf("finalize run record after SQL task statements completed: %w", completeErr)
+					return errors.Join(
+						moerr.NewInternalError(ctx, "finalize run record after SQL task statements completed"),
+						completeErr,
+					)
 				}
 				return nil
 			}

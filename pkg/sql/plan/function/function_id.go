@@ -834,7 +834,10 @@ const (
 	COMPRESS_V2   = 639
 	UNCOMPRESS_V2 = 640
 
-	FUNCTION_END_NUMBER = 641
+	// IVF_F32_L2_SCORE is built directly by the IVF planner.
+	IVF_F32_L2_SCORE = 641
+
+	FUNCTION_END_NUMBER = 642
 )
 
 // functionIdRegister is what function we have registered already.

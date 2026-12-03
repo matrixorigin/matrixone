@@ -16,6 +16,7 @@ package function
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -747,6 +748,24 @@ func TestUserLevelLockBuiltinRegistration(t *testing.T) {
 			require.NotNil(t, overload.newOp())
 		})
 	}
+}
+
+func TestIvfF32L2Score(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	input := testutil.NewVector(4, types.T_float64.ToType(), proc.Mp(), false,
+		[]float64{math.Sqrt2, math.Inf(1), 2 * float64(math.MaxFloat32), 0})
+	defer input.Free(proc.Mp())
+
+	score, err := RunFunctionDirectly(proc, EncodeOverloadID(IVF_F32_L2_SCORE, 0), []*vector.Vector{input}, input.Length())
+	require.NoError(t, err)
+	defer score.Free(proc.Mp())
+	require.Equal(t, types.T_float64, score.GetType().Oid)
+	require.Equal(t, []float64{1.4142135381698608, math.Inf(1), math.Inf(1), 0},
+		vector.MustFixedColNoTypeCheck[float64](score))
+
+	_, err = GetFunctionByName(proc.Ctx, "_ivf_f32_l2_score", []types.Type{types.T_float64.ToType()})
+	require.Error(t, err)
 }
 
 func TestRunPositionCharFunctionDirectly(t *testing.T) {
