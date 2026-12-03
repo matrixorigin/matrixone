@@ -188,6 +188,31 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	exec("delete from point_correlation.t where id>300000")
 	exec("analyze table point_correlation.t")
 	require.Equal(t, narrow, tablesUsed("", 102), "the same cached SQL follows the restored distribution")
+
+	// Only the inner view changes. The base table, analyzed indexes and SQL
+	// seen by the long-lived reader are identical across all executions.
+	exec("use point_correlation")
+	defineView := func(ddl string, marker int) {
+		t.Helper()
+		exec(fmt.Sprintf("%s view inner_view as select t.*, %d as marker from t", ddl, marker))
+	}
+	defineView("create", 1)
+	exec("create view outer_view as select * from inner_view")
+	const readView = "select marker from point_correlation.outer_view where " + first + " order by payload,id limit 1"
+	checkMarker := func(want int) {
+		t.Helper()
+		var got int
+		require.NoError(t, reader.QueryRowContext(ctx, readView).Scan(&got))
+		require.Equal(t, want, got)
+	}
+	checkMarker(1)
+	defineView("alter", 2)
+	checkMarker(2)
+	exec("drop view inner_view")
+	var got int
+	require.Error(t, reader.QueryRowContext(ctx, readView).Scan(&got))
+	defineView("create", 3)
+	checkMarker(3)
 }
 
 func requireScanInputRows(t *testing.T, explained, scan string, rows int) {

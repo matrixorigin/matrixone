@@ -3246,24 +3246,24 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 		return true, nil
 	}
 
+	changed := func(db, name string, snapshot *plan.Snapshot, id uint64, version uint32) (bool, error) {
+		_, current, err := resolveFn(db, name, snapshot)
+		return err != nil || current == nil || current.TblId != id || current.Version != version, err
+	}
 	checkFn := func(ref *plan.ObjectRef, def *plan.TableDef) (bool, error) {
 		if ref == nil || def == nil {
 			return true, nil
 		}
-		_, tableDef, err := resolveFn(ref.SchemaName, def.Name, nil)
-		if err != nil {
-			return true, err
-		}
-		if tableDef == nil {
-			return true, nil
-		}
-		if tableDef.Version != def.Version || tableDef.TblId != def.TblId {
-			return true, nil
-		}
-		return false, nil
+		return changed(ref.SchemaName, def.Name, nil, def.TblId, def.Version)
 	}
 	switch p := plan0.Plan.(type) {
 	case *plan.Plan_Query:
+		for _, dep := range p.Query.GetCatalogDependencies() {
+			if stale, err := changed(dep.GetSchemaName(), dep.GetObjName(), dep.GetSnapshot(),
+				uint64(dep.GetObj()), uint32(dep.GetServer())); stale {
+				return true, err
+			}
+		}
 		for i := range p.Query.Nodes {
 			if def := p.Query.Nodes[i].TableDef; def != nil {
 				flag, err := checkFn(p.Query.Nodes[i].ObjRef, def)
@@ -5289,6 +5289,13 @@ func checkNodeCanCache(p *plan2.Plan) bool {
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
 		if q.Query.GetHasForeignKeyAction() {
 			return false
+		}
+		for _, dep := range q.Query.GetCatalogDependencies() {
+			// Publication mappings and named snapshots can change independently
+			// of the table version captured when the name was bound.
+			if dep.GetSubscriptionName() != "" || dep.GetSnapshot().GetExtraInfo().GetName() != "" {
+				return false
+			}
 		}
 		for _, node := range q.Query.Nodes {
 			if node.NotCacheable {
