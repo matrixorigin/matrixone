@@ -56,7 +56,13 @@ def read_index_metadata(connection, table_name, database=None):
 
 def index_count_report(connection, table_name):
     """Count UNIQUE entries against non-NULL keys, within one read transaction."""
+    from ._connection_options import connection_has_server_transaction
     from ._sql_literals import sql_identifier
+
+    # Callers own a fresh engine.begin() checkout. With physical autocommit,
+    # that context alone does not open the snapshot used by both reads.
+    if not connection_has_server_transaction(connection):
+        connection.exec_driver_sql('BEGIN').close()
 
     database, table, metadata = read_index_metadata(connection, table_name)
     quote = lambda name: sql_identifier(name, force=True)
