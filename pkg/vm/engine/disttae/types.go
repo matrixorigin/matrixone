@@ -1717,9 +1717,9 @@ func (txn *Transaction) gcObjsByIdxRange(start, end int, scope cloneGCScope) (er
 	return gcFiles(txn, scope, objsName...)
 }
 
-// gcObjsByIdxRangeToOwner selects exactly the same recorded names and
-// applies exactly the same clone/CCPR scoping as gcObjsByIdxRange, but
-// hands them to the engine's lossless unpublished-pending queue instead
+// gcObjsByIdxRangeToOwner selects rollback's object names, applies the same
+// clone/CCPR scoping as gcObjsByIdxRange, and hands them to the engine's
+// lossless unpublished-pending queue instead
 // of submitting them to the GC pool (issue #25590 round-14 review): the
 // statement-rollback and transaction-rollback paths run under the
 // transaction's locks, and with every GC worker parked in stalled
@@ -1730,6 +1730,19 @@ func (txn *Transaction) gcObjsByIdxRange(start, end int, scope cloneGCScope) (er
 // everything until a delete actually succeeds.
 func (txn *Transaction) gcObjsByIdxRangeToOwner(start, end int, scope cloneGCScope) (err error) {
 	objsName := txn.recordedWorkspaceNames(start, end)
+	if start > 0 && len(objsName) > 0 && len(txn.restoreTxnTableFunc) > 0 {
+		// An ALTER can append multiple metadata copies of the same object.
+		// Preserve files referenced by surviving writes and collect each orphan once.
+		seen := make(map[string]struct{})
+		for _, name := range txn.recordedWorkspaceNames(0, start-1) {
+			seen[name] = struct{}{}
+		}
+		objsName = slices.DeleteFunc(objsName, func(name string) bool {
+			_, skip := seen[name]
+			seen[name] = struct{}{}
+			return skip
+		})
+	}
 
 	defer func() {
 		if err != nil {
@@ -1926,6 +1939,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) (err error) {
 	for i := len(txn.restoreTxnTableFunc) - 1; i >= 0; i-- {
 		txn.restoreTxnTableFunc[i]()
 	}
+	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
 	//rollback the deleted blocks for the current statement.
 	// After an interrupted admission the pending block deletions belong to
