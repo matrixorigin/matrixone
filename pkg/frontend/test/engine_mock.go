@@ -23,6 +23,8 @@ import (
 	timestamp "github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	client "github.com/matrixorigin/matrixone/pkg/txn/client"
 	engine "github.com/matrixorigin/matrixone/pkg/vm/engine"
+
+	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 // MockQueryCandidateDiscoverer is a mock of QueryCandidateDiscoverer interface.
@@ -1340,6 +1342,20 @@ func (m *MockRelation) GetTableID(arg0 context.Context) uint64 {
 func (mr *MockRelationMockRecorder) GetTableID(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTableID", reflect.TypeOf((*MockRelation)(nil).GetTableID), arg0)
+}
+
+// GetTableIdentity mocks base method.
+func (m *MockRelation) GetTableIdentity() defines.TableIdentity {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetTableIdentity")
+	ret0, _ := ret[0].(defines.TableIdentity)
+	return ret0
+}
+
+// GetTableIdentity indicates an expected call of GetTableIdentity.
+func (mr *MockRelationMockRecorder) GetTableIdentity() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTableIdentity", reflect.TypeOf((*MockRelation)(nil).GetTableIdentity))
 }
 
 // GetTableName mocks base method.

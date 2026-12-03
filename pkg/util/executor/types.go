@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -135,7 +136,7 @@ type StatementOption struct {
 	internalInsertOptions    *InternalInsertOptions
 	disableDropAutoIncrement bool
 	keepAutoIncrement        uint64
-	keepLogicalId            uint64
+	replacementTable         defines.TableIdentity
 	inheritedEnums           map[string]plan.Type
 	indexBackfillSourceID    uint64
 	disableLock              bool

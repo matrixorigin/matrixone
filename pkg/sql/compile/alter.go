@@ -1335,13 +1335,9 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
-	// Get logicalId from tableDef and pass it when creating the temporary table
-	oldLogicalId := qry.GetTableDef().GetLogicalId()
-	createTmpOpts := executor.StatementOption{}.WithInheritedEnums(tree.InheritedEnumTypes(qry.GetCopyTableDef()))
-
-	if oldLogicalId != 0 {
-		createTmpOpts = createTmpOpts.WithKeepLogicalId(oldLogicalId)
-	}
+	createTmpOpts := executor.StatementOption{}.
+		WithInheritedEnums(tree.InheritedEnumTypes(qry.GetCopyTableDef())).
+		WithReplacementTable(originRel.GetTableIdentity())
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",

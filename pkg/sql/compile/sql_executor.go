@@ -364,11 +364,6 @@ func (exec *txnExecutor) Exec(
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.InternalInsertOptionsKey{}, v)
 	}
-	if logicalId := statementOption.KeepLogicalId(); logicalId != 0 {
-		exec.ctx = context.WithValue(exec.ctx,
-			defines.LogicalIdKey{},
-			logicalId)
-	}
 
 	// Keep historical behavior for internal SQL: bypass frontend privilege checks.
 	// Some callers (e.g. CTAS follow-up SQL) opt in to real auth via context flag.
@@ -546,6 +541,7 @@ func (exec *txnExecutor) Exec(
 	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()
 	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()

@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -2383,6 +2384,10 @@ func (m *mockRelation) DelTableDef(ctx context.Context, def engine.TableDef) err
 
 func (m *mockRelation) GetTableID(ctx context.Context) uint64 {
 	return 0
+}
+
+func (m *mockRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{}
 }
 
 func (m *mockRelation) GetTableName() string {
