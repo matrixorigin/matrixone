@@ -3032,6 +3032,12 @@ function run_embedded_tests(){
         done
         if (( ordinary_parallel > 1 )); then
             ordinary_env=(MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${ordinary_parallel}" GOMAXPROCS=2)
+            # The upgrade suite outlasts the other packages in this pool.
+            # Give Go its link and test work first when it is in the inventory.
+            local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
+            if grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}"; then
+                ordinary_scope="${upgrade_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${upgrade_package}")"
+            fi
         fi
         run_ut_command embedded "embedded-cluster race-test packages" \
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
@@ -3405,11 +3411,12 @@ function run_tests(){
             engine_test_scope="${engine_package}"
         fi
 
+        # TAE db tests have the longest tail in the two-slot heavy/plan overlap.
         if ! resource_heavy_test_scope=$(go list ${GO_MODULE_MODE} \
-            ./pkg/backup \
+            ./pkg/vm/engine/tae/db/test \
             ./pkg/fileservice \
             ./pkg/sql/plan/function \
-            ./pkg/vm/engine/tae/db/test); then
+            ./pkg/backup); then
             logger "ERR" "Failed to resolve resource-heavy race-test packages"
             UT_TEST_STATUS=1
             return 0
