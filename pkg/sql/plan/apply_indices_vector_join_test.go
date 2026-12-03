@@ -248,7 +248,6 @@ type vectorJoinPlanCase struct {
 
 type vectorJoinPlanOptions struct {
 	joinType                    plan.Node_JoinType
-	mainVectorNotNull           bool
 	providerSingle              bool
 	providerVectorNotNull       bool
 	providerVectorNotNullFilter bool
@@ -261,7 +260,7 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 
 	builder := NewQueryBuilder(plan.Query_SELECT, newVectorJoinMockCtx(t), false, true)
 	ctx := NewBindContext(builder, nil)
-	mainTableDef := newVectorJoinTableDef(true, opts.mainVectorNotNull)
+	mainTableDef := newVectorJoinTableDef(true, false)
 	if opts.joinType == plan.Node_SEMI {
 		for _, indexDef := range newVectorJoinIvfIndex().IndexDefs {
 			mainTableDef.Indexes = append(mainTableDef.Indexes, indexDef)
@@ -400,8 +399,6 @@ func TestBuildVectorSortContextThroughJoin_SemiMembership(t *testing.T) {
 
 func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 	tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{joinType: plan.Node_SEMI})
-	main := tc.builder.qry.Nodes[tc.mainScanNodeID]
-	main.FilterList = []*plan.Expr{newVectorJoinIsNotNullFilter(main.BindingTags[0], 1)}
 	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
 	require.NotNil(t, vecCtx)
 	originalMembershipNode := tc.builder.qry.Nodes[vecCtx.membershipNodeID]
@@ -463,7 +460,6 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembershipRemapsCoveringIndexColumn
 	})
 	mainScan.FilterList = []*plan.Expr{
 		newVectorJoinConstEqFilter(mainScan.BindingTags[0], 2, "category", varcharType),
-		newVectorJoinIsNotNullFilter(mainScan.BindingTags[0], 1),
 	}
 	membershipNode := tc.builder.qry.Nodes[tc.builder.qry.Nodes[tc.projNode.Children[0]].Children[0]]
 	providerScan := tc.builder.qry.Nodes[tc.providerNodeID]
@@ -714,7 +710,6 @@ func TestApplyIndicesForSortUsingHnsw_JoinThroughKeepsProviderChild(t *testing.T
 func TestApplyIndicesForSortUsingIvfflat_JoinThroughKeepsProviderChild(t *testing.T) {
 	tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
 		joinType:              plan.Node_INNER,
-		mainVectorNotNull:     true,
 		providerSingle:        true,
 		providerVectorNotNull: true,
 	})
@@ -736,7 +731,6 @@ func TestApplyIndicesForSortUsingIvfflat_JoinThroughKeepsProviderChild(t *testin
 
 func TestApplyIndicesForSortUsingIvfflatPreservesScanSnapshot(t *testing.T) {
 	tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
-		mainVectorNotNull:     true,
 		providerSingle:        true,
 		providerVectorNotNull: true,
 	})
@@ -764,32 +758,6 @@ func TestApplyIndicesForSortUsingIvfflatPreservesScanSnapshot(t *testing.T) {
 	require.Equal(t, snapshot, clone.IndexSearchScan.ScanSnapshot)
 	require.NotSame(t, vectorScan.ScanSnapshot, clone.ScanSnapshot)
 	require.NotSame(t, vectorScan.IndexSearchScan.ScanSnapshot, clone.IndexSearchScan.ScanSnapshot)
-}
-
-func TestIvfflatNullableJoinWithoutNullRejectionKeepsExactPlan(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		join plan.Node_JoinType
-	}{
-		{"membership subquery", plan.Node_SEMI},
-		{"possibly absent provider", plan.Node_INNER},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
-				joinType: tc.join, providerSingle: true, providerVectorNotNull: true,
-			})
-			ctx := fixture.builder.buildVectorSortContextThroughJoin(fixture.projNode)
-			require.NotNil(t, ctx)
-			originalSort := fixture.projNode.Children[0]
-			indexCtx, index := toPlanplugin(ctx, newVectorJoinIvfIndex())
-			root, applied, err := fixture.builder.ApplyIndicesForSortUsingIvfflat(indexCtx, index, fixture.projNodeID, planplugin.ApplyForSortOpts{})
-			require.NoError(t, err)
-			require.False(t, applied)
-			require.Equal(t, fixture.projNodeID, root)
-			require.Equal(t, originalSort, fixture.projNode.Children[0])
-			require.Nil(t, findNodeUnder(fixture.builder.qry, root, plan.Node_INDEX_SEARCH_SCAN))
-		})
-	}
 }
 
 func TestApplyIndicesForProject_JoinThroughReachesVectorRule(t *testing.T) {

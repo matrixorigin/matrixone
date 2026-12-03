@@ -932,7 +932,6 @@ var predefinedFunids = map[int]int{
 	PERCENTILE_CONT:          647,
 	PERCENTILE_DISC:          648,
 	FK_IGNORE_CHECK:          649,
-	MO_IVF_EXACT_RANKABLE:    650,
 	NOT_NULL_ASSERT:          651,
 	FUNCTION_END_NUMBER:      652,
 }

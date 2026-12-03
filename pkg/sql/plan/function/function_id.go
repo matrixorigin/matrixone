@@ -976,9 +976,10 @@ const (
 	PERCENTILE_CONT = 647
 	PERCENTILE_DISC = 648
 
-	FK_IGNORE_CHECK       = 649
-	MO_IVF_EXACT_RANKABLE = 650
-	NOT_NULL_ASSERT       = 651
+	FK_IGNORE_CHECK = 649
+
+	// Slot 650 stays unassigned after the IVF runtime revert.
+	NOT_NULL_ASSERT = 651
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
 	FUNCTION_END_NUMBER = 652
@@ -987,7 +988,6 @@ const (
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_enum_display_to_index":        ENUM_DISPLAY_TO_INDEX,
-	"mo_ivf_exact_rankable":         MO_IVF_EXACT_RANKABLE,
 	"mo_assert_snapshot_after":      MO_ASSERT_SNAPSHOT_AFTER,
 	"__mo_temporal_datetime_bound":  TEMPORAL_DATETIME_BOUND,
 	"__mo_temporal_timestamp_bound": TEMPORAL_TIMESTAMP_BOUND,
