@@ -306,32 +306,6 @@ func collectProjectedColumns(
 	return projected
 }
 
-// removeIvfCandidateImpliedNotNullFilter removes only a direct IS NOT NULL
-// predicate on the indexed vector column. An IVF scan never emits a candidate
-// for a NULL vector, so for a synchronous index candidate membership proves
-// this predicate. More complex expressions remain residual filters.
-func removeIvfCandidateImpliedNotNullFilter(
-	filters []*plan.Expr,
-	scanTag, partPos int32,
-) (remaining, removed []*plan.Expr) {
-	remaining = make([]*plan.Expr, 0, len(filters))
-	for _, filter := range filters {
-		if filter == nil {
-			remaining = append(remaining, filter)
-			continue
-		}
-		fn := filter.GetF()
-		if fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(fn.Func.ObjName == "isnotnull" || fn.Func.ObjName == "is_not_null") &&
-			exprIsCol(fn.Args[0], scanTag, partPos) {
-			removed = append(removed, filter)
-			continue
-		}
-		remaining = append(remaining, filter)
-	}
-	return remaining, removed
-}
-
 func collectScanColumnsFromExpr(expr *plan.Expr, scanTag, partPos int32, origFuncName string, vecLitArg *plan.Expr, tableDef *plan.TableDef, out map[string]struct{}) {
 	if expr == nil || tableDef == nil {
 		return
@@ -755,7 +729,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	usePreFilter := ivfCtx.pushdownEnabled
 	if !asyncIndex {
 		var removedFilters []*plan.Expr
-		remainingFilters, removedFilters = removeIvfCandidateImpliedNotNullFilter(
+		remainingFilters, removedFilters = splitVectorNotNull(
 			remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 		// colRefCnt was computed before index rewrites. Keep it consistent with
 		// FilterList so the remapper can prune the wide vector column.
@@ -770,7 +744,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	}
 	// An async index keeps the vector IS NOT NULL filter on the joined scan, where a
 	// vector set to NULL after the index snapshot is dropped; it decides no plan shape.
-	decisionFilters, _ := removeIvfCandidateImpliedNotNullFilter(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
+	decisionFilters, _ := splitVectorNotNull(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 	canIndexOnly := !vecCtx.hasMembership && boundaryProj != nil &&
 		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(decisionFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
@@ -945,7 +919,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		if !asyncIndex {
 			// Only predicates implied by synchronous IVF candidates may be removed.
 			preInput.trimProducerFilters = func(filters []*plan.Expr, tag int32) []*plan.Expr {
-				trimmed, _ := removeIvfCandidateImpliedNotNullFilter(filters, tag, ivfCtx.partPos)
+				trimmed, _ := splitVectorNotNull(filters, tag, ivfCtx.partPos)
 				return trimmed
 			}
 		}

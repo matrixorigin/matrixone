@@ -47,7 +47,8 @@ AUTO 不是固定成本的检索策略，也不会把执行错误当作结果不
 - 不带 `BY RANK` 且没有可用的向量索引（如 `DESC`、度量不匹配、列上无索引、无 `LIMIT`）
   时，按普通 SQL 排序处理，NULL 向量行照常参与排序。
 
-AUTO 返回 `min(LIMIT, m)` 行时，`m` 只计算向量非 NULL 的符合条件行。
+AUTO 返回 `min(LIMIT, m)` 行时，`m` 只计算向量非 NULL 的符合条件行；`OFFSET` 跳过的
+也只是这些行，因此各模式下分页结果一致，相邻两页拼接等于一个更大的页。
 
 以上 AUTO 说明针对 IVFFLAT，不能据此推断其他索引算法支持相同模式。
 省略 `mode` 时还会受到 `enable_vector_auto_mode_by_default` 和

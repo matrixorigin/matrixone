@@ -83,7 +83,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	// Distance range predicates move to the search node below and never reach the
 	// membership producer.
 	usePreFilter := builder.cuvsUsesPreFilter(vecCtx,
-		hasNonDistFnFilter(residualFilters, s.partPos, s.origFuncName, s.vecLitArg))
+		hasNonDistFnFilter(residualFilters, scanNode.BindingTags[0], s.partPos, s.origFuncName, s.vecLitArg))
 	if usePreFilter && (vecCtx.providerNodeID >= 0 || vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
 		!builder.vectorPreFilterReplaySafe(vecCtx)) {
 		// A per-row query vector receives no membership runtime filter, a membership

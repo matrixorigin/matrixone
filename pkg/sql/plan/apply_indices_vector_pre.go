@@ -87,7 +87,7 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	// No index candidate has a NULL vector: the producer does not read the vector
 	// column for its IS NOT NULL filter, which the row-fetch scan keeps.
 	if pos := vectorSortColumnPos(vecCtx); pos >= 0 {
-		secondScanNode.FilterList, _ = removeIvfCandidateImpliedNotNullFilter(secondScanNode.FilterList, newTag, pos)
+		secondScanNode.FilterList, _ = splitVectorNotNull(secondScanNode.FilterList, newTag, pos)
 	}
 
 	// The copied scan is an internal producer. Keep its regular-index remaps local so

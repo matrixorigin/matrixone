@@ -109,7 +109,9 @@ its first `ORDER BY` key, or of the select-list expression that key names.
 | no `BY RANK`, otherwise (`DESC`, another metric, no index on the column, no `LIMIT`, not a distance function) | returned in SQL order |
 
 `force` is the exact result over the rows whose vector is not NULL; `auto`'s qualifying rows
-are those rows. A NULL query vector makes every distance NULL; comparing it with `force` is
+are those rows. `LIMIT` and `OFFSET` count only those rows: pages of one query in any mode
+concatenate to the larger page, and `auto` returns `min(LIMIT, max(m - OFFSET, 0))` rows for
+`m` qualifying rows. A NULL query vector makes every distance NULL; comparing it with `force` is
 the oracle.
 
 ### Knobs
@@ -506,7 +508,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 20 | On cagra and ivfpq a filter outside the INCLUDE columns in `pre` and `iterative` builds the PRE shape, whose producer scan also applies the INCLUDE filter, and the default mode does not; `iterative` fills the page with qualifying rows (the `force` rows, up to PQ ranking on ivfpq) and an `id IN (subquery)` membership join returns the `force` rows; the GPU mask ANDs a cbitmap, CRoaring or sorted64 membership with the predicates and deletes, also on a shard slice, and rejects other kinds and an index without `host_ids`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/filter_test.cu` `EvalFilterMembershipTest`, `cagra_test.cu` / `ivf_pq_test.cu` `FilteredSearchAppliesMembership`; `pkg/common/docfilter/cmembership_test.go` `TestNewForCPicksByEstimate`, `TestNewForCAdmissionDenied` |
 | 21 | `pre` and `iterative` with a `nextval` filter return the `force` rows and advance the sequence once per row, on all four indexes. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/sql/plan/vector_pre_replay_test.go` `TestVectorPreVolatileFilterRunsOnce` |
 | 22 | `itopk` at the largest unsigned 64-bit value returns `LIMIT` rows on hnsw, ivfflat (INCLUDE columns) and ivfpq, in the default mode and `pre`; on cagra it is an error (above 1024). | `cases/vector/vector_filtered_search_knobs.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/vectorindex/ivfflat` `TestIvfSearchIncludeModeOversizedRoundLimit`, `TestSortAndLimitExactResultsOversizedLimit`, `TestScanEntriesOversizedLimitKeepsStorageTopK` |
-| 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL` and `GROUP BY`; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
+| 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL` and `GROUP BY`, and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
 
 ## Decision log
 

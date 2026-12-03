@@ -210,13 +210,24 @@ func vectorIndexServes(scan *plan.Node, index *MultiTableIndex, pos int32, fnNam
 	return keyed && served
 }
 
+// splitVectorNotNull splits filters into the rest and each direct `v IS NOT NULL` on
+// the vector column pos of the scan bound to scanTag. No index candidate has a NULL
+// vector, so an index search implies the latter; more complex expressions stay in rest.
+func splitVectorNotNull(filters []*plan.Expr, scanTag, pos int32) (rest, notNull []*plan.Expr) {
+	rest = make([]*plan.Expr, 0, len(filters))
+	for _, filter := range filters {
+		if isNotNullOnColumn(filter, scanTag, pos) {
+			notNull = append(notNull, filter)
+			continue
+		}
+		rest = append(rest, filter)
+	}
+	return rest, notNull
+}
+
 // hasFilterBesidesNotNull reports whether scan has a filter other than
 // `v IS NOT NULL` on column pos.
 func hasFilterBesidesNotNull(scan *plan.Node, pos int32) bool {
-	for _, filter := range scan.FilterList {
-		if !isNotNullOnColumn(filter, scan.BindingTags[0], pos) {
-			return true
-		}
-	}
-	return false
+	rest, _ := splitVectorNotNull(scan.FilterList, scan.BindingTags[0], pos)
+	return len(rest) > 0
 }

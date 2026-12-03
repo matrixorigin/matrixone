@@ -96,6 +96,51 @@ select w, count(*) from docs group by w order by l2_distance(w,'[0,0]') limit 5 
 [2, 0]  ¦  1  𝄀
 [3, 0]  ¦  1  𝄀
 [4, 0]  ¦  1
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+10  𝄀
+1
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+20  𝄀
+3
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+20  𝄀
+3
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+20  𝄀
+3
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+20  𝄀
+3
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 4 by rank with option 'mode=force';
+➤ id[-5,64,0]
+select id from docs order by l2_distance(v,'[0,0]') desc limit 2 offset 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1  𝄀
+10
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+3
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+3
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2;
+➤ id[-5,64,0]  𝄀
+20  𝄀
+3
+set session enable_vector_auto_mode_by_default = 1;
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1;
+➤ id[-5,64,0]  𝄀
+3
+set session enable_vector_auto_mode_by_default = 0;
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') desc limit 2 offset 1;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
 select id from docs order by l2_distance(v,'[0,0]') limit 5;
 ➤ id[-5,64,0]  𝄀
 10  𝄀

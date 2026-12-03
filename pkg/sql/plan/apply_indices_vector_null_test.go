@@ -265,3 +265,15 @@ func TestUnrankedIndexedShapesRejectNullVectors(t *testing.T) {
 		})
 	}
 }
+
+func TestHasNonDistFnFilterChecksScanTag(t *testing.T) {
+	vec := plan.Type{Id: int32(types.T_array_float32)}
+	notNull := func(tag int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: "isnotnull"},
+			Args: []*plan.Expr{{Typ: vec, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: 1}}}},
+		}}}
+	}
+	require.False(t, hasNonDistFnFilter([]*plan.Expr{notNull(7)}, 7, 1, "l2_distance", nil))
+	require.True(t, hasNonDistFnFilter([]*plan.Expr{notNull(8)}, 7, 1, "l2_distance", nil))
+}

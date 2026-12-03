@@ -36,6 +36,24 @@ select d.id from docs d join tags t on d.id = t.id order by l2_distance(d.v,'[0,
 select id, w as q from docs order by l2_distance(q,'[0,0]') limit 5 by rank with option 'mode=force';
 select w, count(*) from docs group by w order by l2_distance(w,'[0,0]') limit 5 by rank with option 'mode=force';
 
+-- LIMIT and OFFSET count only rows whose vector is not NULL: the two pages of 2 are the
+-- page of 4 in every mode, and OFFSET 4 is empty.
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=auto';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=auto';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=post';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=pre';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2 by rank with option 'mode=force';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 4 by rank with option 'mode=force';
+select id from docs order by l2_distance(v,'[0,0]') desc limit 2 offset 2 by rank with option 'mode=force';
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=auto';
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=force';
+select id from docs order by l2_distance(v,'[0,0]') limit 2 offset 2;
+set session enable_vector_auto_mode_by_default = 1;
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 1 offset 1;
+set session enable_vector_auto_mode_by_default = 0;
+-- A relational order counts NULL-vector rows in OFFSET.
+select id from docs where category = 1 order by l2_distance(v,'[0,0]') desc limit 2 offset 1;
+
 -- Without BY RANK, an index that serves the query still returns no NULL vector.
 select id from docs order by l2_distance(v,'[0,0]') limit 5;
 select id from docs where category = 1 order by l2_distance(v,'[0,0]') limit 3;

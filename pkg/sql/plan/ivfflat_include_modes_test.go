@@ -312,7 +312,7 @@ func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
 		),
 	)
 
-	remaining, removed := removeIvfCandidateImpliedNotNullFilter(
+	remaining, removed := splitVectorNotNull(
 		[]*Expr{direct, otherColumn, nil, directAlias, isNull, wrappedVector},
 		scanTag,
 		1,
