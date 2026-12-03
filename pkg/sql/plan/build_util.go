@@ -44,11 +44,21 @@ import (
 // 	return nodeID
 // }
 
-// Only the account table itself needs point locks. A DELETE also locks its
-// unique index and the compiler acquires separate catalog metadata locks.
-func (builder *QueryBuilder) requiresExactAccountRows(database, table string) bool {
-	return database == catalog.MO_CATALOG && table == catalog.MOAccountTable &&
-		defines.ExactCatalogRows(builder.compCtx.GetProcess().Ctx)
+// Catalog snapshot owners and publication gates share exact keys with direct
+// lifecycle operations. Route their SQL locks to the same owner from the first
+// statement, so a later exact request can reuse the transaction's ownership.
+func (builder *QueryBuilder) requiresExactCatalogRows(database, table string) bool {
+	if database != catalog.MO_CATALOG {
+		return false
+	}
+	switch table {
+	case catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY:
+		return true
+	case catalog.MOAccountTable:
+		return defines.ExactCatalogRows(builder.compCtx.GetProcess().Ctx)
+	default:
+		return false
+	}
 }
 
 func estimatedLockRowLimit(builder *QueryBuilder) (float64, bool) {

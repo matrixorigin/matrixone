@@ -139,9 +139,9 @@ func (l Lock) tryHold(
 	}
 
 	if l.holders.contains(c.txn.txnID) {
-		// A shared holder cannot publish an exclusive mutation alongside
-		// another reader. Fail the promotion without joining a waiter cycle.
-		if l.isShared() && c.opts.Mode == pb.LockMode_Exclusive && l.holders.size() > 1 {
+		// Exact-row locks reach the owner with their actual transaction.
+		// They can promote without a waiter cycle only as a sole holder.
+		if c.opts.ExactRows && l.isShared() && c.opts.Mode == pb.LockMode_Exclusive && l.holders.size() > 1 {
 			return false, false, moerr.NewLockConflict(c.ctx)
 		}
 		return true, false, nil

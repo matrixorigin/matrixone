@@ -2279,13 +2279,14 @@ func TestExclusiveHolderMustBlockSharedRequests(t *testing.T) {
 	)
 }
 
-func TestSharedRowLockPromotion(t *testing.T) {
+func TestExactSharedRowLockPromotion(t *testing.T) {
 	const table = uint64(10)
 	getRunner(false)(t, table, func(ctx context.Context, s *service, _ *localLockTable) {
 		rows := newTestRows(1)
 		a, b, c := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
 		shared := pb.LockOptions{
 			Granularity: pb.Granularity_Row,
+			ExactRows:   true,
 			Mode:        pb.LockMode_Shared,
 			Policy:      pb.WaitPolicy_FastFail,
 		}

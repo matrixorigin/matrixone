@@ -55,7 +55,65 @@ func TestIssue29208ConcurrentTenantCopyWithRemoteProxy(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	testIssue29208ConcurrentTenantCopy(t, cluster, "cluster_snapshots")
+	t.Run("independent_copy", func(t *testing.T) {
+		testIssue29208ConcurrentTenantCopy(t, cluster, "cluster_snapshots")
+	})
+	t.Run("locking_reads_before_copy", func(t *testing.T) {
+		testIssue29208CopyAfterLockingReads(t, cluster)
+	})
+}
+
+func testIssue29208CopyAfterLockingReads(t *testing.T, cluster embed.Cluster) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cn0, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	cn1, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	owner := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+	defer owner.Close()
+	worker := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
+	defer worker.Close()
+	execSQLRequire(t, ctx, owner, "create database issue29208_proxy_read")
+	defer issue29208Cleanup(t, owner, "drop database issue29208_proxy_read")
+	execSQLRequire(t, ctx, owner, "create table issue29208_proxy_read.outbox (id int primary key, status int)")
+	execSQLRequire(t, ctx, owner, "insert into issue29208_proxy_read.outbox values (1,7)")
+	execSQLRequire(t, ctx, owner, "create snapshot issue29208_proxy_read_owner for account")
+	defer issue29208Cleanup(t, owner, "drop snapshot issue29208_proxy_read_owner")
+
+	const lookup = "select sname from mo_catalog.mo_snapshots where sname='issue29208_proxy_read_owner'"
+	var name string
+	require.NoError(t, owner.QueryRowContext(ctx, lookup+" for update").Scan(&name))
+	var tableID uint64
+	require.NoError(t, owner.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_snapshots'").Scan(&tableID))
+	lockOnCN0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+	bind, err := lockOnCN0.GetLockTableBind(0, tableID)
+	require.NoError(t, err)
+	require.Equal(t, lockOnCN0.GetServiceID(), bind.ServiceID)
+	syncAuthenticatedClusterCommit(t, ctx, cluster)
+
+	txn, err := worker.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer txn.Rollback()
+	require.NoError(t, txn.QueryRowContext(ctx, lookup+" for share").Scan(&name))
+	require.Equal(t, "issue29208_proxy_read_owner", name)
+
+	const registry = "select feature_code from mo_catalog.mo_feature_registry where feature_code='SNAPSHOT' for share"
+	require.NoError(t, txn.QueryRowContext(ctx, registry).Scan(&name))
+	require.Equal(t, "SNAPSHOT", name)
+	alterCtx, stopAlter := context.WithTimeout(ctx, 8*time.Second)
+	defer stopAlter()
+	_, err = txn.ExecContext(alterCtx,
+		"/* cloud_nonuser */ alter table issue29208_proxy_read.outbox add column work_id int default 12, algorithm=copy")
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit())
+
+	var status, workID int
+	require.NoError(t, worker.QueryRowContext(ctx,
+		"select status,work_id from issue29208_proxy_read.outbox where id=1").Scan(&status, &workID))
+	require.Equal(t, 7, status)
+	require.Equal(t, 12, workID)
 }
 
 func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, owner string) {
