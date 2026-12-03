@@ -158,6 +158,34 @@ func TestBindJSONSearchConstantCaseEscape(t *testing.T) {
 	require.NotNil(t, bound.GetQuery())
 }
 
+func TestBindJSONSearchBinaryEscape(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	for _, tc := range []struct {
+		escape string
+		valid  bool
+	}{
+		{"X'FF'", true},
+		{"CAST(X'FF' AS BINARY(1))", true},
+		{"CAST(X'FFFF' AS BINARY(2))", false},
+		{"_utf8mb4'é'", true},
+		{"_utf8mb4'é!'", false},
+	} {
+		t.Run(tc.escape, func(t *testing.T) {
+			sql := `SELECT JSON_SEARCH('["x"]', 'one', _binary'x', ` + tc.escape + `)`
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			_, err = BuildPlan(compiler, stmt, false, nil)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "Incorrect arguments to json_search")
+			}
+		})
+	}
+}
+
 func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
 	proc := newPlanTestProcess(t)
 	proc.GetSessionInfo().SqlMode = "NO_BACKSLASH_ESCAPES"

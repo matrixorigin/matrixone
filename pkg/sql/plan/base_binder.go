@@ -10604,13 +10604,15 @@ func validateJSONSearchEscape(
 			return err
 		}
 		escape = cast
+		escapeType = target
 		args[3] = cast
 	}
 	if defines.IsNoEvaluationViewBinding(ctx) {
 		return nil
 	}
+	binaryEscape := types.StaticStringDomain(escapeType) == types.StringDomainBinary
 	if proc == nil || escape.GetLit() != nil {
-		return validateJSONSearchEscapeValue(ctx, proc, escape.GetLit())
+		return validateJSONSearchEscapeValue(ctx, proc, escape.GetLit(), binaryEscape)
 	}
 
 	// Evaluate the entire expression so CASE and other lazy functions retain
@@ -10628,7 +10630,7 @@ func validateJSONSearchEscape(
 	if literal == nil {
 		return moerr.NewWrongArguments(ctx, "json_search")
 	}
-	if err := validateJSONSearchEscapeValue(ctx, proc, literal); err != nil {
+	if err := validateJSONSearchEscapeValue(ctx, proc, literal, binaryEscape); err != nil {
 		return err
 	}
 	if warned {
@@ -10646,12 +10648,13 @@ func validateJSONSearchEscapeValue(
 	ctx context.Context,
 	proc *process.Process,
 	literal *plan.Literal,
+	binaryEscape bool,
 ) error {
 	if literal == nil || literal.Isnull {
 		return nil
 	}
 	value, ok := literal.Value.(*plan.Literal_Sval)
-	if !ok || !function.ValidJSONSearchEscape([]byte(value.Sval), literal.IsBin) {
+	if !ok || !function.ValidJSONSearchEscape([]byte(value.Sval), binaryEscape || literal.IsBin) {
 		return moerr.NewWrongArguments(ctx, "json_search")
 	}
 	if value.Sval != "" || proc == nil {

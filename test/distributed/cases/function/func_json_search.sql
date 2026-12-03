@@ -62,6 +62,7 @@ SELECT JSON_SEARCH('{"a":"x"}', 'one', NULL, NULL, '$.a') IS NULL AS null_term_v
 SELECT JSON_SEARCH('["a_b","axb","a%b"]', 'all', 'a!_b', '!') AS custom_escape;
 SELECT JSON_SEARCH('["x"]', _binary'one', 'x') AS binary_mode;
 SELECT JSON_SEARCH('["a_b","axb"]', 'all', 'a!_b', _binary'!') AS binary_escape;
+SELECT JSON_SEARCH('["%","x"]', 'all', X'FF25', CAST(X'FF' AS BINARY(1))) AS folded_binary_escape;
 SELECT JSON_SEARCH('["é","x"]', 'one', '_', _binary'!') AS binary_escape_one_byte;
 SELECT JSON_SEARCH('["x"]', 'one', _binary'x', _utf8mb4'é') AS binary_pattern_text_escape;
 SELECT JSON_SEARCH('["%","x"]', 'all', X'C325', _utf8mb4'é') AS binary_pattern_escape_byte;
