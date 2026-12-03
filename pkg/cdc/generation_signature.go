@@ -138,12 +138,16 @@ func columnOrdinalOf(e *plan.Expr) (int32, string, bool) {
 
 // safeGeneratedExpr walks the typed bound expression tree and verifies the
 // session-free closure: each node must be one of the allowed function
-// overloads, a reference to an ordinary replicated base column (whose ordinal
-// is < the first generated ordinal), or a compile-time constant allowed for
-// the admitted classes. Operand type discipline is enforced per node so
-// changing the target expression, ordinal layout or coercion flips the
-// comparison result even when the overload name matches.
-func safeGeneratedExpr(e *plan.Expr, firstGeneratedOrdinal int32, resultType types.T, depth int) bool {
+// overloads, a reference to an ordinary replicated base column (checked by
+// the referenced column's ACTUAL generation class, not by its position -
+// MatrixOne permits forward references to ordinary base columns declared
+// after the first generated column, so a later ordinal is ordinary work
+// whenever the referenced column itself is ordinary and replicated), or a
+// compile-time constant allowed for the admitted classes. Operand type
+// discipline is enforced per node so changing the target expression, ordinal
+// layout or coercion flips the comparison result even when the overload name
+// matches.
+func safeGeneratedExpr(e *plan.Expr, ordinaryOrdinal func(int32) bool, resultType types.T, depth int) bool {
 	// The safe walk and the digest walk share one depth bound: a tree the
 	// canonicalizer cannot render completely is never admitted as safe.
 	if e == nil || depth > 64 {
@@ -173,11 +177,16 @@ func safeGeneratedExpr(e *plan.Expr, firstGeneratedOrdinal int32, resultType typ
 		if !ok {
 			return false
 		}
-		// The referenced ordinal must be a base column below every
-		// generated slot: persisted bound colrefs carry only the ordinal.
-		// Ordinal references are compared by value during revalidation, so
-		// they are allowed only for ordinary-replicated positions.
-		return ordinal >= 0 && (firstGeneratedOrdinal < 0 || ordinal < firstGeneratedOrdinal)
+		// The referenced column is admitted by its ACTUAL generation class:
+		// ordinary replicated base columns only, at any visible position
+		// (MatrixOne supports forward references to ordinary base columns
+		// declared after the first generated column, so position alone is
+		// not proof a reference is generated). Persisted bound colrefs carry
+		// only the ordinal, and the ordinaryOrdinal predicate is built from
+		// the same visible layout the digest compares, so a reference to a
+		// generated column, an out-of-range or unavailable ordinal stays
+		// rejected while the digest still pins the exact ordinal by value.
+		return ordinal >= 0 && ordinaryOrdinal(ordinal)
 	case *plan.Expr_F:
 		if n == nil || n.F == nil || n.F.Func == nil {
 			return false
@@ -199,7 +208,7 @@ func safeGeneratedExpr(e *plan.Expr, firstGeneratedOrdinal int32, resultType typ
 				if arg == nil || !intFamily(types.T(arg.GetTyp().Id)) {
 					return false
 				}
-				if !safeGeneratedExpr(arg, firstGeneratedOrdinal, types.T(arg.GetTyp().Id), depth+1) {
+				if !safeGeneratedExpr(arg, ordinaryOrdinal, types.T(arg.GetTyp().Id), depth+1) {
 					return false
 				}
 			}
@@ -251,7 +260,7 @@ func safeGeneratedExpr(e *plan.Expr, firstGeneratedOrdinal int32, resultType typ
 			}
 		}
 		for _, arg := range n.F.Args {
-			if !safeGeneratedExpr(arg, firstGeneratedOrdinal, types.T(arg.GetTyp().Id), depth+1) {
+			if !safeGeneratedExpr(arg, ordinaryOrdinal, types.T(arg.GetTyp().Id), depth+1) {
 				return false
 			}
 		}
@@ -264,11 +273,11 @@ func safeGeneratedExpr(e *plan.Expr, firstGeneratedOrdinal int32, resultType typ
 // to the positively proved session-free closure (see safeGeneratedExpr) and
 // is missing a typed tree (declared generated with a nil Expr) - the latter
 // is never silently admitted as safe.
-func CDCGeneratedExprSafe(gen *plan.GeneratedCol, firstGeneratedOrdinal int32, resultType types.T) bool {
+func CDCGeneratedExprSafe(gen *plan.GeneratedCol, ordinaryOrdinal func(int32) bool, resultType types.T) bool {
 	if gen == nil || gen.Expr == nil {
 		return false
 	}
-	return safeGeneratedExpr(gen.Expr, firstGeneratedOrdinal, resultType, 0)
+	return safeGeneratedExpr(gen.Expr, ordinaryOrdinal, resultType, 0)
 }
 
 // CDCGeneratedExprStructure renders the bound tree's node kinds, resolved

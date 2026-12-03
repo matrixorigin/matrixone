@@ -17,16 +17,22 @@ package embed
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	runtime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	executor "github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -425,7 +431,96 @@ func TestCDCGeneratedColumnSameIDRenameFence(t *testing.T) {
 		// with no-op polls, so the fenced invariant is that the checkpoint
 		// FREEZES the moment the fence fires instead of progressing over the
 		// drifted data - not bitwise equality with an earlier sample.
-		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_gen_src2.t (id, a, b) VALUES (9, 90, 'drift')"))
+		// THE TOPOLOGICAL SCOPE that the timestamp-only collect hook cannot
+		// carry itself: this fixture runs on the isolated single-CN embedded
+		// launcher, and at this point exactly ONE table-level CDC task exists
+		// in this cluster's catalog (the fence task; the replacement control
+		// is created only much later). Every collect round the hook observes
+		// in the armed window can therefore only belong to this one task's
+		// single reader for THIS table - counted live, not assumed.
+		cnCount := 0
+		cluster.ForeachServices(func(svc ServiceOperator) bool {
+			if svc.ServiceType() == metadata.ServiceType_CN {
+				cnCount++
+			}
+			return true
+		})
+		require.Equal(t, 1, cnCount, "the fence fixture requires the isolated single-CN topology")
+		var cdcTaskCount int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM mo_catalog.mo_cdc_task").Scan(&cdcTaskCount))
+		require.Equal(t, 1, cdcTaskCount,
+			"exactly one CDC task (the fence task) must exist before the drift phases")
+
+		// POSITIVE PRIOR OWNERSHIP on the ACTUAL runtime-owned updater: the
+		// healthy reader owns this task's cached watermark right up to the
+		// fence, so its cache entry must resolve before the drift phases
+		// begin. The assertion below selects the pair that actually contains
+		// the drift row's exact commit, so the key identity is bound to the
+		// SAME fenced task/table/reader whose retirement the freeze sample
+		// then waits for.
+		var taskUUID string
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name = 'cdc_gen_fence_task'").Scan(&taskUUID))
+		retirementKey := cdc.WatermarkKey{
+			AccountId: 0, TaskId: taskUUID, DBName: "cdc_gen_src2", TableName: "t",
+		}
+		ownedUpdateBeforeDrift, ownershipErr := cdc.CDCWatermarkUpdaterFromRuntime(
+			runtime.ServiceRuntime(cn.GetServiceConfig().CN.UUID)).GetFromCache(ctx, &retirementKey)
+		require.NoError(t, ownershipErr,
+			"the fenced reader must own its cached watermark before the drift phases begin")
+
+		// THE ACTUAL FAILED RANGE: the existing isolated collect hook observes
+		// every real source collection round (pkg/cdc/util.go CollectChanges
+		// invokes it with the round boundaries before target execution). It is
+		// armed HERE - BEFORE the drift write can become visible - so the
+		// fenced reader cannot collect the drifted commit before the hook
+		// installs, and EVERY observed pair is retained (never a blind
+		// last-call capture that another collection could overwrite). The
+		// assertions below select the one pair whose interval contains the
+		// drift row's exact retained commit, which is exactly the fenced
+		// round of that same task/table/reader.
+		var mu sync.Mutex
+		var collectPairs []types.TS
+		restoreCollect := cdc.SetCDCCollectBoundaryHookForTest(func(from, to types.TS) {
+			mu.Lock()
+			collectPairs = append(collectPairs, from, to)
+			mu.Unlock()
+		})
+		var disarmOnce sync.Once
+		disarmCollect := func() { disarmOnce.Do(restoreCollect) }
+		defer disarmCollect()
+
+		// The drift row goes through an EXPLICIT internal transaction so
+		// the test retains the write's own exact committed identity - the
+		// commit metadata on the retained transaction operator AFTER the
+		// commit - instead of a CN-wide latest-commit read that an unrelated
+		// concurrent transaction can pollute (the in-tree pattern:
+		// pkg/tests/testutils/test_utils.go ExecSQLWithMinCommittedTSAndAccount:
+		// the same internal SQL executor, ExecTxn and retained operator).
+		driftSQL := "INSERT INTO cdc_gen_src2.t (id, a, b) VALUES (9, 90, 'drift')"
+		var driftTxnOp client.TxnOperator
+		driftExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		driftCtx, driftCancel := context.WithTimeout(ctx, 30*time.Second)
+		driftErr := driftExec.ExecTxn(
+			driftCtx,
+			func(txn executor.TxnExecutor) error {
+				driftTxnOp = txn.Txn()
+				res, execErr := txn.Exec(driftSQL, executor.StatementOption{})
+				if execErr != nil {
+					return execErr
+				}
+				res.Close()
+				return nil
+			},
+			executor.Options{}.WithDatabase("cdc_gen_src2").WithAccountID(uint32(0)),
+		)
+		driftCancel()
+		require.NoError(t, driftErr, "the drift row write must commit through its explicit internal transaction")
+		require.NotNil(t, driftTxnOp, "the drift transaction operator must be retained after the commit")
+		driftCommit := driftTxnOp.Txn().CommitTS
+		require.False(t, driftCommit.IsEmpty(), "the drift write's exact commit identity must be nonempty")
+		driftCommitTS := types.BuildTS(driftCommit.PhysicalTime, uint32(driftCommit.LogicalTime))
 		if !assert.Eventually(t, func() bool {
 			return strings.Contains(sinkErr(), "changed schema without being replaced")
 		}, 90*time.Second, 500*time.Millisecond,
@@ -434,14 +529,120 @@ func TestCDCGeneratedColumnSameIDRenameFence(t *testing.T) {
 				"fence_err=%q actual_watermark=%q baseline=%q state=%q",
 				sinkErr(), watermarkFor(), preDriftCheckpoint, taskState())
 		}
-		fenceCheckpoint := watermarkFor()
-		require.NotEmpty(t, fenceCheckpoint, "the checkpoint at the failure moment must be readable")
-		// The pipeline persists the fence error first and the frontend flips
-		// the task state asynchronously a moment later.
+		// The failure path persists the Failed state BEFORE it unregisters
+		// the table detectors and collects the readers
+		// (frontend/cdc_exector.go: updateErrMsg, then unregister, then
+		// stopAllReaders with its bounded wait), so the wait needs an exact
+		// SUCCESSFUL Failed read - a failed or empty SQL read must never
+		// satisfy it.
 		require.Eventually(t, func() bool {
-			return taskState() != cdc.CDCState_Running
+			var failedState string
+			readErr := db.QueryRowContext(ctx,
+				"SELECT state FROM mo_catalog.mo_cdc_task WHERE task_name = 'cdc_gen_fence_task'").
+				Scan(&failedState)
+			return readErr == nil && failedState == cdc.CDCState_Failed
 		}, 30*time.Second, 500*time.Millisecond,
-			"the task must fail closed instead of silently omitting or corrupting the projection")
+			"the task must persist exactly the Failed state through a successful read before the freeze sample")
+		// THE PER-KEY RETIREMENT PLUS A POSITIVELY SUCCESSFUL DRAIN, on the
+		// ACTUAL runtime-owned updater. Source-backed order: table_change_
+		// stream.go's cleanup removes the cached watermark BEFORE the stream's
+		// Close and BEFORE the deferred runningReaders CompareAndDelete, so a
+		// GetFromCache miss is evidence ONLY that this key's cached progress
+		// was removed in this isolated fixture - NOT of full reader-goroutine
+		// completion or of the ownership release. RemoveCachedWM also
+		// DELIBERATELY CONTINUES when its internal ForceFlush fails
+		// (watermark_updater.go:2433 "Continue even if flush fails"), and a
+		// later drain flushes only what still sits in the update queue - it
+		// cannot resurrect an update the removal already discarded. The
+		// freeze sample therefore requires this exact witnessed readiness
+		// sequence: (1) positive prior ownership of the same key (observed
+		// above, before the drift); (2) the exact successful Failed CATALOG
+		// read - by then the frontend has already set its in-memory
+		// StateFailed (BEFORE the durable catalog row) and REJECTS new
+		// producer callbacks, and the same permanently failed stream has
+		// exited admission, so no new producer work can enter this key's
+		// sequence from here on; (3) the same-key cached-progress removal
+		// observed below; (4) a POSITIVELY SUCCESSFUL explicit drain on the
+		// same runtime updater, required to succeed, so whatever still sits
+		// in the update queue at this point is durably flushed under the
+		// test's own witness. With admission exited at (2) and the queue
+		// drained at (4), the post-drain durable row is final for this key
+		// in this run. The executor's Failed write and the reader cleanup
+		// run concurrently, so the retirement may already be visible at the
+		// Failed read or complete just after it - this wait is order-agnostic,
+		// needs no still-owned entrance precondition, and no sleep is used
+		// anywhere. (The enqueue-to-durable write control belongs to the
+		// separate guarded-progress owner test; this run has NO witness of a
+		// specific pending-heartbeat enqueue event and claims none.)
+		require.Eventually(t, func() bool {
+			_, getErr := cdc.CDCWatermarkUpdaterFromRuntime(
+				runtime.ServiceRuntime(cn.GetServiceConfig().CN.UUID)).GetFromCache(ctx, &retirementKey)
+			return errors.Is(getErr, cdc.ErrNoWatermarkFound)
+		}, 90*time.Second, 500*time.Millisecond,
+			"the terminal reader must complete the same-key cache removal before the freeze sample")
+		drainCtx, drainCancel := context.WithTimeout(ctx, 30*time.Second)
+		drainErr := cdc.CDCWatermarkUpdaterFromRuntime(
+			runtime.ServiceRuntime(cn.GetServiceConfig().CN.UUID)).ForceFlush(drainCtx)
+		drainCancel()
+		require.NoError(t, drainErr,
+			"the freeze sample requires a positively successful actual drain on the runtime-owned updater")
+		fenceCheckpoint := watermarkFor()
+		require.NotEmpty(t, fenceCheckpoint, "the drained checkpoint at the failure moment must be readable")
+		// The ACTUAL FAILED RANGE, captured by the collect hook: the frozen
+		// sample must sit exactly at the rejected round's start under CDC's
+		// real endpoint convention (the reader resumes FROM the last
+		// acknowledged checkpoint and acknowledges the round ENDPOINT toTs),
+		// and the drift row's exact commit must lie inside that round -
+		// UPPER-INCLUSIVE, because the real logtail filter keeps both
+		// endpoints (ts<start or ts>end are the only exclusions), so a drift
+		// commit EQUAL to the rejected round's end is a valid rejected range
+		// the fixture must match - in EXACTLY ONE captured interval, asserted
+		// below, so no other collection can masquerade as the fenced round.
+		mu.Lock()
+		pairs := append([]types.TS(nil), collectPairs...)
+		mu.Unlock()
+		require.NotEmpty(t, pairs, "the collect hook must have observed real collection rounds")
+		var rejectedFromTS, rejectedToTS types.TS
+		containing := 0
+		for i := 0; i+1 < len(pairs); i += 2 {
+			if driftInsideCollectedRound(driftCommitTS, pairs[i], pairs[i+1]) {
+				containing++
+				rejectedFromTS, rejectedToTS = pairs[i], pairs[i+1]
+			}
+		}
+		require.Equal(t, 1, containing,
+			"exactly one captured round must contain the drift row's exact commit (the fenced round of the single reader): containing=%d rounds=%d task=%s",
+			containing, len(pairs)/2, taskUUID)
+		require.True(t, fenceTSInRange(fenceCheckpoint, rejectedFromTS, rejectedToTS, driftCommitTS),
+			"the frozen sample must sit at the rejected round's start with the drift row inside the round: frozen=%q from=%s to=%s drift_commit=%s",
+			fenceCheckpoint, rejectedFromTS.ToString(), rejectedToTS.ToString(), driftCommitTS.ToString())
+		// The typed independent boundary, against the EXACT rejected source
+		// transaction identity: the drift row's own retained commit stamp.
+		// reader_v2_data_processor accepts a round ENDPOINT (toTs) as the
+		// acknowledged value, so the durable watermark is a round endpoint -
+		// it may stem from an empty poll and is NOT always a single
+		// acknowledged transaction commit. Still, every legitimately accepted
+		// round endpoint lies strictly below the drift row's commit stamp: the
+		// collection is upper-INCLUSIVE (the logtail filter keeps ts==end, so
+		// an endpoint EQUAL to the drift stamp has already collected the drift
+		// row, and anything past it even more so) and every such round
+		// necessarily hits the same generation fence - rejected, never
+		// acknowledged. Only an acknowledged rejected range could ever move
+		// the durable sample to or past the drift stamp, so sampling after the
+		// witnessed retirement-plus-drain cannot hide an early
+		// rejected-range advance.
+		fenceTS, fenceParsed := parseFenceTS(fenceCheckpoint)
+		require.True(t, fenceParsed && fenceTS.LT(&driftCommitTS),
+			"the frozen checkpoint must stay strictly below the drift row's exact commit identity: frozen=%q drift_row_commit=%s",
+			fenceCheckpoint, driftCommitTS.ToString())
+		t.Logf("drift write provenance: source=explicit-txn-retained-CommitTS row=cdc_gen_src2.t(id=9,delta) task=%s single_cn_tasks=%d:%d drift_row_commit=%s rejected_round=[%s,%s] captured_rounds=%d containing=%d owned_before_drift=%s frozen_checkpoint(post_retirement_drain=%q)",
+			taskUUID, cnCount, cdcTaskCount, driftCommitTS.ToString(), rejectedFromTS.ToString(), rejectedToTS.ToString(),
+			len(pairs)/2, containing, ownedUpdateBeforeDrift.ToString(), fenceCheckpoint)
+
+		// Disarm the collect hook BEFORE the replacement control starts, so
+		// the control task's collections cannot append into the capture the
+		// assertions above selected from.
+		disarmCollect()
 
 		// Distinct replaced-table and generated-free controls. The sink
 		// target is task-created: the upstream first admission refuses a
@@ -992,5 +1193,388 @@ func TestCDCSessionValueCopyAndNoFullSeedOracles(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_val_sink.gneg").Scan(&negRows))
 		require.Zero(t, negRows, "no row may land on a target fenced at admission")
 		t.Logf("generated-target negative fence: %q", gnegErr())
+	})
+}
+
+// fenceTSInRange proves the freeze sample sits exactly at the rejected
+// round's start and that the rejected round covers the drift row's commit.
+// parseFenceTS is the single shared physical-logical checkpoint parser used
+// by the freeze-oracle bounds and the typed range witness below (the former
+// in-test duplicate parsing is removed).
+func parseFenceTS(s string) (types.TS, bool) {
+	physical, logical, ok := strings.Cut(s, "-")
+	if !ok || physical == "" || logical == "" {
+		return types.TS{}, false
+	}
+	p, err := strconv.ParseInt(physical, 10, 64)
+	if err != nil || p < 0 {
+		return types.TS{}, false
+	}
+	l, err := strconv.ParseUint(logical, 10, 32)
+	if err != nil {
+		return types.TS{}, false
+	}
+	return types.BuildTS(p, uint32(l)), true
+}
+
+// driftInsideCollectedRound is the shared containment predicate of a real
+// CDC collection round: the interval is lower-exclusive, upper-INCLUSIVE.
+// The disttae logtail filter keeps both endpoints (applyTSFilterForBatch in
+// pkg/vm/engine/disttae/logtailreplay/change_handle.go:4157 excludes only
+// ts<start or ts>end), and table_change_stream.go uses the true transaction
+// snapshot as the round's toTs with no contract that it must strictly exceed
+// every contained commit - so a drift commit EQUAL to the rejected round's
+// end is a valid rejected range and both witnesses below must accept it.
+// The frozen/accepted checkpoint itself stays strictly BELOW the drift
+// commit (from < drift), because the resume point never moves past
+// unacknowledged data.
+func driftInsideCollectedRound(driftCommit, from, to types.TS) bool {
+	return driftCommit.GT(&from) && !driftCommit.GT(&to)
+}
+
+// fenceTSInRange proves the frozen sample sits exactly at the rejected
+// round's start with the drift row inside the (upper-inclusive) round.
+func fenceTSInRange(frozen string, from, to, driftCommit types.TS) bool {
+	frozenTS, parsed := parseFenceTS(frozen)
+	return parsed && frozenTS.Equal(&from) && driftInsideCollectedRound(driftCommit, from, to)
+}
+
+// TestCDCRejectedRangeEndpointEquality is the smallest deterministic
+// equality case for the shared predicate: the real collection range is
+// upper-INCLUSIVE (disttae applyTSFilterForBatch excludes only ts<start or
+// ts>end), so a drift commit equal to the rejected round's end is a valid
+// contained rejected range, while a commit strictly past the end is not -
+// constructed directly on the shared predicate and the typed witness, with
+// no reliance on any scheduler-ever-produces-equality assumption.
+func TestCDCRejectedRangeEndpointEquality(t *testing.T) {
+	from := types.BuildTS(100, 1)
+	to := types.BuildTS(200, 1)
+	frozen := from.ToString()
+	require.True(t, driftInsideCollectedRound(to, from, to),
+		"a commit equal to the rejected round's end is inside the upper-inclusive range")
+	require.True(t, fenceTSInRange(frozen, from, to, to),
+		"the typed witness must accept upper-endpoint equality as a valid rejected range")
+	require.False(t, driftInsideCollectedRound(types.BuildTS(201, 1), from, to),
+		"a commit strictly past the rejected end is not contained")
+	require.False(t, fenceTSInRange(frozen, from, to, types.BuildTS(201, 1)),
+		"the typed witness must reject a commit strictly past the end")
+}
+
+func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		port := int(cn.GetServiceConfig().CN.Frontend.Port)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
+		defer cancel()
+		cleanupExec := func(step, query string) func() {
+			return func() {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cleanupCancel()
+				if _, err := db.ExecContext(cleanupCtx, query); err != nil {
+					t.Errorf("cleanup %s failed: %v", step, err)
+				}
+			}
+		}
+		require.NoError(t, execSQL(ctx, db, "CREATE DATABASE cdc_rp_src"))
+		defer cleanupExec("drop source database", "DROP DATABASE IF EXISTS cdc_rp_src")()
+		require.NoError(t, execSQL(ctx, db, "CREATE DATABASE cdc_rp_sink"))
+		defer cleanupExec("drop sink database", "DROP DATABASE IF EXISTS cdc_rp_sink")()
+		require.NoError(t, execSQL(ctx, db, "CREATE PITR cdc_rp_pitr FOR DATABASE cdc_rp_src RANGE 2 'h'"))
+		defer cleanupExec("drop pitr", "DROP PITR IF EXISTS cdc_rp_pitr")()
+		uri := fmt.Sprintf("mysql://dump:111@127.0.0.1:%d", port)
+		watermarkFor := func(task string) string {
+			var wm sql.NullString
+			qErr := db.QueryRowContext(ctx,
+				"SELECT w.watermark FROM mo_catalog.mo_cdc_watermark AS w JOIN mo_catalog.mo_cdc_task AS t "+
+					"ON t.account_id = w.account_id AND t.task_id = w.task_id WHERE t.task_name = ?", task).Scan(&wm)
+			if qErr != nil || !wm.Valid || wm.String == "" || wm.String == "0-0" {
+				return ""
+			}
+			return wm.String
+		}
+		// Every positive checkpoint below is bound to the ACTUAL WRITE'S OWN
+		// retained commit stamp from an explicit internal transaction (the
+		// same in-repo pattern the fence fixture uses), never to a nonzero
+		// watermark or an older heartbeat: a range endpoint acknowledged at
+		// or past the write's commit must be before-or-at the write only if
+		// CDC has actually durably acked that write.
+		boundWrite := func(database, query string) types.TS {
+			exec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+			wctx, wcancel := context.WithTimeout(ctx, 30*time.Second)
+			defer wcancel()
+			var txnOp client.TxnOperator
+			wErr := exec.ExecTxn(wctx, func(txn executor.TxnExecutor) error {
+				txnOp = txn.Txn()
+				res, execErr := txn.Exec(query, executor.StatementOption{})
+				if execErr != nil {
+					return execErr
+				}
+				res.Close()
+				return nil
+			}, executor.Options{}.WithDatabase(database).WithAccountID(uint32(0)))
+			require.NoError(t, wErr, "the bound write must commit through its explicit internal transaction")
+			require.NotNil(t, txnOp, "the write's transaction operator must be retained after the commit")
+			commitTS := txnOp.Txn().CommitTS
+			require.False(t, commitTS.IsEmpty(), "the write's exact commit identity must be nonempty")
+			return types.BuildTS(commitTS.PhysicalTime, uint32(commitTS.LogicalTime))
+		}
+		checkpointAtLeast := func(task, phase string, commitTS types.TS) {
+			require.Eventually(t, func() bool {
+				wm := watermarkFor(task)
+				if wm == "" {
+					return false
+				}
+				ts, parsed := parseFenceTS(wm)
+				return parsed && !ts.IsEmpty() && !ts.LT(&commitTS)
+			}, 120*time.Second, 500*time.Millisecond,
+				"the durable checkpoint must be acknowledged at or past the actual write commit: task=%s phase=%s commit=%s",
+				task, phase, commitTS.ToString())
+			t.Logf("checkpoint bound: task=%s phase=%s write_commit=%s checkpoint=%q",
+				task, phase, commitTS.ToString(), watermarkFor(task))
+		}
+		// ---------- (1) generated TIMESTAMP instant under an explicit isolated non-UTC default ------
+		// THE EXPLICIT ISOLATED NON-UTC SINK DEFAULT: the server's global
+		// time zone is pinned to +05:00 - independent of the host's ambient
+		// zone - and the pin is PROVED from a brand-new physical session (a
+		// fresh handle whose first connection is created after the SET
+		// GLOBAL; a pooled logical connection can predate the pin and keep
+		// its own session state). The original global value is retained and
+		// restored, with a verified read-back, in this closure's guaranteed
+		// cleanup, which runs BEFORE the harness tears the cluster down.
+		// The VERIFIER session is pinned to UTC explicitly, so every
+		// observed display and the epoch comparison below are deterministic;
+		// any drift FAILS the fixture - nothing here retries to mask it.
+		var originalGlobalTZ string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.time_zone").Scan(&originalGlobalTZ))
+		require.NoError(t, execSQL(ctx, db, "SET GLOBAL time_zone = '+05:00'"))
+		defer func() {
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer restoreCancel()
+			if _, err := db.ExecContext(restoreCtx, "SET GLOBAL time_zone = '"+originalGlobalTZ+"'"); err != nil {
+				t.Errorf("restore global time_zone failed: %v", err)
+			}
+			var restored string
+			if err := db.QueryRowContext(restoreCtx, "SELECT @@GLOBAL.time_zone").Scan(&restored); err != nil {
+				t.Errorf("read back restored global time_zone failed: %v", err)
+			} else if restored != originalGlobalTZ {
+				t.Errorf("global time_zone was not restored: original=%q restored=%q", originalGlobalTZ, restored)
+			}
+		}()
+		{
+			probeDB, probeErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+			require.NoError(t, probeErr)
+			defer func() { _ = probeDB.Close() }()
+			var probedDefault string
+			require.NoError(t, probeDB.QueryRowContext(ctx, "SELECT @@session.time_zone").Scan(&probedDefault))
+			require.Equal(t, "+05:00", probedDefault,
+				"a brand-new physical session must observe the pinned +05:00 default")
+		}
+		vconn, vconnErr := db.Conn(ctx)
+		require.NoError(t, vconnErr)
+		defer func() { _ = vconn.Close() }()
+		_, vconnSetErr := vconn.ExecContext(ctx, "SET time_zone = '+00:00'")
+		require.NoError(t, vconnSetErr)
+		var verifierTZ string
+		require.NoError(t, vconn.QueryRowContext(ctx, "SELECT @@session.time_zone").Scan(&verifierTZ))
+		require.Equal(t, "+00:00", verifierTZ)
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.tzts (id INT PRIMARY KEY, a INT, g TIMESTAMP GENERATED ALWAYS AS (FROM_UNIXTIME(a)) STORED, gfr TIMESTAMP(6) GENERATED ALWAYS AS (DATE_ADD(FROM_UNIXTIME(a), INTERVAL 123456 MICROSECOND)) STORED)"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.tzts (id INT PRIMARY KEY, a INT, g TIMESTAMP, gfr TIMESTAMP(6))"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_tz '%s' 'matrixone' '%s' 'cdc_rp_src.tzts:cdc_rp_sink.tzts' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer cleanupExec("drop tzts cdc task", "DROP CDC TASK cdc_rp_task_tz")()
+		tzCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.tzts (id, a) VALUES (1, 1709236800)")
+		var srcG, expectedG, dstG string
+		var srcGfr, dstGfr string
+		require.NoError(t, vconn.QueryRowContext(ctx,
+			"SELECT g, gfr FROM cdc_rp_src.tzts WHERE id = 1").Scan(&srcG, &srcGfr))
+		require.Eventually(t, func() bool {
+			vqErr := vconn.QueryRowContext(ctx, "SELECT g, gfr FROM cdc_rp_sink.tzts WHERE id = 1").Scan(&dstG, &dstGfr)
+			return vqErr == nil
+		}, 60*time.Second, 300*time.Millisecond, "the timestamp witness row must reach the sink")
+		require.NoError(t, vconn.QueryRowContext(ctx,
+			"SELECT FROM_UNIXTIME(a) FROM cdc_rp_src.tzts WHERE id = 1").Scan(&expectedG))
+		require.Equalf(t, srcG, expectedG, "the source materialized instant must be the from_unixtime instant")
+		require.Equalf(t, srcG, dstG,
+			"the copied instant must equal the source instant although the sink default is +05:00: source=%q target=%q", srcG, dstG)
+		require.Equalf(t, srcGfr, dstGfr,
+			"the copied fractional instant must equal the source instant: source=%q target=%q", srcGfr, dstGfr)
+		require.Truef(t, strings.Contains(dstGfr, ".123456"),
+			"the witnessed fraction must be the nonzero supported fraction: %q", dstGfr)
+		var epoch string
+		require.NoError(t, vconn.QueryRowContext(ctx,
+			"SELECT UNIX_TIMESTAMP(gfr) FROM cdc_rp_sink.tzts WHERE id = 1").Scan(&epoch))
+		require.Equalf(t, "1709236800.123456", epoch,
+			"the copied instant must carry the exact UTC epoch including the nonzero fraction: got=%q", epoch)
+		t.Logf("timezone witness: global_before=%q default_probe=+05:00 verifier=%q instant=%q fractional=%q epoch=%q",
+			originalGlobalTZ, verifierTZ, dstG, dstGfr, epoch)
+		checkpointAtLeast("cdc_rp_task_tz", "tz-copy", tzCommit)
+
+		// ---------- (2) generated VARBINARY byte-exact copy, nontrivial hex plus NULL ------
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16) GENERATED ALWAYS AS (INET6_ATON(ip)) STORED)"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16))"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_vb '%s' 'matrixone' '%s' 'cdc_rp_src.vb:cdc_rp_sink.vb' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer cleanupExec("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
+		vbCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.vb (id, ip) VALUES (1, '1.2.3.4'), (2, NULL)")
+		var srcHex, dstHex sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_src.vb WHERE id = 1").Scan(&srcHex))
+		require.Eventually(t, func() bool {
+			qErr := db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_sink.vb WHERE id = 1").Scan(&dstHex)
+			return qErr == nil && dstHex.Valid && dstHex.String != ""
+		}, 60*time.Second, 300*time.Millisecond, "the binary witness row must reach the sink with nontrivial bytes")
+		require.Equalf(t, srcHex.String, dstHex.String,
+			"the generated binary payload must copy byte-exactly: source=%q target=%q", srcHex.String, dstHex.String)
+		var dstHex2 sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_sink.vb WHERE id = 2").Scan(&dstHex2))
+		require.False(t, dstHex2.Valid, "the NULL payload must replicate as NULL")
+		t.Logf("varbinary witness: hex=%q null=nil", dstHex.String)
+		checkpointAtLeast("cdc_rp_task_vb", "vb-copy", vbCommit)
+
+		// ---------- (3a) a COPIED generated key keeps the ordinary ODKU semantics ------
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.pkw (a INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.pkw (a INT, g INT, PRIMARY KEY (g))"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_pkw '%s' 'matrixone' '%s' 'cdc_rp_src.pkw:cdc_rp_sink.pkw' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer cleanupExec("drop pkw cdc task", "DROP CDC TASK cdc_rp_task_pkw")()
+		pkwCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkw (a) VALUES (1)")
+		var wA, wG int
+		require.Eventually(t, func() bool {
+			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkw").Scan(&wA, &wG)
+			return qErr == nil
+		}, 60*time.Second, 300*time.Millisecond, "the copied-key control row must reach the sink")
+		require.Equalf(t, 1, wA, "the copied key target row content arrives")
+		require.Equalf(t, 2, wG, "the copied key target must receive the COPIED materialized key value")
+		checkpointAtLeast("cdc_rp_task_pkw", "pkw-copy", pkwCommit)
+
+		// ---------- (3b) the matching generated target with a FULL task: initial snapshot, then key-changing update and delete ------
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.pkg (a INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
+		// The matching generated target is TASK-CREATED: the upstream first
+		// admission refuses a pre-created target for a fresh full-snapshot
+		// task, and the reviewer scenario is exactly "CDC creates a
+		// matching target".
+		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_src.pkg (a) VALUES (1)"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_pkg '%s' 'matrixone' '%s' 'cdc_rp_src.pkg:cdc_rp_sink.pkg' {'Level'='table'}",
+			uri, uri)))
+		defer cleanupExec("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
+		var sA, sG int
+		require.Eventually(t, func() bool {
+			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkg").Scan(&sA, &sG)
+			return qErr == nil
+		}, 60*time.Second, 300*time.Millisecond, "the actual initial snapshot of the pre-created source row must land")
+		require.Equalf(t, 1, sA, "the initial snapshot row content")
+		require.Equalf(t, 2, sG, "the generated target recomputes its stored key at the snapshot")
+		pkgUpd := boundWrite("cdc_rp_src", "UPDATE cdc_rp_src.pkg SET a = 2 WHERE a = 1")
+		var uA, uG int
+		require.Eventually(t, func() bool {
+			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkg").Scan(&uA, &uG)
+			return qErr == nil && uA == 2 && uG == 4
+		}, 60*time.Second, 300*time.Millisecond, "the genuine key-changing update must arrive recomputed")
+		var rowsAfterUpdate int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rowsAfterUpdate))
+		require.Equalf(t, 1, rowsAfterUpdate, "the key-changing update must leave exactly one row: no stale key row")
+		checkpointAtLeast("cdc_rp_task_pkg", "pkg-update", pkgUpd)
+		pkgDel := boundWrite("cdc_rp_src", "DELETE FROM cdc_rp_src.pkg WHERE a = 2")
+		require.Eventually(t, func() bool {
+			var rows int
+			if qErr := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rows); qErr != nil {
+				return false
+			}
+			return rows == 0
+		}, 60*time.Second, 300*time.Millisecond, "the delete must remove the row through the actual sink")
+		checkpointAtLeast("cdc_rp_task_pkg", "pkg-delete", pkgDel)
+		// Only a SUCCESSFUL zero query counts: re-check the exact row state
+		// after the commit-bound acknowledgement, with the read error
+		// checked instead of discarded.
+		var rowsAfterDelete int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rowsAfterDelete))
+		require.Equalf(t, 0, rowsAfterDelete,
+			"the checked row state after the commit-bound acknowledgement must be exactly zero rows")
+
+		// ---------- (3c) a real duplicate application of the same generated-PK INSERT path ------
+		// The pre-seeded target row (the first application) is physically
+		// present and observed BEFORE the NoFull task starts; the task then
+		// applies the same generated-key INSERT for the same key through the
+		// real sink transaction - the second application - and the observed
+		// intermediate and final rows show the idempotent REPLACE outcome.
+		// The (a, v, g) layout adds a DISTINGUISHABLE non-key column so the
+		// duplicate application is OBSERVABLE evidence, not a no-op: the
+		// seed target row carries v=777 and the CDC-delivered row carries
+		// v=888; only a real duplicate-key application (the REPLACE shape)
+		// can flip the single physical row to the new payload.
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.pkd (a INT, v INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.pkd (a INT, v INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
+		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_sink.pkd (a, v) VALUES (1, 777)"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_pkd '%s' 'matrixone' '%s' 'cdc_rp_src.pkd:cdc_rp_sink.pkd' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer cleanupExec("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
+		var seededA, seededV, seededG int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT a, v, g FROM cdc_rp_sink.pkd").Scan(&seededA, &seededV, &seededG))
+		require.Equal(t, 1, seededA, "the observed intermediate seed row (first application): physical key")
+		require.Equal(t, 777, seededV, "the observed intermediate seed row (first application): distinguishable payload")
+		require.Equal(t, 2, seededG, "the observed intermediate seed row (first application): recomputed physical key")
+		pkdCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkd (a, v) VALUES (1, 888)")
+		require.Eventually(t, func() bool {
+			var rows, a, v, g int
+			if err := db.QueryRowContext(ctx,
+				"SELECT COUNT(*), MAX(a), MAX(v), MAX(g) FROM cdc_rp_sink.pkd").Scan(&rows, &a, &v, &g); err != nil {
+				return false
+			}
+			return rows == 1 && a == 1 && v == 888 && g == 2
+		}, 60*time.Second, 300*time.Millisecond,
+			"the duplicate generated-key INSERT must actually APPLY through the real sink: exactly one row carrying the new payload")
+		checkpointAtLeast("cdc_rp_task_pkd", "pkd-duplicate", pkdCommit)
+		// Post-ack exactness: after the commit-bound acknowledgement the
+		// single physical row must hold the distinguished duplicate payload,
+		// with no stale seed row and no unobserved substitution.
+		var postRows int
+		var postA, postV, postG int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT a, v, g FROM cdc_rp_sink.pkd").Scan(&postA, &postV, &postG))
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkd").Scan(&postRows))
+		require.Equalf(t, 1, postRows, "post-ack: exactly one physical row")
+		require.Equalf(t, 1, postA, "post-ack: the same key row survives")
+		require.Equalf(t, 888, postV, "post-ack: the duplicate's distinguishable payload replaced the seed payload")
+		require.Equalf(t, 2, postG, "post-ack: the physical key stays the recomputed key")
+		t.Logf("generated-key duplicate witness: seed=(a=1,v=777,g=2) -> post-ack=(rows=%d, a=%d, v=%d, g=%d)",
+			postRows, postA, postV, postG)
+
+		// ---------- (4) a forward reference to a later ordinary column admits ------
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_src.fr (id INT PRIMARY KEY, g INT GENERATED ALWAYS AS (a+1) STORED, a INT)"))
+		require.NoError(t, execSQL(ctx, db,
+			"CREATE TABLE cdc_rp_sink.fr (id INT PRIMARY KEY, g INT GENERATED ALWAYS AS (a+1) STORED, a INT)"))
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_fr '%s' 'matrixone' '%s' 'cdc_rp_src.fr:cdc_rp_sink.fr' {'Level'='table', 'NoFull'='true'}",
+			uri, uri)))
+		defer cleanupExec("drop fr cdc task", "DROP CDC TASK cdc_rp_task_fr")()
+		frCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.fr (id, a) VALUES (1, 10)")
+		var frG, frA int
+		require.Eventually(t, func() bool {
+			qErr := db.QueryRowContext(ctx, "SELECT g, a FROM cdc_rp_sink.fr WHERE id = 1").Scan(&frG, &frA)
+			return qErr == nil
+		}, 60*time.Second, 300*time.Millisecond,
+			"the forward-reference mapping must admit and rewrite (previously rejected at admission)")
+		require.Equalf(t, 10, frA, "the copied base column arrives")
+		require.Equalf(t, 11, frG, "the target recomputes the forward-referenced generated expression")
+		t.Logf("forward-reference witness: g=%d", frG)
+		checkpointAtLeast("cdc_rp_task_fr", "fr-copy", frCommit)
 	})
 }
