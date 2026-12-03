@@ -242,6 +242,64 @@ func TestNormalizeOrInPreservesThreeValuedResult(t *testing.T) {
 	}
 }
 
+func TestNormalizeInDomainPreservesValueSensitivePredicates(t *testing.T) {
+	for _, operator := range []string{"isnull", "not"} {
+		for _, outerDomain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/outer=%t", operator, outerDomain), func(t *testing.T) {
+				ctx, builder, _, a := setupInDomainRewriteTest(t)
+				b := DeepCopyExpr(a)
+				b.GetCol().ColPos = 1
+				inner, err := combinePlanConjunction(ctx.GetContext(), []*planpb.Expr{
+					makeInt64InExpr(t, ctx, a, 1, 2),
+					makeInt64InExpr(t, ctx, a, 3, 4),
+				})
+				require.NoError(t, err)
+				predicate, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), operator, []*planpb.Expr{inner})
+				require.NoError(t, err)
+				filters := []*planpb.Expr{predicate}
+				if outerDomain {
+					filters = append(filters, makeInt64InExpr(t, ctx, b, 7, 8))
+				}
+				original, err := combinePlanConjunction(ctx.GetContext(), filters)
+				require.NoError(t, err)
+				rewritten, err := combinePlanConjunction(ctx.GetContext(), builder.normalizeColumnDomain([]*planpb.Expr{DeepCopyExpr(original)}))
+				require.NoError(t, err)
+
+				proc := ctx.GetProcess()
+				input := batch.NewWithSize(2)
+				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				defer input.Clean(proc.Mp())
+				for _, row := range []struct {
+					a, b int64
+					null bool
+				}{{0, 7, true}, {1, 7, false}, {3, 7, false}, {9, 7, false}, {0, 9, true}} {
+					require.NoError(t, vector.AppendFixed(input.Vecs[0], row.a, row.null, proc.Mp()))
+					require.NoError(t, vector.AppendFixed(input.Vecs[1], row.b, false, proc.Mp()))
+				}
+				input.SetRowCount(5)
+				before, err := colexec.NewExpressionExecutor(proc, original)
+				require.NoError(t, err)
+				defer before.Free()
+				after, err := colexec.NewExpressionExecutor(proc, rewritten)
+				require.NoError(t, err)
+				defer after.Free()
+				want, err := before.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				got, err := after.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				for row := uint64(0); row < 5; row++ {
+					require.Equal(t, want.IsNull(row), got.IsNull(row), "row %d nullness", row)
+					if !want.IsNull(row) {
+						require.Equal(t, vector.GetFixedAtNoTypeCheck[bool](want, int(row)),
+							vector.GetFixedAtNoTypeCheck[bool](got, int(row)), "row %d result", row)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestRewriteInDomainORResidualsAndNull(t *testing.T) {
 	ctx, builder, _, outer := setupInDomainRewriteTest(t)
 	fact := DeepCopyExpr(outer)
@@ -289,6 +347,46 @@ func TestRewriteInDomainORUnchangedIdentity(t *testing.T) {
 	require.False(t, changed)
 	require.Same(t, expr, result)
 	require.Equal(t, int32(42), result.AuxId)
+}
+
+func TestRewriteInDomainMaximalAND(t *testing.T) {
+	ctx, builder, _, a := setupInDomainRewriteTest(t)
+	b := DeepCopyExpr(a)
+	b.GetCol().ColPos = 1
+	residual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*planpb.Expr{b, MakePlan2Int64ConstExprWithType(0)})
+	require.NoError(t, err)
+
+	t.Run("merge across nested conjunction", func(t *testing.T) {
+		inner := makeAndExpr(t, ctx, makeInt64InExpr(t, ctx, a, 1, 2, 3), DeepCopyExpr(residual))
+		predicate := makeAndExpr(t, ctx, inner, makeInt64InExpr(t, ctx, a, 2, 3, 4))
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.True(t, changed)
+		require.True(t, findInExprWithValues(rewritten, 2, 3))
+	})
+
+	t.Run("retain child rewrite when parent cannot merge", func(t *testing.T) {
+		child, err := combinePlanDisjunction(ctx.GetContext(), []*planpb.Expr{
+			makeInt64InExpr(t, ctx, a, 1, 2), makeInt64InExpr(t, ctx, a, 2, 3),
+		})
+		require.NoError(t, err)
+		predicate := makeAndExpr(t, ctx, DeepCopyExpr(residual), child)
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.True(t, changed)
+		require.Same(t, predicate, rewritten)
+		require.True(t, findInExprWithValues(rewritten, 1, 2, 3))
+	})
+
+	t.Run("unchanged long conjunction", func(t *testing.T) {
+		terms := make([]*planpb.Expr, 2048)
+		for i := range terms {
+			terms[i] = DeepCopyExpr(residual)
+		}
+		predicate, err := combinePlanConjunction(ctx.GetContext(), terms)
+		require.NoError(t, err)
+		rewritten, changed := builder.rewriteExprByInDomains(predicate, nil)
+		require.False(t, changed)
+		require.Same(t, predicate, rewritten)
+	})
 }
 
 func makeInt64InExpr(t *testing.T, ctx *MockCompilerContext, colExpr *planpb.Expr, values ...int64) *planpb.Expr {
@@ -1040,7 +1138,7 @@ func TestMergeInsInAndIgnoresSerializedProvenance(t *testing.T) {
 	right := makeStringInExpr(t, ctx, colExpr, "'", "right")
 	andExpr := makeAndExpr(t, ctx, left, right)
 
-	merged, changed := builder.mergeInsInAnd(andExpr)
+	merged, changed := builder.mergeInsInAnd(andExpr, []*planpb.Expr{left, right})
 	require.True(t, changed)
 	require.False(t, IsFalseExpr(merged),
 		"diagnostic provenance changed intersecting IN lists into an empty domain")
