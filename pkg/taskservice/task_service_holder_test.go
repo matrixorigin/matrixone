@@ -956,40 +956,64 @@ func TestRefreshTaskStorageCanClose(t *testing.T) {
 	<-s.refreshC
 }
 
-func Test_refreshAddCdcTask(t *testing.T) {
+func TestRefreshableStorageDrainsCDCRegistrationOnClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	storage, mock := newMockStorage(t)
-
-	stores := map[string]TaskStorage{
-		"s1": storage,
-		"s2": NewMemTaskStorage(),
-	}
-	address := "s1"
+	mock.ExpectClose()
 	s := newRefreshableTaskStorage(
 		runtime.DefaultRuntime(),
-		func(context.Context, bool) (string, error) { return address, nil },
-		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
-	dt := newCdcInfo(t)
+		func(context.Context, bool) (string, error) { return "s1", nil },
+		&testStorageFactory{stores: map[string]TaskStorage{"s1": storage}},
+	).(*refreshableTaskStorage)
 
+	started := make(chan struct{})
+	release := make(chan struct{})
 	storage.rt = cdcRegistrationRuntime(executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		if sql == catalog.SchemaEvolutionAdmissionSQL+" for share" {
 			return cdcAdmissionLockResult(), nil
 		}
-		require.True(t, strings.HasPrefix(sql, insertDaemonTask))
 		return executor.Result{AffectedRows: 1}, nil
 	}))
-	callback := func(context.Context, executor.TxnExecutor) (int, error) { return 1, nil }
-	cnt, err := s.AddCDCTask(context.Background(), dt, callback)
-	assert.NoError(t, err)
-	assert.Greater(t, cnt, 0)
+	dt := newCdcInfo(t)
+	registration := make(chan error, 1)
+	go func() {
+		_, err := s.AddCDCTask(ctx, dt, func(ctx context.Context, _ executor.TxnExecutor) (int, error) {
+			close(started)
+			select {
+			case <-release:
+				return 1, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		})
+		registration <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("CDC registration did not reach the callback")
+	}
 
-	mock.ExpectClose()
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	require.Eventually(t, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.mu.closed
+	}, time.Second, time.Millisecond)
+	select {
+	case err := <-closed:
+		t.Fatalf("storage closed before the registration finished: %v", err)
+	default:
+	}
+	_, err := s.AddCDCTask(ctx, dt, nil)
+	require.ErrorIs(t, err, ErrNotReady)
 
-	address = "s2"
-	require.True(t, s.maybeRefresh("s1"))
-	require.NoError(t, s.Close())
-	<-s.refreshC
-
-	_ = storage.Close()
+	close(release)
+	require.NoError(t, <-registration)
+	require.NoError(t, <-closed)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestNewTaskServiceHolderDefault(t *testing.T) {

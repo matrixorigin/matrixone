@@ -232,7 +232,11 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 }
 
 func catalogRowHasWaiter(cluster embed.Cluster, relID uint64, keyPart string) bool {
-	waiting := false
+	return catalogRowWaiterCount(cluster, relID, keyPart) != 0
+}
+
+func catalogRowWaiterCount(cluster embed.Cluster, relID uint64, keyPart string) int {
+	waiters := 0
 	cluster.ForeachServices(func(svc embed.ServiceOperator) bool {
 		if svc.ServiceType() != metadata.ServiceType_CN {
 			return true
@@ -253,12 +257,12 @@ func catalogRowHasWaiter(cluster embed.Cluster, relID uint64, keyPart string) bo
 				return true
 			}
 			lock.IterWaiters(func(lockpb.WaitTxn) bool {
-				waiting = true
-				return false
+				waiters++
+				return true
 			})
-			return !waiting
+			return true
 		})
-		return !waiting
+		return true
 	})
-	return waiting
+	return waiters
 }

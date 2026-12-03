@@ -2090,7 +2090,13 @@ func TestAddCDCTaskTransaction(t *testing.T) {
 				}
 			}, nil)
 			storage := &mysqlTaskStorage{rt: cdcRegistrationRuntime(cdcRegistrationTestExecutor{
-				execTxn: func(_ context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+				execTxn: func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Positive(t, time.Until(deadline))
+					require.LessOrEqual(t, time.Until(deadline), cdcRegistrationTimeout)
+					require.True(t, opts.HasLockWaitTimeout())
+					require.Equal(t, cdcRegistrationTimeout, opts.LockWaitTimeout())
 					require.True(t, opts.HasAccountID())
 					require.Equal(t, uint32(catalog.System_Account), opts.AccountID())
 					require.Equal(t, catalog.MOTaskDB, opts.Database())
