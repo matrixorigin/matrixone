@@ -382,13 +382,27 @@ func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) e
 		return err
 	}
 	untried := make([]string, 0, len(addresses))
+	retry := make([]string, 0, len(failed))
 	for _, addr := range addresses {
 		if !slices.Contains(failed, addr) {
 			untried = append(untried, addr)
 		}
 	}
+	for _, addr := range failed {
+		if slices.Contains(addresses, addr) {
+			retry = append(retry, addr)
+		}
+	}
 	if len(untried) > 0 {
-		c.client, err = connectToLogServiceAddresses(ctx, c.sid, untried, c.cfg)
+		attempt := ctx
+		cancel := func() {}
+		if len(retry) > 0 {
+			if deadline, ok := ctx.Deadline(); ok {
+				attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+			}
+		}
+		c.client, err = connectToLogServiceAddresses(attempt, c.sid, untried, c.cfg)
+		cancel()
 		if err == nil || len(untried) == len(addresses) || ctx.Err() != nil {
 			return err
 		}
@@ -396,12 +410,6 @@ func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) e
 	// Give each failed peer a CONNECT attempt. Reserve part of a finite caller
 	// deadline for later peers and the read, so an earlier stalled handshake
 	// cannot consume all the time after another peer recovers.
-	retry := make([]string, 0, len(failed))
-	for _, addr := range failed {
-		if slices.Contains(addresses, addr) {
-			retry = append(retry, addr)
-		}
-	}
 	for i, addr := range retry {
 		attempt := ctx
 		cancel := func() {}
