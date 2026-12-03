@@ -47,6 +47,7 @@ from ._utils import (
     is_non_transactional_statement,
     result_returns_rows,
     preserves_session_autocommit,
+    set_needs_sql_mode,
 )
 from .restore import AsyncRestoreManager
 from .account import AsyncAccountManager
@@ -1298,6 +1299,12 @@ class AsyncClient(BaseMatrixOneClient):
             async with self._engine.connect() if use_connect else self._engine.begin() as conn:
                 restore_autocommit = False
                 prev_autocommit = None
+                mysql_checkout = non_transactional and connection_uses_mysql_autocommit(conn)
+                from ._sql_literals import connection_sql_mode
+
+                mode = None
+                if mysql_checkout and set_needs_sql_mode(sql_or_stmt):
+                    mode = await conn.run_sync(connection_sql_mode)
                 if non_transactional:
                     # Mark this checkout as a server-autocommit statement.
                     # (SQLAlchemy 2.x updates the connection in place.)
@@ -1306,16 +1313,15 @@ class AsyncClient(BaseMatrixOneClient):
                         applied = apply(**{STATEMENT_AUTOCOMMIT: True})
                         if inspect.isawaitable(applied):
                             await applied
-                    if connection_uses_mysql_autocommit(conn) and not preserves_session_autocommit(sql_or_stmt):
+                    if mysql_checkout and not preserves_session_autocommit(sql_or_stmt, mode or ''):
                         prev_autocommit = (await conn.exec_driver_sql("SELECT @@autocommit")).scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()
                 execution_failed = False
                 try:
                     if mode_sensitive:
-                        from ._sql_literals import connection_sql_mode
-
-                        mode = await conn.run_sync(connection_sql_mode)
+                        if mode is None:
+                            mode = await conn.run_sync(connection_sql_mode)
                         final_sql = self._substitute_parameters(sql_or_stmt, params, sql_mode=mode)
                     if (
                         non_transactional

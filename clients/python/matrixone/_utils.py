@@ -201,35 +201,36 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     return not is_transactional_dml(sql)
 
 
-def _set_identifier(sql, pos):
-    if sql.startswith('`', pos):
+def _set_identifier(sql, pos, ansi_quotes):
+    delimiter = sql[pos:pos + 1]
+    if delimiter == '`' or (ansi_quotes and delimiter == '"'):
         word, end = _read_word(sql, pos + 1)
-        if sql.startswith('`', end):
+        if sql.startswith(delimiter, end):
             return word, end + 1
         return '', pos
     return _read_word(sql, pos)
 
 
-def _set_target_is_session_autocommit(sql: str, pos: int) -> bool:
+def _set_target_is_session_autocommit(sql: str, pos: int, ansi_quotes: bool) -> bool:
     """True when the SET-list item at *pos* assigns the session autocommit."""
     system_variable = sql.startswith('@@', pos)
     if system_variable:
         pos = _skip_space_and_comments(sql, pos + 2)
     elif sql.startswith('@', pos):
         return False  # user variable, e.g. SET @autocommit = 1
-    name, pos = _set_identifier(sql, pos)
+    name, pos = _set_identifier(sql, pos, ansi_quotes)
     pos = _skip_space_and_comments(sql, pos)
     if name.lower() in ('local', 'session'):
         if system_variable:
             if not sql.startswith('.', pos):
                 return False
             pos = _skip_space_and_comments(sql, pos + 1)
-        name, pos = _set_identifier(sql, pos)
+        name, pos = _set_identifier(sql, pos, ansi_quotes)
         pos = _skip_space_and_comments(sql, pos)
     return name.lower() == 'autocommit' and sql.startswith(('=', ':='), pos)
 
 
-def _next_set_item(sql: str, pos: int):
+def _next_set_item(sql: str, pos: int, ansi_quotes: bool, backslash_escapes: bool):
     """Index after the next top-level comma of a SET list, or None at the end.
 
     Quoted strings, backquoted identifiers, parentheses and comments are
@@ -243,9 +244,10 @@ def _next_set_item(sql: str, pos: int):
             return None
         ch = sql[pos]
         if ch in '\'"`':
+            is_string = ch == "'" or (ch == '"' and not ansi_quotes)
             pos += 1
             while pos < n:
-                if sql[pos] == '\\' and ch != '`':
+                if sql[pos] == '\\' and is_string and backslash_escapes:
                     pos += 2
                     continue
                 if sql[pos] == ch:
@@ -267,7 +269,7 @@ def _next_set_item(sql: str, pos: int):
         pos += 1
 
 
-def sets_session_autocommit(sql) -> bool:
+def sets_session_autocommit(sql, sql_mode='') -> bool:
     """Recognize assignments to the checkout's own autocommit variable.
 
     MatrixOne's SET accepts a comma-separated assignment list, so every item
@@ -279,11 +281,14 @@ def sets_session_autocommit(sql) -> bool:
     leader, pos = _read_word(sql, _skip_space_and_comments(sql, 0))
     if leader.lower() != 'set':
         return False
+    modes = {token.strip().upper() for token in sql_mode.split(',')}
+    ansi_quotes = bool(modes & {'ANSI', 'ANSI_QUOTES'})
+    backslash_escapes = 'NO_BACKSLASH_ESCAPES' not in modes
     while pos is not None:
         pos = _skip_space_and_comments(sql, pos)
-        if _set_target_is_session_autocommit(sql, pos):
+        if _set_target_is_session_autocommit(sql, pos, ansi_quotes):
             return True
-        pos = _next_set_item(sql, pos)
+        pos = _next_set_item(sql, pos, ansi_quotes, backslash_escapes)
     return False
 
 
@@ -335,9 +340,15 @@ def stage_file_uri(name, filename):
     root = 'stage://' + name if re.fullmatch(r'[A-Za-z0-9_.-]+', name) else 'stage:///' + quote(name, safe='')
     return root + '/' + filename
 
-def preserves_session_autocommit(sql):
+def set_needs_sql_mode(sql):
+    statement = _statement_text(sql)
+    return bool(statement and ('"' in statement or '\\' in statement)
+                and _leading_sql_words(statement) == ['set'])
+
+
+def preserves_session_autocommit(sql, sql_mode=''):
     """Run variable inspection and explicit assignments with the checkout's setting."""
     words = _leading_sql_words(sql, 3) or []
     return (words[:2] == ['show', 'variables']
             or words[:3] in (['show', 'session', 'variables'], ['show', 'local', 'variables'])
-            or sets_session_autocommit(sql))
+            or sets_session_autocommit(sql, sql_mode))

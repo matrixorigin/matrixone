@@ -37,6 +37,7 @@ from ._utils import (
     is_non_transactional_statement,
     result_returns_rows,
     preserves_session_autocommit,
+    set_needs_sql_mode,
 )
 from .account import AccountManager
 from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
@@ -1426,22 +1427,27 @@ class Client(BaseMatrixOneClient):
             with self._engine.connect() if use_connect else self._engine.begin() as conn:
                 restore_autocommit = False
                 prev_autocommit = None
+                mysql_checkout = non_transactional and connection_uses_mysql_autocommit(conn)
+                from ._sql_literals import connection_sql_mode
+
+                mode = None
+                if mysql_checkout and set_needs_sql_mode(sql_or_stmt):
+                    mode = connection_sql_mode(conn)
                 if non_transactional:
                     # Mark this checkout as a server-autocommit statement.
                     # (SQLAlchemy 2.x updates the connection in place.)
                     apply = getattr(conn, 'execution_options', None)
                     if callable(apply):
                         apply(**{STATEMENT_AUTOCOMMIT: True})
-                    if connection_uses_mysql_autocommit(conn) and not preserves_session_autocommit(sql_or_stmt):
+                    if mysql_checkout and not preserves_session_autocommit(sql_or_stmt, mode or ''):
                         prev_autocommit = conn.exec_driver_sql("SELECT @@autocommit").scalar()
                         if isinstance(prev_autocommit, bytes):
                             prev_autocommit = prev_autocommit.decode()
                 execution_failed = False
                 try:
                     if mode_sensitive:
-                        from ._sql_literals import connection_sql_mode
-
-                        mode = connection_sql_mode(conn)
+                        if mode is None:
+                            mode = connection_sql_mode(conn)
                         final_sql = self._substitute_parameters(sql_or_stmt, params, sql_mode=mode)
                     if (
                         non_transactional

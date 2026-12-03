@@ -154,3 +154,33 @@ async def test_async_borrowed_control_fully_rollback(table, active):
         assert _count(observer) == 0
     finally:
         await client.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize(
+    "mode, statement",
+    [
+        ("ANSI_QUOTES", 'SET "autocommit" = 1'),
+        ("NO_BACKSLASH_ESCAPES", r"SET @x='\', autocommit = 1"),
+    ],
+)
+async def test_sql_mode_autocommit_assignment(table, async_api, mode, statement):
+    client, database = table
+    if async_api:
+        host, port, user, password = _params()
+        client = AsyncClient(pool_size=1, max_overflow=0)
+        await client.connect(host=host, port=port, user=user, password=password, database=database)
+
+    async def execute(sql):
+        return await client.execute(sql) if async_api else client.execute(sql)
+
+    try:
+        await execute(f"SET SESSION sql_mode='{mode}'")
+        await execute("SET autocommit = 0")
+        await execute(statement)
+        rows = (await execute("SELECT @@autocommit")).fetchall()
+        assert str(rows[0][0]).lower() in ("1", "on")
+    finally:
+        if async_api:
+            await client.disconnect()
