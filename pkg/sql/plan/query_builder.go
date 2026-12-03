@@ -900,9 +900,13 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		tag := node.BindingTags[0]
 		newTableDef := CloneTableDefForPlan(node.TableDef, false)
 
+		// ivf_search emits (pkid, score) in fixed slots. Multi-CN Top-K
+		// also reads slot 1 before applying ProjectList. Prune logical
+		// outputs and unused INCLUDE columns, not this physical prefix.
+		ivfSearch := isIvfSearchFunctionScan(node)
 		for i, col := range node.TableDef.Cols {
 			globalRef := [2]int32{tag, int32(i)}
-			if colRefCnt[globalRef] == 0 {
+			if colRefCnt[globalRef] == 0 && !(ivfSearch && i < 2) {
 				continue
 			}
 

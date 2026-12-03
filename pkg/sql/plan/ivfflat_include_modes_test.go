@@ -257,6 +257,28 @@ func setIvfNullableOrderingTestLiteral(scan *plan.Node, vc *vectorSortContext) {
 	vc.distFnExpr.Args[1].GetLit().Value = &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 1, 1}))}
 }
 
+func TestIvfSearchPhysicalPrefixSurvivesOutputPruning(t *testing.T) {
+	for pos, name := range []string{"pkid", "score", catalog.SystemSI_IVFFLAT_IncludeColPrefix + "title"} {
+		t.Run(name, func(t *testing.T) {
+			builder, ctx, scan, _, _ := newIvfIncludeModeTestBuilder(t)
+			tag := builder.genNewBindTag()
+			tf := &plan.Node{NodeType: plan.Node_FUNCTION_SCAN, BindingTags: []int32{tag}, TableDef: &plan.TableDef{
+				TblFunc: &plan.TableFunction{Name: "ivf_search"},
+				Cols:    buildIvfSearchColDefs([]string{"title", "note"}, scan.TableDef),
+			}}
+			id := builder.appendNode(tf, ctx)
+			_, err := builder.remapAllColRefs(id, 0, map[[2]int32]int{{tag, int32(pos)}: 1}, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, tf.TableDef.Cols, max(2, pos+1))
+			require.Equal(t, "pkid", tf.TableDef.Cols[0].Name)
+			require.Equal(t, "score", tf.TableDef.Cols[1].Name)
+			require.Len(t, tf.ProjectList, 1)
+			out := tf.ProjectList[0].GetCol()
+			require.Equal(t, name, tf.TableDef.Cols[out.ColPos].Name)
+		})
+	}
+}
+
 func TestIvfNullableRowsStayOutsideNarrowingAndInsidePagination(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -298,7 +320,7 @@ func TestIvfNullableRowsStayOutsideNarrowingAndInsidePagination(t *testing.T) {
 }
 
 func TestIvfNullableOrderingKeepsUnsafeInputsRelational(t *testing.T) {
-	for _, change := range []string{"async", "historical", "membership", "float-pk", "runtime-filter", "wrong-width", "inner-limit"} {
+	for _, change := range []string{"async", "historical", "subscription", "publisher", "temporary", "membership", "float-pk", "runtime-filter", "wrong-width", "inner-limit"} {
 		t.Run(change, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
 			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0)
@@ -311,6 +333,12 @@ func TestIvfNullableOrderingKeepsUnsafeInputsRelational(t *testing.T) {
 				}
 			case "historical":
 				scan.ScanSnapshot = &plan.Snapshot{}
+			case "subscription":
+				scan.ObjRef.SubscriptionName = "subscriber_alias"
+			case "publisher":
+				scan.ObjRef.PubInfo = &plan.PubInfo{TenantId: 7}
+			case "temporary":
+				scan.TableDef.IsTemporary = true
 			case "membership":
 				vc.hasMembership = true
 			case "float-pk":

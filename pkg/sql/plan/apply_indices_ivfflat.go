@@ -298,7 +298,6 @@ func collectRequiredColumns(
 
 func collectProjectedColumns(
 	projNode, childNode, scanNode *plan.Node,
-	partPos int32,
 ) map[string]struct{} {
 	projected := make(map[string]struct{})
 	if projNode == nil || scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
@@ -309,7 +308,14 @@ func collectProjectedColumns(
 	childMap := buildIvfChildProjectionMap(childNode)
 	for _, expr := range projNode.ProjectList {
 		resolved := replaceColumnsForExpr(DeepCopyExpr(expr), childMap)
-		collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, projected)
+		// These are SELECT dependencies, not ORDER BY dependencies. A distance
+		// returned to SQL consumes the source vector even when IVF ranks the IDs.
+		_ = visitExecutablePlanExprTree(resolved, func(e *plan.Expr) error {
+			if name, ok := vectorIndexColumnNameFromTableDef(e.GetCol(), scanNode.TableDef, scanTag); ok {
+				projected[name] = struct{}{}
+			}
+			return nil
+		})
 	}
 	return projected
 }
@@ -1223,6 +1229,9 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	// join providers or historical/async index state on a separate branch.
 	addNullRows := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
 	if addNullRows {
+		if !ivfCanReadSourceByName(scanNode) {
+			return nil, nil
+		}
 		async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
 		if err != nil || async || vecCtx.vecArgExpr != nil || vecCtx.hasMembership ||
 			scanNode.ScanSnapshot != nil || scanNode.ExtraOptions != "" || len(scanNode.FilterList) != 0 || len(scanNode.BlockFilterList) != 0 ||
@@ -1383,12 +1392,18 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// IVF's internal SQL resolves names in the caller's account. A normal scan
+// also carries publisher, snapshot or temporary-table resolution context.
+func ivfCanReadSourceByName(scan *plan.Node) bool {
+	ref := scan.ObjRef
+	return ref != nil && ref.SchemaName != "" && ref.SubscriptionName == "" && ref.PubInfo == nil &&
+		!IsSnapshotValid(ref.Snapshot) && !scan.TableDef.IsTemporary
+}
+
 // coveredIvfScalar describes a source equality that the entries query can
 // repeat in the statement transaction without changing its comparison.
 func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
-	ref := scan.ObjRef
-	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
-		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+	if !ivfCanReadSourceByName(scan) {
 		return nil
 	}
 	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
@@ -1527,7 +1542,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 	}
 	requiredCols := collectRequiredColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
-	projectedCols := collectProjectedColumns(projNode, childNode, scanNode, ivfCtx.partPos)
+	projectedCols := collectProjectedColumns(projNode, childNode, scanNode)
+	_, projectsVector := projectedCols[scanNode.TableDef.Cols[ivfCtx.partPos].Name]
+	useSourceDistance := ivfCtx.addNullRows && projectsVector
 	timeZone := time.UTC
 	if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
 		timeZone = proc.GetSessionInfo().TimeZone
@@ -1592,7 +1609,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 	}
 
-	canIndexOnly := !vecCtx.hasMembership &&
+	canIndexOnly := !vecCtx.hasMembership && !useSourceDistance &&
 		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
@@ -2083,7 +2100,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		scanNode.Offset = nil
 	}
 
-	// Create SortBy, still sort directly by table function's score, let remap map ColRef to corresponding output column
 	orderByScore := []*OrderBySpec{
 		{
 			Expr: &plan.Expr{
@@ -2097,6 +2113,16 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			},
 			Flag: vecCtx.sortDirection,
 		},
+	}
+	if useSourceDistance {
+		// The IVF score identifies candidates, but need not equal the SQL
+		// scalar (quantization or even f32 rounding). Use the source scalar
+		// for the final order, pagination and projected value of those rows.
+		sourceOrder := orderExpr
+		if childNode != nil {
+			sourceOrder = childNode.ProjectList[orderExpr.GetCol().ColPos]
+		}
+		orderByScore[0].Expr = DeepCopyExpr(sourceOrder)
 	}
 	resultLimit, resultOffset := vectorResultPagination(vecCtx)
 

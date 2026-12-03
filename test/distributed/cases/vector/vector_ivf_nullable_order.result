@@ -114,6 +114,55 @@ insert into sparse_page select id from sparse_lists order by l2_distance(embeddi
 select count(*) as page_size, count(distinct id) as unique_ids from sparse_page;
 page_size	unique_ids
 8	8
+create table bf16_docs(id int primary key, embedding vecf32(2));
+insert into bf16_docs values (1,'[1.001,0]'), (2,'[1.0005,0]');
+select id, l2_distance(embedding,'[1,0]') as dist from bf16_docs order by dist limit 2;
+id	dist
+2	0.0004999637603759766
+1	0.001000046730041504
+create index vi_bf16 using ivfflat on bf16_docs(embedding) lists=1 op_type 'vector_l2_ops' quantization 'bf16';
+explain select id from bf16_docs order by l2_distance(embedding,'[1,0]') limit 1;
+-- @regex("Table Function on ivf_search", true)
+-- @regex("Join Type", false)
+Project
+  ->  Sort
+explain select 1 as present from bf16_docs order by l2_distance(embedding,'[1,0]') limit 2;
+-- @regex("Table Function on ivf_search", true)
+Project
+  ->  Sort
+select 1 as present from bf16_docs order by l2_distance(embedding,'[1,0]') limit 2;
+present
+1
+1
+explain select id, l2_distance(embedding,'[1,0]') as dist from bf16_docs order by dist limit 2;
+-- @regex("Table Function on ivf_search", true)
+Project
+  ->  Sort
+select id, l2_distance(embedding,'[1,0]') as dist from bf16_docs order by dist limit 2;
+id	dist
+2	0.0004999637603759766
+1	0.001000046730041504
+create table saved_bf16_page(id int, dist double, other_dist double);
+start transaction;
+insert into saved_bf16_page(id, dist)
+select id, l2_distance(embedding,'[1,0]') as dist from bf16_docs order by dist limit 2;
+commit;
+start transaction;
+insert into saved_bf16_page
+select id, l2_distance(embedding,'[1,0]') as dist, l2_distance(embedding,'[0,0]') as other_dist
+from bf16_docs order by dist limit 1 offset 1;
+commit;
+select s.id, cast(s.dist = l2_distance(b.embedding,'[1,0]') as signed) as matches_base
+from ivf_nullable_order.saved_bf16_page s join ivf_nullable_order.bf16_docs b on s.id = b.id
+where s.other_dist is null order by s.id;
+id	matches_base
+1	1
+2	1
+select s.id, cast(s.dist = l2_distance(b.embedding,'[1,0]') and s.other_dist = l2_distance(b.embedding,'[0,0]') as signed) as matches_base
+from ivf_nullable_order.saved_bf16_page s join ivf_nullable_order.bf16_docs b on s.id = b.id
+where s.other_dist is not null;
+id	matches_base
+1	1
 set probe_limit = @old_ivf_probe;
 set enable_vector_auto_mode_by_default = @old_ivf_auto;
 set enable_vector_prefilter_by_default = @old_ivf_pre;

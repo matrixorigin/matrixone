@@ -110,11 +110,18 @@ func TestIvfIncludeHelperColumnCollection(t *testing.T) {
 	assert.Contains(t, required, "note")
 	assert.NotContains(t, required, "embedding")
 
-	projected := collectProjectedColumns(projNode, childNode, scanNode, 1)
+	projected := collectProjectedColumns(projNode, childNode, scanNode)
 	assert.Equal(t, map[string]struct{}{
 		"title":    {},
 		"category": {},
 	}, projected)
+
+	// The same distance is sort-only until its alias is used by the SELECT list.
+	childNode.ProjectList = append(childNode.ProjectList, scanNode.FilterList[1].GetF().Args[0])
+	require.NotContains(t, collectProjectedColumns(projNode, childNode, scanNode), "embedding")
+	scoreAlias := GetColExpr(Type{Id: int32(types.T_float64)}, childTag, 2)
+	projNode.ProjectList = append(projNode.ProjectList, makeIvfHelperFnExpr("abs", scoreAlias.Typ, scoreAlias))
+	require.Contains(t, collectProjectedColumns(projNode, childNode, scanNode), "embedding")
 }
 
 func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
