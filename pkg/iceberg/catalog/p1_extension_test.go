@@ -16,13 +16,13 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestRESTClientPlanScanExtension(t *testing.T) {

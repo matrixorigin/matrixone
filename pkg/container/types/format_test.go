@@ -20,8 +20,6 @@ import (
 	"math/rand"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
 // formatOutcome returns f's result, or the panic it raised.
@@ -54,8 +52,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		}
 		for _, v := range values {
 			for _, scale := range scales {
-				require.Equal(t, formatOutcome(func() string { return legacyDecimal64Format(v, scale) }),
-					formatOutcome(func() string { return v.Format(scale) }), "%d scale %d", uint64(v), scale)
+				want := formatOutcome(func() string { return legacyDecimal64Format(v, scale) })
+				got := formatOutcome(func() string { return v.Format(scale) })
+				if got != want {
+					t.Fatalf("%d scale %d: got %q, want %q", uint64(v), scale, got, want)
+				}
 			}
 		}
 	})
@@ -68,8 +69,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		}
 		for _, v := range values {
 			for _, scale := range scales {
-				require.Equal(t, formatOutcome(func() string { return legacyDecimal128Format(v, scale) }),
-					formatOutcome(func() string { return v.Format(scale) }), "%v scale %d", v, scale)
+				want := formatOutcome(func() string { return legacyDecimal128Format(v, scale) })
+				got := formatOutcome(func() string { return v.Format(scale) })
+				if got != want {
+					t.Fatalf("%v scale %d: got %q, want %q", v, scale, got, want)
+				}
 			}
 		}
 	})
@@ -91,8 +95,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		}
 		for _, v := range values {
 			for _, scale := range scales[:13] {
-				require.Equal(t, formatOutcome(func() string { return legacyDatetimeString2(v, scale) }),
-					formatOutcome(func() string { return v.String2(scale) }), "%d scale %d", int64(v), scale)
+				want := formatOutcome(func() string { return legacyDatetimeString2(v, scale) })
+				got := formatOutcome(func() string { return v.String2(scale) })
+				if got != want {
+					t.Fatalf("%d scale %d: got %q, want %q", int64(v), scale, got, want)
+				}
 			}
 		}
 	})
@@ -107,8 +114,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 			}
 		}
 		for _, v := range values {
-			require.Equal(t, formatOutcome(func() string { return legacyDateString(v) }),
-				formatOutcome(func() string { return v.String() }), "%d", int32(v))
+			want := formatOutcome(func() string { return legacyDateString(v) })
+			got := formatOutcome(func() string { return v.String() })
+			if got != want {
+				t.Fatalf("%d: got %q, want %q", int32(v), got, want)
+			}
 		}
 	})
 
@@ -129,8 +139,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		}
 		for _, v := range values {
 			for _, scale := range scales[:13] {
-				require.Equal(t, formatOutcome(func() string { return legacyTimeString2(v, scale) }),
-					formatOutcome(func() string { return v.String2(scale) }), "%d scale %d", int64(v), scale)
+				want := formatOutcome(func() string { return legacyTimeString2(v, scale) })
+				got := formatOutcome(func() string { return v.String2(scale) })
+				if got != want {
+					t.Fatalf("%d scale %d: got %q, want %q", int64(v), scale, got, want)
+				}
 			}
 		}
 	})
@@ -150,8 +163,11 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		for _, loc := range locs {
 			for _, v := range values {
 				for _, scale := range scales[:10] {
-					require.Equal(t, formatOutcome(func() string { return legacyTimestampString2(v, loc, scale) }),
-						formatOutcome(func() string { return v.String2(loc, scale) }), "%d %s scale %d", int64(v), loc, scale)
+					want := formatOutcome(func() string { return legacyTimestampString2(v, loc, scale) })
+					got := formatOutcome(func() string { return v.String2(loc, scale) })
+					if got != want {
+						t.Fatalf("%d %s scale %d: got %q, want %q", int64(v), loc, scale, got, want)
+					}
 				}
 			}
 		}

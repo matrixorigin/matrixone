@@ -40,6 +40,11 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 		execSQLRequire(t, ctx, dbConn, "set role moadmin")
 
 		const db = "issue_26226"
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cleanupCancel()
+			execSQLMaybe(t, cleanupCtx, dbConn, "drop database if exists "+db)
+		}()
 		for _, stmt := range []string{
 			"drop database if exists " + db,
 			"create database " + db,
@@ -81,12 +86,6 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 		} {
 			execSQLRequire(t, ctx, dbConn, stmt)
 		}
-		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			execSQLMaybe(t, cleanupCtx, dbConn, "drop database if exists "+db)
-		}()
-
 		var baseCount, viewCount int
 		require.NoError(t, dbConn.QueryRowContext(ctx,
 			"select count(*) from (select distinct flags from "+db+".t) d").Scan(&baseCount))
@@ -94,6 +93,29 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 			"select count(*) from "+db+".v").Scan(&viewCount))
 		require.Equal(t, 1, baseCount)
 		require.Equal(t, baseCount, viewCount)
+		// All objects have been created. Read their metadata in one snapshot,
+		// rather than repeatedly scanning the same catalog for each object.
+		typesByTable := make(map[string]string)
+		defaultsByTable := make(map[string][]string)
+		func() {
+			rows, err := dbConn.QueryContext(ctx,
+				"select table_name, column_name, data_type, column_default from information_schema.columns "+
+					"where table_schema = ? and column_name in ('flags', 'e', 's', 'n') "+
+					"order by table_name, ordinal_position", db)
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var table, column, dataType string
+				var defaultValue sql.NullString
+				require.NoError(t, rows.Scan(&table, &column, &dataType, &defaultValue))
+				if column == "flags" {
+					typesByTable[table] = strings.ToLower(dataType)
+				} else {
+					defaultsByTable[table] = append(defaultsByTable[table], defaultValue.String)
+				}
+			}
+			require.NoError(t, rows.Err())
+		}()
 		for _, test := range []struct {
 			tableName string
 			dataType  string
@@ -115,12 +137,7 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 			{tableName: "copied_union_distinct", dataType: "varchar"},
 			{tableName: "copied_recursive", dataType: "varchar"},
 		} {
-			var dataType string
-			require.NoError(t, dbConn.QueryRowContext(ctx,
-				"select data_type from information_schema.columns "+
-					"where table_schema = ? and table_name = ? and column_name = 'flags'",
-				db, test.tableName).Scan(&dataType))
-			require.Equal(t, test.dataType, strings.ToLower(dataType), test.tableName)
+			require.Equal(t, test.dataType, typesByTable[test.tableName], test.tableName)
 		}
 
 		for _, query := range []string{
@@ -183,21 +200,7 @@ func TestIssue26226ViewDistinctUsesVisibleSetValue(t *testing.T) {
 			{tableName: "defaults_cte", wantDefaults: []string{"", "", ""}},
 			{tableName: "defaults_union", wantDefaults: []string{"", "", ""}},
 		} {
-			rows, err := dbConn.QueryContext(ctx,
-				"select column_default from information_schema.columns "+
-					"where table_schema = ? and table_name = ? and column_name in ('e', 's', 'n') "+
-					"order by ordinal_position",
-				db, test.tableName)
-			require.NoError(t, err, test.tableName)
-			defer rows.Close()
-			var actualDefaults []string
-			for rows.Next() {
-				var defaultValue sql.NullString
-				require.NoError(t, rows.Scan(&defaultValue))
-				actualDefaults = append(actualDefaults, defaultValue.String)
-			}
-			require.NoError(t, rows.Err())
-			require.Equal(t, test.wantDefaults, actualDefaults, test.tableName)
+			require.Equal(t, test.wantDefaults, defaultsByTable[test.tableName], test.tableName)
 
 			var name, createSQL string
 			require.NoError(t, dbConn.QueryRowContext(ctx,

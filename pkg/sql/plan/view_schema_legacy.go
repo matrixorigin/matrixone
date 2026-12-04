@@ -16,11 +16,11 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // requireViewSchemaCreationContext rejects unknown historical binding context before
