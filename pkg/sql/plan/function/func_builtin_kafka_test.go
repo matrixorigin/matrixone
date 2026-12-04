@@ -31,14 +31,14 @@ type kafkaStateSession struct {
 	set bool
 }
 
-func (s *kafkaStateSession) GetTempTable(dbName, alias string) (string, bool) { return "", false }
-func (s *kafkaStateSession) AddTempTable(dbName, alias, realName string)      {}
-func (s *kafkaStateSession) RemoveTempTable(dbName, alias string)             {}
-func (s *kafkaStateSession) RemoveTempTableByRealName(realName string)        {}
-func (s *kafkaStateSession) GetSqlModeNoAutoValueOnZero() (bool, bool)        { return false, false }
-func (s *kafkaStateSession) SetLastKafkaMessageID(id int64)                   { s.id, s.set = id, true }
-func (s *kafkaStateSession) LastKafkaMessageID() (int64, bool)                { return s.id, s.set }
-func (s *kafkaStateSession) EnqueueKafkaProgress(finalize func(publish bool)) { finalize(true) }
+func (s *kafkaStateSession) GetTempTable(dbName, alias string) (string, bool)  { return "", false }
+func (s *kafkaStateSession) AddTempTable(dbName, alias, realName string)       {}
+func (s *kafkaStateSession) RemoveTempTable(dbName, alias string)              {}
+func (s *kafkaStateSession) RemoveTempTableByRealName(dbName, realName string) {}
+func (s *kafkaStateSession) GetSqlModeNoAutoValueOnZero() (bool, bool)         { return false, false }
+func (s *kafkaStateSession) SetLastKafkaMessageID(id int64)                    { s.id, s.set = id, true }
+func (s *kafkaStateSession) LastKafkaMessageID() (int64, bool)                 { return s.id, s.set }
+func (s *kafkaStateSession) EnqueueKafkaProgress(finalize func(publish bool))  { finalize(true) }
 
 // the builtin resolves the session through the FULL interface: a compile-time
 // assertion so a future interface change fails here, not as a silent NULL

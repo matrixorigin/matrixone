@@ -34,9 +34,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/matrixorigin/matrixone/pkg/tnservice"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,6 +165,128 @@ func TestBasicCluster(t *testing.T) {
 	v, err := c.GetService(cn.ServiceID())
 	require.NoError(t, err)
 	require.Equal(t, cn, v)
+}
+
+func TestCNCloseDrainsTaskWithLiveLogtail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	c, err := startBasicCluster(ctx, WithCNCount(1))
+	if c != nil {
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+	}
+	require.NoError(t, err)
+
+	op, err := c.GetCNService(0)
+	require.NoError(t, err)
+	cn := op.RawService().(cnservice.Service)
+	runner := cn.GetTaskRunner()
+	require.NotNil(t, runner)
+	ts, ok := cn.GetTaskService()
+	require.True(t, ok)
+
+	sqlExec := cn.GetSQLExecutor()
+	txnClient := cn.GetTxnClient()
+	engine := cn.GetEngine().(*disttae.Engine)
+	opts := executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied()
+	for _, statement := range []string{
+		"create database task_drain",
+		"create table task_drain.records (id int primary key)",
+	} {
+		res, err := sqlExec.Exec(ctx, statement, opts)
+		res.Close()
+		require.NoError(t, err)
+	}
+
+	entered := make(chan struct{})
+	draining := make(chan struct{})
+	finish := make(chan struct{})
+	taskDone := make(chan error, 1)
+	runner.RegisterExecutor(task.TaskCode_TestOnly, func(taskCtx context.Context, _ task.Task) error {
+		// Model an admitted task with bounded transaction cleanup. The runner's
+		// cancellation starts cleanup while its transaction resources stay live.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), 30*time.Second)
+		defer cancel()
+
+		var txn client.TxnOperator
+		err := sqlExec.ExecTxn(cleanupCtx, func(tx executor.TxnExecutor) error {
+			txn = tx.Txn()
+			res, err := tx.Exec("insert into task_drain.records values (1)", executor.StatementOption{})
+			res.Close()
+			if err != nil {
+				return err
+			}
+			close(entered)
+			select {
+			case <-taskCtx.Done():
+				close(draining)
+			case <-cleanupCtx.Done():
+				return cleanupCtx.Err()
+			}
+			select {
+			case <-finish:
+			case <-cleanupCtx.Done():
+				return cleanupCtx.Err()
+			}
+
+			fence, _ := cn.GetClock().Now()
+			if err := txnClient.SyncLatestCommitTS(cleanupCtx, fence); err != nil {
+				return fmt.Errorf("sync close-time logtail fence: %w", err)
+			}
+			if applied := engine.LatestLogtailAppliedTime(); applied.Less(fence) {
+				return fmt.Errorf("logtail applied %v before close-time fence %v", applied, fence)
+			}
+			return nil
+		}, opts)
+		if err == nil {
+			commit := txn.Txn().CommitTS
+			if applied := engine.LatestLogtailAppliedTime(); commit.IsEmpty() || applied.Less(commit) {
+				err = fmt.Errorf("task commit %v is missing from applied logtail %v", commit, applied)
+			}
+		}
+		taskDone <- err
+		return err
+	})
+	require.NoError(t, ts.CreateAsyncTask(ctx, task.TaskMetadata{
+		ID:       "close-drain-task",
+		Executor: task.TaskCode_TestOnly,
+	}))
+
+	select {
+	case <-entered:
+	case err := <-taskDone:
+		t.Fatalf("task exited before opening its transaction: %v", err)
+	case <-ctx.Done():
+		t.Fatal("task did not open its transaction")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- op.Close() }()
+	select {
+	case <-draining:
+	case err := <-closeDone:
+		t.Fatalf("CN closed before canceling its active task: %v", err)
+	case <-ctx.Done():
+		t.Fatal("CN did not cancel its active task")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("CN closed while the task was still draining: %v", err)
+	default:
+	}
+	close(finish)
+
+	select {
+	case err := <-taskDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("task did not finish after draining")
+	}
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("CN did not close after the task finished")
+	}
 }
 
 func TestWithHAKeeperHeartbeatTimeout(t *testing.T) {

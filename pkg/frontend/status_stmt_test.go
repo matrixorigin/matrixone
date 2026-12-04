@@ -24,8 +24,8 @@ import (
 
 func TestCapturePersistentDropTableTargets(t *testing.T) {
 	ses := &Session{
-		tempTables:    make(map[string]string),
-		tempTablesRev: make(map[string]string),
+		tempTables:    make(map[tempTableEntry]string),
+		tempTablesRev: make(map[tempTableEntry]tempTableEntry),
 	}
 	ses.AddTempTable("db1", "shadowed", "__mo_temp_shadowed")
 

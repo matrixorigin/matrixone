@@ -138,9 +138,10 @@ type mockTxnClient struct {
 	syncCalledWith timestamp.Timestamp
 }
 
-func (m *mockTxnClient) SyncLatestCommitTS(ts timestamp.Timestamp) {
+func (m *mockTxnClient) SyncLatestCommitTS(_ context.Context, ts timestamp.Timestamp) error {
 	m.syncCalled = true
 	m.syncCalledWith = ts
+	return nil
 }
 
 // Helper function to create a test timestamp

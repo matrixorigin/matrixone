@@ -16,6 +16,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -38,6 +39,22 @@ type SQLExecutor interface {
 	// ExecTxn executor sql in a txn. execFunc can use TxnExecutor to exec multiple sql
 	// in a transaction.
 	ExecTxn(ctx context.Context, execFunc func(txn TxnExecutor) error, opts Options) error
+}
+
+// CommitVisibilityError reports a durable transaction whose requested logtail
+// visibility could not be confirmed. CommitTS can be used to check visibility.
+type CommitVisibilityError struct {
+	CommitTS timestamp.Timestamp
+	Err      error
+}
+
+func (e *CommitVisibilityError) Error() string {
+	return fmt.Sprintf("transaction already committed at %s, logtail visibility wait failed with %v",
+		e.CommitTS.DebugString(), e.Err)
+}
+
+func (e *CommitVisibilityError) Unwrap() error {
+	return e.Err
 }
 
 // TxnExecutor exec all sql in a transaction.

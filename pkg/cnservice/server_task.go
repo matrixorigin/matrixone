@@ -16,7 +16,6 @@ package cnservice
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -268,19 +267,33 @@ func (s *service) GetTaskService() (taskservice.TaskService, bool) {
 	return s.task.holder.Get()
 }
 
-func (s *service) stopTask() error {
-	defer logutil.LogClose(s.logger, "cnservice/task")()
+func (s *service) stopTaskRunner() error {
+	defer logutil.LogClose(s.logger, "cnservice/task-runner")()
+	s.task.Lock()
+	s.task.runnerReady.Store(false)
+	runner := s.task.runner
+	s.task.Unlock()
+	if runner != nil {
+		return runner.Stop()
+	}
+	return nil
+}
 
+func (s *service) stopTaskOwners() error {
+	runnerStopped := make(chan error, 1)
+	go func() { runnerStopped <- s.stopTaskRunner() }()
+	s.stopper.Stop()
+	return <-runnerStopped
+}
+
+func (s *service) closeTaskHolder() error {
+	defer logutil.LogClose(s.logger, "cnservice/task-holder")()
 	s.task.Lock()
 	defer s.task.Unlock()
-	var err error
-	if s.task.runner != nil {
-		err = s.task.runner.Stop()
-	}
 	if s.task.holder != nil {
-		err = errors.Join(err, s.task.holder.Close())
+		return s.task.holder.Close()
 	}
-	return err
+	return nil
 }
 
 func (s *service) registerExecutorsLocked() {
