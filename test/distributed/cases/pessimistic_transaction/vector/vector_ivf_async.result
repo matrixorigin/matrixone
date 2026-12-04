@@ -174,13 +174,21 @@ ivf8_new ALTER TABLE `vector_ivf_async`.`ivf8_new` ALTER REINDEX `idx08` ivfflat
 select disable_fault_injection();
 disable_fault_injection()
 1
-insert into ivf8_ctl values(3, "[5,6]");
-insert into ivf8_new values(3, "[5,6]");
 select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
 job
 ivf8_ctl 1
 ivf8_new 1
-select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
+insert into ivf8_ctl values(3, "[5,6]");
+insert into ivf8_new values(3, "[5,6]");
+explain select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
+AP QUERY PLAN ON ONE CN(12 core)
+Project
+  ->  Sort
+        Sort Key: #[0,1] INTERNAL
+        Limit: 3
+        ->  Vector Index Scan on idx08 [l2_distance]
+              Vector Index: idx08, Metric: l2_distance, Candidate Limit: 3, NProbe: 5
+select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
 id
 3
 2
@@ -190,7 +198,7 @@ id
 3
 2
 1
-select id from ivf8_new where id > 0 order by l2_distance(v, "[5,6]") + 0 limit 3;
+select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
 id
 3
 2

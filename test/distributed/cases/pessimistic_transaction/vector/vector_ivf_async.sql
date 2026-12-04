@@ -194,15 +194,17 @@ create table ivf8_ren clone ivf8;
 alter table ivf8_ren rename to ivf8_new;
 select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), from_base64(json_unquote(json_extract(job_spec, '$.InitSQL')))) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
 select disable_fault_injection();
-insert into ivf8_ctl values(3, "[5,6]");
-insert into ivf8_new values(3, "[5,6]");
 -- @wait_expect(5, 60)
 select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+insert into ivf8_ctl values(3, "[5,6]");
+insert into ivf8_new values(3, "[5,6]");
+-- @regex("Vector Index Scan on idx08 ", true)
+explain select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
 -- @wait_expect(5, 60)
-select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
--- @wait_expect(5, 60)
+select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
 select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
-select id from ivf8_new where id > 0 order by l2_distance(v, "[5,6]") + 0 limit 3;
+-- @wait_expect(5, 60)
+select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
 
 -- end t7
 
