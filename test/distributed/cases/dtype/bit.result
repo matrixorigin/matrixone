@@ -5,7 +5,7 @@ show create table t1;
 t1  ¦  CREATE TABLE `t1` (
   `a` int DEFAULT NULL,
   `b` bit(10) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc t1;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 a  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -143,7 +143,7 @@ t1  ¦  CREATE TABLE `t1` (
   `b` bit(10) DEFAULT NULL,
   `c` bit(10) DEFAULT 0x1,
   KEY `c` (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 ADD UNIQUE (b);
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -153,7 +153,7 @@ t1  ¦  CREATE TABLE `t1` (
   `c` bit(10) DEFAULT 0x1,
   KEY `c` (`c`),
   UNIQUE KEY `b` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 ADD PRIMARY KEY (b);
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -164,7 +164,7 @@ t1  ¦  CREATE TABLE `t1` (
   PRIMARY KEY (`b`),
   UNIQUE KEY `b` (`b`),
   KEY `c` (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 DROP INDEX c;
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -174,7 +174,7 @@ t1  ¦  CREATE TABLE `t1` (
   `c` bit(10) DEFAULT 0x1,
   PRIMARY KEY (`b`),
   UNIQUE KEY `b` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 DROP COLUMN c;
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -183,7 +183,7 @@ t1  ¦  CREATE TABLE `t1` (
   `b` bit(10) NOT NULL,
   PRIMARY KEY (`b`),
   UNIQUE KEY `b` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 DROP INDEX b;
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -191,14 +191,14 @@ t1  ¦  CREATE TABLE `t1` (
   `a` int DEFAULT NULL,
   `b` bit(10) NOT NULL,
   PRIMARY KEY (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 DROP PRIMARY KEY;
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t1  ¦  CREATE TABLE `t1` (
   `a` int DEFAULT NULL,
   `b` bit(10) NOT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE t1 MODIFY a bit(9);  -- error, data type length is too short
 Data truncation: data out of range: data type int9, value 1023
 ALTER TABLE t1 MODIFY a bit(10);
@@ -207,7 +207,7 @@ show create table t1;
 t1  ¦  CREATE TABLE `t1` (
   `a` bit(10) DEFAULT NULL,
   `b` bit(10) NOT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t1;
 ➤ a[-7,10,0]  ¦  b[-7,10,0]  𝄀
 0  ¦  0  𝄀
@@ -224,7 +224,7 @@ show create table t1;
 t1  ¦  CREATE TABLE `t1` (
   `new_a` int DEFAULT NULL,
   `b` bit(10) NOT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t1;
 ➤ new_a[4,32,0]  ¦  b[-7,10,0]  𝄀
 0  ¦  0  𝄀

@@ -1570,7 +1570,7 @@ g point not null
 create spatial index idx_g on spatial_idx_t1(g);
 show create table spatial_idx_t1;
 Table    Create Table
-spatial_idx_t1    CREATE TABLE `spatial_idx_t1` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n)
+spatial_idx_t1    CREATE TABLE `spatial_idx_t1` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from spatial_idx_t1;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
 spatial_idx_t1    0    PRIMARY    1    id    A    0    NULL    NULL                        YES    id
@@ -1597,7 +1597,7 @@ row_count
 drop index idx_g on spatial_idx_t1;
 show create table spatial_idx_t1;
 Table    Create Table
-spatial_idx_t1    CREATE TABLE `spatial_idx_t1` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`)\n)
+spatial_idx_t1    CREATE TABLE `spatial_idx_t1` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table spatial_idx_t1;
 drop table if exists spatial_idx_path;
 create table spatial_idx_path(
@@ -1739,7 +1739,7 @@ payload int
 create spatial index idx_g on spatial_idx_nullable(g);
 show create table spatial_idx_nullable;
 Table    Create Table
-spatial_idx_nullable    CREATE TABLE `spatial_idx_nullable` (\n  `id` int NOT NULL,\n  `g` geometry DEFAULT NULL,\n  `payload` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n)
+spatial_idx_nullable    CREATE TABLE `spatial_idx_nullable` (\n  `id` int NOT NULL,\n  `g` geometry DEFAULT NULL,\n  `payload` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into spatial_idx_nullable values
 (1, null, 10),
 (2, st_geomfromtext('POINT(1 1)'), 20),
@@ -2049,7 +2049,7 @@ location point not null srid 4326
 );
 show create table geo_srid_show;
 Table    Create Table
-geo_srid_show    CREATE TABLE `geo_srid_show` (\n  `id` int NOT NULL,\n  `location` point srid 4326 NOT NULL,\n  PRIMARY KEY (`id`)\n)
+geo_srid_show    CREATE TABLE `geo_srid_show` (\n  `id` int NOT NULL,\n  `location` point srid 4326 NOT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc geo_srid_show;
 Field    Type    Null    Key    Default    Extra    Comment
 id    INT(32)    NO    PRI    null        

@@ -105,7 +105,7 @@ atomic_table_12    CREATE TABLE `atomic_table_12` (\n  `c1` int DEFAULT NULL,\n 
 commit;
 show create table atomic_table_12;
 Table    Create Table
-atomic_table_12    CREATE TABLE `atomic_table_12` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  KEY `key1` (`c1`)\n)
+atomic_table_12    CREATE TABLE `atomic_table_12` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  KEY `key1` (`c1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_12;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
 atomic_table_12    1    key1    1    c1    A    0    NULL    NULL    YES                    YES    c1
@@ -122,7 +122,7 @@ atomic_table_12_1    CREATE TABLE `atomic_table_12_1` (\n  `c1` int DEFAULT NULL
 rollback;
 show create table atomic_table_12_1;
 Table    Create Table
-atomic_table_12_1    CREATE TABLE `atomic_table_12_1` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n)
+atomic_table_12_1    CREATE TABLE `atomic_table_12_1` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_12_1;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
 use transaction_enhance;
@@ -149,7 +149,7 @@ internal error: Cannot add or update a child row: a foreign key constraint fails
 commit;
 show create table atomic_table_13;
 Table    Create Table
-atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`),\n  CONSTRAINT `ffa` FOREIGN KEY (`c1`) REFERENCES `atomic_table_12_2` (`c1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n)
+atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`),\n  CONSTRAINT `ffa` FOREIGN KEY (`c1`) REFERENCES `atomic_table_12_2` (`c1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_3;
 drop table if exists atomic_table_13;
 create table atomic_table_12_3(c1 int primary key,c2 varchar(25));
@@ -169,7 +169,7 @@ c1    c2
 commit;
 show create table atomic_table_13;
 Table    Create Table
-atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`)\n)
+atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_4;
 drop table if exists atomic_table_13;
 create table atomic_table_12_4(c1 int primary key,c2 varchar(25));
@@ -189,7 +189,7 @@ c1    c2
 rollback ;
 show create table atomic_table_13;
 Table    Create Table
-atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`),\n  CONSTRAINT `ffa` FOREIGN KEY (`c1`) REFERENCES `atomic_table_12_4` (`c1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n)
+atomic_table_13    CREATE TABLE `atomic_table_13` (\n  `c1` int NOT NULL,\n  `c2` varchar(25) DEFAULT NULL,\n  PRIMARY KEY (`c1`),\n  CONSTRAINT `ffa` FOREIGN KEY (`c1`) REFERENCES `atomic_table_12_4` (`c1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_5;
 drop table if exists atomic_table_13;
 create table atomic_table_12_5(c1 int,c2 varchar(25));
@@ -299,7 +299,7 @@ atomic_table_18    CREATE TABLE `atomic_table_18` (\n  `c1` int DEFAULT NULL,\n 
 rollback;
 show create table atomic_table_18;
 Table    Create Table
-atomic_table_18    CREATE TABLE `atomic_table_18` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n)
+atomic_table_18    CREATE TABLE `atomic_table_18` (\n  `c1` int DEFAULT NULL,\n  `c2` varchar(25) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_18;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
 truncate table atomic_table_18;

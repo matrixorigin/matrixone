@@ -11,7 +11,7 @@ count(*)
 4
 show create table dst;
 Table    Create Table
-dst    CREATE TABLE `dst` (\n  `a` bigint NOT NULL,\n  `v` vecf32(3) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `ix` USING hnsw (`v`) op_type 'vector_l2_ops'  max_index_capacity = 1000000 \n)
+dst    CREATE TABLE `dst` (\n  `a` bigint NOT NULL,\n  `v` vecf32(3) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `ix` USING hnsw (`v`) op_type 'vector_l2_ops'  max_index_capacity = 1000000 \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select a from dst order by l2_distance(v, '[1,1,1]') asc limit 2;
 a
 1

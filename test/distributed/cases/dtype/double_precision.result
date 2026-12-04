@@ -6,7 +6,7 @@ dp  ¦  CREATE TABLE `dp` (
   `a` double DEFAULT NULL,
   `b` double(10,2) DEFAULT NULL,
   `c` double DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into dp values (3.1415926535897, 1234.5678, 2.71828);
 insert into dp values (-1.5e10, 0.01, 0.00001);
 select * from dp order by a;
@@ -77,7 +77,7 @@ dpc  ¦  CREATE TABLE `dpc` (
   `b` double DEFAULT NULL,
   `c` double NOT NULL DEFAULT 1.5,
   PRIMARY KEY (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into dpc(a, b, c) values (1.5, 2.5, 3.5);
 select * from dpc;
 ➤ a[8,54,0]  ¦  b[8,54,0]  ¦  c[8,54,0]  𝄀
@@ -92,5 +92,5 @@ show create table dpa;
 dpa  ¦  CREATE TABLE `dpa` (
   `x` double(8,3) DEFAULT NULL,
   `y` double DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists dpa;

@@ -9,7 +9,7 @@ c    id
 xy    1
 show create table t_expr;
 Table    Create Table
-t_expr    CREATE TABLE `t_expr` (\n  `c` varchar(10) DEFAULT (concat('x', 'y')),\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n)
+t_expr    CREATE TABLE `t_expr` (\n  `c` varchar(10) DEFAULT (concat('x', 'y')),\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table t_def (id int primary key, v varchar(20));
 alter table t_def alter column v set default (concat('m','n'));
 insert into t_def(id) values (1);
@@ -22,5 +22,5 @@ id    INT(32)    NO    PRI    NULL
 v    VARCHAR(20)    YES        (concat('m', 'n'))
 show create table t_def;
 Table    Create Table
-t_def    CREATE TABLE `t_def` (\n  `id` int NOT NULL,\n  `v` varchar(20) DEFAULT (concat('m', 'n')),\n  PRIMARY KEY (`id`)\n)
+t_def    CREATE TABLE `t_def` (\n  `id` int NOT NULL,\n  `v` varchar(20) DEFAULT (concat('m', 'n')),\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop database alter_table_expression_default;

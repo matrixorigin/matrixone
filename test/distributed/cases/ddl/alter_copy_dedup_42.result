@@ -12,7 +12,7 @@ u  ¦  CREATE TABLE `u` (
   `val` decimal(5,2) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uv` (`val`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id, cast(val * 100 as signed) from u force index(uv) order by id;
 ➤ id[4,32,0]  ¦  cast(val * 100 as signed)[-5,64,0]  𝄀
 1  ¦  121  𝄀

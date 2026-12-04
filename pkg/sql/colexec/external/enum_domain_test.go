@@ -87,9 +87,39 @@ func TestEnumCSVNumericFallback(t *testing.T) {
 		col.Typ.EnumCollation = tc.collation
 		fields := []csvparser.Field{{Val: tc.input}}
 		require.Equal(t, tc.valid, isLegalLine(&tree.ExternParam{}, []*plan.ColDef{col}, fields), "line boundary: %+v", tc)
-		ordinal, err := parseExternalEnum(members, tc.input, tc.collation)
+		ordinal, err := parseExternalEnum(members, tc.input, tc.collation, false)
 		require.Equal(t, tc.valid, err == nil, "%+v: %v", tc, err)
 		require.Equal(t, tc.ordinal, ordinal, "%+v", tc)
+	}
+}
+
+func TestEnumCSVStoredOrdinals(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	col := &plan.ColDef{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "3#1:20:1:A", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}}
+	param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: &tree.ExternParam{ExParamConst: tree.ExParamConst{EnumAsOrdinal: true}}}}
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_enum.ToType())
+	t.Cleanup(func() { bat.Clean(proc.Mp()) })
+	for _, tc := range []struct {
+		input string
+		want  types.Enum
+		valid bool
+	}{
+		{"0", 0, true}, {"1", 1, true}, {"2", 2, true}, {"3", 3, true},
+		{"4", 0, false}, {"65536", 0, false}, {"", 0, false}, {" 1", 0, false}, {"-1", 0, false},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			fields := []csvparser.Field{{Val: tc.input}}
+			require.Equal(t, tc.valid, isLegalLine(param.Extern, param.Cols, fields))
+			err := getColData(bat, fields, 0, param, proc.Mp(), plan.ExternAttr{ColIndex: 0, ColName: "e", ColFieldIndex: 0}, proc)
+			if tc.valid {
+				require.NoError(t, err)
+				values := vector.MustFixedColWithTypeCheck[types.Enum](bat.Vecs[0])
+				require.Equal(t, tc.want, values[len(values)-1])
+			} else {
+				require.Error(t, err)
+			}
+		})
 	}
 }
 

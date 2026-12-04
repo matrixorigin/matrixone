@@ -10,7 +10,7 @@ t1  ¦  CREATE TABLE `t1` (
   `b` varchar(10) DEFAULT 'x`y',
   `c` varchar(10) DEFAULT 'q"r',
   `d` varchar(10) DEFAULT ''
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t1(id) values (1);
 select id, a, b, c, d from t1;
 ➤ id[4,32,0]  ¦  a[12,10,0]  ¦  b[12,10,0]  ¦  c[12,10,0]  ¦  d[12,10,0]  𝄀
@@ -30,7 +30,7 @@ t2  ¦  CREATE TABLE `t2` (
   `b` varchar(10) DEFAULT 'x`y',
   `c` varchar(10) DEFAULT 'q"r',
   `d` varchar(10) DEFAULT ''
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t2(id) values (2);
 select id, a, b, c, d from t2;
 ➤ id[4,32,0]  ¦  a[12,10,0]  ¦  b[12,10,0]  ¦  c[12,10,0]  ¦  d[12,10,0]  𝄀

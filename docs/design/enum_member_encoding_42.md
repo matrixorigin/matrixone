@@ -1,6 +1,6 @@
 # Exact ENUM member domains on 4.2
 
-Scope: #32723 and the writer amendment in #32886. See #30771 and #30776 for the underlying representation defect. Binary collation and unrelated HEX behavior are not closed by this change.
+Scope: #32723 and the writer and assignment-identity unification in #32886. See #30771 and #30776 for the underlying representation defect. Unrelated HEX behavior is not closed by this change.
 
 ## 1. Contract and evidence
 
@@ -27,7 +27,11 @@ Invariants:
 | New repeated member fields throughout plan/catalog/TAE | Viable with wider schema/migration work; duplicating a list and the existing string creates additional authoritative state. |
 | Explicit tag plus counted byte framing in existing payload | Selected: collision-free, byte-preserving, bounded, no unescape copies, unchanged physical ordinals and catalog layout. |
 
-On 4.2, new declarations use the legacy writer when the member list is exactly representable. A member containing a comma or a singleton empty member requires encoding 1. The encoding records the byte representation.
+On 4.2, every new declaration uses encoding 1. Encoding records the byte representation; it does not imply a particular assignment identity. Released encoding-0 and encoding-1 columns retain their recorded identity and their original ordered members.
+
+For a new column, an explicit column collation wins; an explicit charset without a collation uses that charset's default (`utf8mb4_bin` in 4.2). Otherwise it inherits the persisted table default. A new table captures its explicit collation, explicit charset default, or configured `collation_server` at creation; a newly added column on a released table with no stored default uses the current server default. The supported ENUM identities are `utf8mb4_bin` and `utf8mb4_general_ci`. 4.2 advertises `utf8` and `utf8mb4` as equivalent four-byte charsets, so `utf8_bin` and `utf8_general_ci` are stored under their canonical `utf8mb4` identities. A table with another default remains usable for its other types, but an ENUM declaration must choose a supported explicit collation. Its unsupported declaration is preserved separately for `SHOW CREATE` and later ALTER, while the shared collation field stays zero so main can read the table. Existing ENUM columns never change identity on reopen or an unrelated ALTER. Table defaults are carried in the existing schema-extra metadata; no new catalog table or SQL lookup is needed. The main-branch ENUM work must adopt the optional 4.2 default-declaration field if it is to preserve that information after rewriting a schema.
+
+4.2 does not persist an authoritative database-level default: `CREATE DATABASE` collation options were historically accepted without being applied. They are not inferred from historical SQL text or inherited by this change. Deployments that need a database-wide setting must specify the table/column default or configure the server default.
 
 Reconstructed CREATE statements used by LIKE, CLONE, ALTER COPY, TRUNCATE, partition rebuilds, and Data Branch output carry the authoritative type alongside the SQL text. Validate its members against the parsed declaration and give both column-binding passes the same definition. ALTER COPY takes the pair from the final copy schema, which incorporates the changes explicitly requested by the user. Partition rebuilds render effective ENUM members from the typed catalog before executing copied DDL. An explicit MODIFY or CHANGE uses the declared type to select the encoding. Restating a released singleton empty ENUM uses encoding 1, so assignments and defaults can resolve its empty label. An assignment between equivalent complete domains may keep the ordinal while taking the target type metadata.
 
@@ -78,7 +82,7 @@ Audit all current Enumvalues/EnumValues/EnumVlaues references by role, including
 
 Keep released function IDs and overload 0 unchanged for cast_index_to_value, cast_value_to_index and cast_index_value_to_index. Their two arguments mean encoding 0 permanently. Append overload 1 with (existing domain, existing value, int64 encoding), preserving the value operand at index 1. Do not reorder overloads.
 
-Planner emits two arguments for encoding 0 and three for encoding 1. Ordinary declarations keep the two-argument path. It is format semantics/released-plan compatibility, not a mixed-version route. The same codec/lookup owners serve both overloads. Metadata needs no new overload because its native type argument already contains the tag.
+Planner emits the overload matching the stored encoding and assignment identity. Released two-argument expressions continue to mean encoding 0 and the legacy identity; this is persisted-plan semantics, not a mixed-version route. The same codec/lookup owners serve all overloads. Metadata needs no new overload because its native type argument already contains the tag.
 
 A constant payload/tag is decoded at most once per batch when actually used. Reuse batch-owned enumValueIndex and its current row/label thresholds; construct it from decoded labels and use actual label count, not comma count in encoded bytes. No cross-batch/global cache. Dynamic domain/tag inputs retain row-wise null semantics and validate the pair for each required row.
 
@@ -118,7 +122,11 @@ Old ambiguous data retains released split semantics, including the observed c=3/
 
 New coded domains survive restart, snapshots, database/table clone, restore and backup. DDL reconstruction emits actual quoted labels via existing SQL-mode literal owners; it never emits framing as member text. Ordinary default/NBE and legacy hash formatting stay in their current owners.
 
-Old binaries must not open new-format data. Cross-cluster publication/subscription/CDC consumers of encoding 1 must run a capable release and preserve the pair on existing schema APIs; old consumer compatibility is not claimed. Encoding-0 external behavior is unchanged. No runtime version-probe/gate is introduced to conceal this deployment requirement.
+Old binaries must not open new-format data. Cross-cluster publication/subscription/CDC consumers of encoding 1 must run a capable release and preserve the pair on existing schema APIs; old consumer compatibility is not claimed. No runtime version-probe/gate is introduced to conceal this deployment requirement.
+
+CDC validates the destination's ordered members and, for new ENUMs, assignment identity once when opening a SQL sink. It emits nonzero ordinals as numbers, not quoted labels. For ordinal zero only, a one-row temporary ENUM donor lets `REPLACE ... SELECT` preserve the typed value under strict SQL mode; this requires the sink user to be able to create temporary tables. Legacy ENUMs have no SQL spelling for their assignment identity: they remain transferable when the ordered members match, while new writes at the destination follow that destination's collation.
+
+Physical `DUMP TABLE` retains version-1 validation for released archives. A table with explicit ENUM assignment identity uses a version-4 schema fingerprint covering the ordered members and identity, including index relations; versions 2 and 3 are already assigned on main. `LOAD TABLE` verifies the fingerprint before installing data. The main-branch work must adopt version 4 before consuming these archives. For checkpoint CSV, `LOAD DATA INFILE {'filepath'='...', 'enum_as_ordinal'='true'}` interprets ENUM fields as decimal ordinals (including zero), not member labels. Invalid or out-of-range ordinals fail the load. The option is CSV-only and also applies to S3 options. The checkpoint tool emits it for new-identity ENUM tables. A legacy ENUM requires physical restore or an explicit conversion, because fresh SQL DDL cannot reproduce the released legacy identity faithfully.
 
 ## 8. Verification and delivery gates
 
@@ -132,7 +140,7 @@ Old binaries must not open new-format data. Cross-cluster publication/subscripti
 | Schema operations | ALTER append/reorder/format transitions/default/backfill, strict failure atomicity, view/CTE, UNIQUE/FK, branch/hash, clone/snapshot/restore; exact labels AND ordinals. |
 | Import/tooling | Real small CSV/JSON and Parquet ENUM paths, Hive partition type mirrors; checkpoint dump/replay of a new coded table. |
 | Persistence/distribution | Released 4.2.1/4.2.8 stopped fixtures -> new restart: old ordinary/ambiguous/collision/empty metadata unchanged; new coded writes -> restart/restore. One real remote-plan/logtail case must exercise tag and overload transport, not just two idle CNs. |
-| Performance | Same-source pre/post batch benchmarks for ordinary legacy names/numeric/fold lookups at small/large domains, allocations and existing index thresholds; new coded domain decode-once benchmark. Preserve ordinary two-argument path and investigate any reproducible material regression before acceptance. |
+| Performance | Same-source pre/post batch benchmarks for ordinary names, numeric inputs and display at small/large domains, allocations and existing index thresholds; confirm each fixed definition is decoded at most once per batch. Investigate any reproducible material regression before acceptance. |
 | Quality | Fresh owning tests/static for the actual changed closure, generated-proto reproducibility, scoped race only if implementation introduces shared mutable/lifecycle behavior. |
 
 Evidence must identify the rebased source tree. Preserve upstream CSV/frontend behavior and the PR\'s TLS/external fixes. Performance and upgrade results for an older implementation do not qualify a changed codec or writer. Keep raw failures and report measured limits.

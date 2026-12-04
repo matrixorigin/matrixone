@@ -19,7 +19,7 @@ d  ¦  CREATE TABLE `d` (
   `body` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT `ftidx`(`body`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id from d where match(body) against('hello');
 ➤ id[4,32,0]  𝄀
 1  𝄀

@@ -110,7 +110,7 @@ show create table atomic_table_12;
 atomic_table_12  ¦  CREATE TABLE `atomic_table_12` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 commit;
 show create table atomic_table_12;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -118,7 +118,7 @@ atomic_table_12  ¦  CREATE TABLE `atomic_table_12` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_12;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
 atomic_table_12  ¦  1  ¦  key1  ¦  1  ¦  c1  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  c1
@@ -135,14 +135,14 @@ show create table atomic_table_12_1;
 atomic_table_12_1  ¦  CREATE TABLE `atomic_table_12_1` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 rollback;
 show create table atomic_table_12_1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 atomic_table_12_1  ¦  CREATE TABLE `atomic_table_12_1` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_12_1;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]
 drop table if exists atomic_table_12_2;
@@ -160,7 +160,7 @@ atomic_table_12_2  ¦  CREATE TABLE `atomic_table_12_2` (
   `c1` int NOT NULL,
   `c2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into atomic_table_13 values (8,"h");
 internal error: Cannot add or update a child row: a foreign key constraint fails
 select * from atomic_table_13;
@@ -178,7 +178,7 @@ atomic_table_13  ¦  CREATE TABLE `atomic_table_13` (
   `c2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`c1`),
   CONSTRAINT `ffa` FOREIGN KEY (`c1`) REFERENCES `atomic_table_12_2` (`c1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_3;
 drop table if exists atomic_table_13;
 create table atomic_table_12_3(c1 int primary key,c2 varchar(25));
@@ -203,7 +203,7 @@ atomic_table_13  ¦  CREATE TABLE `atomic_table_13` (
   `c1` int NOT NULL,
   `c2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_4;
 drop table if exists atomic_table_13;
 create table atomic_table_12_4(c1 int primary key,c2 varchar(25));
@@ -228,7 +228,7 @@ atomic_table_13  ¦  CREATE TABLE `atomic_table_13` (
   `c1` int NOT NULL,
   `c2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists atomic_table_12_5;
 drop table if exists atomic_table_13;
 create table atomic_table_12_5(c1 int,c2 varchar(25));
@@ -243,7 +243,7 @@ atomic_table_12_5  ¦  CREATE TABLE `atomic_table_12_5` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from atomic_table_12_5;
 ➤ c1[4,32,0]  ¦  c2[12,-1,0]  𝄀
 3  ¦  a  𝄀
@@ -343,14 +343,14 @@ show create table atomic_table_18;
 atomic_table_18  ¦  CREATE TABLE `atomic_table_18` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 rollback;
 show create table atomic_table_18;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 atomic_table_18  ¦  CREATE TABLE `atomic_table_18` (
   `c1` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from atomic_table_18;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]
 truncate table atomic_table_18;
@@ -437,7 +437,7 @@ atomic_table_12_5  ¦  CREATE TABLE `atomic_table_12_5` (
   `clNew` double DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`clNew`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from atomic_table_12_5;
 ➤ clnew[8,54,0]  ¦  c2[12,-1,0]  𝄀
 3.0  ¦  a  𝄀
@@ -450,7 +450,7 @@ atomic_table_12_5  ¦  CREATE TABLE `atomic_table_12_5` (
   `clNew` double DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`clNew`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists alter01;
 create table alter01(col1 int primary key,col2 varchar(25));
 insert into alter01 values (3,"a"),(4,"b"),(5,"c");
@@ -486,7 +486,7 @@ atomic_table_12_5  ¦  CREATE TABLE `atomic_table_12_5` (
   `clNew` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`clNew`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from atomic_table_12_5;
 ➤ clnew[4,32,0]  ¦  c2[12,-1,0]  𝄀
 3  ¦  a  𝄀
@@ -499,7 +499,7 @@ atomic_table_12_5  ¦  CREATE TABLE `atomic_table_12_5` (
   `clNew` int DEFAULT NULL,
   `c2` varchar(25) DEFAULT NULL,
   KEY `key1` (`clNew`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists alter01;
 create table alter01(col1 int primary key,col2 varchar(25));
 insert into alter01 values (3,"a"),(4,"b"),(5,"c");

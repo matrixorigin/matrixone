@@ -43,7 +43,7 @@ docs  ¦  CREATE TABLE `docs` (
   `category` varchar(20) NOT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT2 `ftidx`(`body`) INCLUDE (`status`, `prio`) WITH PARSER ngram
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id, status, prio from docs where match(body) against('learning') order by id;
 ➤ id[-5,64,0]  ¦  status[12,20,0]  ¦  prio[4,32,0]  𝄀
 1  ¦  active  ¦  10  𝄀

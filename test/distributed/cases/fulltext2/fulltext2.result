@@ -16,7 +16,7 @@ insert into docs values
 create fulltext2 index ft on docs(body);
 show create table docs;
 Table    Create Table
-docs    CREATE TABLE `docs` (\n  `id` bigint NOT NULL,\n  `body` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT2 `ft`(`body`) WITH PARSER ngram\n)
+docs    CREATE TABLE `docs` (\n  `id` bigint NOT NULL,\n  `body` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT2 `ft`(`body`) WITH PARSER ngram\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id from docs where match(body) against('quick brown fox') order by id;
 id
 0

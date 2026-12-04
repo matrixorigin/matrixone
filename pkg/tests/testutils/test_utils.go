@@ -260,6 +260,9 @@ func ExecSQLWithReadResultAndAccount(
 					if varName == "sql_mode" {
 						return "", nil
 					}
+					if executor.DefaultResolveVariable != nil {
+						return executor.DefaultResolveVariable(varName, isSystemVar, isGlobalVar)
+					}
 					return nil, moerr.NewInternalErrorf(ctx, "variable %s not supported", varName)
 				},
 			),

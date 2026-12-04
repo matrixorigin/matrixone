@@ -62,13 +62,11 @@ func compactExpiredAlterDataBranchLineageWithExecutor(
 		if err != nil {
 			return err
 		}
-		sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(query, now)
-		if err != nil {
+		plan, err := completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
+			return txn.Exec(sql, statementOpts.WithAccountID(accountID))
+		})
+		if err != nil || len(plan.TableIDs) == 0 {
 			return err
-		}
-		plan := databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources)
-		if len(plan.TableIDs) == 0 {
-			return nil
 		}
 		for _, sql := range []string{
 			databranchutils.BuildAlterLineageSnapshotDeleteSQL(plan.SnapshotNames),

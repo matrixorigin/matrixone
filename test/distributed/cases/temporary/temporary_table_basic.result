@@ -290,7 +290,7 @@ temp_show  ¦  CREATE TEMPORARY TABLE `temp_show` (
   `id` int NOT NULL,
   `name` varchar(50) DEFAULT NULL,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table temp_show;
 create table permanent_table (id int);
 create table __mo_tmp_customer (

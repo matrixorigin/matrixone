@@ -3201,12 +3201,24 @@ func bindFuncExprImplUdf(
 		sql, udfArgs := b.expandSQLUdfArguments(udf.Body, boundArgs, parserSQLMode)
 		restoreUdfArgs := b.pushSQLUdfArguments(udfArgs)
 		defer restoreUdfArgs()
-		// if does not contain SELECT, an expression. In order to pass the parser,
-		// make it start with a 'SELECT'.
+		// A SQL UDF body may be either a SELECT statement or an expression.
+		// Parse the body first so SELECT in an expression literal or identifier
+		// does not make us treat that expression as a statement.
+		substmts, parseErr := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+		isSelect := false
+		if parseErr == nil && len(substmts) == 1 {
+			_, isSelect = substmts[0].(*tree.Select)
+		}
 
-		var expr *plan.Expr
+		var (
+			expr *plan.Expr
+			err  error
+		)
 
-		if !strings.Contains(sql, "select") {
+		if !isSelect {
+			for _, stmt := range substmts {
+				stmt.Free()
+			}
 			sql = "select " + sql
 			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
 			if err != nil {
@@ -3222,10 +3234,6 @@ func bindFuncExprImplUdf(
 				return nil, err
 			}
 		} else {
-			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
-			if err != nil {
-				return nil, err
-			}
 			defer func() {
 				for _, stmt := range substmts {
 					stmt.Free()

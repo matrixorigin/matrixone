@@ -166,8 +166,9 @@ func Test_buildTestShowCreateTable(t *testing.T) {
 				t.Fatalf("test name:%v, err: %+v, sql=%v", tt.name, err, tt.sql)
 			}
 
-			if tt.want != got {
-				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", tt.want, got)
+			want := tt.want + " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+			if want != got {
+				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", want, got)
 			}
 		})
 	}
@@ -191,7 +192,7 @@ func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
 	var snapshot *plan.Snapshot
 	got, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, snapshot, false, nil)
 	require.NoError(t, err)
-	require.Equal(t, "CREATE TABLE `spatial_src` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n)", got)
+	require.Equal(t, "CREATE TABLE `spatial_src` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", got)
 }
 
 func TestShowCreateTablePreservesIndexPrefixLengths(t *testing.T) {
@@ -589,8 +590,9 @@ func Test_SingleShowCreateTable(t *testing.T) {
 				t.Fatalf("test name:%v, err: %+v, sql=%v", tt.name, err, tt.sql)
 			}
 
-			if tt.want != got {
-				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", tt.want, got)
+			want := tt.want + " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+			if want != got {
+				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", want, got)
 			}
 		})
 	}
@@ -1023,9 +1025,12 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 			p, err := BuildPlan(ctx, stmt, false)
 			require.NoError(t, err)
 			original := p.GetDdl().GetCreateTable().GetTableDef()
-			for _, name := range []string{"enum_flag", "set_flag"} {
-				require.Equal(t, `UP,Down,O'Brien,Back\slash,Back\'quote`, FindColumn(original.Cols, name).Typ.Enumvalues)
-			}
+			enumType := FindColumn(original.Cols, "enum_flag").Typ
+			require.Equal(t, types.EnumEncodingFramed, enumType.EnumEncoding)
+			members, err := types.DecodeEnumMembers(enumType.Enumvalues, enumType.EnumEncoding)
+			require.NoError(t, err)
+			require.Equal(t, types.EnumMembers{"UP", "Down", "O'Brien", `Back\slash`, `Back\'quote`}, members)
+			require.Equal(t, `UP,Down,O'Brien,Back\slash,Back\'quote`, FindColumn(original.Cols, "set_flag").Typ.Enumvalues)
 			for _, compilerCtx := range []CompilerContext{ctx, nil} {
 				replayMode := tc.mode
 				if compilerCtx == nil {

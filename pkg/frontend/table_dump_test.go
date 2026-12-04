@@ -358,7 +358,7 @@ func TestGetTableDumpRelations(t *testing.T) {
 		}},
 	})
 
-	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master)
+	refs, err := getTableDumpRelations(context.Background(), ses, "tpch", master, tableDumpFormatVersion)
 	require.NoError(t, err)
 	require.Len(t, refs, 2)
 	require.Equal(t, "main", refs[0].Role)
@@ -378,7 +378,7 @@ func TestValidateTableDumpRelationsRejectsHiddenAutoIncrement(t *testing.T) {
 			Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
 		}},
 	})
-	err := validateTableDumpRelations(context.Background(), []tableDumpRelationRef{{relation: rel}})
+	err := validateTableDumpRelations(context.Background(), []tableDumpRelationRef{{relation: rel}}, tableDumpFormatVersion)
 	require.ErrorContains(t, err, "auto-increment")
 }
 
@@ -404,7 +404,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 
 	rel := mock_frontend.NewMockRelation(ctrl)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(nil)
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, tableDumpFormatVersion)
 	require.Error(t, err)
 
 	def := &plan.TableDef{
@@ -414,7 +414,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 	rel = mock_frontend.NewMockRelation(ctrl)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
 	eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(nil, errors.New("database failed"))
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, tableDumpFormatVersion)
 	require.Error(t, err)
 
 	def.Indexes = []*plan.IndexDef{{IndexName: "idx", IndexTableName: "__idx"}}
@@ -424,7 +424,7 @@ func TestGetTableForDumpErrors(t *testing.T) {
 	db = mock_frontend.NewMockDatabase(ctrl)
 	eng.EXPECT().Database(gomock.Any(), "tpch", gomock.Any()).Return(db, nil)
 	db.EXPECT().Relation(gomock.Any(), "__idx", nil).Return(nil, errors.New("index relation failed"))
-	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err = getTableDumpRelations(context.Background(), ses, "tpch", rel, tableDumpFormatVersion)
 	require.Error(t, err)
 }
 
@@ -452,7 +452,7 @@ func TestGetTableDumpRelationsRejectsDuplicateMapping(t *testing.T) {
 			{IndexName: "idx", IndexTableName: "__idx", IndexAlgoTableType: "regular"},
 		},
 	})
-	_, err := getTableDumpRelations(context.Background(), ses, "tpch", rel)
+	_, err := getTableDumpRelations(context.Background(), ses, "tpch", rel, tableDumpFormatVersion)
 	require.Error(t, err)
 }
 
@@ -866,7 +866,7 @@ func TestReadTableDumpManifestRejectsInvalidInput(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, fs.Delete(ctx, tableDumpManifestName))
 
-	require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: tableDumpFormatVersion + 1}))
+	require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: tableDumpEnumVersion + 1}))
 	_, err = readTableDumpManifest(ctx, fs)
 	require.Error(t, err)
 	require.Error(t, writeTableDumpJSON(ctx, fs, "bad.json", make(chan int)))
@@ -1275,6 +1275,8 @@ func TestTableSchemaHashFallback(t *testing.T) {
 	clone.DbName = "other"
 	clone.Name = "renamed"
 	clone.OriginalName = "different"
+	clone.DefaultCharset = types.EnumCollationUTF8Bin
+	clone.EnumUnsupportedDefault = &plan.EnumUnsupportedDefault{Charset: "latin1"}
 	want, err := tableSchemaHash(&clone)
 	require.NoError(t, err)
 	require.Equal(t, want, got)

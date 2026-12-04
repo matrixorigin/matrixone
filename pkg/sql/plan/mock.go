@@ -139,6 +139,7 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 	}
 
 	vars["foreign_key_checks"] = int64(1)
+	vars["collation_server"] = "utf8mb4_bin"
 	vars["sort_spill_mem"] = int64(0)
 	if varName == "optimizer_hints" {
 		if value, ok := moruntime.ServiceRuntime("").GetGlobalVariables(varName); ok {
