@@ -5102,14 +5102,26 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 			} else {
 				lookupRows := hiddenRows
 				probeRows := hiddenRows
+				probeBaseRows := ctx.baseRows
+				orderedBlockLookup := sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2)
+				if !prefixAccess {
+					// Ordinary backfill probes by PK, so the base predicate's pruned
+					// scan budget is not a bound on the rows it may inspect. Ordered
+					// lookups share the block-grain model used by prefix access.
+					probeBaseRows = ctx.node.Stats.TableCnt
+					if orderedBlockLookup {
+						lookupRows = regularIndexBackfillInputRows(probeBaseRows, hiddenRows)
+						probeRows = lookupRows
+					}
+				}
 				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
-					probeRows = ctx.baseRows
+					probeRows = probeBaseRows
 				}
 				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
 				if prefixAccess {
 					// Retain the established conservative prefix admission guard.
 					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
-					if sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2) {
+					if orderedBlockLookup {
 						probeRows = lookupRows
 					}
 					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
