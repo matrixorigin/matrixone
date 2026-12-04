@@ -208,6 +208,30 @@ select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with op
 
 -- end t7
 
+-- start t8: an async CREATE INDEX whose primary key, vector column and table are renamed
+-- before its build runs keeps its build, now naming the renamed table and columns (#33278)
+
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf9(id int primary key, v vecf32(2));
+insert into ivf9 values(1, "[1,2]"), (2, "[3,4]");
+create index idx09 using ivfflat on ivf9(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf9 rename column id to pk2;
+alter table ivf9 rename column v to v2;
+alter table ivf9 rename to ivf9_new;
+select from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"src":"ivf9_new"%' and from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"pkey":"src.pk2"%' and from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"part":"v2"%' as renamed from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
+insert into ivf9_new values(3, "[5,6]");
+-- @regex("Vector Index Scan on idx09 ", true)
+explain select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=force';
+
+-- end t8
+
 -- drop tables
 
 drop table ivf1_async;
@@ -219,3 +243,4 @@ drop table ivf7;
 drop table ivf8;
 drop table ivf8_ctl;
 drop table ivf8_new;
+drop table ivf9_new;
