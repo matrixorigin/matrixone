@@ -501,17 +501,14 @@ func (c *Compile) lockAlterCopySnapshots(accountID uint32, query string) error {
 	if err != nil {
 		return err
 	}
-	limit := max(1, int(c.proc.GetLockService().GetConfig().MaxLockRowCount))
 	keys := batch.NewWithSize(1)
 	result.ReadRows(func(rows int, vecs []*vector.Vector) bool {
 		if rows == 0 {
 			return true
 		}
-		err = lockMetaKeyBatches(vecs[0], limit, c.proc.Mp(), func(names *vector.Vector) error {
-			keys.SetVector(0, names)
-			return lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
-				owners, keys, *names.GetType(), lock.LockMode_Shared)
-		})
+		keys.SetVector(0, vecs[0])
+		err = lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+			owners, keys, *vecs[0].GetType(), lock.LockMode_Shared)
 		return err == nil
 	})
 	return err

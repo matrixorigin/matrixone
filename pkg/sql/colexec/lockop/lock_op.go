@@ -523,7 +523,7 @@ func LockTableForSnapshotRefreshWithContext(
 
 // LockRows locks rows for the lifetime of the current transaction. When the
 // query context opts in, pre-pipeline acquisitions contribute to its diagnostic.
-// An exact request must fit within the configured per-request row limit.
+// Exact row locks are sent in batches within the configured request limit.
 func LockRows(
 	eng engine.Engine,
 	proc *process.Process,
@@ -634,6 +634,69 @@ func lockRowsWithContext(
 	return nil
 }
 
+// doLockExactRowBatches keeps the input batch's lock budget and accumulates
+// the refresh required by all key windows. The transaction owns the acquired
+// locks, including when a later batch requires a retry or fails.
+func doLockExactRowBatches(
+	ctx context.Context,
+	eng engine.Engine,
+	analyzer process.Analyzer,
+	rel engine.Relation,
+	tableID uint64,
+	proc *process.Process,
+	bat *batch.Batch,
+	idx int32,
+	pkType types.Type,
+	partitionIdx int32,
+	opts LockOptions,
+) (bool, bool, timestamp.Timestamp, error) {
+	opts.lockWaitDeadline = lockRequestDeadline(proc, proc.GetTxnOperator())
+	if opts.lockReadRoot != nil {
+		if opts.lockRead == nil {
+			opts.lockRead = &resource.LockReadObservation{}
+		}
+		defer opts.lockReadRoot.MergeLockRead(opts.lockRead)
+		opts.lockReadRoot = nil
+	}
+	lockWindow := func(start, end int) (bool, bool, timestamp.Timestamp, error) {
+		keys := batch.NewWithSize(len(bat.Vecs))
+		defer keys.Clean(proc.Mp())
+		// The version check uses the primary key and its partition column.
+		for _, col := range [2]int32{idx, partitionIdx} {
+			if col < 0 || keys.GetVector(col) != nil || bat.GetVector(col) == nil {
+				continue
+			}
+			window, err := bat.GetVector(col).Window(start, end)
+			if err != nil {
+				return false, false, timestamp.Timestamp{}, err
+			}
+			keys.SetVector(col, window)
+		}
+		keys.SetRowCount(end - start)
+		windowOpts := opts
+		if opts.filter != nil {
+			windowOpts.filter = func(row int, cols []int32) bool { return opts.filter(start+row, cols) }
+		}
+		return doLock(ctx, eng, analyzer, rel, tableID, proc, keys, idx, pkType, partitionIdx, windowOpts)
+	}
+
+	var locked, defChanged bool
+	var refreshTS timestamp.Timestamp
+	n := bat.GetVector(idx).Length()
+	for start := 0; start < n; start += opts.maxCountPerLock {
+		partLocked, partChanged, ts, err := lockWindow(start, min(start+opts.maxCountPerLock, n))
+		if err != nil {
+			return false, false, timestamp.Timestamp{}, err
+		}
+		locked = locked || partLocked
+		defChanged = defChanged || partChanged
+		if refreshTS.Less(ts) {
+			refreshTS = ts
+		}
+	}
+	return locked, defChanged, refreshTS, nil
+}
+
 // doLock locks a set of data so that no other transaction can modify it.
 // The data is described by the primary key. When the returned timestamp.IsEmpty
 // is false, it means there is a conflict with other transactions and the data to
@@ -657,6 +720,15 @@ func doLock(
 
 	if !txnOp.Txn().IsPessimistic() {
 		return false, false, timestamp.Timestamp{}, nil
+	}
+
+	if opts.maxCountPerLock == 0 {
+		opts.maxCountPerLock = int(lockService.GetConfig().MaxLockRowCount)
+	}
+	if opts.requireExactRows && !opts.lockTable && bat != nil && opts.maxCountPerLock > 0 {
+		if keys := bat.GetVector(idx); keys != nil && keys.Length() > opts.maxCountPerLock {
+			return doLockExactRowBatches(ctx, eng, analyzer, rel, tableID, proc, bat, idx, pkType, partitionIdx, opts)
+		}
 	}
 
 	if runtime.InTesting(proc.GetService()) {
@@ -699,9 +771,6 @@ func doLock(
 		}
 	}
 
-	if opts.maxCountPerLock == 0 {
-		opts.maxCountPerLock = int(lockService.GetConfig().MaxLockRowCount)
-	}
 	fetchFunc := opts.fetchFunc
 	if fetchFunc == nil {
 		fetchFunc = GetFetchRowsFunc(pkType)
@@ -755,13 +824,14 @@ func doLock(
 		}
 	}
 
-	// Attach the current statement/session lock_wait_timeout to the lock options.
-	if d := lockWaitTimeout(proc, txnOp); d > 0 {
-		options.LockWaitDeadline = time.Now().Add(d).UnixNano()
-		options, err = refreshLockWaitOptions(options)
-		if err != nil {
-			return false, false, timestamp.Timestamp{}, err
-		}
+	// An exact locking read can issue several requests under one deadline.
+	options.LockWaitDeadline = opts.lockWaitDeadline
+	if options.LockWaitDeadline == 0 {
+		options.LockWaitDeadline = lockRequestDeadline(proc, txnOp)
+	}
+	options, err = refreshLockWaitOptions(options)
+	if err != nil {
+		return false, false, timestamp.Timestamp{}, err
 	}
 
 	start := time.Now()
@@ -1040,6 +1110,13 @@ func lockWaitTimeout(proc *process.Process, txnOp client.TxnOperator) time.Durat
 		return time.Duration(defines.DefaultLockWaitTimeoutSeconds) * time.Second
 	}
 	return txnTimeout
+}
+
+func lockRequestDeadline(proc *process.Process, txnOp client.TxnOperator) int64 {
+	if wait := lockWaitTimeout(proc, txnOp); wait > 0 {
+		return time.Now().Add(wait).UnixNano()
+	}
+	return 0
 }
 
 func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) {
