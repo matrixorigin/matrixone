@@ -1,0 +1,133 @@
+name: Shanghai UT Racing live S3 validation
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/shanghai-racing-s3-check.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.actor == 'Ariznawlll' &&
+      vars.UT_RUNNER_LABEL == 'amd64-mo-shanghai-8c16g'
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 60
+    env:
+      GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
+      CGO_ENABLED: '1'
+    steps:
+      - name: Verify the production UT Racing runner
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == amd64-mo-shanghai-8c16g-*-runner-* ]]
+          [[ "$(uname -m)" == x86_64 ]]
+      - name: Checkout the reviewed MatrixOne source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 1d4bcae14525c848c0f1fbc686171d97aafe28b6
+          persist-credentials: false
+      - uses: matrixorigin/CI/actions/setup-env@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+        timeout-minutes: 10
+        with:
+          setup-java: false
+          go-version-file: go.mod
+      - name: Build native dependencies without S3 credentials
+        timeout-minutes: 28
+        run: make cgo
+      - name: Compile the fileservice test binary with the race detector
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include"
+          export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          go test -mod=readonly -vet=off -race -tags matrixone_test -c -o "$RUNNER_TEMP/race-fileservice.test" ./pkg/fileservice
+      - name: Run and verify exactly three live S3 cases with the race detector
+        timeout-minutes: 12
+        env:
+          endpoint: ${{ secrets.S3ENDPOINT }}
+          region: ${{ secrets.S3REGION }}
+          bucket: ${{ secrets.S3BUCKET }}
+          apikey: ${{ secrets.S3APIKEY }}
+          apisecret: ${{ secrets.S3APISECRET }}
+        working-directory: pkg/fileservice
+        run: |
+          set -euo pipefail
+          umask 077
+          unset "${!TEST_S3FS_@}"
+          fixture=$(python3 - <<'PY'
+          import csv
+          import os
+          import sys
+
+          names = (("endpoint", "endpoint"), ("region", "region"), ("bucket", "bucket"),
+                   ("key-id", "apikey"), ("key-secret", "apisecret"))
+          fields = [(name, os.environ.get(env, "")) for name, env in names]
+          if any(not value or "\r" in value or "\n" in value for _, value in fields):
+              raise SystemExit("Invalid Shanghai UT Racing S3 fixture configuration")
+          csv.writer(sys.stdout, lineterminator="\n").writerow(
+              ["name=cs", "is-minio=true"] + [f"{name}={value}" for name, value in fields]
+          )
+          PY
+          )
+          printf '::add-mask::%s\n' "$fixture"
+          export TEST_S3FS_CS="$fixture"
+          export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/race-all"
+          report=$(mktemp "$RUNNER_TEMP/shanghai-race-s3-json.XXXXXX")
+          trap 'rm -f -- "$report"' EXIT
+          rc=0
+          go tool test2json -t -p github.com/matrixorigin/matrixone/pkg/fileservice \
+            "$RUNNER_TEMP/race-fileservice.test" -test.v=test2json -test.short=true -test.count=1 \
+            -test.paniconexit0=true -test.timeout=9m \
+            -test.run '^TestObjectStorages$/^cs-s3$/^minio$/^basic$|^TestS3FSFromSpecs$/^cs-s3$/^(streaming_write|tree)$' \
+            > "$report" 2>&1 || rc=$?
+          python3 - "$report" "$rc" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          names = {
+              "TestObjectStorages/cs-s3/minio/basic": "basic",
+              "TestS3FSFromSpecs/cs-s3/streaming_write": "streaming_write",
+              "TestS3FSFromSpecs/cs-s3/tree": "tree",
+          }
+          completed = {}
+          signals = set()
+          package_passed = False
+          with Path(sys.argv[1]).open() as report:
+              for line in report:
+                  try:
+                      event = json.loads(line)
+                  except ValueError:
+                      continue
+                  action, name = event.get("Action"), event.get("Test")
+                  if name in names and action in ("pass", "fail", "skip"):
+                      completed[name] = (action, event.get("Elapsed", 0))
+                  if action == "pass" and not name:
+                      package_passed = True
+                  out = event.get("Output", "").lower()
+                  for text, signal in (
+                      ("context deadline exceeded", "deadline"),
+                      ("accessdenied", "access_denied"),
+                      ("access denied", "access_denied"),
+                      ("nosuchbucket", "missing_bucket"),
+                      ("connection refused", "connection_refused"),
+                      ("test timed out", "test_timeout"),
+                      ("warning: data race", "data_race"),
+                      ("cs s3 remove fixture", "fixture_cleanup"),
+                      ("cs s3 list fixture", "fixture_list"),
+                  ):
+                      if text in out:
+                          signals.add(signal)
+          for name, short in names.items():
+              action, seconds = completed.get(name, ("not_run", 0))
+              print(f"{short}: {action} ({seconds}s)")
+          print("package_passed=" + str(package_passed).lower())
+          print("signals=" + (", ".join(sorted(signals)) or "none"))
+          if sys.argv[2] != "0" or not package_passed or any(completed.get(name, (None,))[0] != "pass" for name in names):
+              raise SystemExit("Shanghai live S3 targeted validation did not pass")
+          PY
