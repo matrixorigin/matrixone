@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,7 +70,7 @@ func TestStrToDateDayAndWeekDirectives(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := NewGeneralTime()
-			ok, _ := coreStrToDate(context.Background(), got, tc.input, tc.format)
+			ok, _ := coreStrToDate(context.Background(), got, tc.input, tc.format, make(map[string]int))
 			if ok {
 				ok = types.ValidDate(int32(got.year), got.month, got.day)
 			}
@@ -79,4 +80,64 @@ func TestStrToDateDayAndWeekDirectives(t *testing.T) {
 			}
 		})
 	}
+}
+
+func BenchmarkStrToDateRowContext(b *testing.B) {
+	for _, tc := range []struct{ name, input, format string }{
+		{"calendar", "2024-01-01", "%Y-%m-%d"},
+		{"ordinal", "2024 060 12 AM", "%Y %j %h %p"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			got := NewGeneralTime()
+			parseCtx := make(map[string]int)
+			b.ReportAllocs()
+			for b.Loop() {
+				got.ResetTime()
+				ok, truncated := coreStrToDate(context.Background(), got, tc.input, tc.format, parseCtx)
+				if !ok || truncated {
+					b.Fatal("unexpected parse result")
+				}
+			}
+		})
+	}
+}
+
+func TestStrToDateContextAcrossRows(t *testing.T) {
+	// Reuse the same context across successful, failed and partially consumed rows.
+	parseCtx := make(map[string]int)
+	got := NewGeneralTime()
+	for _, tc := range []struct {
+		input, format string
+		ok, truncated bool
+		day, hour     uint8
+	}{
+		{"2024 060 12 PM", "%Y %j %h %p", true, false, 29, 12},
+		{"2024-01-01 17", "%Y-%m-%d %H", true, false, 1, 17},
+		{"2024 008 bad", "%Y %j %h", false, false, 0, 0},
+		{"2024-02-03!", "%Y-%m-%d", true, true, 3, 0},
+		{"2024-09-1", "%x-%v-%w", true, false, 26, 0},
+		{"2024-01-07", "%Y-%m-%d %j", true, false, 7, 0},
+		{"12 AM", "%h %p", true, false, 0, 0},
+	} {
+		got.ResetTime()
+		ok, truncated := coreStrToDate(context.Background(), got, tc.input, tc.format, parseCtx)
+		require.Equal(t, tc.ok, ok, tc.input)
+		require.Equal(t, tc.truncated, truncated, tc.input)
+		if ok {
+			require.Equal(t, tc.day, got.day, tc.input)
+			require.Equal(t, tc.hour, got.hour, tc.input)
+		}
+	}
+}
+
+func TestMoLogDateAcrossRows(t *testing.T) {
+	input := NewFunctionTestInput(types.T_varchar.ToType(),
+		[]string{"log/2024/02/29", "2023/02/29", "", "log/2025/01/03"},
+		[]bool{false, false, true, false})
+	want := NewFunctionTestResult(types.T_date.ToType(), false,
+		[]types.Date{types.DateFromCalendar(2024, 2, 29), 0, 0, types.DateFromCalendar(2025, 1, 3)},
+		[]bool{false, true, true, false})
+	tc := NewFunctionTestCase(testutil.NewProcess(t), []FunctionTestInput{input}, want, builtInMoLogDate)
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
 }

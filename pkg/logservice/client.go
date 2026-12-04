@@ -17,6 +17,7 @@ package logservice
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,10 +40,11 @@ const (
 	// established connection stops responding.
 	requiredLSNAttemptTimeout = 10 * time.Second
 	requiredLSNRetryDelay     = 100 * time.Millisecond
-	// Read and GetTruncatedLsn are safe to repeat after an isolated connection
+	// Log reads are safe to repeat after an isolated connection
 	// stops answering. This leaves room to try another replica within the WAL
 	// caller's deadline.
 	defaultLogServiceReadAttemptTimeout = 7 * time.Second
+	logServiceReadRetryDelay            = 100 * time.Millisecond
 	// A stalled established socket must fail before the WAL's one-minute
 	// attempt expires. A timed-out Append still has an unknown commit outcome.
 	defaultLogServiceBackendReadTimeout = 8 * time.Second
@@ -53,7 +55,18 @@ var (
 	logServiceConnectFallbackDelay  = 300 * time.Millisecond
 )
 
-var connectToLogServiceAddressFn = connectToLogServiceAddress
+// A fresh writable client acquires the TN lease. Transport replacement must
+// only check shard availability: it must not reacquire a transferred lease.
+type connectLeaseMode uint8
+
+const (
+	acquireLease connectLeaseMode = iota
+	preserveLease
+)
+
+type logServiceConnectFn func(context.Context, string, string, ClientConfig, connectLeaseMode) (*client, error)
+
+var connectToLogServiceAddressFn logServiceConnectFn = connectToLogServiceAddress
 
 // IsTempError returns a boolean value indicating whether the specified error
 // is a temp error that worth to be retried, e.g. timeouts, temp network
@@ -155,7 +168,7 @@ func NewClient(
 	if err := cfg.ValidateClient(); err != nil {
 		return nil, err
 	}
-	client, err := newClient(ctx, sid, cfg)
+	client, err := newClient(ctx, sid, cfg, acquireLease)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +180,7 @@ func NewStandbyClient(ctx context.Context, sid string, cfg ClientConfig) (Standb
 	if err := cfg.ValidateStandbyClient(); err != nil {
 		return nil, err
 	}
-	client, err := newClient(ctx, sid, cfg)
+	client, err := newClient(ctx, sid, cfg, acquireLease)
 	if err != nil {
 		return nil, err
 	}
@@ -277,26 +290,11 @@ func (c *managedClient) appendWithMode(ctx context.Context, rec pb.LogRecord, wa
 
 func (c *managedClient) Read(ctx context.Context,
 	firstLsn Lsn, maxSize uint64) ([]pb.LogRecord, Lsn, error) {
-	for {
-		if err := c.prepareClient(ctx); err != nil {
-			return nil, 0, err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
-		recs, v, err := c.client.read(attemptCtx, firstLsn, maxSize)
-		attemptExpired := attemptCtx.Err() == context.DeadlineExceeded
-		cancel()
-		if err != nil {
-			c.resetClient()
-		}
-		if ctx.Err() == nil && err != nil &&
-			(attemptExpired || morpc.IsConnectionError(err)) {
-			continue
-		}
-		if c.isRetryableError(err) {
-			continue
-		}
-		return recs, v, err
-	}
+	result, err := c.readWithRetry(ctx, func(cc *client, attempt context.Context) (logReadResult, error) {
+		records, next, err := cc.read(attempt, firstLsn, maxSize)
+		return logReadResult{records: records, lsn: next}, err
+	})
+	return result.records, result.lsn, err
 }
 
 func (c *managedClient) ReadLsn(ctx context.Context, ts time.Time) (Lsn, error) {
@@ -343,37 +341,320 @@ func (c *managedClient) TruncateWAL(ctx context.Context, psn, checkpointedDSN Ls
 }
 
 func (c *managedClient) GetWALTruncate(ctx context.Context) (Lsn, Lsn, error) {
-	if err := c.prepareClient(ctx); err != nil {
-		return 0, 0, err
-	}
-	psn, dsn, err := c.client.getWALTruncate(ctx)
-	if err != nil {
-		c.resetClient()
-	}
-	return psn, dsn, err
+	result, err := c.readWithRetry(ctx, func(cc *client, attempt context.Context) (logReadResult, error) {
+		psn, dsn, err := cc.getWALTruncate(attempt)
+		return logReadResult{lsn: psn, dsn: dsn}, err
+	})
+	return result.lsn, result.dsn, err
 }
 
 func (c *managedClient) GetTruncatedLsn(ctx context.Context) (Lsn, error) {
-	for {
-		if err := c.prepareClient(ctx); err != nil {
-			return 0, err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
-		v, err := c.client.getTruncatedLsn(attemptCtx)
-		attemptExpired := attemptCtx.Err() == context.DeadlineExceeded
-		cancel()
-		if err != nil {
-			c.resetClient()
-		}
-		if ctx.Err() == nil && err != nil &&
-			(attemptExpired || morpc.IsConnectionError(err)) {
-			continue
-		}
-		if c.isRetryableError(err) {
-			continue
-		}
-		return v, err
+	psn, _, err := c.GetWALTruncate(ctx)
+	return psn, err
+}
+
+type logReadResult struct {
+	records []pb.LogRecord
+	lsn     Lsn
+	dsn     Lsn
+}
+
+type logReadAttempt struct {
+	addr      string
+	client    *client
+	result    logReadResult
+	err       error
+	closed    <-chan struct{}
+	connected bool
+	retryable bool
+}
+
+type logReadRound struct {
+	winner    logReadAttempt
+	failures  []logReadAttempt
+	err       error
+	fatal     error
+	retryable bool
+	waiting   bool
+}
+
+func (c *managedClient) readWithRetry(
+	ctx context.Context, read func(*client, context.Context) (logReadResult, error),
+) (logReadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return logReadResult{}, err
 	}
+	if err := c.prepareClient(ctx); err != nil {
+		return logReadResult{}, err
+	}
+	attempt, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
+	result, err := read(c.client, attempt)
+	expired := attempt.Err() == context.DeadlineExceeded
+	cancel()
+	if err == nil {
+		return result, nil
+	}
+	failed := []string{c.client.addr}
+	failedClient := c.client
+	c.client = nil
+	closed := make(chan struct{})
+	closeSignal := make(chan struct{}, 1)
+	go func() {
+		closeUnusedLogClient(failedClient)
+		close(closed)
+		select {
+		case closeSignal <- struct{}{}:
+		default:
+		}
+	}()
+	if ctx.Err() != nil {
+		return logReadResult{}, ctx.Err()
+	}
+	if !c.isRetryableReadError(err, expired) {
+		return logReadResult{}, err
+	}
+
+	closing := map[string]<-chan struct{}{failed[0]: closed}
+	var definitive []string
+	var fatalErr error
+	for {
+		addresses, err := logServiceAddresses(ctx, c.sid, c.cfg)
+		if err != nil {
+			return logReadResult{}, err
+		}
+		if len(addresses) == 0 {
+			return logReadResult{}, moerr.NewLogServiceNotReady(ctx)
+		}
+		for addr, done := range closing {
+			select {
+			case <-done:
+				delete(closing, addr)
+			default:
+			}
+		}
+		// Preserve failure order across discovery views, and try each address at
+		// most once per round. Untried addresses have priority.
+		ordered := make([]string, 0, len(addresses))
+		for _, addr := range addresses {
+			if !slices.Contains(definitive, addr) && !slices.Contains(failed, addr) && !slices.Contains(ordered, addr) {
+				ordered = append(ordered, addr)
+			}
+		}
+		for _, addr := range failed {
+			if !slices.Contains(definitive, addr) && slices.Contains(addresses, addr) && !slices.Contains(ordered, addr) {
+				ordered = append(ordered, addr)
+			}
+		}
+		if len(ordered) > 0 {
+			round := c.readFromPeers(ctx, ordered, closing, closeSignal, read)
+			for _, failure := range round.failures {
+				if i := slices.Index(failed, failure.addr); i >= 0 {
+					failed = slices.Delete(failed, i, i+1)
+				}
+				failed = append(failed, failure.addr)
+				closing[failure.addr] = failure.closed
+				if failure.connected && !failure.retryable && !slices.Contains(definitive, failure.addr) {
+					definitive = append(definitive, failure.addr)
+				}
+			}
+			if round.winner.client != nil {
+				c.client = round.winner.client
+				return round.winner.result, nil
+			}
+			if ctx.Err() != nil {
+				return logReadResult{}, ctx.Err()
+			}
+			if fatalErr == nil {
+				fatalErr = round.fatal
+			}
+			if fatalErr != nil && !round.waiting {
+				return logReadResult{}, fatalErr
+			}
+			if !round.retryable && !round.waiting {
+				return logReadResult{}, round.err
+			}
+		} else if fatalErr != nil {
+			return logReadResult{}, fatalErr
+		}
+		// A whole round of immediately retryable failures must not spin.
+		timer := time.NewTimer(logServiceReadRetryDelay)
+		select {
+		case <-ctx.Done():
+			stopConnectFallbackTimer(timer)
+			return logReadResult{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// readFromPeers races complete CONNECT and read attempts after an established
+// connection fails. A successful handshake alone cannot identify a healthy peer.
+func (c *managedClient) readFromPeers(
+	ctx context.Context, addresses []string, closing map[string]<-chan struct{}, closeSignal chan struct{},
+	read func(*client, context.Context) (logReadResult, error),
+) logReadRound {
+	parent := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan logReadAttempt, len(addresses))
+	sid, cfg, connect := c.sid, c.cfg, connectToLogServiceAddressFn
+	connectTimeout := logServiceConnectAttemptTimeout
+	launch := func(addr string) {
+		closed := make(chan struct{})
+		go func() {
+			defer func() {
+				close(closed)
+				select {
+				case closeSignal <- struct{}{}:
+				default:
+				}
+			}()
+			outcome := logReadAttempt{addr: addr, closed: closed}
+			outcome.client, outcome.err = connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, preserveLease, connect, connectTimeout)
+			if outcome.err == nil {
+				outcome.connected = true
+				attempt, stop := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
+				outcome.result, outcome.err = read(outcome.client, attempt)
+				outcome.retryable = c.isRetryableReadError(outcome.err, attempt.Err() == context.DeadlineExceeded)
+				stop()
+			}
+			if outcome.err != nil && outcome.client != nil {
+				failedClient := outcome.client
+				outcome.client = nil
+				results <- outcome
+				closeUnusedLogClient(failedClient)
+				return
+			}
+			results <- outcome
+		}()
+	}
+
+	var round logReadRound
+	var unused []*client
+	consume := func(outcome logReadAttempt) {
+		if outcome.err == nil && outcome.client != nil && round.winner.client == nil {
+			round.winner = outcome
+			return
+		}
+		if outcome.client != nil {
+			unused = append(unused, outcome.client)
+		}
+		if outcome.err != nil {
+			round.failures = append(round.failures, outcome)
+			round.err = outcome.err
+			if outcome.retryable {
+				round.retryable = true
+			} else if outcome.connected && round.fatal == nil {
+				round.fatal = outcome.err
+			}
+		}
+	}
+
+	pending := slices.Clone(addresses)
+	readyPeer := func() int {
+		for i, addr := range pending {
+			if done, ok := closing[addr]; ok {
+				select {
+				case <-done:
+				default:
+					continue
+				}
+			}
+			return i
+		}
+		return -1
+	}
+	active := 0
+	for active > 0 || len(pending) > 0 {
+		if ctx.Err() != nil {
+			break
+		}
+		next := readyPeer()
+		if active == 0 {
+			if next < 0 {
+				break
+			}
+			launch(pending[next])
+			pending = slices.Delete(pending, next, next+1)
+			active++
+			continue
+		}
+		var timer *time.Timer
+		var fallback <-chan time.Time
+		if next >= 0 {
+			delay := logServiceConnectFallbackDelay
+			if deadline, ok := ctx.Deadline(); ok {
+				delay = min(delay, time.Until(deadline)/2)
+			}
+			timer = time.NewTimer(delay)
+			fallback = timer.C
+		}
+		select {
+		case outcome := <-results:
+			stopConnectFallbackTimer(timer)
+			active--
+			consume(outcome)
+		case <-fallback:
+			if ctx.Err() == nil {
+				launch(pending[next])
+				pending = slices.Delete(pending, next, next+1)
+				active++
+			}
+		case <-closeSignal:
+			stopConnectFallbackTimer(timer)
+		case <-ctx.Done():
+			stopConnectFallbackTimer(timer)
+		}
+		if round.winner.client != nil || ctx.Err() != nil {
+			break
+		}
+	}
+	round.waiting = len(pending) > 0
+	cancel()
+	// Drain completed outcomes before handing the remaining clients to their
+	// cleanup owner. A slow transport close must not hold up a successful read.
+drain:
+	for active > 0 {
+		select {
+		case outcome := <-results:
+			active--
+			if parent.Err() != nil && round.winner.client == nil {
+				if outcome.client != nil {
+					unused = append(unused, outcome.client)
+				}
+				continue
+			}
+			consume(outcome)
+		default:
+			break drain
+		}
+	}
+	for _, unusedClient := range unused {
+		go closeUnusedLogClient(unusedClient)
+	}
+	if active > 0 {
+		go func(remaining int) {
+			for i := 0; i < remaining; i++ {
+				if outcome := <-results; outcome.client != nil {
+					go closeUnusedLogClient(outcome.client)
+				}
+			}
+		}(active)
+	}
+	if round.winner.client == nil && parent.Err() != nil {
+		round.err = parent.Err()
+	}
+	return round
+}
+
+func closeUnusedLogClient(c *client) {
+	if err := c.close(); err != nil {
+		logutil.Error("failed to close client", zap.Error(err))
+	}
+}
+
+func (c *managedClient) isRetryableReadError(err error, expired bool) bool {
+	return expired || morpc.IsConnectionError(err) || c.isRetryableError(err) || dragonboat.IsTempError(err)
 }
 
 func (c *managedClient) GetTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {
@@ -524,7 +805,7 @@ func (c *managedClient) prepareClient(ctx context.Context) error {
 	if c.client != nil {
 		return nil
 	}
-	cc, err := newClient(ctx, c.sid, c.cfg)
+	cc, err := newClient(ctx, c.sid, c.cfg, preserveLease)
 	if err != nil {
 		return err
 	}
@@ -544,42 +825,34 @@ func newClient(
 	ctx context.Context,
 	sid string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
-	var c *client
-	var err error
-	// If the discovery address is configured, we used it first.
-	if len(cfg.DiscoveryAddress) > 0 {
-		c, err = connectToLogServiceByReverseProxy(ctx, sid, cfg.DiscoveryAddress, cfg)
-		if c != nil && err == nil {
-			return c, nil
-		}
-	} else if len(cfg.ServiceAddresses) > 0 {
-		c, err = connectToLogService(ctx, sid, cfg.ServiceAddresses, cfg)
-		if c != nil && err == nil {
-			return c, nil
-		}
-	}
+	addresses, err := logServiceAddresses(ctx, sid, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return nil, moerr.NewLogServiceNotReady(ctx)
+	return connectToLogServiceAddresses(ctx, sid, addresses, cfg, mode)
 }
 
-func connectToLogServiceByReverseProxy(
-	ctx context.Context,
-	sid string,
-	discoveryAddress string,
-	cfg ClientConfig,
-) (*client, error) {
-	si, ok, err := GetShardInfo(sid, discoveryAddress, cfg.LogShardID)
-	if err != nil {
-		return nil, err
+func logServiceAddresses(ctx context.Context, sid string, cfg ClientConfig) ([]string, error) {
+	if cfg.DiscoveryAddress != "" {
+		si, ok, err := getShardInfoWithContext(ctx, sid, cfg.DiscoveryAddress, cfg.LogShardID, true)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, moerr.NewLogServiceNotReady(ctx)
+		}
+		return shardInfoReplicaAddresses(si), nil
 	}
-	if !ok {
+	if len(cfg.ServiceAddresses) == 0 {
 		return nil, moerr.NewLogServiceNotReady(ctx)
 	}
-	addresses := shardInfoReplicaAddresses(si)
-	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
+	addresses := slices.Clone(cfg.ServiceAddresses)
+	rand.Shuffle(len(addresses), func(i, j int) {
+		addresses[i], addresses[j] = addresses[j], addresses[i]
+	})
+	return addresses, nil
 }
 
 func shardInfoReplicaAddresses(si ShardInfo) []string {
@@ -596,27 +869,12 @@ func shardInfoReplicaAddresses(si ShardInfo) []string {
 	return addresses
 }
 
-func connectToLogService(
-	ctx context.Context,
-	sid string,
-	targets []string,
-	cfg ClientConfig,
-) (*client, error) {
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	addresses := append([]string{}, targets...)
-	rand.Shuffle(len(addresses), func(i, j int) {
-		addresses[i], addresses[j] = addresses[j], addresses[i]
-	})
-	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
-}
-
 func connectToLogServiceAddress(
 	ctx context.Context,
 	sid string,
 	addr string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
 	pool := &sync.Pool{}
 	pool.New = func() interface{} {
@@ -646,24 +904,13 @@ func connectToLogServiceAddress(
 	}
 	c.addr = addr
 	c.client = cc
-	if cfg.ReadOnly {
-		if err := c.connectReadOnly(ctx); err != nil {
-			if closeErr := c.close(); closeErr != nil {
-				logutil.Error("failed to close the client", zap.Error(closeErr))
-			}
-			return nil, err
-		}
-		return c, nil
+	if cfg.ReadOnly || mode == preserveLease {
+		err = c.connectReadOnly(ctx)
+	} else {
+		err = c.connectReadWrite(ctx)
 	}
-	// TODO: add a test to check whether it works when there is no truncated
-	// LSN known to the logservice.
-	if err := c.connectReadWrite(ctx); err != nil {
-		if closeErr := c.close(); closeErr != nil {
-			logutil.Error("failed to close the client", zap.Error(closeErr))
-		}
-		return nil, err
-	}
-	return c, nil
+	// The caller owns the transport even when the handshake fails.
+	return c, err
 }
 
 type connectResult struct {
@@ -671,37 +918,47 @@ type connectResult struct {
 	err    error
 }
 
+func connectToLogServiceAddressWithTimeout(
+	ctx context.Context, sid, addr string, cfg ClientConfig,
+	mode connectLeaseMode, connect logServiceConnectFn, timeout time.Duration,
+) (*client, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return connect(ctx, sid, addr, cfg, mode)
+}
+
 func connectToLogServiceAddresses(
 	ctx context.Context,
 	sid string,
 	addresses []string,
 	cfg ClientConfig,
+	mode connectLeaseMode,
 ) (*client, error) {
+	if len(addresses) == 0 {
+		return nil, moerr.NewLogServiceNotReady(ctx)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	results := make(chan connectResult, len(addresses))
-	var wg sync.WaitGroup
+	connect := connectToLogServiceAddressFn
+	connectTimeout := logServiceConnectAttemptTimeout
 	launch := func(addr string) {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
-			attemptCtx, attemptCancel := context.WithTimeout(ctx, logServiceConnectAttemptTimeout)
-			c, err := connectToLogServiceAddressFn(attemptCtx, sid, addr, cfg)
-			attemptCancel()
-			if err == nil {
-				select {
-				case results <- connectResult{client: c}:
-				case <-ctx.Done():
-					if closeErr := c.close(); closeErr != nil {
-						logutil.Error("failed to close the client", zap.Error(closeErr))
-					}
+			c, err := connectToLogServiceAddressWithTimeout(ctx, sid, addr, cfg, mode, connect, connectTimeout)
+			results <- connectResult{client: c, err: err}
+		}()
+	}
+	cleanup := func(remaining int) {
+		cancel()
+		if remaining == 0 {
+			return
+		}
+		go func() {
+			for i := 0; i < remaining; i++ {
+				if result := <-results; result.client != nil {
+					go closeUnusedLogClient(result.client)
 				}
-				return
-			}
-			select {
-			case results <- connectResult{err: err}:
-			case <-ctx.Done():
 			}
 		}()
 	}
@@ -709,6 +966,10 @@ func connectToLogServiceAddresses(
 	var lastErr error
 	launched, active := 0, 0
 	for active > 0 || launched < len(addresses) {
+		if err := ctx.Err(); err != nil {
+			cleanup(active)
+			return nil, err
+		}
 		if active == 0 {
 			launch(addresses[launched])
 			launched++
@@ -719,53 +980,39 @@ func connectToLogServiceAddresses(
 		var fallback <-chan time.Time
 		var timer *time.Timer
 		if launched < len(addresses) {
-			timer = time.NewTimer(logServiceConnectFallbackDelay)
+			delay := logServiceConnectFallbackDelay
+			if deadline, ok := ctx.Deadline(); ok {
+				delay = min(delay, time.Until(deadline)/2)
+			}
+			timer = time.NewTimer(delay)
 			fallback = timer.C
 		}
 
 		select {
-		case r := <-results:
+		case result := <-results:
 			stopConnectFallbackTimer(timer)
 			active--
-			if r.client != nil {
-				cancel()
-				wg.Wait()
-				closeUnusedConnectResultClients(results)
-				return r.client, nil
+			if result.err == nil && result.client != nil {
+				cleanup(active)
+				return result.client, nil
 			}
-			lastErr = r.err
+			if result.client != nil {
+				go closeUnusedLogClient(result.client)
+			}
+			lastErr = result.err
 		case <-fallback:
-			launch(addresses[launched])
-			launched++
-			active++
+			if ctx.Err() == nil {
+				launch(addresses[launched])
+				launched++
+				active++
+			}
 		case <-ctx.Done():
 			stopConnectFallbackTimer(timer)
-			cancel()
-			wg.Wait()
-			closeUnusedConnectResultClients(results)
-			if lastErr != nil {
-				return nil, lastErr
-			}
+			cleanup(active)
 			return nil, ctx.Err()
 		}
 	}
-	wg.Wait()
 	return nil, lastErr
-}
-
-func closeUnusedConnectResultClients(results <-chan connectResult) {
-	for {
-		select {
-		case r := <-results:
-			if r.client != nil {
-				if closeErr := r.client.close(); closeErr != nil {
-					logutil.Error("failed to close the client", zap.Error(closeErr))
-				}
-			}
-		default:
-			return
-		}
-	}
 }
 
 func stopConnectFallbackTimer(timer *time.Timer) {
@@ -810,10 +1057,6 @@ func (c *client) truncate(ctx context.Context, lsn Lsn) error {
 		return moerr.NewInvalidInput(ctx, "incompatible client")
 	}
 	return c.doTruncate(ctx, lsn)
-}
-
-func (c *client) getTruncatedLsn(ctx context.Context) (Lsn, error) {
-	return c.doGetTruncatedLsn(ctx)
 }
 
 func (c *client) getTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {
@@ -1041,14 +1284,6 @@ func (c *client) doTruncate(ctx context.Context, lsn Lsn) error {
 	return err
 }
 
-func (c *client) doGetTruncatedLsn(ctx context.Context) (Lsn, error) {
-	resp, _, err := c.request(ctx, pb.GET_TRUNCATE, nil, 0, 0, time.Time{})
-	if err != nil {
-		return 0, err
-	}
-	return resp.LogResponse.Lsn, nil
-}
-
 func (c *client) doGetLatestLsn(ctx context.Context) (Lsn, error) {
 	resp, _, err := c.request(ctx, pb.GET_LATEST_LSN, nil, 0, 0, time.Time{})
 	if err != nil {
@@ -1128,7 +1363,7 @@ func getRPCClient(
 	// to be attempted
 	codec := morpc.NewMessageCodec(sid, mf, codecOpts...)
 	bf := morpc.NewGoettyBasedBackendFactory(codec, backendOpts...)
-	return morpc.NewClient("logservice-client", bf, clientOpts...)
+	return morpc.NewClientWithContext(ctx, "logservice-client", bf, clientOpts...)
 }
 
 func releaseOrphanRPCResponse(message morpc.Message) {
