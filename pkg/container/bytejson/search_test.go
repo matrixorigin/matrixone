@@ -193,13 +193,15 @@ func TestSearchStringPathsVisitsRepeatedRecursiveStateOnce(t *testing.T) {
 }
 
 func TestSearchStringPathsExplicitKeySyntax(t *testing.T) {
-	doc, err := ParseFromByteSlice([]byte(`{"a/b":"x","🧪":"x","你":"x","℘":"x","a·b":"x"}`))
+	doc, err := ParseFromByteSlice([]byte(`{"a/b":"x","🧪":"x","你":"x","℘":"x","a·b":"x","�🧪":"x","�\\ud800":"x"}`))
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		filter, want string
 	}{
 		{`$."a\/b"`, `$."a/b"`},
 		{`$."\ud83e\uddea"`, `$."🧪"`},
+		{`$."\ufffd\ud83e\uddea"`, `$."�🧪"`},
+		{`$."�\\ud800"`, `$."�\\ud800"`},
 		{`$.你`, `$."你"`},
 		{`$.℘`, `$.℘`},
 		{`$.a·b`, `$.a·b`},

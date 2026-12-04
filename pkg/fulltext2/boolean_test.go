@@ -224,14 +224,13 @@ func TestSingleMustPhraseTopK(t *testing.T) {
 		require.Equal(t, clausePhrase, q.must[0].kind)
 		require.True(t, exactPhraseSlots(q.must[0].phrase))
 		for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+			want, err := seg.searchBooleanFull(q, algo, seg.numDocs(), allow, nil)
+			require.NoError(t, err)
+			require.Len(t, want, 2)
 			for _, k := range []int{1, 4} {
-				want, err := seg.searchBooleanFull(q, algo, k, allow, nil)
-				require.NoError(t, err)
-				require.Len(t, want, min(k, 2))
 				got, err := seg.SearchBoolean(q, algo, k, allow, nil)
 				require.NoError(t, err)
-				require.Equal(t, pkslice(want), pkslice(got))
-				require.Equal(t, resultScoreBits(want), resultScoreBits(got))
+				requireExactPhraseTopK(t, got, want, k)
 				if pattern == "+共和国" {
 					for _, bits := range resultScoreBits(got) {
 						require.Zero(t, bits)

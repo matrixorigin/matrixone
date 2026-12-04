@@ -15,14 +15,13 @@
 package bytejson
 
 import (
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"math"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (p *Path) init(subs []subPath) {
@@ -358,7 +357,9 @@ func (pg *pathGenerator) generateKey(legs []subPath, search bool) ([]subPath, bo
 		}
 		key = "\"" + key + "\""
 		if search {
-			if err := jsonv2.Unmarshal(util.UnsafeStringToBytes(key), &key); err != nil {
+			var err error
+			key, err = json.UnquoteUnicodeString(key)
+			if err != nil {
 				return nil, false
 			}
 			if !quoted && !isSearchPathIdentifier(key) {

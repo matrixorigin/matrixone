@@ -17,7 +17,6 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // vectorPreFilterInput is the index search a PRE plan restricts and the scan it reads.
@@ -28,9 +27,6 @@ type vectorPreFilterInput struct {
 	idxColMap map[[2]int32]*plan.Expr
 	pkPos     int32
 	pkType    plan.Type
-	// serializePK matches physical, rather than SQL-equal, primary key values.
-	// IVF uses this for FLOAT and DOUBLE keys in its internal joins and membership.
-	serializePK bool
 	// tableFuncTag and tableFuncNodeID are the index search scan; candidateNodeID is it
 	// or the APPLY over it.
 	tableFuncTag    int32
@@ -45,9 +41,6 @@ type vectorPreFilterInput struct {
 	// annotateRequiredDomain describes the index search scan once its membership runtime
 	// filter is placed; requiredDomain reports MustApply. Nil does nothing.
 	annotateRequiredDomain func(tableFuncNode *plan.Node, requiredDomain bool) error
-	// wrapCandidateInput optionally extends the exact membership result before
-	// fetching the base rows. It returns the new subtree and candidate tag.
-	wrapCandidateInput func(int32) (int32, int32)
 }
 
 // vectorPreFilterReplaySafe reports whether the PRE plan may evaluate the scan's
@@ -67,13 +60,6 @@ func (builder *QueryBuilder) membershipJoinBuildable(vecCtx *vectorSortContext) 
 	node := builder.qry.Nodes[vecCtx.membershipNodeID]
 	return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SEMI &&
 		len(node.Children) == 2 && node.Children[0] == vecCtx.scanNode.NodeId
-}
-
-func (builder *QueryBuilder) vectorPKIdentity(pk *plan.Expr, serialize bool) (*plan.Expr, error) {
-	if !serialize {
-		return pk, nil
-	}
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFunctionName, []*plan.Expr{pk})
 }
 
 // buildVectorPreFilterJoin builds the PRE plan of an index search:
@@ -177,33 +163,34 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		// skip IVF rewrite to avoid wiring stale bindings into join/runtime-filter paths.
 		return 0, false, nil
 	}
-	secondKey, err := builder.vectorPKIdentity(secondPkExpr, in.serializePK)
-	if err != nil {
-		return 0, false, err
-	}
 	secondProjectNodeID := builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
 		Children:    []int32{membershipProducerID},
-		ProjectList: []*plan.Expr{secondKey},
+		ProjectList: []*plan.Expr{secondPkExpr},
 		BindingTags: []int32{secondProjectTag},
 	}, in.ctx)
 
-	candidateKey, err := builder.vectorPKIdentity(GetColExpr(in.pkType, in.tableFuncTag, 0), in.serializePK)
-	if err != nil {
-		return 0, false, err
-	}
-	producerType := in.pkType
-	if in.serializePK {
-		producerType = secondKey.Typ
-	}
-	producerKey := GetColExpr(producerType, secondProjectTag, 0)
 	// membership SEMI join: (vector scan SEMI JOIN second table project)
-	innerJoinOn, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-		DeepCopyExpr(candidateKey), DeepCopyExpr(producerKey),
+	innerJoinOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
+		{
+			Typ: in.pkType,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: in.tableFuncTag,
+					ColPos: 0, // tf.pkid
+				},
+			},
+		},
+		{
+			Typ: in.pkType,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: secondProjectTag,
+					ColPos: 0, // only pk column from second scan
+				},
+			},
+		},
 	})
-	if err != nil {
-		return 0, false, err
-	}
 
 	innerJoinNodeID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_JOIN,
@@ -217,17 +204,37 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		// Don't set Limit/Offset on JOIN - they should be applied after SORT
 	}, in.ctx)
 
-	// Publish the same identity used by the membership join, so its key build
-	// cannot coalesce distinct rows before the reader sees them.
+	// Construct BloomFilter type runtime filter for inner join + table function
 	rfTag := builder.genNewMsgTag()
-	buildSpec := MakeRuntimeFilter(rfTag, false, 0, producerKey, false)
+
+	// build side: primary key from secondScanNode (consistent with BloomFilter build column)
+	buildExpr := &plan.Expr{
+		Typ: in.pkType,
+		Expr: &plan.Expr_Col{
+			Col: &plan.ColRef{
+				RelPos: secondProjectTag,
+				ColPos: 0,
+			},
+		},
+	}
+	buildSpec := MakeRuntimeFilter(rfTag, false, 0, buildExpr, false)
 	buildSpec.UseMembershipFilter = true
 	requiredDomain := vecCtx.hasMembership || in.candidateNodeID == in.tableFuncNodeID
 	buildSpec.MustApply = requiredDomain
 	innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 	innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
-	probeSpec := MakeRuntimeFilter(rfTag, false, 0, DeepCopyExpr(candidateKey), false)
+	// probe side: pkid column from table function
+	probeExpr := &plan.Expr{
+		Typ: in.pkType,
+		Expr: &plan.Expr_Col{
+			Col: &plan.ColRef{
+				RelPos: in.tableFuncTag,
+				ColPos: 0,
+			},
+		},
+	}
+	probeSpec := MakeRuntimeFilter(rfTag, false, 0, probeExpr, false)
 	probeSpec.UseMembershipFilter = true
 	probeSpec.MustApply = requiredDomain
 	tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
@@ -268,29 +275,22 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	}
 
 	// outer join: optimized outer subtree JOIN (inner ivf join)
-	outerKey, err := builder.vectorPKIdentity(outerPkExpr, in.serializePK)
-	if err != nil {
-		return 0, false, err
-	}
-	outerCandidateID := innerJoinNodeID
-	if in.wrapCandidateInput != nil {
-		var outerCandidateTag int32
-		outerCandidateID, outerCandidateTag = in.wrapCandidateInput(outerCandidateID)
-		candidateKey, err = builder.vectorPKIdentity(GetColExpr(in.pkType, outerCandidateTag, 0), in.serializePK)
-		if err != nil {
-			return 0, false, err
-		}
-	}
-	outerOn, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-		outerKey, candidateKey,
+	outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
+		DeepCopyExpr(outerPkExpr),
+		{
+			Typ: in.pkType,
+			Expr: &plan.Expr_Col{
+				Col: &plan.ColRef{
+					RelPos: in.tableFuncTag, // tf pkid from inner join subtree
+					ColPos: 0,
+				},
+			},
+		},
 	})
-	if err != nil {
-		return 0, false, err
-	}
 
 	outerJoinNodeID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_JOIN,
-		Children: []int32{outerScanNodeID, outerCandidateID},
+		Children: []int32{outerScanNodeID, innerJoinNodeID},
 		JoinType: plan.Node_INNER,
 		OnList:   []*Expr{outerOn},
 		// Don't set Limit/Offset on JOIN - they should be applied after SORT

@@ -15,10 +15,10 @@
 package bytejson
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

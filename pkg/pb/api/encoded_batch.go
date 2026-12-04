@@ -16,8 +16,9 @@ package api
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // BatchEncoder writes a batch encoding whose size was fixed when the

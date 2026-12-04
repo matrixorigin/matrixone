@@ -155,11 +155,14 @@ func TestCorruptLoadedDirectoryWithReadableHeader(t *testing.T) {
 				idf := math.Log10(8)
 				want := math.Float32bits(float32(idf * idf))
 				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
-					got, err := idx.SearchQuery([]byte(`+"term"`), true, ParserDefault, algo, 10, nil)
-					require.NoError(t, err)
-					require.Len(t, got, 1)
-					require.Equal(t, int64(100), got[0].Pk)
-					require.Equal(t, want, math.Float32bits(got[0].Score), "scorer %v", algo)
+					for _, pattern := range []string{`+"term"`, `"term"`, "term"} {
+						got, err := idx.SearchQuery([]byte(pattern), pattern != "term", ParserDefault, algo, 10, nil)
+						require.NoError(t, err)
+						require.Len(t, got, 1)
+						require.Equal(t, int64(100), got[0].Pk)
+						require.Equal(t, want, math.Float32bits(got[0].Score), "scorer %v, pattern %s", algo, pattern)
+					}
+					require.Empty(t, tc.seg.SearchPhrase(phr("term"), algo, 10))
 				}
 			})
 		}
