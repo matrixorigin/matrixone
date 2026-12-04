@@ -218,13 +218,12 @@ func TestBuildAlterDataBranchLineageSQL(t *testing.T) {
 
 func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 	for _, sql := range []string{
-		alterDataBranchHistoricalSnapshotSourceSQL("tenant'o", "db'x", "tbl'y", 42),
-		alterDataBranchHistoricalPitrSourceSQL("tenant'o", "db'x", "tbl'y", 42),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("tenant'o", "db'x", 42, 31, true),
+		alterDataBranchHistoricalPitrSourceProbeSQL("tenant'o", "db'x", 42, 31, true),
 	} {
 		require.Contains(t, sql, "account_name = 'tenant''o'")
 		require.Contains(t, sql, "database_name = 'db''x'")
-		require.Contains(t, sql, "table_name = 'tbl''y'")
-		require.Contains(t, sql, "obj_id = 42")
+		require.Contains(t, sql, "obj_id in (42,31)")
 		require.Contains(t, sql, "limit 1 for update")
 	}
 }
@@ -239,13 +238,13 @@ func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *test
 	spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		"", database, table, oldTableID, false,
+		"", database, oldTableID, 0, false,
 	)
 	spyExec.results[snapshotSQL] = newAlterCopyFixedResult(
 		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
 	)
 
-	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, database, table)
+	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, database)
 	require.NoError(t, err)
 	require.True(t, hasHistory)
 	require.NotContains(t, snapshotSQL, "for update")
@@ -306,8 +305,8 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 		table      = "dept"
 	)
 	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	snapshotSQL := alterDataBranchHistoricalSnapshotSourceSQL("", database, table, oldTableID)
-	pitrSQL := alterDataBranchHistoricalPitrSourceSQL("", database, table, oldTableID)
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", database, oldTableID, 0, true)
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", database, oldTableID, 0, true)
 
 	for _, tc := range []struct {
 		name     string
@@ -333,7 +332,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 				t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
 			)
 
-			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 1, database, table)
+			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, database)
 			require.NoError(t, err)
 			require.True(t, lineagePlan.enabled)
 			require.True(t, lineagePlan.preserveHistoricalSource)
@@ -391,7 +390,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 		t, c.proc.Mp(), nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 1, database, table)
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, database)
 	require.NoError(t, err)
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
@@ -1241,10 +1240,10 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	assert.Equal(t, []string{
 		databranchutils.LineageOwnerPublicationLockSQL(),
 		alterDataBranchParticipationSQL(1),
-		alterDataBranchHistoricalSnapshotSourceSQL("", "test", "dept", 1),
-		alterDataBranchHistoricalPitrSourceSQL("", "test", "dept", 1),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, true),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, true),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, false),
 		alterTable.CreateTmpTableSql,
 		alterCopyTestPkNullCheckSQL,
 		alterCopyTestPkDuplicateCheckSQL,

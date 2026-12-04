@@ -268,11 +268,11 @@ func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts
 	return sources, nil
 }
 
-func loadHistoricalDatabaseSnapshotTables(
+func loadHistoricalSnapshotTables(
 	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
-) ([]databranchutils.DatabaseSnapshotTable, error) {
-	var tables []databranchutils.DatabaseSnapshotTable
-	for _, query := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+) ([]databranchutils.HistoricalSnapshotTable, error) {
+	var tables []databranchutils.HistoricalSnapshotTable
+	for _, query := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs) {
 		results, err := historicalLineageQuery(ctx, bh, query)
 		if err != nil {
 			return nil, err
@@ -283,15 +283,19 @@ func loadHistoricalDatabaseSnapshotTables(
 				if err != nil {
 					return nil, err
 				}
-				dbID, err := result.GetUint64(ctx, row, 1)
+				accountID, err := result.GetUint64(ctx, row, 1)
 				if err != nil {
 					return nil, err
 				}
-				tableID, err := result.GetUint64(ctx, row, 2)
+				dbID, err := result.GetUint64(ctx, row, 2)
 				if err != nil {
 					return nil, err
 				}
-				tables = append(tables, databranchutils.DatabaseSnapshotTable{SnapshotTS: ts, DatabaseID: dbID, TableID: tableID})
+				tableID, err := result.GetUint64(ctx, row, 3)
+				if err != nil {
+					return nil, err
+				}
+				tables = append(tables, databranchutils.HistoricalSnapshotTable{SnapshotTS: ts, AccountID: accountID, DatabaseID: dbID, TableID: tableID})
 			}
 		}
 	}
@@ -356,8 +360,8 @@ func compactHistoricalAlterLineageWithBH(
 		func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
 			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
 		},
-		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.DatabaseSnapshotTable, error) {
-			return loadHistoricalDatabaseSnapshotTables(sysCtx, bh, sources, tableIDs)
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.HistoricalSnapshotTable, error) {
+			return loadHistoricalSnapshotTables(sysCtx, bh, sources, tableIDs)
 		},
 	)
 	if err != nil || len(plan.TableIDs) == 0 {

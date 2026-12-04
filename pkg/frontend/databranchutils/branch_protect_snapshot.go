@@ -322,7 +322,7 @@ func computeAlterLineageCompactionPlan(
 func CompleteAlterLineageCompactionPlan(
 	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
 	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
-	loadDatabaseSnapshotTables func([]HistoricalSource, []uint64) ([]DatabaseSnapshotTable, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
 ) (AlterLineageCompactionPlan, error) {
 	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
@@ -361,21 +361,16 @@ func CompleteAlterLineageCompactionPlan(
 	}
 	// Find retired branch generations that a user snapshot can restore.
 	// Their links to current tables can predate the user snapshot.
-	historicalBranches := make(map[uint64]struct{})
-	for _, source := range sources {
-		if _, retired := retiredBranches[source.ObjectID]; retired && source.UserSnapshot && source.Level == "table" {
-			historicalBranches[source.ObjectID] = struct{}{}
-		}
-	}
-	tables, err := loadDatabaseSnapshotTables(sources, slices.Sorted(maps.Keys(retiredBranches)))
+	tables, err := loadSnapshotTables(sources, slices.Sorted(maps.Keys(retiredBranches)))
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}
+	if len(tables) == 0 {
+		return plan, nil
+	}
+	historicalBranches := make(map[uint64]struct{}, len(tables))
 	for _, table := range tables {
 		historicalBranches[table.TableID] = struct{}{}
-	}
-	if len(historicalBranches) == 0 {
-		return plan, nil
 	}
 	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
 }

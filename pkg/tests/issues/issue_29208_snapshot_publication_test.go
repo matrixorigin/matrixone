@@ -163,32 +163,40 @@ func TestIssue29208SnapshotLocksCoverHistoricalScope(t *testing.T) {
 	})
 }
 
-func TestIssue29208HistoricalDatabaseSnapshotKeepsLineage(t *testing.T) {
+func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		cn0, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		cn1, err := cluster.GetCNService(1)
 		require.NoError(t, err)
 		sys := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
-		defer sys.Close()
-		for _, mode := range []string{"explicit", "autocommit"} {
-			t.Run(mode, func(t *testing.T) {
+		t.Cleanup(func() { sys.Close() })
+		for _, tc := range []struct {
+			name, scope string
+			explicit    bool
+		}{
+			{"explicit", "database", true},
+			{"autocommit", "database", false},
+			{"account", "account", false},
+			{"cluster", "cluster", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 				root := sys
 				var worker *sql.DB
-				if mode == "explicit" {
-					const account = "issue29208_historical_owner"
+				if tc.explicit || tc.scope == "account" {
+					account := "issue29208_historical_" + tc.name
 					root = issue29208Tenant(t, ctx, sys, cluster, cn0, account)
 					worker = issue29208OpenTenant(t, account, cn1)
 				} else {
 					worker = openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
 					defer worker.Close()
 				}
-				base := "issue29208_base_" + mode
-				history := "issue29208_history_" + mode
-				recovered := "issue29208_recovered_" + mode
-				snapshot := "issue29208_only_history_" + mode
+				base := "issue29208_base_" + tc.name
+				history := "issue29208_history_" + tc.name
+				recovered := "issue29208_recovered_" + tc.name
+				snapshot := "issue29208_only_history_" + tc.name
 				execSQLRequire(t, ctx, root, "create database "+base)
 				defer issue29208Cleanup(t, root, "drop database "+base)
 				execSQLRequire(t, ctx, root, "create database "+history)
@@ -196,19 +204,23 @@ func TestIssue29208HistoricalDatabaseSnapshotKeepsLineage(t *testing.T) {
 				execSQLRequire(t, ctx, root, "insert into "+base+".source values (1,7)")
 				execSQLRequire(t, ctx, root, "data branch create table "+history+".prior from "+base+".source")
 				execSQLRequire(t, ctx, root, "update "+history+".prior set v=8 where id=1")
-				if mode == "autocommit" {
+				if !tc.explicit {
 					// The snapshot will be younger than this generation, but its
 					// branch still needs the earlier edge to reach the fork.
 					execSQLRequire(t, ctx, root, "alter table "+base+".source modify column v int default 10, algorithm=copy")
 				}
-				execSQLRequire(t, ctx, root, "create snapshot "+snapshot+" for database "+history)
+				scope := tc.scope
+				if scope == "database" {
+					scope += " " + history
+				}
+				execSQLRequire(t, ctx, root, "create snapshot "+snapshot+" for "+scope)
 				defer issue29208Cleanup(t, root, "drop snapshot if exists "+snapshot)
 				execSQLRequire(t, ctx, root, "drop database "+history)
 				execSQLRequire(t, ctx, root, "insert into "+base+".source values (2,9)")
 				syncAuthenticatedClusterCommit(t, ctx, cluster)
 
 				alter := "/* cloud_nonuser */ alter table " + base + ".source modify column v int default 11, algorithm=copy"
-				if mode == "explicit" {
+				if tc.explicit {
 					txn, err := worker.BeginTx(ctx, nil)
 					require.NoError(t, err)
 					defer txn.Rollback()
@@ -221,9 +233,9 @@ func TestIssue29208HistoricalDatabaseSnapshotKeepsLineage(t *testing.T) {
 				syncAuthenticatedClusterCommit(t, ctx, cluster)
 
 				// Dropping an independent snapshot runs lineage compaction while
-				// the remote database snapshot is the sole historical owner.
+				// the named snapshot is the sole historical owner.
 				execSQLRequire(t, ctx, root, "create table "+base+".control(id int primary key)")
-				control := "issue29208_control_" + mode
+				control := "issue29208_control_" + tc.name
 				execSQLRequire(t, ctx, root, "create snapshot "+control+" for table "+base+" control")
 				execSQLRequire(t, ctx, root, "drop snapshot "+control)
 
@@ -241,10 +253,75 @@ func TestIssue29208HistoricalDatabaseSnapshotKeepsLineage(t *testing.T) {
 				require.NoError(t, root.QueryRowContext(ctx,
 					"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='source'", base).Scan(&replacementID))
 				execSQLRequire(t, ctx, root, "drop database "+recovered)
+				if tc.scope != "database" {
+					// This later cut still covers the account or cluster,
+					// but the retired branch is no longer visible in it.
+					later := snapshot + "_after_drop"
+					execSQLRequire(t, ctx, root, "create snapshot "+later+" for "+tc.scope)
+					defer issue29208Cleanup(t, root, "drop snapshot "+later)
+				}
 				execSQLRequire(t, ctx, root, "drop snapshot "+snapshot)
 				var name string
 				require.ErrorIs(t, sys.QueryRowContext(ctx,
 					"select sname from mo_catalog.mo_snapshots where sname=?", databranchutils.BranchSnapshotName(replacementID)).Scan(&name), sql.ErrNoRows)
+			})
+		}
+	})
+}
+
+func TestIssue29208CopyAlterMatchesTableSnapshotIdentity(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIssue29715DB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		defer db.Close()
+		const name = "issue29208_table_identity"
+		execSQLRequire(t, ctx, db, "create database "+name)
+		defer issue29208Cleanup(t, db, "drop database "+name)
+
+		for _, recreated := range []bool{false, true} {
+			table := "same_lineage"
+			if recreated {
+				table = "recreated"
+			}
+			t.Run(table, func(t *testing.T) {
+				relation := name + "." + table
+				snapshot := "issue29208_identity_" + table
+				create := "create table " + relation + "(id int primary key, v int)"
+				execSQLRequire(t, ctx, db, create)
+				execSQLRequire(t, ctx, db, "insert into "+relation+" values(1,7)")
+				execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for table "+name+" "+table)
+				defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
+				if recreated {
+					execSQLRequire(t, ctx, db, "drop table "+relation)
+					execSQLRequire(t, ctx, db, create)
+					execSQLRequire(t, ctx, db, "insert into "+relation+" values(1,9)")
+				} else {
+					execSQLRequire(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
+					newTable := table + "_renamed"
+					execSQLRequire(t, ctx, db, "rename table "+relation+" to "+name+"."+newTable)
+					relation = name + "." + newTable
+				}
+
+				_, err := db.ExecContext(ctx,
+					"alter table "+relation+" drop column v, add column v int default 13, algorithm=copy")
+				if recreated {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'v'")
+				}
+				var value int
+				require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" where id=1").Scan(&value))
+				if recreated {
+					require.Equal(t, 13, value)
+				} else {
+					require.Equal(t, 7, value)
+				}
+				require.NoError(t, db.QueryRowContext(ctx,
+					"select v from "+name+"."+table+" {snapshot='"+snapshot+"'} where id=1").Scan(&value))
+				require.Equal(t, 7, value)
 			})
 		}
 	})
