@@ -235,6 +235,7 @@ func TestHasNewerVersion(t *testing.T) {
 		Name:       "t",
 		Id:         3,
 		Version:    2,
+		Owner:      19,
 		Ts:         timestamp.Timestamp{PhysicalTime: 200},
 	})
 
@@ -250,6 +251,13 @@ func TestHasNewerVersion(t *testing.T) {
 		AccountId: 1, DatabaseId: 2, Name: "t", TableId: 3, Version: 1,
 		Ts: timestamp.Timestamp{PhysicalTime: 300},
 	}))
+	// An owner-only change invalidates the relation even when its schema is unchanged.
+	owner := uint32(0)
+	q := &TableChangeQuery{AccountId: 1, DatabaseId: 2, Name: "t", TableId: 3,
+		Version: 2, Ts: timestamp.Timestamp{PhysicalTime: 100}, Owner: &owner}
+	require.True(t, cc.HasNewerVersion(q))
+	owner = 19
+	require.False(t, cc.HasNewerVersion(q))
 }
 
 func TestHasNewerVersionDetectsDatabaseRecreation(t *testing.T) {

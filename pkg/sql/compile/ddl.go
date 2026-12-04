@@ -1593,6 +1593,11 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 		extra.TruncateOriginSchemaVersion = restored.OriginVersion
 		extra.TruncateOriginLogicalId = dstID
 		createCtx = context.WithValue(createCtx, defines.TableIDKey{}, dstID)
+	} else if id := c.replacementTable; id.LogicalID != 0 {
+		// Only the table being replaced inherits its identity. Its new partition
+		// and index tables are created independently below.
+		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
+		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
 	}
 	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
@@ -3507,31 +3512,28 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
 	if protectQueryPublication {
 		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
 			return err
 		}
 	}
-	oldLogicalId := tableDef.GetLogicalId()
+	identity := rel.GetTableIdentity()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
-		WithInheritedEnums(tree.InheritedEnumTypes(tableDef))
-	if oldLogicalId != 0 {
-		createOpts = createOpts.WithKeepLogicalId(oldLogicalId)
-	}
+		WithInheritedEnums(tree.InheritedEnumTypes(tableDef)).
+		WithReplacementTable(identity)
 	var createExecOpts executor.Options
-	if protectQueryPublication && oldLogicalId != 0 {
+	if protectQueryPublication && identity.LogicalID != 0 {
 		originTableID, originVersion := rel.GetExtraInfo().TableTruncateOrigin(
-			oldLogicalId, tableDef.TblId, tableDef.Version,
+			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
 		)
 		// TRUNCATE and the equivalent DELETE fast path both re-create the
 		// same column set from SHOW CREATE. Other CREATE paths start fresh.
 		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(func(extra *api.SchemaExtra) error {
 			extra.TruncateOriginTableId = originTableID
 			extra.TruncateOriginSchemaVersion = originVersion
-			extra.TruncateOriginLogicalId = oldLogicalId
+			extra.TruncateOriginLogicalId = identity.LogicalID
 			return nil
 		})
 	}

@@ -76,4 +76,32 @@ drop table orphan_db.orphan_t;
 drop database orphan_db;
 -- @session
 drop account ddl_orphan_owner;
+
+-- ALTER must not transfer table ownership to the actor.
+create account alter_owner_acc admin_name admin identified by '111111';
+-- @session:id=13&user=alter_owner_acc:admin&password=111111
+create database owner_db;
+create role owner_r, actor_r;
+grant connect on account * to owner_r, actor_r;
+grant create table on database owner_db to owner_r;
+grant alter table on database owner_db to actor_r;
+create user owner_u identified by '111111' default role owner_r;
+create user actor_u identified by '111111' default role actor_r;
+-- @session
+-- @session:id=14&user=alter_owner_acc:owner_u:owner_r&password=111111
+create table owner_db.items (a int, key idx_a (a));
+insert into owner_db.items values (7);
+-- @session
+-- @session:id=15&user=alter_owner_acc:actor_u:actor_r&password=111111
+drop table owner_db.items;
+alter table owner_db.items add column b int;
+drop table owner_db.items;
+alter table owner_db.items algorithm=copy, add column c int;
+drop table owner_db.items;
+-- @session
+-- @session:id=14&user=alter_owner_acc:owner_u:owner_r&password=111111
+select a from owner_db.items;
+drop table owner_db.items;
+-- @session
+drop account alter_owner_acc;
 set global enable_privilege_cache = on;

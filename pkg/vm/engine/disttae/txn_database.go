@@ -410,13 +410,14 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 		}
 	}
 	txn.tableOps.addCreatedInTxn(tableId, txn.statementID)
-	return db.createWithID(ctx, name, tableId, defs, false, nil)
+	return db.createWithID(ctx, name, tableId, getDDLOwnerRoleId(ctx), defs, false, nil)
 }
 
 func (db *txnDatabase) createWithID(
 	ctx context.Context,
 	name string,
 	tableId uint64,
+	owner uint32,
 	defs []engine.TableDef,
 	useAlterNote bool,
 	extra *api.SchemaExtra,
@@ -428,7 +429,6 @@ func (db *txnDatabase) createWithID(
 	if err != nil {
 		return err
 	}
-	roleId := getDDLOwnerRoleId(ctx)
 	txn := db.getTxn()
 	m := txn.proc.Mp()
 
@@ -455,6 +455,7 @@ func (db *txnDatabase) createWithID(
 		tbl.tableId = tableId
 		tbl.logicalId = logicalId
 		tbl.accountId = accountId
+		tbl.owner = owner
 		tbl.extraInfo = extra
 
 		if tbl.extraInfo == nil {
@@ -555,7 +556,7 @@ func (db *txnDatabase) createWithID(
 		arg := catalog.Table{
 			AccountId:     accountId,
 			UserId:        userId,
-			RoleId:        roleId,
+			RoleId:        owner,
 			DatabaseId:    db.databaseId,
 			DatabaseName:  db.databaseName,
 			TableName:     tbl.tableName,
