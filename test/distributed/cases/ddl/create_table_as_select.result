@@ -205,7 +205,7 @@ table05  ¦  CREATE TABLE `table05` (
   `col3` varchar(10) DEFAULT NULL,
   `col5` tinyint unsigned DEFAULT NULL,
   `col7` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from table05;
 ➤ col1[4,32,0]  ¦  col3[12,-1,0]  ¦  col5[-6,8,0]  ¦  col7[3,38,0]  𝄀
 1  ¦  database  ¦  12  ¦  3232  𝄀
@@ -326,7 +326,7 @@ show create table unique_courses;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 unique_courses  ¦  CREATE TABLE `unique_courses` (
   `course` varchar(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from unique_courses;
 ➤ course[12,-1,0]  𝄀
 Computer Science  𝄀
@@ -341,7 +341,7 @@ unique_courses  ¦  CREATE TABLE `unique_courses` (
   `first_name` varchar(50) DEFAULT NULL,
   `last_name` varchar(50) DEFAULT NULL,
   `course` varchar(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from unique_courses;
 ➤ id[4,32,0]  ¦  first_name[12,-1,0]  ¦  last_name[12,-1,0]  ¦  course[12,-1,0]  𝄀
 1  ¦  John  ¦  Doe  ¦  Computer Science  𝄀
@@ -367,7 +367,7 @@ show create table cast02;
 cast02  ¦  CREATE TABLE `cast02` (
   `col1` double DEFAULT NULL,
   `col2` float DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from cast02;
 ➤ col1[8,54,0]  ¦  col2[7,24,0]  𝄀
 2.617481216E9  ¦  372534.44  𝄀
@@ -416,7 +416,7 @@ show create table cast06;
 cast06  ¦  CREATE TABLE `cast06` (
   `col1` int DEFAULT NULL,
   `col2` bigint DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table cast05;
 drop table cast06;
 drop table if exists time01;
@@ -446,7 +446,7 @@ time03  ¦  CREATE TABLE `time03` (
   `col2` decimal(38,0) DEFAULT NULL,
   `col3` timestamp NULL DEFAULT NULL,
   `col4` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from time03;
 ➤ col2[3,38,0]  ¦  col3[93,64,0]  ¦  col4[3,38,0]  𝄀
 20201212000001  ¦  1997-01-01 10:10:10  ¦  121212  𝄀
@@ -471,7 +471,7 @@ table02  ¦  CREATE TABLE `table02` (
   `col1` int NOT NULL,
   `col2` char(1) DEFAULT 'c',
   `col3` decimal(38,0) NOT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc table02;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
@@ -498,7 +498,7 @@ table05  ¦  CREATE TABLE `table05` (
   `a` int DEFAULT NULL,
   `b` varchar(5) DEFAULT NULL,
   `c` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from table05;
 ➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[4,32,0]  𝄀
 1  ¦  zs1  ¦  101  𝄀
@@ -656,7 +656,7 @@ string05  ¦  CREATE TABLE `string05` (
   `trim(col1)` varchar(65535) DEFAULT NULL,
   `ltrim(col1)` varchar(65535) DEFAULT NULL,
   `rtrim(col1)` varchar(65535) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string05;
 ➤ trim(col1)[12,-1,0]  ¦  ltrim(col1)[12,-1,0]  ¦  rtrim(col1)[12,-1,0]  𝄀
 database system  ¦  database system  ¦    database system  𝄀
@@ -680,7 +680,7 @@ show create table string07;
 string07  ¦  CREATE TABLE `string07` (
   `startswith(col1,  )` bool DEFAULT NULL,
   `endswith(col1,  )` bool DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string07;
 ➤ startswith(col1,  )[-7,1,0]  ¦  endswith(col1,  )[-7,1,0]  𝄀
 1  ¦  0  𝄀
@@ -693,7 +693,7 @@ show create table string08;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 string08  ¦  CREATE TABLE `string08` (
   `hex(col2)` varchar(65535) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string08;
 ➤ hex(col2)[12,-1,0]  𝄀
 32  𝄀
@@ -707,7 +707,7 @@ show create table string09;
 string09  ¦  CREATE TABLE `string09` (
   `substring(col1, 3, 4)` varchar(65535) DEFAULT NULL,
   `reverse(col2)` varchar(65535) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string09;
 ➤ substring(col1, 3, 4)[12,-1,0]  ¦  reverse(col2)[12,-1,0]  𝄀
 data  ¦  2  𝄀
@@ -723,7 +723,7 @@ show create table string11;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 string11  ¦  CREATE TABLE `string11` (
   `bin(col1)` varchar(65535) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string11;
 ➤ bin(col1)[12,-1,0]  𝄀
 10001010001111011111110100101001  𝄀
@@ -747,7 +747,7 @@ show create table string13;
 string13  ¦  CREATE TABLE `string13` (
   `col1` varchar(100) NOT NULL,
   `col2` date NOT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from string13;
 ➤ col1[12,-1,0]  ¦  col2[91,64,0]
 drop table string12;
@@ -794,7 +794,7 @@ show create table time04;
 time04  ¦  CREATE TABLE `time04` (
   `date_add(col2, interval 45 day)` datetime DEFAULT NULL,
   `date_sub(col2, interval 5 day)` datetime DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from time04;
 ➤ date_add(col2, interval 45 day)[93,64,0]  ¦  date_sub(col2, interval 5 day)[93,64,0]  𝄀
 2023-12-26 10:00:01  ¦  2023-11-06 10:00:01  𝄀
@@ -807,7 +807,7 @@ show create table time05;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 time05  ¦  CREATE TABLE `time05` (
   `unix_timestamp(col1)` bigint DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select count(*) from time05;
 ➤ count(*)[-5,64,0]  𝄀
 3
@@ -828,7 +828,7 @@ show create table time07;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 time07  ¦  CREATE TABLE `time07` (
   `timedifferent` time DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from time07;
 ➤ timedifferent[92,64,0]  𝄀
 10:10:10  𝄀
@@ -946,7 +946,7 @@ show create table max_customer;
 max_customer  ¦  CREATE TABLE `max_customer` (
   `customer_id` int DEFAULT NULL,
   `total_amount` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from max_customer;
 ➤ customer_id[4,32,0]  ¦  total_amount[3,38,0]  𝄀
 101  ¦  325
@@ -1017,12 +1017,12 @@ table02  ¦  CREATE TABLE `table02` (
   `col3` decimal(10,2) DEFAULT NULL,
   `col4` date DEFAULT NULL,
   `col5` bool DEFAULT NULL,
-  `col6` enum('apple','banana','orange') DEFAULT NULL,
+  `col6` enum('apple','banana','orange') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `col7` text DEFAULT NULL,
   `col8` timestamp NULL DEFAULT NULL,
   `col9` blob DEFAULT NULL,
   `col10` char(1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from table02;
 ➤ id[4,32,0]  ¦  col1[12,-1,0]  ¦  col2[4,32,0]  ¦  col3[3,10,2]  ¦  col4[91,64,0]  ¦  col5[-7,1,0]  ¦  col6[12,-1,0]  ¦  col7[12,0,0]  ¦  col8[93,64,0]  ¦  col9[12,0,0]  ¦  col10[1,1,0]  𝄀
 1  ¦  Value2  ¦  456  ¦  78.90  ¦  2023-10-24  ¦  0  ¦  banana  ¦  Another text  ¦  2022-01-01 01:01:01  ¦  More binary data  ¦  D  𝄀
@@ -1049,12 +1049,12 @@ table02  ¦  CREATE TABLE `table02` (
   `col3` decimal(10,2) DEFAULT NULL,
   `newcolumn` int DEFAULT NULL,
   `col5` bool DEFAULT NULL,
-  `col6` enum('apple','banana','orange') DEFAULT NULL,
+  `col6` enum('apple','banana','orange') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `col7` text DEFAULT NULL,
   `col8` timestamp NULL DEFAULT NULL,
   `col9` blob DEFAULT NULL,
   `col10` char(1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table table02 modify column newcolumn bigint;
 desc table02;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
@@ -1201,7 +1201,7 @@ oj01  ¦  CREATE TABLE `oj01` (
   `col1` int DEFAULT NULL,
   `col2` char(3) DEFAULT NULL,
   `a2` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from oj01;
 ➤ col1[4,32,0]  ¦  col2[1,3,0]  ¦  a2[4,32,0]  𝄀
 10  ¦  aaa  ¦  10  𝄀
@@ -1215,7 +1215,7 @@ oj02  ¦  CREATE TABLE `oj02` (
   `col1` int DEFAULT NULL,
   `col2` char(3) DEFAULT NULL,
   `a2` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from oj02;
 ➤ col1[4,32,0]  ¦  col2[1,3,0]  ¦  a2[4,32,0]  𝄀
 20  ¦  zzz  ¦  10  𝄀
@@ -1292,7 +1292,7 @@ show create table test02;
 test02  ¦  CREATE TABLE `test02` (
   `col1` int NOT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc test02;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  
@@ -1305,7 +1305,7 @@ show create table test03;
 test03  ¦  CREATE TABLE `test03` (
   `col2` decimal(38,0) DEFAULT NULL,
   UNIQUE KEY `col2` (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc test03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col2  ¦  DECIMAL(38,0)  ¦  YES  ¦  UNI  ¦  null  ¦    ¦  
@@ -1320,7 +1320,7 @@ test04  ¦  CREATE TABLE `test04` (
   `col1` int DEFAULT NULL,
   `col3` varchar(50) DEFAULT NULL,
   KEY `col1` (`col1`,`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from test04;
 ➤ col2[12,-1,0]  ¦  col1[4,32,0]  ¦  col3[12,-1,0]  𝄀
 null  ¦  1  ¦  3224332r32r  𝄀
@@ -1334,7 +1334,7 @@ test05  ¦  CREATE TABLE `test05` (
   `col1` int NOT NULL,
   `col2` decimal(38,0) NOT NULL,
   PRIMARY KEY (`col1`,`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from test05;
 ➤ col1[4,32,0]  ¦  col2[3,38,0]  𝄀
 1  ¦  3242434  𝄀
@@ -1349,7 +1349,7 @@ test01  ¦  CREATE TABLE `test01` (
   `newCol` int DEFAULT NULL,
   `col2` decimal(38,0) DEFAULT NULL,
   `col3` varchar(50) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table if exists test06;
 create table test06 (col1 int not null default 100) as select col1 from test01;
 invalid input: column col1 does not exist
@@ -1376,7 +1376,7 @@ prepare01  ¦  CREATE TABLE `prepare01` (
   `col1` int NOT NULL,
   `col2` char(1) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from prepare01;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
@@ -1389,7 +1389,7 @@ show create table prepare02;
 prepare02  ¦  CREATE TABLE `prepare02` (
   `col1` int NOT NULL,
   `col2` char(1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from prepare02;
 ➤ col1[4,32,0]  ¦  col2[1,1,0]  𝄀
 1  ¦  a  𝄀
@@ -1409,7 +1409,7 @@ prepare03  ¦  CREATE TABLE `prepare03` (
   `col3` char(1) DEFAULT NULL,
   `col1` int DEFAULT NULL,
   `col2` char(1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table prepare01;
 drop table prepare02;
 drop table prepare03;
@@ -1455,7 +1455,7 @@ show create table max_customer;
 max_customer  ¦  CREATE TEMPORARY TABLE `max_customer` (
   `customer_id` int DEFAULT NULL,
   `total_amount` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from max_customer;
 ➤ customer_id[4,32,0]  ¦  total_amount[3,38,0]  𝄀
 101  ¦  325
@@ -1694,7 +1694,7 @@ test01  ¦  CREATE TABLE `test01` (
   `col8` bigint unsigned DEFAULT NULL,
   `col9` float DEFAULT NULL,
   `col10` double DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create publication publication01 database test account all;
 show publications;
 ➤ publication[12,0,0]  ¦  database[12,0,0]  ¦  tables[1111,0,0]  ¦  sub_account[1111,0,0]  ¦  subscribed_accounts[1111,0,0]  ¦  create_time[93,0,0]  ¦  update_time[93,0,0]  ¦  comments[1111,0,0]  𝄀
@@ -1753,7 +1753,7 @@ alias02  ¦  CREATE TABLE `alias02` (
   `NewCol` int DEFAULT NULL,
   `col1` int DEFAULT NULL,
   `col2` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from alias02;
 ➤ newcol[4,32,0]  ¦  col1[4,32,0]  ¦  col2[3,38,0]  𝄀
 null  ¦  1  ¦  2  𝄀
@@ -2087,7 +2087,7 @@ agg01  ¦  CREATE TABLE `agg01` (
   `countcol` bigint NOT NULL,
   `maxcol` double DEFAULT NULL,
   `mincol` double DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from agg01;
 ➤ avgcol[8,54,0]  ¦  sumcol[3,38,0]  ¦  countcol[-5,64,0]  ¦  maxcol[8,54,0]  ¦  mincol[8,54,0]  𝄀
 7571.333333333333  ¦  10424  ¦  3  ¦  10.0  ¦  -9392032.0
@@ -2255,7 +2255,7 @@ show create table source_default;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 source_default  ¦  CREATE TABLE `source_default` (
   `v` int NOT NULL DEFAULT 7
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table e (id int primary key, color enum('low','high') not null);
 insert into e values (1,'high');
 create table enum_result as select l.id,e.color from l left join e on l.id=e.id;

@@ -22,7 +22,7 @@ customer_17630  ¦  CREATE TABLE `customer_17630` (
   `c_nationkey` int DEFAULT NULL,
   PRIMARY KEY (`c_custkey`),
   CONSTRAINT `fk_customer_nation_17630` FOREIGN KEY (`c_nationkey`) REFERENCES `nation_17630` (`n_nationkey`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table nation_17630;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 nation_17630  ¦  CREATE TABLE `nation_17630` (
@@ -30,5 +30,5 @@ nation_17630  ¦  CREATE TABLE `nation_17630` (
   `n_regionkey` int DEFAULT NULL,
   PRIMARY KEY (`n_nationkey`),
   CONSTRAINT `fk_nation_region_17630` FOREIGN KEY (`n_regionkey`) REFERENCES `region_17630` (`r_regionkey`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop database issue_17630;

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -42,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -86,6 +89,7 @@ type alterDataBranchLineagePlan struct {
 	preserveHistoricalSource bool
 	cloneTS                  int64
 	fixedCopyTS              bool
+	scopedReplacement        bool
 }
 
 func alterCopySQLAtLineageSnapshot(sql string, plan alterDataBranchLineagePlan) string {
@@ -111,61 +115,63 @@ func alterDataBranchParticipationSQL(oldTableID uint64) string {
 }
 
 func alterDataBranchHistoricalSourceScopeSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
+	accountName string,
+	databaseID, tableID, logicalID uint64,
 ) string {
 	accountName = sqlquote.EscapeString(accountName)
-	databaseName = sqlquote.EscapeString(databaseName)
-	tableName = sqlquote.EscapeString(tableName)
+	object := fmt.Sprintf("obj_id = %d", tableID)
+	if logicalID != 0 && logicalID != tableID {
+		object = fmt.Sprintf("obj_id in (%d,%d)", tableID, logicalID)
+	}
 	return fmt.Sprintf(
 		`(level = 'cluster' or (`+
 			`account_name = '%s' and (`+
 			`level = 'account' or `+
-			`(level = 'database' and database_name = '%s') or `+
-			`(level = 'table' and (obj_id = %d or (database_name = '%s' and table_name = '%s')))`+
+			`(level = 'database' and obj_id = %d) or `+
+			`(level = 'table' and %s)`+
 			`)))`,
-		accountName, databaseName, tableID, databaseName, tableName,
-	)
-}
-
-func alterDataBranchHistoricalSnapshotSourceSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
-) string {
-	return alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		accountName, databaseName, tableName, tableID, true,
+		accountName, databaseID, object,
 	)
 }
 
 func alterDataBranchHistoricalSnapshotSourceProbeSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
+	accountName string,
+	databaseID, tableID, logicalID uint64,
 	forUpdate bool,
 ) string {
 	lockClause := ""
 	if forUpdate {
 		lockClause = " for update"
 	}
-	return fmt.Sprintf(
-		"select 1 from %s.%s where kind = 'user' and %s limit 1%s",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableName, tableID),
-		lockClause,
-	)
+	return databranchutils.HistoricalSnapshotSourceSQL() + " and " +
+		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseID, tableID, logicalID) + lockClause
 }
 
-func alterDataBranchHistoricalPitrSourceSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
-) string {
-	return alterDataBranchHistoricalPitrSourceProbeSQL(
-		accountName, databaseName, tableName, tableID, true,
-	)
+// A table snapshot names the table's identity. Broader snapshots own only
+// the generations present at their captured catalog timestamps.
+func alterCopySnapshotSourceExists(
+	query, historicalQuery alterDataBranchQuery,
+	sql string,
+	tableIDs []uint64,
+	logicalID uint64,
+) (bool, error) {
+	sources, err := readAlterDataBranchSnapshots(query, sql)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(sources, func(source databranchutils.HistoricalSource) bool {
+		return source.Level == "table"
+	}) {
+		return true, nil
+	}
+	lookups := databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, logicalID)
+	slices.Reverse(lookups)
+	return alterDataBranchHistoricalSourceExists(historicalQuery, lookups)
 }
 
 func alterDataBranchHistoricalPitrSourceProbeSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
+	accountName string,
+	databaseID, tableID, logicalID uint64,
 	forUpdate bool,
 ) string {
 	lockClause := ""
@@ -175,7 +181,7 @@ func alterDataBranchHistoricalPitrSourceProbeSQL(
 	return fmt.Sprintf(
 		"select 1 from %s.%s where pitr_status = 1 and %s limit 1%s",
 		catalog.MO_CATALOG, catalog.MO_PITR,
-		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableName, tableID),
+		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseID, tableID, logicalID),
 		lockClause,
 	)
 }
@@ -219,27 +225,47 @@ func (c *Compile) alterTableParticipatesInDataBranch(oldTableID uint64) (bool, e
 }
 
 func (c *Compile) alterTableHasHistoricalBranchSource(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID, databaseID uint64,
+	forPublication bool,
 ) (bool, error) {
-	return alterDataBranchHistoricalSourceExists(
-		func(sql string) (executor.Result, error) {
-			return c.runSqlWithResult(sql, int32(catalog.System_Account))
-		},
-		[]string{
-			alterDataBranchHistoricalSnapshotSourceSQL(
-				c.proc.GetSessionInfo().Account, databaseName, tableName, oldTableID,
-			),
-			alterDataBranchHistoricalPitrSourceSQL(
-				c.proc.GetSessionInfo().Account, databaseName, tableName, oldTableID,
-			),
-		},
+	accountID, err := defines.GetAccountId(c.proc.Ctx)
+	if err != nil {
+		return false, err
+	}
+	account := c.proc.GetSessionInfo().Account
+	return alterCopyHistoricalSourceExists(
+		func(owner uint32, sql string) (executor.Result, error) { return c.runSqlWithResult(sql, int32(owner)) },
+		accountID, account, databaseID, oldTableID, logicalID, forPublication,
 	)
 }
 
+func alterCopyHistoricalSourceExists(
+	query func(uint32, string) (executor.Result, error),
+	accountID uint32, accountName string, databaseID, physicalID, logicalID uint64, forUpdate bool,
+) (bool, error) {
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
+		accountName, databaseID, physicalID, logicalID, forUpdate)
+	sys := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
+	tableIDs := []uint64{physicalID}
+	if logicalID != 0 && logicalID != physicalID {
+		tableIDs = append(tableIDs, logicalID)
+	}
+	covered, err := alterCopySnapshotSourceExists(sys, sys, snapshotSQL, tableIDs, logicalID)
+	if err != nil || covered {
+		return covered, err
+	}
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL(accountName, databaseID, physicalID, logicalID, forUpdate)
+	covered, err = alterDataBranchHistoricalSourceExists(sys, []string{pitrSQL})
+	if err != nil || covered || accountID == catalog.System_Account {
+		return covered, err
+	}
+	return alterCopySnapshotSourceExists(func(sql string) (executor.Result, error) {
+		return query(accountID, sql)
+	}, sys, snapshotSQL, tableIDs, logicalID)
+}
+
 func (c *Compile) alterTableHasLatestHistoricalBranchSource(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID, databaseID uint64,
 ) (hasHistory bool, err error) {
 	v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
 	if !ok {
@@ -253,20 +279,17 @@ func (c *Compile) alterTableHasLatestHistoricalBranchSource(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return false, err
+	}
 	accountName := c.proc.GetSessionInfo().Account
 	err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		hasHistory, err = alterDataBranchHistoricalSourceExists(
-			func(sql string) (executor.Result, error) {
-				return txn.Exec(sql, executor.StatementOption{}.WithAccountID(catalog.System_Account))
+		hasHistory, err = alterCopyHistoricalSourceExists(
+			func(owner uint32, sql string) (executor.Result, error) {
+				return txn.Exec(sql, executor.StatementOption{}.WithAccountID(owner))
 			},
-			[]string{
-				alterDataBranchHistoricalSnapshotSourceProbeSQL(
-					accountName, databaseName, tableName, oldTableID, false,
-				),
-				alterDataBranchHistoricalPitrSourceProbeSQL(
-					accountName, databaseName, tableName, oldTableID, false,
-				),
-			},
+			accountID, accountName, databaseID, oldTableID, logicalID, false,
 		)
 		return err
 	}, executor.Options{}.WithAccountID(catalog.System_Account))
@@ -274,28 +297,344 @@ func (c *Compile) alterTableHasLatestHistoricalBranchSource(
 }
 
 func (c *Compile) lockDataBranchLineageOwnerPublication() error {
-	return databranchutils.LockLineageOwnerPublication(func(sql string) error {
-		return c.runSqlWithAccountId(sql, int32(catalog.System_Account))
+	_, err := c.lockLineagePublication(lock.LockMode_Exclusive, false)
+	return err
+}
+
+// lockLineagePublication fences snapshot and PITR publishers. An exact lock
+// lets the owner promote an existing shared hold before the catalog write.
+func (c *Compile) lockLineagePublication(mode lock.LockMode, advanceSnapshot bool) (int64, error) {
+	var publicationTS int64
+	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		var err error
+		publicationTS, err = c.lockLineagePublicationRow(mode, advanceSnapshot)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if mode == lock.LockMode_Exclusive {
+		// The write also serializes concurrent optimistic snapshot/PITR owners.
+		return publicationTS, databranchutils.LockLineageOwnerPublication(func(sql string) error {
+			return c.runSqlWithAccountId(sql, int32(catalog.System_Account))
+		})
+	}
+	return publicationTS, nil
+}
+
+func (c *Compile) lockLineagePublicationRow(mode lock.LockMode, advanceSnapshot bool) (int64, error) {
+	ctx := defines.AttachAccountId(c.proc.Ctx, catalog.System_Account)
+	db, err := c.e.Database(ctx, catalog.MO_CATALOG, c.proc.GetTxnOperator())
+	if err != nil {
+		return 0, err
+	}
+	registry, err := db.Relation(ctx, catalog.MO_FEATURE_REGISTRY, nil)
+	if err != nil {
+		return 0, err
+	}
+	keys := batch.NewWithSize(1)
+	keys.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	defer keys.Vecs[0].Free(c.proc.Mp())
+	if err = vector.AppendBytes(keys.Vecs[0], []byte(databranchutils.LineageOwnerFeatureCode), false, c.proc.Mp()); err != nil {
+		return 0, err
+	}
+	if err = lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+		registry, keys, *keys.Vecs[0].GetType(), mode); err != nil {
+		return 0, err
+	}
+	var publicationTS int64
+	if advanceSnapshot {
+		publicationTS, err = c.advanceAlterDataBranchLineageSnapshot()
+		if err != nil {
+			return 0, err
+		}
+	}
+	current, err := db.Relation(ctx, catalog.MO_FEATURE_REGISTRY, nil)
+	if err != nil {
+		return 0, err
+	}
+	if current.GetTableID(ctx) != registry.GetTableID(ctx) {
+		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return publicationTS, nil
+}
+
+func alterCopyCatalogIDList(values []uint64) string {
+	ids := make([]string, len(values))
+	for i, id := range values {
+		ids[i] = strconv.FormatUint(id, 10)
+	}
+	return strings.Join(ids, ",")
+}
+
+// Match each historical owner at the cut where its catalog contains a
+// table from the lineage. A later snapshot of the same scope can be empty.
+func alterCopyHistoricalSnapshotScope(tables []databranchutils.HistoricalSnapshotTable) string {
+	if len(tables) == 0 {
+		return ""
+	}
+	byAccount := make(map[uint64][]int64)
+	byDatabase := make(map[uint64][]int64)
+	for _, table := range tables {
+		byAccount[table.AccountID] = append(byAccount[table.AccountID], table.SnapshotTS)
+		byDatabase[table.DatabaseID] = append(byDatabase[table.DatabaseID], table.SnapshotTS)
+	}
+	var scopes []string
+	for _, scope := range []struct {
+		level string
+		cuts  map[uint64][]int64
+	}{{"account", byAccount}, {"database", byDatabase}} {
+		for _, id := range slices.Sorted(maps.Keys(scope.cuts)) {
+			timestamps := scope.cuts[id]
+			slices.Sort(timestamps)
+			timestamps = slices.Compact(timestamps)
+			values := make([]string, len(timestamps))
+			for i, ts := range timestamps {
+				values[i] = strconv.FormatInt(ts, 10)
+			}
+			scopes = append(scopes, fmt.Sprintf("(level='%s' and obj_id=%d and ts in (%s))", scope.level, id, strings.Join(values, ",")))
+		}
+	}
+	return " or " + strings.Join(scopes, " or ")
+}
+
+func alterCopySnapshotScope(account string, databaseID uint64, tableIDs []uint64, historicalScope string) string {
+	return fmt.Sprintf(
+		"(level='cluster' or (level='account' and account_name=%s) or "+
+			"(level='database' and obj_id=%d) or (level='table' and obj_id in (%s))%s)",
+		sqlquote.String(account), databaseID, alterCopyCatalogIDList(tableIDs), historicalScope,
+	)
+}
+
+func alterCopySnapshotCatalogs(accountID uint32) []uint32 {
+	if accountID == catalog.System_Account {
+		return []uint32{catalog.System_Account}
+	}
+	return []uint32{catalog.System_Account, accountID}
+}
+
+// Plain COPY history stays within the current database. A logical branch
+// records the account where its physical generation was created.
+func (c *Compile) alterCopyHistoricalOwners(
+	dag databranchutils.BranchReclaimDag, tableIDs []uint64, accountID uint32, databaseID uint64,
+) (string, []uint32, error) {
+	catalogs := alterCopySnapshotCatalogs(accountID)
+	otherOwners := make(map[uint32]struct{})
+	mixed := false
+	for _, id := range tableIDs {
+		node, ok := dag.Info[id]
+		if ok && node.ParentTableID != 0 && node.Level != databranchutils.AlterLineageLevel {
+			mixed = true
+			if owner := uint32(node.Creator); owner != catalog.System_Account && owner != accountID {
+				otherOwners[owner] = struct{}{}
+			}
+		}
+	}
+	if !mixed {
+		return "", catalogs, nil
+	}
+	systemQuery := func(sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(catalog.System_Account))
+	}
+	if len(otherOwners) > 0 {
+		others, err := loadLineageSnapshotAccountIDs(systemQuery, nil, slices.Sorted(maps.Keys(otherOwners)))
+		if err != nil {
+			return "", nil, err
+		}
+		catalogs = append(catalogs, others...)
+		slices.Sort(catalogs)
+	}
+	var sources []databranchutils.HistoricalSource
+	for _, owner := range catalogs {
+		matches, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+			return c.runSqlWithResult(sql+fmt.Sprintf(
+				" and ((level='database' and obj_id<>%d) or (level='account' and obj_id<>%d))", databaseID, accountID,
+			), int32(owner))
+		})
+		if err != nil {
+			return "", nil, err
+		}
+		sources = append(sources, matches...)
+	}
+	tables, err := loadAlterDataBranchSnapshotTables(systemQuery, sources, tableIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	return alterCopyHistoricalSnapshotScope(tables), catalogs, nil
+}
+
+func (c *Compile) alterCopySnapshotOwnerExists(
+	catalogs []uint32, predicate string, tableIDs []uint64, logicalID uint64, forUpdate bool,
+) (bool, error) {
+	sql := databranchutils.HistoricalSnapshotSourceSQL() + " and " + predicate
+	if forUpdate {
+		sql += " for update"
+	}
+	historicalQuery := func(sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(catalog.System_Account))
+	}
+	for _, id := range catalogs {
+		covered, err := alterCopySnapshotSourceExists(func(sql string) (executor.Result, error) {
+			return c.runSqlWithResult(sql, int32(id))
+		}, historicalQuery, sql, tableIDs, logicalID)
+		if err != nil || covered {
+			return covered, err
+		}
+	}
+	return false, nil
+}
+
+// Named branch clones lock the same snapshot keys exclusively. An ALTER can
+// share them in bounded exact batches routed to the owning lock service.
+func (c *Compile) lockAlterCopySnapshots(accountID uint32, query string) error {
+	result, err := c.runSqlWithResult(query, int32(accountID))
+	if err != nil {
+		result.Close()
+		return err
+	}
+	defer result.Close()
+	ctx := defines.AttachAccountId(c.proc.Ctx, accountID)
+	db, err := c.e.Database(ctx, catalog.MO_CATALOG, c.proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	owners, err := db.Relation(ctx, catalog.MO_SNAPSHOTS, nil)
+	if err != nil {
+		return err
+	}
+	keys := batch.NewWithSize(1)
+	result.ReadRows(func(rows int, vecs []*vector.Vector) bool {
+		if rows == 0 {
+			return true
+		}
+		keys.SetVector(0, vecs[0])
+		err = lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+			owners, keys, *vecs[0].GetType(), lock.LockMode_Shared)
+		return err == nil
 	})
+	return err
+}
+
+// prepareSharedAlterCopyPublication fences owner creation through the registry
+// lock. Re-read the owners after pinning their exact keys, then leave global
+// expiration to ordinary compaction. The shared path never promotes G to X.
+func (c *Compile) prepareSharedAlterCopyPublication(
+	qry *plan.AlterTable, accountID uint32, oldID, databaseID uint64,
+) (alterDataBranchLineagePlan, error) {
+	lineage := alterDataBranchLineagePlan{scopedReplacement: true}
+	participates, err := c.alterTableParticipatesInDataBranch(oldID)
+	if err != nil {
+		return lineage, err
+	}
+	logicalID := qry.GetTableDef().GetLogicalId()
+	tableIDs := []uint64{oldID}
+	catalogs := alterCopySnapshotCatalogs(accountID)
+	var historicalScope string
+	if participates {
+		dag, err := c.loadAlterDataBranchDAG(false)
+		if err != nil {
+			return lineage, err
+		}
+		tableIDs, _ = dag.LineageComponent(oldID)
+		historicalScope, catalogs, err = c.alterCopyHistoricalOwners(dag, tableIDs, accountID, databaseID)
+		if err != nil {
+			return lineage, err
+		}
+	}
+	if logicalID != 0 && !slices.Contains(tableIDs, logicalID) {
+		tableIDs = append(tableIDs, logicalID)
+	}
+	account := c.proc.GetSessionInfo().Account
+	predicate := alterCopySnapshotScope(account, databaseID, tableIDs, historicalScope)
+	query := fmt.Sprintf("select sname from %s.%s where kind='user' and %s order by sname", catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, predicate)
+	for _, owner := range catalogs {
+		if err := c.lockAlterCopySnapshots(owner, query); err != nil {
+			return lineage, err
+		}
+	}
+	if _, err := c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+		return lineage, err
+	}
+	covered, err := c.alterCopySnapshotOwnerExists(catalogs, predicate, tableIDs, logicalID, false)
+	if err != nil {
+		return lineage, err
+	}
+	if !covered {
+		covered, err = alterDataBranchHistoricalSourceExists(
+			func(sql string) (executor.Result, error) {
+				return c.runSqlWithResult(sql, int32(catalog.System_Account))
+			},
+			[]string{alterDataBranchHistoricalPitrSourceProbeSQL(account, databaseID, oldID, logicalID, false) + " for share"},
+		)
+		if err != nil {
+			return lineage, err
+		}
+	}
+	if !participates {
+		participates, err = c.alterTableParticipatesInDataBranch(oldID)
+		if err != nil {
+			return lineage, err
+		}
+	}
+	lineage.enabled = covered
+	lineage.preserveHistoricalSource = covered
+	if participates {
+		dag, err := c.loadAlterDataBranchDAG(false)
+		if err != nil {
+			return lineage, err
+		}
+		if dag.ComponentHasLiveLogicalBranch(oldID) {
+			opts := c.proc.GetTxnOperator().TxnOptions()
+			return lineage, validateAlterDataBranchLineageTxn(opts.GetByBegin(), opts.GetAutocommit(), true)
+		}
+		// An older owner can refer to a preceding generation under its
+		// former name. Keep the chain until the normal owner-aware reclaim.
+		lineage.enabled = covered || dag.SubtreeHasLiveNode(oldID)
+	}
+	return lineage, validateAlterCopyLineageColumns(qry, lineage)
+}
+
+// alterCopyCurrentSource repeats the source check after an RC snapshot advance.
+// Concurrent CREATEs with a foreign key may change its catalog definition even
+// while the original table's data is locked.
+func alterCopyCurrentSource(ctx context.Context, db engine.Database, planned *plan.TableDef, oldID uint64) (engine.Relation, error) {
+	relation, err := db.Relation(ctx, planned.Name, nil)
+	if err != nil {
+		return nil, err
+	}
+	current := relation.GetTableDef(ctx)
+	if current == nil {
+		return nil, moerr.NewInternalError(ctx, "failed to read source table definition for ALTER COPY")
+	}
+	if relation.GetTableID(ctx) != oldID || current.TblId != planned.TblId || current.Version != planned.Version {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return relation, nil
 }
 
 func (c *Compile) prepareAlterDataBranchLineage(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID, databaseID uint64,
+) (alterDataBranchLineagePlan, error) {
+	return c.inspectAlterDataBranchLineage(oldTableID, logicalID, databaseID, true)
+}
+
+func (c *Compile) inspectAlterDataBranchLineage(
+	oldTableID, logicalID, databaseID uint64,
+	forPublication bool,
 ) (alterDataBranchLineagePlan, error) {
 	participates, err := c.alterTableParticipatesInDataBranch(oldTableID)
 	if err != nil {
 		return alterDataBranchLineagePlan{}, err
 	}
 	hasLiveLineage := false
+	var ownershipDAG databranchutils.BranchReclaimDag
 	if participates {
 		// ALTER-only rows preserve physical history for a snapshot or PITR but
 		// are not logical data branches. Inspect the complete connected
 		// component so an ALTER generation neither triggers a false transaction
 		// restriction nor hides a live logical sibling behind an ancestor.
-		ownershipDAG, dagErr := c.loadAlterDataBranchDAG(false)
-		if dagErr != nil {
-			return alterDataBranchLineagePlan{}, dagErr
+		ownershipDAG, err = c.loadAlterDataBranchDAG(false)
+		if err != nil {
+			return alterDataBranchLineagePlan{}, err
 		}
 		if ownershipDAG.ComponentHasLiveLogicalBranch(oldTableID) {
 			op := c.proc.GetTxnOperator()
@@ -306,21 +645,42 @@ func (c *Compile) prepareAlterDataBranchLineage(
 				return alterDataBranchLineagePlan{}, err
 			}
 		}
-		if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
-			return alterDataBranchLineagePlan{}, err
+		if forPublication {
+			if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
+			ownershipDAG, err = c.loadAlterDataBranchDAG(false)
+			if err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
 		}
-		dag, dagErr := c.loadAlterDataBranchDAG(false)
-		if dagErr != nil {
-			return alterDataBranchLineagePlan{}, dagErr
-		}
-		hasLiveLineage = dag.SubtreeHasLiveNode(oldTableID)
+		hasLiveLineage = ownershipDAG.SubtreeHasLiveNode(oldTableID)
 	}
 	preserveHistoricalSource := false
 	if !hasLiveLineage {
 		if preserveHistoricalSource, err = c.alterTableHasHistoricalBranchSource(
-			oldTableID, databaseName, tableName,
+			oldTableID, logicalID, databaseID, forPublication,
 		); err != nil {
 			return alterDataBranchLineagePlan{}, err
+		}
+		if !preserveHistoricalSource && participates {
+			accountID, err := defines.GetAccountId(c.proc.Ctx)
+			if err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
+			tableIDs, _ := ownershipDAG.LineageComponent(oldTableID)
+			scope, catalogs, err := c.alterCopyHistoricalOwners(ownershipDAG, tableIDs, accountID, databaseID)
+			if err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
+			if logicalID != 0 && !slices.Contains(tableIDs, logicalID) {
+				tableIDs = append(tableIDs, logicalID)
+			}
+			predicate := alterCopySnapshotScope(c.proc.GetSessionInfo().Account, databaseID, tableIDs, scope)
+			preserveHistoricalSource, err = c.alterCopySnapshotOwnerExists(catalogs, predicate, tableIDs, logicalID, forPublication)
+			if err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
 		}
 		if !preserveHistoricalSource {
 			return alterDataBranchLineagePlan{}, nil
@@ -331,6 +691,37 @@ func (c *Compile) prepareAlterDataBranchLineage(
 		enabled:                  true,
 		preserveHistoricalSource: preserveHistoricalSource,
 	}, nil
+}
+
+func (c *Compile) prepareAlterCopyPublication(
+	qry *plan.AlterTable,
+	oldID, databaseID uint64,
+) (alterDataBranchLineagePlan, error) {
+	logicalID := qry.GetTableDef().GetLogicalId()
+	lineage, err := c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID)
+	if err != nil {
+		return lineage, err
+	}
+	if !lineage.enabled {
+		hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID)
+		if err != nil {
+			return lineage, err
+		}
+		lineage.enabled = hasHistory
+		lineage.preserveHistoricalSource = hasHistory
+	}
+	return lineage, validateAlterCopyLineageColumns(qry, lineage)
+}
+
+func validateAlterCopyLineageColumns(qry *plan.AlterTable, lineage alterDataBranchLineagePlan) error {
+	if lineage.enabled {
+		if columnName, replaced := alterCopySameStatementColumnReplacement(qry); replaced {
+			return moerr.NewNotSupportedNoCtxf(
+				"ALTER on a data-branch lineage cannot drop and add column '%s' in the same statement", columnName,
+			)
+		}
+	}
+	return nil
 }
 
 func validateAlterDataBranchLineageTxn(byBegin, autocommit, _ bool) error {
@@ -360,6 +751,10 @@ func loadAlterDataBranchDAGWithQuery(
 	if forUpdate {
 		suffix = " for update"
 	}
+	return loadAlterDataBranchDAGRows(query, suffix)
+}
+
+func loadAlterDataBranchDAGRows(query alterDataBranchQuery, suffix string) (databranchutils.BranchReclaimDag, error) {
 	res, err := query(fmt.Sprintf(
 		"select table_id, p_table_id, clone_ts, creator, level, table_deleted from %s.%s%s",
 		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, suffix,
@@ -446,10 +841,7 @@ func alterDataBranchLineageEdgeSQL() string {
 }
 
 func alterDataBranchSnapshotSourceSQL() string {
-	return fmt.Sprintf(
-		"select ts, level, account_name, database_name, table_name, obj_id from %s.%s where kind = 'user'",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-	)
+	return databranchutils.HistoricalSnapshotSourceSQL()
 }
 
 func alterDataBranchPitrSourceSQL() string {
@@ -504,11 +896,17 @@ func appendAlterDataBranchHistoricalSources(
 	return loadErr
 }
 
-func loadAlterDataBranchHistoricalSourcesWithQuery(
+func loadAlterDataBranchSnapshots(
 	query alterDataBranchQuery,
-	now time.Time,
 ) ([]databranchutils.HistoricalSource, error) {
-	res, err := query(alterDataBranchSnapshotSourceSQL())
+	return readAlterDataBranchSnapshots(query, alterDataBranchSnapshotSourceSQL())
+}
+
+func readAlterDataBranchSnapshots(
+	query alterDataBranchQuery, sql string,
+) ([]databranchutils.HistoricalSource, error) {
+	res, err := query(sql)
+	defer res.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -521,12 +919,49 @@ func loadAlterDataBranchHistoricalSourcesWithQuery(
 		1,
 		&sources,
 	)
-	res.Close()
+	for i := range sources {
+		sources[i].UserSnapshot = true
+	}
+	return sources, err
+}
+
+func loadAlterDataBranchSnapshotTables(
+	query alterDataBranchQuery, sources []databranchutils.HistoricalSource, tableIDs []uint64,
+) ([]databranchutils.HistoricalSnapshotTable, error) {
+	var tables []databranchutils.HistoricalSnapshotTable
+	for _, sql := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, 0) {
+		res, err := query(sql)
+		if err != nil {
+			res.Close()
+			return nil, err
+		}
+		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+			if rows == 0 {
+				return true
+			}
+			timestamps := vector.MustFixedColNoTypeCheck[int64](cols[0])
+			accounts := vector.MustFixedColNoTypeCheck[uint64](cols[1])
+			databases := vector.MustFixedColNoTypeCheck[uint64](cols[2])
+			ids := vector.MustFixedColNoTypeCheck[uint64](cols[3])
+			for i, id := range ids {
+				tables = append(tables, databranchutils.HistoricalSnapshotTable{SnapshotTS: timestamps[i], AccountID: accounts[i], DatabaseID: databases[i], TableID: id})
+			}
+			return true
+		})
+		res.Close()
+	}
+	return tables, nil
+}
+
+func loadAlterDataBranchHistoricalSourcesWithQuery(
+	query alterDataBranchQuery, now time.Time,
+) ([]databranchutils.HistoricalSource, error) {
+	sources, err := loadAlterDataBranchSnapshots(query)
 	if err != nil {
 		return nil, err
 	}
 
-	res, err = query(alterDataBranchPitrSourceSQL())
+	res, err := query(alterDataBranchPitrSourceSQL())
 	if err != nil {
 		return nil, err
 	}
@@ -547,15 +982,64 @@ func loadAlterDataBranchHistoricalSourcesWithQuery(
 	return sources, nil
 }
 
-func (c *Compile) loadAlterDataBranchHistoricalSources(
-	now time.Time,
-) ([]databranchutils.HistoricalSource, error) {
-	return loadAlterDataBranchHistoricalSourcesWithQuery(
-		func(sql string) (executor.Result, error) {
-			return c.runSqlWithResult(sql, int32(catalog.System_Account))
+func loadLineageSnapshotAccountIDs(query alterDataBranchQuery, accounts []string, branchOwners []uint32) ([]uint32, error) {
+	res, err := query(databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
+	if err != nil {
+		res.Close()
+		return nil, err
+	}
+	defer res.Close()
+	var ids []uint32
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows != 0 {
+			for _, id := range vector.MustFixedColNoTypeCheck[int32](cols[0]) {
+				ids = append(ids, uint32(id))
+			}
+		}
+		return true
+	})
+	return ids, nil
+}
+
+func completeAlterLineageCompactionPlan(
+	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
+	now time.Time, query func(uint32, string) (executor.Result, error),
+) (databranchutils.AlterLineageCompactionPlan, error) {
+	systemQuery := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
+	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(systemQuery, now)
+	if err != nil {
+		return databranchutils.AlterLineageCompactionPlan{}, err
+	}
+	loadTenantSnapshots := func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+		ids, err := loadLineageSnapshotAccountIDs(systemQuery, accounts, branchOwners)
+		if err != nil {
+			return nil, err
+		}
+		var local []databranchutils.HistoricalSource
+		for _, id := range ids {
+			snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+				return query(id, sql)
+			})
+			if err != nil {
+				return nil, err
+			}
+			local = append(local, snapshots...)
+		}
+		return local, nil
+	}
+	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.HistoricalSnapshotTable, error) {
+			return loadAlterDataBranchSnapshotTables(systemQuery, sources, tableIDs)
 		},
-		now,
 	)
+}
+
+func (c *Compile) planAlterLineageCompaction(
+	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge, now time.Time,
+) (databranchutils.AlterLineageCompactionPlan, error) {
+	return completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(accountID))
+	})
 }
 
 // compactExpiredAlterDataBranchLineage is ALTER's opportunistic expiry
@@ -578,11 +1062,10 @@ func (c *Compile) compactExpiredAlterDataBranchLineage(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	sources, err := c.loadAlterDataBranchHistoricalSources(now)
+	plan, err := c.planAlterLineageCompaction(dag, edges, now)
 	if err != nil {
 		return err
 	}
-	plan := databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
 		return nil
 	}
@@ -617,16 +1100,29 @@ func (c *Compile) preserveAlterDataBranchLineage(
 	databaseName, tableName string,
 ) error {
 	if !plan.enabled {
+		if plan.scopedReplacement {
+			return nil
+		}
 		participates, err := c.alterTableParticipatesInDataBranch(oldTableID)
 		if err != nil || !participates {
 			return err
 		}
 	}
-	dag, err := c.loadAlterDataBranchDAG(true)
+	var dag databranchutils.BranchReclaimDag
+	var err error
+	if plan.scopedReplacement {
+		// Only the source row supplies the successor's creator and level.
+		// Lock it against reclaim without blocking disjoint components.
+		dag, err = loadAlterDataBranchDAGRows(func(sql string) (executor.Result, error) {
+			return c.runSqlWithResult(sql, int32(catalog.System_Account))
+		}, fmt.Sprintf(" where table_id = %d for update", oldTableID))
+	} else {
+		dag, err = c.loadAlterDataBranchDAG(true)
+	}
 	if err != nil {
 		return err
 	}
-	if !dag.SubtreeHasLiveNode(oldTableID) && !plan.preserveHistoricalSource {
+	if !plan.scopedReplacement && !plan.preserveHistoricalSource && !dag.SubtreeHasLiveNode(oldTableID) {
 		return nil
 	}
 	if !plan.enabled {
@@ -1143,8 +1639,15 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	publicationStarted := false
 	defer func() {
 		cleanup.finish(&err)
+		if publicationStarted && (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
+			moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) {
+			// RC statement retry would repeat the copy while retaining the gate.
+			err = moerr.NewTxnWriteConflictf(c.proc.Ctx, "ALTER COPY publication must restart: %v", err)
+			return
+		}
 		// COPY derives its replacement schema and FK dependencies from the
 		// original plan. A retry after advancing the snapshot must rebuild it.
 		if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
@@ -1261,83 +1764,71 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			lineageSnapshotAdvanced = true
 		}
 	}
-	// The stable row exists even when no owner does. Snapshot and PITR creation
-	// cross the same write barrier before choosing their timestamp and retain
-	// the write through owner publication. Pessimistic transactions wait; an
-	// optimistic write-write loser retries the whole statement.
-	if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
-		return err
-	}
-	lineagePlan, err = c.prepareAlterDataBranchLineage(oldId, dbName, tblName)
-	if err != nil {
-		return err
-	}
-	if !lineagePlan.enabled {
-		var hasLatestHistory bool
-		if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(
-			oldId, dbName, tblName,
-		); err != nil {
+	if lineageSnapshotAdvanced {
+		// Re-resolve after the lock-held snapshot barrier so ordinary ALTER and
+		// lineage ALTER both copy from the exact catalog view just validated.
+		originRel, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId)
+		if err != nil {
 			return err
 		}
-		if hasLatestHistory {
-			lineagePlan.enabled = true
-			lineagePlan.preserveHistoricalSource = true
-		}
 	}
-	if lineagePlan.enabled {
-		if columnName, replaced := alterCopySameStatementColumnReplacement(qry); replaced {
-			return moerr.NewNotSupportedNoCtxf(
-				"ALTER on a data-branch lineage cannot drop and add column '%s' in the same statement",
-				columnName,
-			)
+
+	// The source catalog name, table, and indexes stay locked through commit.
+	// Replica CREATEs with FK endpoints can update other tables' metadata.
+	lineageTxnOpts := lineageTxnOp.TxnOptions()
+	explicit := isExplicitAlterTxn(lineageTxnOpts.GetByBegin(), lineageTxnOpts.GetAutocommit())
+	txnHasWorkspaceHistory := explicit || c.getHaveDDL()
+	independentCopy := lineageSnapshotAdvanced &&
+		qry.TableDef.GetTableType() == catalog.SystemOrdinaryRel &&
+		len(qry.TableDef.Fkeys) == 0 && len(qry.TableDef.RefChildTbls) == 0 && len(qry.CopyTableDef.Fkeys) == 0
+	copyBeforePublication := independentCopy && !txnHasWorkspaceHistory
+
+	// Normal user transactions use the cluster's transaction mode. Limit
+	// shared admission to pessimistic RC user transactions so internal
+	// pessimistic transactions in an optimistic cluster keep the write barrier.
+	sharePublication := independentCopy && explicit && lineageTxnOpts.UserTxn() &&
+		!qry.TableDef.IsTemporary && qry.TableDef.Partition == nil && qry.AlterPartition == nil
+
+	if copyBeforePublication {
+		lineagePlan, err = c.inspectAlterDataBranchLineage(oldId, qry.GetTableDef().GetLogicalId(), qry.GetTableDef().GetDbId(), false)
+		if err != nil {
+			return err
+		}
+		if err = validateAlterCopyLineageColumns(qry, lineagePlan); err != nil {
+			return err
+		}
+	} else if sharePublication {
+		if lineageCloneTS, err = c.lockLineagePublication(lock.LockMode_Shared, true); err != nil {
+			return err
+		}
+		if originRel, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
+			return err
+		}
+		if lineagePlan, err = c.prepareSharedAlterCopyPublication(qry, accountId, oldId, originRel.GetDBID(c.proc.Ctx)); err != nil {
+			return err
+		}
+	} else {
+		if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
+			return err
+		}
+		if lineagePlan, err = c.prepareAlterCopyPublication(qry, oldId, qry.GetTableDef().GetDbId()); err != nil {
+			return err
 		}
 	}
 	if lineagePlan.enabled {
 		if lineageSnapshotAdvanced {
 			lineagePlan.cloneTS = lineageCloneTS
-			// A snapshot hint cannot see this transaction's workspace: it would
-			// lose earlier DML and cannot resolve a generation created by earlier
-			// DDL. The current operator already has the lock-held advanced snapshot
-			// and overlays that workspace, so explicit transactions copy from it.
-			lineageTxnOpts := lineageTxnOp.TxnOptions()
-			txnHasWorkspaceHistory := isExplicitAlterTxn(
-				lineageTxnOpts.GetByBegin(),
-				lineageTxnOpts.GetAutocommit(),
-			) || c.getHaveDDL()
-			lineagePlan.fixedCopyTS = shouldUseFixedAlterCopySnapshot(
-				lineageSnapshotAdvanced,
-				txnHasWorkspaceHistory,
-			)
+			lineagePlan.fixedCopyTS = shouldUseFixedAlterCopySnapshot(lineageSnapshotAdvanced, txnHasWorkspaceHistory)
 		} else {
-			// Optimistic mode has no row-lock snapshot barrier. Its statement
-			// snapshot is nevertheless the exact source view copied by ALTER, so
-			// record that same boundary without adding a MO_TS override.
-			lineagePlan.cloneTS = c.proc.GetTxnOperator().SnapshotTS().PhysicalTime
-		}
-	}
-	if lineageSnapshotAdvanced {
-		// Re-resolve after the lock-held snapshot barrier so ordinary ALTER and
-		// lineage ALTER both copy from the exact catalog view just validated.
-		originRel, err = dbSource.Relation(c.proc.Ctx, tblName, nil)
-		if err != nil {
-			return err
-		}
-		if originRel.GetTableID(c.proc.Ctx) != oldId {
-			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
-		}
-		currentDef := originRel.GetTableDef(c.proc.Ctx)
-		if currentDef == nil {
-			return moerr.NewInternalError(c.proc.Ctx, "failed to read source table definition for ALTER COPY")
-		}
-		if currentDef.TblId != qry.TableDef.TblId || currentDef.Version != qry.TableDef.Version {
-			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+			lineagePlan.cloneTS = lineageTxnOp.SnapshotTS().PhysicalTime
 		}
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnums(tree.InheritedEnumTypes(qry.GetCopyTableDef())).
-		WithReplacementTable(originRel.GetTableIdentity())
+		WithReplacementTable(originRel.GetTableIdentity()).
+		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
@@ -1364,19 +1855,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		return err
 	}
 
-	//5. ISCP: temp table already created pitr and iscp job with temp table name
-	// and we don't want iscp to run with temp table so drop pitr and iscp job with the temp table here
 	newTmpTableDef := newRel.CopyTableDef(c.proc.Ctx)
-	err = DropAllIndexCdcTasks(c, newTmpTableDef, dbName, qry.CopyTableDef.Name)
-	if err != nil {
-		return err
-	}
-
-	// Idxcron: remove index update tasks with temp table id
-	err = DropAllIndexUpdateTasks(c, newTmpTableDef, dbName, qry.CopyTableDef.Name)
-	if err != nil {
-		return err
-	}
 
 	// 6. copy the original table data to the temporary replica table
 	alterCopyOpt, err := c.precheckAlterCopyPkDedup(dbName, tblName, qry)
@@ -1442,6 +1921,41 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		return err
 	}
 
+	if copyBeforePublication {
+		publicationStarted = true
+		publicationTS, publicationErr := c.lockLineagePublication(lock.LockMode_Exclusive, true)
+		if publicationErr != nil {
+			return publicationErr
+		}
+		if _, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
+			return err
+		}
+		publicationPlan, publicationErr := c.prepareAlterCopyPublication(qry, oldId, qry.GetTableDef().GetDbId())
+		if publicationErr != nil {
+			return publicationErr
+		}
+		publicationPlan.cloneTS = lineageCloneTS
+		if publicationPlan.preserveHistoricalSource {
+			// The source and its indexes stayed locked throughout COPY. This
+			// later boundary describes the same data and retains an edge for
+			// a snapshot/PITR created while physical work was in progress.
+			publicationPlan.cloneTS = publicationTS
+		}
+		lineagePlan = publicationPlan
+	}
+
+	if sharePublication {
+		publicationStarted = true
+		// The shared owner gate does not exclude a concurrent incoming FK
+		// catalog update. Validate the prepared source again before swapping.
+		if _, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+			return err
+		}
+		if _, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
+			return err
+		}
+	}
+
 	newId := newRel.GetTableID(c.proc.Ctx)
 	if err = c.preserveAlterDataBranchLineage(
 		lineagePlan, oldId, newId, dbName, tblName,
@@ -1473,12 +1987,13 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	// 7. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
-	if err := c.runSqlWithOptions(
-		dropSql,
-		// ALTER TABLE COPY replaces the source table internally. It is not a
-		// user-visible DROP TABLE, so keep table-level publications unchanged.
-		executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish(),
-	); err != nil {
+	// COPY's private drop retains table-level publications. A replacement
+	// with an already published successor only retires the old lineage row.
+	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+	if lineagePlan.scopedReplacement {
+		dropOpts = dropOpts.WithAlterCopyLineageReplacement()
+	}
+	if err := c.runSqlWithOptions(dropSql, dropOpts); err != nil {
 		c.proc.Error(c.proc.Ctx, "drop original table for alter table",
 			zap.String("databaseName", dbName),
 			zap.String("origin tableName", qry.GetTableDef().Name),
@@ -2354,6 +2869,9 @@ func cloneUnaffectedIndexes(
 			oriIdxObjRef, oriIdxTblDef, err = cctx.Resolve(dbName, oriIdxTblName.IndexTableName, cloneSnapshot)
 			if err != nil {
 				return err
+			}
+			if oriIdxObjRef == nil || oriIdxTblDef == nil {
+				return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 			}
 
 			clonePlan := plan.CloneTable{

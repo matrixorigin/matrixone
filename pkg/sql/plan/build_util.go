@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -49,6 +50,14 @@ import (
 func (builder *QueryBuilder) requiresExactAccountRows(database, table string) bool {
 	return database == catalog.MO_CATALOG && table == catalog.MOAccountTable &&
 		defines.ExactCatalogRows(builder.compCtx.GetProcess().Ctx)
+}
+
+// Shared reads of the catalog snapshot owners or publication gate must route
+// to the owner from the first statement. COPY can reuse that ownership later.
+func (builder *QueryBuilder) requiresExactLockingReadRows(database, table string, mode lock.LockMode) bool {
+	return (mode == lock.LockMode_Shared && database == catalog.MO_CATALOG &&
+		(table == catalog.MO_SNAPSHOTS || table == catalog.MO_FEATURE_REGISTRY)) ||
+		builder.requiresExactAccountRows(database, table)
 }
 
 func estimatedLockRowLimit(builder *QueryBuilder) (float64, bool) {

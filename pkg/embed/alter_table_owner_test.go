@@ -111,6 +111,27 @@ func TestAlterPreservesTableOwner(t *testing.T) {
 		rollback("alter table renamed algorithm=copy, add column discarded int")
 		require.Equal(t, id, identity("renamed", storedOwner))
 
+		// The replacement must preserve both its owner and ENUM's table default
+		// and ordered-member identity across independent ALTER COPY operations.
+		withOwnerHint("create table enum_owned (id int primary key) collate=utf8mb4_general_ci")
+		id = identity("enum_owned", storedOwner)
+		exec("alter table enum_owned algorithm=copy, add column e enum('Alpha','Other')")
+		replaced(id, identity("enum_owned", storedOwner))
+		exec("insert into enum_owned values (1,'alpha')")
+		id = identity("enum_owned", storedOwner)
+		exec("alter table enum_owned algorithm=copy, modify column e enum('Other','Alpha')")
+		replaced(id, identity("enum_owned", storedOwner))
+		exec("alter table enum_owned add column extra enum('Alpha','Other')")
+		exec("update enum_owned set extra='other' where id=1")
+		var label, extra string
+		var ordinal, extraOrdinal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select e,e+0,extra,extra+0 from enum_owned where id=1").Scan(&label, &ordinal, &extra, &extraOrdinal))
+		require.Equal(t, "Alpha", label)
+		require.Equal(t, 2, ordinal)
+		require.Equal(t, "Other", extra)
+		require.Equal(t, 2, extraOrdinal)
+		identity("enum_owned", storedOwner)
+
 		// Zero is a real owner, including when a surrounding DDL supplies a different hint.
 		exec("create table admin_owned (a int)")
 		id = identity("admin_owned", 0)

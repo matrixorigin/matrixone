@@ -1,6 +1,6 @@
 # Covered scalar equality in IVF PRE L2 searches
 
-[Issue #33643](https://github.com/matrixorigin/matrixone/issues/33643) · [PR #33664](https://github.com/matrixorigin/matrixone/pull/33664)
+[Issue #33643](https://github.com/matrixorigin/matrixone/issues/33643) · [PR #33664](https://github.com/matrixorigin/matrixone/pull/33664) · [PR #33839](https://github.com/matrixorigin/matrixone/pull/33839)
 
 ## Planner decision
 
@@ -14,19 +14,23 @@ can reproduce the exact equality. An encoded prefix alone is insufficient.
 The optimization requires explicit PRE, an integer primary key, synchronous
 CPU VECF32 entries, and a finite upper bound on the same L2 expression and
 fixed probe used for ascending rank. The planner must also be able to bind the
-scalar equality again against the same source table. A historical scan, an
-explicit quantization setting with a distance range, or an additional predicate
-keeps its existing execution path. The outer fetch retains the source filters.
+scalar equality again against the same source table. The default and explicit
+float32 encodings both preserve the original VECF32 entries. Historical
+scans, lossy encodings, and additional predicates use their existing paths.
+After the covered search, a row fetch can use the scalar equality without
+reading the vector again to evaluate the L2 bound.
 
 ## Qualification and ranking
 
 * **Native candidates.** The IVF search obtains a score-ordered page from the
-  entries reader. Before accepting a row, it verifies exact PK membership,
+  entries reader. Within a physical block spanning multiple lists, the reader
+  applies the encoded index-version and list prefix before selecting Top-K.
+  Before accepting a row, the caller verifies exact PK membership,
   index version, list membership for a restricted search, and the source
   float32 L2 comparison. It rounds the square root of the squared score to
-  float32 for that comparison and preserves the existing index score for
-  ranking and output. Monotonicity permits stopping at the first out-of-bound
-  score. NULL or invalid scores and an unverified qualifying prefix require
+  float32 for that comparison and for a projected SQL L2 distance. The
+  index score is monotone in the SQL distance, so the first out-of-bound
+  score ends the qualifying prefix. NULL or invalid scores and an unverified qualifying prefix require
   exact SQL evaluation. If the CN denies memory for constructing or checking
   the optional native hint, the same read proceeds through strict SQL.
   If a native entries reader cannot reserve memory to install the hint, it
@@ -45,11 +49,12 @@ keeps its existing execution path. The outer fetch retains the source filters.
   full scalar relation. The left join preserves all ranked rows, including
   a qualifying key outside the collected prefix. Each source primary key
   occurs at most once in the covered equality index.
-* **The 100-row crossover.** PRE searches all lists for at most 100 qualifying
-  keys. When a partial-list probe finds at most 100, a global query looks for a
-  101st. If it finds one, PRE keeps the probed-list result. Otherwise it ranks
-  all global matches. Proving there are fewer than 101 can scan all visible
-  entries.
+* **Probe budget.** PRE counts the distinct keys that satisfy the scalar
+  equality before applying the distance bound. Up to 100 keys use the
+  small-set exact search across all lists. For larger sets, both the native
+  reader and strict SQL search only the requested lists. A selective bound
+  or an empty list can therefore produce a short or empty page. FORCE ranks
+  all qualifying source rows.
 * **Distributed execution.** The outer table function consumes the runtime key set
   on its CN. The scheduler chooses the CNs for the inner entries SQL.
   Candidate reader Top-K gets a serialized `IndexReaderParam.SkipNaN` flag so
@@ -62,9 +67,10 @@ keeps its existing execution path. The outer fetch retains the source filters.
 The PR author chose to retain the covered path for wide, nonunique lookups.
 The same low cardinality estimate can describe both a sparse lookup and a hot
 Wiki file ID. A full 8,192-row block of 768-dimensional float32 vectors holds
-24 MiB of vector data. Avoiding concurrent backfills takes priority here. On
-the warmed 512-key empty lookup that decision cost about 2.5 ms. On the 32K
-Wiki fixture the 100-client runs returned all 800 expected pages with lower
-peak process RSS. Production-scale acceptance in #33643 depends on peak CN
-memory, completed queries and disconnects for two 10,000-query rounds at
-100 clients and 55 GiB per AP CN.
+24 MiB of vector data. Avoiding concurrent backfills takes priority here. The
+original covered-path measurements in #33664 showed about 2.5 ms of extra
+latency on the warmed 512-key empty lookup. On its 32K Wiki fixture, the
+100-client runs returned all 800 expected pages with lower peak process RSS.
+For the probe-limited plan, acceptance in #33643 requires the indexed plan on
+Wiki 10M and two 10,000-query rounds at 100 clients and 55 GiB per AP CN.
+Record peak CN memory, restarts, completed queries, disconnects, QPS and P99.

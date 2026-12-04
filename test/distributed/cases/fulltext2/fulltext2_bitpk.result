@@ -18,7 +18,7 @@ docs  ¦  CREATE TABLE `docs` (
   `body` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT2 `ft`(`body`) WITH PARSER ngram
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select cast(id as unsigned) as id from docs where match(body) against('quick brown fox') order by id;
 ➤ id[-5,64,0]  𝄀
 10

@@ -85,7 +85,7 @@ null    null    8
 2022    4    1
 show create table sales;
 Table    Create Table
-sales    CREATE TABLE `sales` (\n  `year` int DEFAULT NULL,\n  `quarter` int DEFAULT NULL,\n  `amount` int DEFAULT NULL\n)
+sales    CREATE TABLE `sales` (\n  `year` int DEFAULT NULL,\n  `quarter` int DEFAULT NULL,\n  `amount` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from sales;
 year    quarter    amount
 2021    1    100

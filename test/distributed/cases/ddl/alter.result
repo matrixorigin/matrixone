@@ -18,11 +18,11 @@ delete from foreign01 where col3 = 100;
 internal error: Cannot delete or update a parent row: a foreign key constraint fails
 show create table foreign02;
 Table    Create Table
-foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `fk` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n)
+foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `fk` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table foreign02 drop foreign key fk;
 show create table foreign02;
 Table    Create Table
-foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`)\n)
+foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table foreign01;
 drop table foreign02;
 drop table if exists ti1;
@@ -41,10 +41,10 @@ alter table ti1 add constraint fi1 foreign key (b) references ti2(a);
 alter table tm1 add constraint fm1 foreign key (b) references tm2(a);
 show create table ti1;
 Table    Create Table
-ti1    CREATE TABLE `ti1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  CONSTRAINT `fi1` FOREIGN KEY (`b`) REFERENCES `ti2` (`a`) ON DELETE RESTRICT ON UPDATE RESTRICT\n)
+ti1    CREATE TABLE `ti1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  CONSTRAINT `fi1` FOREIGN KEY (`b`) REFERENCES `ti2` (`a`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tm1;
 Table    Create Table
-tm1    CREATE TABLE `tm1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  CONSTRAINT `fm1` FOREIGN KEY (`b`) REFERENCES `tm2` (`a`) ON DELETE RESTRICT ON UPDATE RESTRICT\n)
+tm1    CREATE TABLE `tm1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  CONSTRAINT `fm1` FOREIGN KEY (`b`) REFERENCES `tm2` (`a`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 delete from ti2 where c = 1;
 internal error: Cannot delete or update a parent row: a foreign key constraint fails
 delete from tm2 where c = 1;
@@ -53,10 +53,10 @@ alter table ti1 drop foreign key fi1;
 alter table tm1 drop foreign key fm1;
 show create table ti1;
 Table    Create Table
-ti1    CREATE TABLE `ti1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL\n)
+ti1    CREATE TABLE `ti1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tm1;
 Table    Create Table
-tm1    CREATE TABLE `tm1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL\n)
+tm1    CREATE TABLE `tm1` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 delete from ti2 where c = 1;
 delete from tm2 where c = 1;
 drop table  ti1;
@@ -410,7 +410,7 @@ count(*)
 alter table t4 add unique key `title01`(`col1`);
 show create table t4;
 Table    Create Table
-t4    CREATE TABLE `t4` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n)
+t4    CREATE TABLE `t4` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select count(*) from t4;
 count(*)
 500000
@@ -424,7 +424,7 @@ count(*)
 alter table t5 add unique key `title01`(`col1`) using btree;
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n)
+t5    CREATE TABLE `t5` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select count(*) from t5;
 count(*)
 500000
@@ -474,7 +474,7 @@ insert into test01 values (3, 372.324, '00');
 alter table test01 rename column col1 to newCol;
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `newCol` int DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` varchar(50) DEFAULT NULL\n)
+test01    CREATE TABLE `test01` (\n  `newCol` int DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop database test;
 set global lower_case_table_names = 1;
 drop database if exists test01;
@@ -486,7 +486,7 @@ insert into s3t select result, 2, 12 from generate_series(1, 30000, 1) g;
 alter table s3t modify column b bigint;
 show create table s3t;
 Table    Create Table
-s3t    CREATE TABLE `s3t` (\n  `a` int NOT NULL,\n  `b` bigint NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`)\n)
+s3t    CREATE TABLE `s3t` (\n  `a` int NOT NULL,\n  `b` bigint NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop database test01;
 drop database if exists test;
 create database test;
@@ -516,7 +516,7 @@ id    name    email
 2    Bob    bob@example.com
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `id` int NOT NULL,\n  `name` varchar(80) DEFAULT NULL,\n  `email` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t1    CREATE TABLE `t1` (\n  `id` int NOT NULL,\n  `name` varchar(80) DEFAULT NULL,\n  `email` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table t2 (
 id int primary key,
 name varchar(20) not null,
@@ -532,7 +532,7 @@ id    name    description
 2    Test2    Description2
 show create table t2;
 Table    Create Table
-t2    CREATE TABLE `t2` (\n  `id` int NOT NULL,\n  `name` varchar(80) NOT NULL,\n  `description` varchar(200) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t2    CREATE TABLE `t2` (\n  `id` int NOT NULL,\n  `name` varchar(80) NOT NULL,\n  `description` varchar(200) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table t3 (
 id int primary key,
 col1 varchar(10),
@@ -551,7 +551,7 @@ id    col1    col2    col3
 2    aa    bbbb    cccccc
 show create table t3;
 Table    Create Table
-t3    CREATE TABLE `t3` (\n  `id` int NOT NULL,\n  `col1` varchar(50) DEFAULT NULL,\n  `col2` varchar(100) NOT NULL,\n  `col3` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t3    CREATE TABLE `t3` (\n  `id` int NOT NULL,\n  `col1` varchar(50) DEFAULT NULL,\n  `col2` varchar(100) NOT NULL,\n  `col3` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table t4 (
 id int primary key,
 name varchar(20) not null,
@@ -568,7 +568,7 @@ id    name    email    status
 2    User2    user2@test.com    inactive
 show create table t4;
 Table    Create Table
-t4    CREATE TABLE `t4` (\n  `id` int NOT NULL,\n  `name` varchar(100) NOT NULL,\n  `email` varchar(200) DEFAULT NULL,\n  `status` varchar(10) DEFAULT 'active',\n  PRIMARY KEY (`id`)\n)
+t4    CREATE TABLE `t4` (\n  `id` int NOT NULL,\n  `name` varchar(100) NOT NULL,\n  `email` varchar(200) DEFAULT NULL,\n  `status` varchar(10) DEFAULT 'active',\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table t5 (
 id int primary key,
 content varchar(100)
@@ -582,7 +582,7 @@ id    content
 2    This is a longer content that tests the varchar modification functionality
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 begin;
 alter table t5 rename column content to new_content;
 select mo_ctl('dn', 'flush', 'mo_catalog.mo_columns');
@@ -594,7 +594,7 @@ sleep(0.51)
 commit;
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `new_content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `new_content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table v1 (a int primary key, b int);
 insert into v1 values (1, 1), (2, 1);
 alter table v1 modify column b int unique key; -- dup, join dedup path

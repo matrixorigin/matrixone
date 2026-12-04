@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -156,6 +157,7 @@ type TableSchema struct {
 	AccountID    uint32
 	Columns      []TableColumn // sorted by Position
 	CreateSQL    string        // raw CREATE TABLE from mo_tables.rel_createsql
+	ExtraInfo    string        `json:"-"` // raw mo_tables schema-extra protobuf
 	Comment      string
 	UniqueKeys   []TableUniqueKey
 	PrimaryKey   []string
@@ -475,10 +477,10 @@ func renderCreateTableDDLFull(tableName string, cols []TableColumn, comment stri
 }
 
 func renderCreateTableDDLFullWithForeignKeys(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey) string {
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil, "")
 }
 
-func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string) string {
+func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string, defaultClause string) string {
 	if tableName == "" || len(cols) == 0 {
 		return ""
 	}
@@ -581,6 +583,7 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 		}
 	}
 	sb.WriteString(")")
+	sb.WriteString(defaultClause)
 	if comment != "" {
 		sb.WriteString(" COMMENT=")
 		sb.WriteString(quoteDDLString(comment))
@@ -991,7 +994,46 @@ func RenderCreateTableDDLFromSchema(schema *TableSchema) string {
 			return ""
 		}
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy)
+	defaultClause, err := TableDefaultClause(schema)
+	if err != nil {
+		return ""
+	}
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy, defaultClause)
+}
+
+// TableDefaultClause reads the table default from its authoritative catalog
+// metadata. Old catalog rows have no default and retain the old rendering.
+func TableDefaultClause(schema *TableSchema) (string, error) {
+	if schema == nil || schema.ExtraInfo == "" || schema.ExtraInfo == "NULL" {
+		return "", nil
+	}
+	var extra api.SchemaExtra
+	if err := extra.Unmarshal([]byte(schema.ExtraInfo)); err != nil {
+		return "", err
+	}
+	if unsupported := extra.EnumUnsupportedDefault; unsupported != nil {
+		if extra.DefaultCharset != 0 || (unsupported.Charset == "" && unsupported.Collation == "") {
+			return "", moerr.NewInvalidInputNoCtx("invalid ENUM table default metadata")
+		}
+		clause := ""
+		if unsupported.Charset != "" {
+			clause = " DEFAULT CHARACTER SET " + sqlquote.Ident(unsupported.Charset)
+		}
+		if unsupported.Collation != "" {
+			if clause == "" {
+				clause = " DEFAULT"
+			}
+			clause += " COLLATE " + sqlquote.Ident(unsupported.Collation)
+		}
+		return clause, nil
+	}
+	if extra.DefaultCharset == 0 {
+		return "", nil
+	}
+	if name := types.EnumCollationName(extra.DefaultCharset); name != "" {
+		return " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name, nil
+	}
+	return "", moerr.NewInvalidInputNoCtxf("unknown table default collation %d", extra.DefaultCharset)
 }
 
 func inferBuiltinCatalogLayout(
@@ -1610,6 +1652,7 @@ func cloneTableSchema(schema *TableSchema) *TableSchema {
 		DatabaseName: strings.Clone(schema.DatabaseName),
 		AccountID:    schema.AccountID,
 		CreateSQL:    strings.Clone(schema.CreateSQL),
+		ExtraInfo:    strings.Clone(schema.ExtraInfo),
 		Comment:      strings.Clone(schema.Comment),
 		Partition:    strings.Clone(schema.Partition),
 	}
@@ -3347,6 +3390,7 @@ func buildSchemaFromMoTablesRow(view *LogicalTableView, fullRow []string) *Table
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Comment),
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Constraint),
 		fallbackCatalogColIndex(view, moTablesID, "account_id"),
+		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_ExtraInfo),
 	)
 }
 
@@ -3359,6 +3403,7 @@ func buildSchemaFromMoTablesRowAt(
 	commentIdx int,
 	constraintIdx int,
 	accountIDIdx int,
+	extraInfoIdx int,
 ) *TableSchema {
 	schema := &TableSchema{}
 	dataRow := fullRow[logicalViewDataOffset(view):]
@@ -3388,12 +3433,15 @@ func buildSchemaFromMoTablesRowAt(
 			schema.AccountID = uint32(accountID)
 		}
 	}
+	if extraInfoIdx >= 0 && extraInfoIdx < len(dataRow) {
+		schema.ExtraInfo = strings.Clone(dataRow[extraInfoIdx])
+	}
 	return schema
 }
 
 func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableSchema {
 	tableIDStr := fmt.Sprintf("%d", tableID)
-	try := func(relIDCol, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol int) *TableSchema {
+	try := func(relIDCol, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol, extraInfoCol int) *TableSchema {
 		if relIDCol < 0 {
 			return nil
 		}
@@ -3402,7 +3450,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 			if relIDCol >= len(row) || row[relIDCol] != tableIDStr {
 				continue
 			}
-			return buildSchemaFromMoTablesRowAt(view, fullRow, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol)
+			return buildSchemaFromMoTablesRowAt(view, fullRow, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol, extraInfoCol)
 		}
 		return nil
 	}
@@ -3415,6 +3463,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Comment),
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Constraint),
 		fallbackCatalogColIndex(view, moTablesID, "account_id"),
+		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_ExtraInfo),
 	); schema != nil {
 		return schema
 	}
@@ -3429,6 +3478,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_Comment, match.offset),
 			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_Constraint, match.offset),
 			catalogColIndexForLayout(match.layout, moTablesID, "account_id", match.offset),
+			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_ExtraInfo, match.offset),
 		); schema != nil {
 			return schema
 		}
@@ -3642,7 +3692,7 @@ func findMoTablesConstraint(view *LogicalTableView, tableID uint64) string {
 	return ""
 }
 
-func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView *LogicalTableView, partitionMetadataView ...*LogicalTableView) string {
+func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView *LogicalTableView, partitionMetadataView ...*LogicalTableView) (string, error) {
 	tableName := ""
 	tableComment := ""
 	uniqueKeys := []TableUniqueKey(nil)
@@ -3650,7 +3700,13 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 	foreignKeys := []TableForeignKey(nil)
 	clusterBy := []string(nil)
 	partition := ""
+	defaultClause := ""
 	if moTablesView != nil {
+		var err error
+		defaultClause, err = TableDefaultClause(findTableSchemaFromMoTables(moTablesView, tableID))
+		if err != nil {
+			return "", err
+		}
 		tableName = findTableNameFromMoTables(moTablesView, tableID)
 		tableComment = findTableCommentFromMoTables(moTablesView, tableID)
 		uniqueKeys = findUniqueKeysFromMoTables(moTablesView, tableID)
@@ -3666,11 +3722,11 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 		partition = buildPartitionClauseFromMetadata(partitionMetadataView[0], tableID)
 	}
 	if moColumnsView != nil {
-		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy); ddl != "" {
-			return ddl
+		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause); ddl != "" {
+			return ddl, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func buildCatalogTablesFromMoTablesRows(view *LogicalTableView) []TableCatalogEntry {
@@ -4160,7 +4216,11 @@ func (r *CheckpointReader) ShowCreateTable(
 		partitionMetadataView = view
 	}
 
-	if ddl := createTableDDLFromCatalogViews(tableID, moTablesView, moColumnsView, partitionMetadataView); ddl != "" {
+	ddl, err := createTableDDLFromCatalogViews(tableID, moTablesView, moColumnsView, partitionMetadataView)
+	if err != nil {
+		return "", err
+	}
+	if ddl != "" {
 		return ddl, nil
 	}
 
@@ -5193,7 +5253,7 @@ func buildCreateTableFromMoColumns(view *LogicalTableView, tableID uint64, table
 	if len(tableNames) > 1 && tableNames[1] != "" {
 		tableComment = tableNames[1]
 	}
-	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil)
+	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil, "")
 }
 
 func buildCreateTableFromMoColumnsWithOptions(
@@ -5206,6 +5266,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
+	defaultClause string,
 ) string {
 	if clusterBy == nil {
 		clusterBy = buildClusterByFromMoColumnsRows(view, tableID)
@@ -5217,7 +5278,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	hiddenCol := fallbackCatalogColIndex(view, moColumnsID, "att_is_hidden")
 
 	if relnameIDCol >= 0 && nameCol >= 0 && typCol >= 0 && numCol >= 0 {
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5229,7 +5290,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 		typCol = catalogColIndexForLayout(match.layout, moColumnsID, "atttyp", match.offset)
 		numCol = catalogColIndexForLayout(match.layout, moColumnsID, "attnum", match.offset)
 		hiddenCol = catalogColIndexForLayout(match.layout, moColumnsID, "att_is_hidden", match.offset)
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5247,6 +5308,7 @@ func buildCreateTableFromMoColumnsAt(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
+	defaultClause string,
 	relnameIDCol int,
 	nameCol int,
 	typCol int,
@@ -5258,7 +5320,7 @@ func buildCreateTableFromMoColumnsAt(
 	if len(cols) == 0 {
 		return ""
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause)
 }
 
 func isPrintableSQLType(sqlType string) bool {

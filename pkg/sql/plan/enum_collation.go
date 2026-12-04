@@ -30,8 +30,6 @@ type enumDDLDefault struct {
 }
 
 // The options in this CREATE statement are authoritative for its new columns.
-// 4.2 does not persist table/database collation defaults, so later ALTER must
-// not infer a default from CREATE text or from any preexisting ENUM column.
 func enumCreateTableDefault(options []tree.TableOption) enumDDLDefault {
 	var d enumDDLDefault
 	for _, option := range options {
@@ -43,6 +41,70 @@ func enumCreateTableDefault(options []tree.TableOption) enumDDLDefault {
 		}
 	}
 	return d
+}
+
+func enumTableDefault(ctx CompilerContext, options []tree.TableOption) (uint32, *plan.EnumUnsupportedDefault, error) {
+	fallback := enumCreateTableDefault(options)
+	if fallback.collation == "" && fallback.charset == "" {
+		value, err := ctx.ResolveVariable("collation_server", true, true)
+		if err != nil {
+			return 0, nil, err
+		}
+		name, ok := value.(string)
+		if !ok {
+			return 0, nil, moerr.NewBadConfig(ctx.GetContext(), "collation_server must be a string")
+		}
+		if name == "" {
+			// The 4.2 variable setter has historically accepted an empty
+			// value. Treat it as the built-in server default.
+			name = types.EnumCollationName(types.EnumCollationUTF8Bin)
+		}
+		fallback.collation = name
+	}
+	id, err := resolveEnumColumnCollation(ctx.GetContext(), nil, fallback)
+	if err != nil {
+		return 0, &plan.EnumUnsupportedDefault{Charset: fallback.charset, Collation: fallback.collation}, nil
+	}
+	return id, nil, nil
+}
+
+func enumDefaultForTable(ctx CompilerContext, table *plan.TableDef) (enumDDLDefault, error) {
+	if unsupported := table.GetEnumUnsupportedDefault(); unsupported != nil {
+		if table.GetDefaultCharset() != 0 || (unsupported.Charset == "" && unsupported.Collation == "") {
+			return enumDDLDefault{}, moerr.NewInvalidInput(ctx.GetContext(), "invalid ENUM table default metadata")
+		}
+		return enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation}, nil
+	}
+	id := table.GetDefaultCharset()
+	if id == types.EnumCollationLegacy {
+		// Released tables have no persisted default. Existing columns retain
+		// their identity; newly declared columns use the current server default.
+		var unsupported *plan.EnumUnsupportedDefault
+		var err error
+		id, unsupported, err = enumTableDefault(ctx, nil)
+		if err != nil {
+			return enumDDLDefault{}, err
+		}
+		if unsupported != nil {
+			return enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation}, nil
+		}
+	}
+	if name := types.EnumCollationName(id); name != "" {
+		return enumDDLDefault{collation: name}, nil
+	}
+	return enumDDLDefault{}, moerr.NewInvalidInputf(ctx.GetContext(), "unknown stored table collation %d", id)
+}
+
+func getTableDDLColumnType(ctx CompilerContext, col *tree.ColumnTableDef, table *plan.TableDef) (plan.Type, error) {
+	decl, ok := col.Type.(*tree.T)
+	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
+		return getTypeFromAst(ctx.GetContext(), col.Type)
+	}
+	fallback, err := enumDefaultForTable(ctx, table)
+	if err != nil {
+		return plan.Type{}, err
+	}
+	return getDDLColumnType(ctx.GetContext(), col, fallback)
 }
 
 // getDDLColumnType authors a column definition. Typed reconstruction takes
@@ -100,7 +162,7 @@ func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribut
 		switch opt := attr.(type) {
 		case *tree.AttributeCharset:
 			charsetSpecified = true
-			if !strings.EqualFold(opt.Charset, "utf8mb4") {
+			if !enumUTF8Charset(opt.Charset) {
 				return 0, moerr.NewNotSupportedf(ctx, "ENUM CHARACTER SET %s", opt.Charset)
 			}
 		case *tree.AttributeCollate:
@@ -109,20 +171,32 @@ func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribut
 		}
 	}
 	if !collationSpecified {
-		collation = fallback.collation
-		if collation == "" {
-			return types.EnumCollationLegacy, nil
+		if charsetSpecified {
+			// An explicit charset chooses that charset's default, not the
+			// table default. 4.2 advertises utf8mb4_bin as its default.
+			collation = "utf8mb4_bin"
+		} else if fallback.charset != "" && !enumUTF8Charset(fallback.charset) {
+			return 0, moerr.NewNotSupportedf(ctx, "ENUM CHARACTER SET %s", fallback.charset)
+		} else {
+			collation = fallback.collation
 		}
-		if !charsetSpecified && fallback.charset != "" && !strings.EqualFold(fallback.charset, "utf8mb4") {
-			return 0, moerr.NewNotSupportedf(ctx, "ENUM cannot inherit COLLATE %s with CHARACTER SET %s", collation, fallback.charset)
+		if collation == "" {
+			// 4.2's built-in server collation defaults to utf8mb4_bin.
+			return types.EnumCollationUTF8Bin, nil
 		}
 	}
 	switch strings.ToLower(collation) {
-	case "utf8mb4_bin":
+	case "utf8_bin", "utf8mb4_bin":
 		return types.EnumCollationUTF8Bin, nil
-	case "utf8mb4_general_ci":
+	case "utf8_general_ci", "utf8mb4_general_ci":
 		return types.EnumCollationGeneralCI, nil
 	default:
 		return 0, moerr.NewNotSupportedf(ctx, "ENUM collation %s", collation)
 	}
+}
+
+// 4.2 exposes both UTF-8 charset names as four-byte encodings with the same
+// default and comparison rules; persist their canonical utf8mb4 identity.
+func enumUTF8Charset(name string) bool {
+	return strings.EqualFold(name, "utf8") || strings.EqualFold(name, "utf8mb4")
 }

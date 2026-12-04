@@ -83,7 +83,7 @@ t1  ¦  CREATE TABLE `t1` (
   `c` varchar(30) NOT NULL,
   PRIMARY KEY (`c`),
   KEY `idx1` USING master (`a`,`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name from mo_catalog.mo_indexes mi where name="idx1";
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  𝄀
 idx1  ¦  MULTIPLE  ¦  a  𝄀

@@ -145,7 +145,7 @@ count(*)
 6
 show create table table01;
 Table    Create Table
-table01    CREATE TABLE `table01` (\n  `col1` int DEFAULT NULL,\n  `col2` decimal(6,0) DEFAULT NULL,\n  `col3` varchar(30) DEFAULT NULL\n)
+table01    CREATE TABLE `table01` (\n  `col1` int DEFAULT NULL,\n  `col2` decimal(6,0) DEFAULT NULL,\n  `col3` varchar(30) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop view if exists v01;
 /* cloud_user */create view v01 as select * from table01;
 show create view v01;

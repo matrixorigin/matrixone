@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
@@ -1639,7 +1640,8 @@ func TestCreateTableDDLFromCatalogViews_PrefersMoColumnsOverStaleCreateSQL(t *te
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(12345, moTablesView, moColumnsView)
+	ddl, err := createTableDDLFromCatalogViews(12345, moTablesView, moColumnsView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "CREATE TABLE `t`")
 	assert.Contains(t, ddl, "`a` INT")
 	assert.Contains(t, ddl, "`c` BIGINT")
@@ -1662,7 +1664,9 @@ func TestCreateTableDDLFromCatalogViews_DoesNotFallbackToRelCreateSQL(t *testing
 		},
 	}
 
-	assert.Empty(t, createTableDDLFromCatalogViews(12345, moTablesView, nil))
+	ddl, err := createTableDDLFromCatalogViews(12345, moTablesView, nil)
+	require.NoError(t, err)
+	assert.Empty(t, ddl)
 }
 
 func TestCreateTableDDLFromCatalogViews_DecodesMoColumnTypes(t *testing.T) {
@@ -1688,7 +1692,8 @@ func TestCreateTableDDLFromCatalogViews_DecodesMoColumnTypes(t *testing.T) {
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(333999, moTablesView, moColumnsView)
+	ddl, err := createTableDDLFromCatalogViews(333999, moTablesView, moColumnsView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "CREATE TABLE `parent`")
 	assert.Contains(t, ddl, "`id` INT")
 	assert.Contains(t, ddl, "`code` VARCHAR(20)")
@@ -1768,7 +1773,8 @@ func TestCreateTableDDLFromCatalogViews_IncludesColumnAndTableAttributes(t *test
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(333999, moTablesView, moColumnsView, partitionMetadataView)
+	ddl, err := createTableDDLFromCatalogViews(333999, moTablesView, moColumnsView, partitionMetadataView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "CREATE TABLE `parent`")
 	assert.Contains(t, ddl, "`id` INT NOT NULL")
 	assert.Contains(t, ddl, "`code` VARCHAR(20) NOT NULL")
@@ -1808,7 +1814,8 @@ func TestCreateTableDDLFromCatalogViews_PreservesCompositeClusterByFromMoColumns
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(272528, moTablesView, moColumnsView)
+	ddl, err := createTableDDLFromCatalogViews(272528, moTablesView, moColumnsView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "CREATE TABLE `statement_info`")
 	assert.Contains(t, ddl, "`request_at` DATETIME(6) NOT NULL")
 	assert.Contains(t, ddl, "`account_id` INT UNSIGNED")
@@ -1912,7 +1919,8 @@ func TestCreateTableDDLFromCatalogViews_IncludesForeignKeys(t *testing.T) {
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(101, moTablesView, moColumnsView)
+	ddl, err := createTableDDLFromCatalogViews(101, moTablesView, moColumnsView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "CONSTRAINT `fk_child_cascade_parent` FOREIGN KEY (`parent_id`) REFERENCES `ckp_constraints`.`parent` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT")
 }
 
@@ -2086,7 +2094,8 @@ func TestCreateTableDDLFromCatalogViews_IgnoresMoColumnsPrimaryWithoutConstraint
 		},
 	}
 
-	ddl := createTableDDLFromCatalogViews(334100, moTablesView, moColumnsView)
+	ddl, err := createTableDDLFromCatalogViews(334100, moTablesView, moColumnsView)
+	require.NoError(t, err)
 	assert.Contains(t, ddl, "`id` INT NOT NULL")
 	assert.NotContains(t, ddl, "PRIMARY KEY")
 }
@@ -2227,6 +2236,65 @@ func TestFindTableSchemaFromMoTablesUsesCatalogLayoutFallback(t *testing.T) {
 	assert.Equal(t, "ckp25010_external", got.DatabaseName)
 	assert.Contains(t, got.CreateSQL, "ExParamConst")
 	assert.Contains(t, got.CreateSQL, "filepath")
+}
+
+func TestCheckpointTableDefaultRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		extra   *api.SchemaExtra
+		wantDDL string
+	}{
+		{"supported", &api.SchemaExtra{DefaultCharset: types.EnumCollationGeneralCI}, "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"},
+		{"unsupported", &api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1", Collation: "latin1_swedish_ci"}}, "DEFAULT CHARACTER SET `latin1` COLLATE `latin1_swedish_ci`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.extra.Marshal()
+			require.NoError(t, err)
+			view := &LogicalTableView{
+				Headers: []string{"object", "block", "row", "rel_id", "relname", "reldatabase", "extra_info"},
+				Rows:    [][]string{{"obj", "0", "0", "42", "t", "db", string(raw)}},
+			}
+			schema := findTableSchemaFromMoTables(view, 42)
+			require.NotNil(t, schema)
+			schema.Columns = []TableColumn{{Name: "id", SQLType: "INT", Position: 1}}
+			ddl := RenderCreateTableDDLFromSchema(cloneTableSchema(schema))
+			require.Contains(t, ddl, tc.wantDDL)
+		})
+	}
+	bad := &TableSchema{TableName: "t", Columns: []TableColumn{{Name: "id", SQLType: "INT"}}, ExtraInfo: "\xff"}
+	_, err := TableDefaultClause(bad)
+	require.Error(t, err)
+	require.Empty(t, RenderCreateTableDDLFromSchema(bad))
+}
+
+func TestCheckpointShowCreatePreservesDefault(t *testing.T) {
+	raw, err := (&api.SchemaExtra{DefaultCharset: types.EnumCollationGeneralCI}).Marshal()
+	require.NoError(t, err)
+	tables := &LogicalTableView{
+		Headers: []string{"object", "block", "row", "rel_id", "relname", "reldatabase", "extra_info"},
+		Rows:    [][]string{{"obj", "0", "0", "42", "t", "db", string(raw)}},
+	}
+	columns := &LogicalTableView{
+		Headers: []string{"object", "block", "row", "att_relname_id", "attname", "atttyp", "attnum", "att_is_hidden"},
+		Rows:    [][]string{{"obj", "0", "0", "42", "id", encodedSQLType(t, types.T_int32.ToType()), "1", "0"}},
+	}
+	reader := &CheckpointReader{}
+	reader.SetGetLogicalViewForTest(func(_ *CheckpointReader, id uint64) (*LogicalTableView, error) {
+		switch id {
+		case moTablesID:
+			return tables, nil
+		case moColumnsID:
+			return columns, nil
+		default:
+			return nil, moerr.NewInternalErrorNoCtx("missing catalog view")
+		}
+	})
+	ddl, err := reader.ShowCreateTable(t.Context(), 42, types.BuildTS(10, 0))
+	require.NoError(t, err)
+	require.Contains(t, ddl, "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+	tables.Rows[0][6] = "\xff"
+	_, err = reader.ShowCreateTable(t.Context(), 42, types.BuildTS(10, 0))
+	require.Error(t, err)
 }
 
 func TestRenderCreateTableDDLFromSchema_EnumSetValues(t *testing.T) {
