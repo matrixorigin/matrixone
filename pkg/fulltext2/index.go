@@ -55,8 +55,8 @@ type Index struct {
 	// load-time floor). Mirrors bm25's ComputeLiveness []Membership.
 	liveOrd [][]bool
 
-	// threadsSearch is the degree of parallelism for the multi-segment top-k search
-	// (SearchBoolean), resolved from the fulltext2_threads_search session variable and
+	// threadsSearch is the degree of parallelism for multi-segment top-k searches,
+	// resolved from the fulltext2_threads_search session variable and
 	// baked here once at Load (single-threaded), so it is read-only during the
 	// concurrent search and never races. 0 means use GOMAXPROCS (vectorindex.GetConcurrency).
 	// It is a perf-only hint: any value yields identical results.
@@ -791,14 +791,61 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 
 func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *exactPhraseTopK {
 	top := &exactPhraseTopK{k: min(k, int(idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
-	// Keep phrase traversal serial and share one bounded heap across all segments.
-	// resolve made exactly one ordinal live per PK, so no result dedup is needed.
-	for si, seg := range idx.segments {
-		top.collect(seg, si, slots, func(ord int64) bool {
-			return idx.isLive(si, ord)
-		}, mkAllow(seg, filter))
+	nseg := len(idx.segments)
+	workers := min(nseg, int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
+	if workers <= 1 {
+		for si := range idx.segments {
+			idx.collectExactPhraseSegment(top, si, slots, filter)
+		}
+		return top
+	}
+
+	// Segments and liveness are read-only. Each visit owns its cursors and
+	// filter scratch, and each worker writes only its own bounded heap.
+	partials := make([]exactPhraseTopK, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	var once sync.Once
+	var panicked any
+	for i := range partials {
+		partials[i] = *top
+		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					once.Do(func() { panicked = r })
+				}
+			}()
+			for {
+				si := int(next.Add(1) - 1)
+				if si >= nseg {
+					return
+				}
+				idx.collectExactPhraseSegment(&partials[i], si, slots, filter)
+			}
+		})
+	}
+	wg.Wait()
+	if panicked != nil {
+		panic(panicked)
+	}
+
+	// resolve admits exactly one ordinal per PK. A candidate below its
+	// worker's top k cannot outrank the global top k.
+	*top = partials[0]
+	for _, part := range partials[1:] {
+		top.df += part.df
+		for _, hit := range part.hits {
+			top.offer(hit)
+		}
 	}
 	return top
+}
+
+func (idx *Index) collectExactPhraseSegment(top *exactPhraseTopK, si int, slots []phraseSlot, filter *prefilter) {
+	seg := idx.segments[si]
+	top.collect(seg, si, slots, func(ord int64) bool {
+		return idx.isLive(si, ord)
+	}, mkAllow(seg, filter))
 }
 
 // streamBoolean emits every LIVE, WHERE-admitted boolean match (pk, score) through sink

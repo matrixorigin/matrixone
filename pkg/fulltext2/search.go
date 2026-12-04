@@ -771,14 +771,24 @@ func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLi
 			}
 			factor = bm25Factor(factor, seg.docLen[ord], t.avg)
 		}
-		item := exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor}
-		if len(t.hits) < t.k {
-			heap.Push(&t.hits, item)
-		} else if factor > t.hits[0].rawFactor {
-			t.hits[0] = item
-			heap.Fix(&t.hits, 0)
-		}
+		t.offer(exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor})
 	})
+}
+
+func (t *exactPhraseTopK) offer(hit exactPhraseCandidate) {
+	// Keep the admission check inline for matches that cannot enter the heap.
+	if len(t.hits) < t.k || hit.rawFactor > t.hits[0].rawFactor {
+		t.insert(hit)
+	}
+}
+
+func (t *exactPhraseTopK) insert(hit exactPhraseCandidate) {
+	if len(t.hits) < t.k {
+		heap.Push(&t.hits, hit)
+	} else {
+		t.hits[0] = hit
+		heap.Fix(&t.hits, 0)
+	}
 }
 
 func (t *exactPhraseTopK) booleanResults(segments []*Segment, n int64, weight float32) []Result {
