@@ -16,7 +16,6 @@ package python
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -27,6 +26,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"google.golang.org/grpc"
 )
 

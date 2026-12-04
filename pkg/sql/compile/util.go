@@ -21,7 +21,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -31,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -671,7 +671,7 @@ func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
 	if len(indexAlgoParams) == 0 {
 		return ""
 	}
-	val, err := sonic.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
+	val, err := json.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
 	if err != nil {
 		return ""
 	}

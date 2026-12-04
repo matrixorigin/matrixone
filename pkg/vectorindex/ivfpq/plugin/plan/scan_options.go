@@ -17,8 +17,8 @@ package plan
 import (
 	"strconv"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
@@ -43,7 +43,7 @@ type ScanOptions struct {
 
 // EncodeScanOptions returns the algo_options bytes of opts.
 func EncodeScanOptions(opts ScanOptions) ([]byte, error) {
-	return sonic.Marshal(opts)
+	return json.Marshal(opts)
 }
 
 // DecodeScanOptions returns the ScanOptions of algo_options bytes; empty bytes
@@ -53,7 +53,7 @@ func DecodeScanOptions(data []byte) (ScanOptions, error) {
 	if len(data) == 0 {
 		return opts, nil
 	}
-	if err := sonic.Unmarshal(data, &opts); err != nil {
+	if err := json.Unmarshal(data, &opts); err != nil {
 		return opts, moerr.NewInvalidInputNoCtxf("invalid ivfpq scan options: %v", err)
 	}
 	return opts, nil
@@ -65,7 +65,7 @@ func SearchIndexConfig(algoParams string) (vectorindex.IndexConfig, error) {
 	var idxcfg vectorindex.IndexConfig
 	var param vectorindex.IvfpqParam
 	if len(algoParams) > 0 {
-		if err := sonic.Unmarshal([]byte(algoParams), &param); err != nil {
+		if err := json.Unmarshal([]byte(algoParams), &param); err != nil {
 			return idxcfg, err
 		}
 	}

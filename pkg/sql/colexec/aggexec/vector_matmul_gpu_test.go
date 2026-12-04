@@ -18,7 +18,6 @@ package aggexec
 
 import (
 	"bytes"
-	"encoding/json"
 	"math"
 	"math/rand"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/cuvs"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

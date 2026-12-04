@@ -15,10 +15,10 @@
 package geo
 
 import (
-	"encoding/json"
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
