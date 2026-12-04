@@ -429,3 +429,74 @@ func TestRestoreClusterRemotePublicationLocks(t *testing.T) {
 	require.NoError(t, restore.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name='restore_sub'").Scan(&accounts))
 	require.Zero(t, accounts)
 }
+
+func TestSnapshotSharedReadPreservesExactKeysAcrossLockBatches(t *testing.T) {
+	locks := lockservice.Config{MaxLockRowCount: 2, EnableRemoteLocalProxy: true}
+	cluster := startAccountLockCluster(t, 1, locks, locks)
+	owner, ownerID := openAccountLockSQL(t, cluster, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	exec := func(stmt string) {
+		t.Helper()
+		_, err := owner.ExecContext(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+	exec("create database shared_read")
+	exec("create table shared_read.items (id int primary key, v int)")
+	exec("insert into shared_read.items values (1,7)")
+	for _, name := range []string{"shared_read_a", "shared_read_gap", "shared_read_m", "shared_read_z"} {
+		exec("create snapshot " + name + " for database shared_read")
+	}
+	var tableID uint64
+	require.NoError(t, owner.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables "+
+		"where account_id=0 and reldatabase='mo_catalog' and relname='mo_snapshots'").Scan(&tableID))
+	service := lockservice.GetLockServiceByServiceID(ownerID)
+	bind, err := service.GetLockTableBind(0, tableID)
+	require.NoError(t, err)
+	require.Equal(t, service.GetServiceID(), bind.ServiceID)
+
+	// Start the second CN after the first owns the catalog lock table.
+	require.NoError(t, cluster.StartNewCNService(1))
+	reader, _ := openAccountLockSQL(t, cluster, 1)
+	waitAccountLockCommit(t, cluster, 0, 1)
+
+	tx, err := reader.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "select sname from mo_catalog.mo_snapshots "+
+		"where sname in ('shared_read_a','shared_read_m','shared_read_z') order by sname for share")
+	require.NoError(t, err)
+	defer rows.Close()
+	var selected []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		selected = append(selected, name)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Equal(t, []string{"shared_read_a", "shared_read_m", "shared_read_z"}, selected)
+
+	// Probe a single key on the owner. The SQL optimizer can widen an
+	// ordinary FOR UPDATE independently of the shared locking read.
+	probe := func(name string) error {
+		holder := uuid.New()
+		defer func() { require.NoError(t, service.Unlock(context.Background(), holder[:], timestamp.Timestamp{})) }()
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeStringType([]byte(name))
+		_, err := service.Lock(ctx, tableID, [][]byte{packer.Bytes()}, holder[:], lock.LockOptions{
+			Mode: lock.LockMode_Exclusive, Granularity: lock.Granularity_Row, LockWaitTimeout: 1,
+		}.WithExactRows())
+		return err
+	}
+	require.NoError(t, probe("shared_read_gap"))
+	require.ErrorIs(t, probe("shared_read_a"), lockservice.ErrLockTimeout)
+	require.ErrorIs(t, probe("shared_read_z"), lockservice.ErrLockTimeout)
+
+	_, err = tx.ExecContext(ctx, "alter table shared_read.items modify column v bigint, algorithm=copy")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, probe("shared_read_z"))
+}

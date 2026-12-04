@@ -924,7 +924,8 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 						// lock queue until the holder releases the lock. They no
 						// longer represent wait-for edges and must not participate
 						// in deadlock detection.
-						if !w.isBlocking() {
+						// A promotion waits on the other holders of its row.
+						if !w.isBlocking() || w.isTxn(txnID) {
 							return true
 						}
 						hasDeadLock = !waiters(w.txn, waiterAddress)
