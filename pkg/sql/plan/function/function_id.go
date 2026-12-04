@@ -22,8 +22,8 @@ const (
 // All function IDs
 // Before allocating an ID, check the registries on main and 4.2-dev.
 // Released expressions can retain their numeric function and overload IDs.
-// CI compares the changed registry with the latest 4.2 release and the active peer.
-// To run it locally: bash optools/check-function-registry/ci.sh main origin/main HEAD.
+// Compare the changed registry with the latest 4.2 release and the active peer:
+// bash optools/check-function-registry/ci.sh main origin/main HEAD.
 const (
 	EQUAL              = 0 // =
 	NOT_EQUAL          = 1 // <>
