@@ -834,7 +834,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 							// The parent already owns catalog and index storage locks.
 							// Nested DROP TABLE would take child metadata after the
 							// parent, reversing the order of DML metadata admission.
-							if err := c.dropIndexChildRelation(dbSource, indexdef.IndexTableName, oTableDef.GetIsTemporary()); err != nil {
+							if err := c.dropIndexChildRelation(dbSource, indexdef.IndexTableName); err != nil {
 								return err
 							}
 						}
@@ -2643,9 +2643,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	qry := s.Plan.GetDdl().GetCreateIndex()
-	tempIndexNameMap := map[string]string{}
-	var tempTableSession process.Session
-
 	if qry.GetTableDef().GetIsTemporary() {
 		session := c.proc.GetSession()
 		if session == nil {
@@ -2655,6 +2652,8 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			qry.Table = realName
 			qry.TableDef.Name = realName
 		}
+		// The index definition records the physical child names. Keep these
+		// children owned by the table's DDL and out of the session alias map.
 		indexNameMap := make(map[string]string, len(qry.Index.IndexTables))
 		for _, def := range qry.Index.IndexTables {
 			orig := def.Name
@@ -2669,18 +2668,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			if renamed, ok := indexNameMap[idx.IndexTableName]; ok {
 				idx.IndexTableName = renamed
 			}
-		}
-		tempIndexNameMap = indexNameMap
-		tempTableSession = session
-	}
-	registerTempIndexAliases := func() {
-		if tempTableSession == nil {
-			return
-		}
-		for alias, realName := range tempIndexNameMap {
-			// Register temp index aliases after DDL succeeds, so failed
-			// CREATE INDEX does not leave stale session mappings.
-			tempTableSession.AddTempTable(qry.Database, alias, realName)
 		}
 	}
 	// Serialize the logical catalog owner first. A waiter may have planned
@@ -2727,11 +2714,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(r.GetExtraInfo().FeatureFlag) {
-		if err := s.doCreateIndex(c, qry, dbSource, r); err != nil {
-			return err
-		}
-		registerTempIndexAliases()
-		return nil
+		return s.doCreateIndex(c, qry, dbSource, r)
 	}
 
 	metadata, err := ps.GetPartitionMetadata(
@@ -2755,7 +2738,6 @@ func (s *Scope) CreateIndex(c *Compile) error {
 			return err
 		}
 	}
-	registerTempIndexAliases()
 	return nil
 }
 
@@ -3058,7 +3040,7 @@ func (s *Scope) DropIndex(c *Compile) error {
 
 	//2. drop index table
 	for _, indexTableName := range dropIndexTableNames {
-		if err = c.dropIndexChildRelation(d, indexTableName, oldTableDef.GetIsTemporary()); err != nil {
+		if err = c.dropIndexChildRelation(d, indexTableName); err != nil {
 			return err
 		}
 	}
@@ -3096,17 +3078,12 @@ func (s *Scope) DropIndex(c *Compile) error {
 // dropIndexChildRelation uses the parent's lifecycle ownership, without a
 // second child catalog lock. Both ALTER and standalone DROP INDEX use this
 // sequence; CDC draining remains with their parent index operation.
-func (c *Compile) dropIndexChildRelation(database engine.Database, name string, isTemporary bool) error {
+func (c *Compile) dropIndexChildRelation(database engine.Database, name string) error {
 	if err := maybeDeleteAutoIncrement(c.proc.Ctx, c.proc.GetService(), database, name, c.proc.GetTxnOperator()); err != nil {
 		return err
 	}
 	if err := database.Delete(c.proc.Ctx, name); err != nil {
 		return err
-	}
-	if isTemporary {
-		if session := c.proc.GetSession(); session != nil {
-			session.RemoveTempTableByRealName(name)
-		}
 	}
 	return nil
 }
@@ -3994,12 +3971,12 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	}
 	// Try to remove temp table alias from session if it exists.
 	// tblName is the real name here (because Binder resolved it using the temp name from session if it was an alias).
-	// If tblName is not a temp table (e.g. regular table), this call will just do nothing (scan map and find no match).
+	// A regular table has no matching qualified temporary-table entry.
 	if sess := c.proc.GetSession(); sess != nil {
 		if isTemp {
 			sess.RemoveTempTable(dbName, originTableName)
 		} else {
-			sess.RemoveTempTableByRealName(tblName)
+			sess.RemoveTempTableByRealName(dbName, tblName)
 		}
 	}
 
@@ -4010,12 +3987,6 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 
 		if err := dbSource.Delete(c.proc.Ctx, name); err != nil {
 			return err
-		}
-
-		if isTemp {
-			if sess := c.proc.GetSession(); sess != nil {
-				sess.RemoveTempTableByRealName(name)
-			}
 		}
 
 	}

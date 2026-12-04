@@ -15,6 +15,7 @@
 package trace
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -49,6 +51,53 @@ func Test_AddTableFilter(t *testing.T) {
 	}
 	err := serv.AddTableFilter("t1", []string{"a"})
 	assert.Error(t, err)
+}
+
+type tableFilterVisibilityExecutor struct {
+	executor.SQLExecutor
+	err error
+}
+
+func (e tableFilterVisibilityExecutor) ExecTxn(
+	ctx context.Context,
+	body func(executor.TxnExecutor) error,
+	opts executor.Options,
+) error {
+	if err := e.SQLExecutor.ExecTxn(ctx, body, opts); err != nil {
+		return err
+	}
+	return e.err
+}
+
+func TestAddTableFilterReturnsCommitVisibilityWithoutReplay(t *testing.T) {
+	pool := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(pool) })
+	var inserts int
+	exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+		if strings.HasPrefix(sql, "select rel_id from mo_tables where relname") {
+			res := executor.NewMemResult([]types.Type{types.New(types.T_uint64, 64, 0)}, pool)
+			res.NewBatch()
+			executor.AppendFixedRows[uint64](res, 0, []uint64{3})
+			return res.GetResult(), nil
+		}
+		if strings.HasPrefix(sql, "insert into trace_table_filters (table_id, table_name, columns) values") {
+			inserts++
+		}
+		return executor.Result{}, nil
+	})
+	ts := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 6}
+	visibilityErr := &executor.CommitVisibilityError{CommitTS: ts, Err: context.DeadlineExceeded}
+	serv := &service{
+		clock:    clock.NewHLCClock(func() int64 { return 0 }, 0),
+		executor: tableFilterVisibilityExecutor{SQLExecutor: exec, err: visibilityErr},
+	}
+
+	err := serv.AddTableFilter("t1", []string{"a"})
+	var observed *executor.CommitVisibilityError
+	assert.ErrorAs(t, err, &observed)
+	assert.Same(t, visibilityErr, observed)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 1, inserts)
 }
 
 func Test_ClearTableFilters(t *testing.T) {

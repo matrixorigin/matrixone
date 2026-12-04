@@ -32,6 +32,15 @@ import (
 // The catalog projection resolves AUTO_INCREMENT first; index-size lookups
 // then reuse the same transaction after the projection's vectors are released.
 // The deterministic buffer-reuse oracle lives in disttae's ownership test.
+func requireMoStatsControl(t *testing.T, control interface {
+	HandleMoTableStatsCtl(context.Context, string) (string, error)
+}, cmd string) string {
+	t.Helper()
+	result, err := control.HandleMoTableStatsCtl(t.Context(), cmd)
+	require.NoError(t, err)
+	return result
+}
+
 func TestShowTableStatusWithIndexes(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -121,19 +130,23 @@ func TestTableStatisticsOwnerPolicySQL(t *testing.T) {
 		defer cancel()
 		conns := make([]*sql.Conn, 2)
 		services := make([]cnservice.Service, 2)
-		controls := make([]interface{ HandleMoTableStatsCtl(string) string }, 2)
+		controls := make([]interface {
+			HandleMoTableStatsCtl(context.Context, string) (string, error)
+		}, 2)
 		for i := range conns {
 			cn, err := c.GetCNService(i)
 			require.NoError(t, err)
 			services[i] = cn.RawService().(cnservice.Service)
-			controls[i] = services[i].GetEngine().(interface{ HandleMoTableStatsCtl(string) string })
+			controls[i] = services[i].GetEngine().(interface {
+				HandleMoTableStatsCtl(context.Context, string) (string, error)
+			})
 			var move, old, force bool
-			_, err = fmt.Sscanf(controls[i].HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
+			_, err = fmt.Sscanf(requireMoStatsControl(t, controls[i], "echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
 			require.NoError(t, err)
 			defer func(i int, move, old, force bool) {
-				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("move_on:%t", move))
-				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("use_old_impl:%t", old))
-				controls[i].HandleMoTableStatsCtl(fmt.Sprintf("force_update:%t", force))
+				requireMoStatsControl(t, controls[i], fmt.Sprintf("move_on:%t", move))
+				requireMoStatsControl(t, controls[i], fmt.Sprintf("use_old_impl:%t", old))
+				requireMoStatsControl(t, controls[i], fmt.Sprintf("force_update:%t", force))
 			}(i, move, old, force)
 			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 			require.NoError(t, err)
@@ -143,7 +156,7 @@ func TestTableStatisticsOwnerPolicySQL(t *testing.T) {
 			defer conns[i].Close()
 			_, err = conns[i].ExecContext(ctx, "set mo_table_stats.use_old_impl='no'")
 			require.NoError(t, err)
-			controls[i].HandleMoTableStatsCtl("force_update:false")
+			requireMoStatsControl(t, controls[i], "force_update:false")
 		}
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
 		_, err := conns[0].ExecContext(ctx, "create database `"+dbName+"`")
@@ -163,8 +176,8 @@ func TestTableStatisticsOwnerPolicySQL(t *testing.T) {
 		require.NoError(t, err)
 		query := fmt.Sprintf("select mo_table_rows('%s','t'), mo_table_size('%s','t')", dbName, dbName)
 		for _, oldOwner := range []int{0, 1} {
-			controls[oldOwner].HandleMoTableStatsCtl("use_old_impl:true")
-			controls[1-oldOwner].HandleMoTableStatsCtl("use_old_impl:false")
+			requireMoStatsControl(t, controls[oldOwner], "use_old_impl:true")
+			requireMoStatsControl(t, controls[1-oldOwner], "use_old_impl:false")
 			var rows, size int64
 			require.NoError(t, conns[oldOwner].QueryRowContext(ctx, query).Scan(&rows, &size))
 			require.Equal(t, int64(3), rows)

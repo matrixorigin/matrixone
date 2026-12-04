@@ -15,6 +15,7 @@
 package morpc
 
 import (
+	"context"
 	"encoding/hex"
 	"io"
 	"sync"
@@ -94,6 +95,14 @@ func WithCodecEnableCompress(allocator malloc.Allocator) CodecOption {
 	}
 }
 
+// WithCodecDecodeContext sets the lifetime of decoded requests. Wire deadlines
+// are derived from this context, so stopping the server cancels admitted work.
+func WithCodecDecodeContext(ctx context.Context) CodecOption {
+	return func(c *messageCodec) {
+		c.bc.decodeContext = ctx
+	}
+}
+
 type messageCodec struct {
 	codec codec.Codec
 	bc    *baseCodec
@@ -158,6 +167,7 @@ func (c *messageCodec) AddHeaderCodec(hc HeaderCodec) {
 }
 
 type baseCodec struct {
+	decodeContext   context.Context
 	sid             string
 	logger          *log.MOLogger
 	allocator       malloc.Allocator
@@ -170,7 +180,7 @@ type baseCodec struct {
 }
 
 func (c *baseCodec) Decode(in *buf.ByteBuf) (any, bool, error) {
-	msg := RPCMessage{}
+	msg := RPCMessage{Ctx: c.decodeContext}
 	decoded := false
 	defer func() {
 		if !decoded && msg.Cancel != nil {

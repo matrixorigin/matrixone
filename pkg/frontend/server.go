@@ -147,9 +147,13 @@ func (mo *MOServer) startConnectionLivenessMonitor() {
 }
 
 func (mo *MOServer) Stop() error {
+	// Task storage may itself connect to this frontend. Cancel and join manual
+	// tasks while their run records can still be written through the listener.
+	mo.rm.drainSQLTasks()
 	mo.mu.Lock()
 	if !mo.running && len(mo.listeners) == 0 {
 		mo.mu.Unlock()
+		mo.wg.Wait()
 		return nil
 	}
 	mo.running = false
@@ -228,7 +232,14 @@ func (mo *MOServer) startAccept(ctx context.Context, listener net.Listener) {
 		}
 		tempDelay = 0
 
-		go mo.handleConn(ctx, conn)
+		mo.wg.Add(1)
+		go func() {
+			defer mo.wg.Done()
+			defer conn.Close()
+			stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stopClose()
+			mo.handleConn(ctx, conn)
+		}()
 	}
 }
 
@@ -773,7 +784,10 @@ func (mo *MOServer) applyIdleTimeout(rs *Conn) {
 	if ses == nil {
 		return
 	}
+	// Reset can close the old session while the connection is between requests.
+	ses.mu.Lock()
 	val, err := ses.GetSessionSysVar("wait_timeout")
+	ses.mu.Unlock()
 	if err != nil {
 		return
 	}

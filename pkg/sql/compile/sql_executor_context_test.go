@@ -16,20 +16,174 @@ package compile
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
+
+func TestInternalExecutorCommittedLogWaitHonorsCallerCancellation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	txnClient := mock_frontend.NewMockTxnClient(ctrl)
+	txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
+	commitTS := timestamp.Timestamp{PhysicalTime: 42}
+	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{CommitTS: commitTS})
+
+	waitStarted := make(chan struct{})
+	txnClient.EXPECT().SyncLatestCommitTS(gomock.Any(), commitTS).DoAndReturn(
+		func(ctx context.Context, _ timestamp.Timestamp) error {
+			close(waitStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	)
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(nil) })
+	cause := errors.New("visibility request canceled")
+	errC := make(chan error, 1)
+	go func() {
+		errC <- (&sqlExecutor{txnClient: txnClient}).maybeWaitCommittedLogApplied(
+			ctx,
+			executor.Options{}.
+				SetupNewTxn(txnOperator).
+				WithWaitCommittedLogApplied(),
+		)
+	}()
+
+	select {
+	case <-waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("committed-log wait did not start")
+	}
+	cancel(cause)
+	select {
+	case err := <-errC:
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, cause)
+		var visibilityErr *executor.CommitVisibilityError
+		require.ErrorAs(t, err, &visibilityErr)
+		require.Equal(t, commitTS, visibilityErr.CommitTS)
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not release committed-log wait")
+	}
+}
+
+func TestInternalExecutorCommittedLogWaitContract(t *testing.T) {
+	waitErr := errors.New("logtail wait failed")
+	commitTS := timestamp.Timestamp{PhysicalTime: 42}
+
+	for _, tc := range []struct {
+		name      string
+		wait      bool
+		commitTS  timestamp.Timestamp
+		wantErr   error
+		wantCalls int
+		external  bool
+	}{
+		{name: "disabled", commitTS: commitTS},
+		{name: "caller-owned transaction", wait: true, commitTS: commitTS, external: true},
+		{name: "empty commit timestamp", wait: true},
+		{name: "success", wait: true, commitTS: commitTS, wantCalls: 1},
+		{name: "wait error", wait: true, commitTS: commitTS, wantErr: waitErr, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
+			if tc.wait && !tc.external {
+				txnOperator.EXPECT().Txn().Return(txn.TxnMeta{CommitTS: tc.commitTS})
+			}
+			if tc.wantCalls == 1 {
+				txnClient.EXPECT().SyncLatestCommitTS(gomock.Any(), tc.commitTS).Return(tc.wantErr)
+			}
+			opts := executor.Options{}.SetupNewTxn(txnOperator)
+			if tc.external {
+				opts = executor.Options{}.WithTxn(txnOperator)
+			}
+			if tc.wait {
+				opts = opts.WithWaitCommittedLogApplied()
+			}
+
+			err := (&sqlExecutor{txnClient: txnClient}).maybeWaitCommittedLogApplied(
+				context.Background(), opts)
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestInternalExecutorSeparatesCommitAndVisibilityErrors(t *testing.T) {
+	ts := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 6}
+	commitErr := moerr.NewTxnUnknown(t.Context(), "test-txn")
+	waitErr := errors.New("logtail observation failed")
+	bodyErr := errors.New("statement failed")
+
+	for _, tc := range []struct {
+		name      string
+		bodyErr   error
+		commitErr error
+	}{
+		{name: "statement rolled back", bodyErr: bodyErr},
+		{name: "commit outcome unknown", commitErr: commitErr},
+		{name: "committed but visibility failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
+			engine := mock_frontend.NewMockEngine(ctrl)
+			txnClient.EXPECT().New(gomock.Any(), timestamp.Timestamp{}, gomock.Any(), gomock.Any()).Return(txnOperator, nil)
+			engine.EXPECT().New(gomock.Any(), txnOperator).Return(nil)
+			if tc.bodyErr != nil {
+				txnOperator.EXPECT().Txn().Return(txn.TxnMeta{})
+				txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil)
+			} else {
+				commit := txnOperator.EXPECT().Commit(gomock.Any()).Return(tc.commitErr)
+				if tc.commitErr == nil {
+					readCommit := txnOperator.EXPECT().Txn().After(commit).Return(txn.TxnMeta{CommitTS: ts, Status: txn.TxnStatus_Committed})
+					txnClient.EXPECT().SyncLatestCommitTS(gomock.Any(), ts).After(readCommit).Return(waitErr)
+				}
+			}
+
+			exec := &sqlExecutor{txnClient: txnClient, eng: engine}
+			bodyCalls := 0
+			err := exec.ExecTxn(t.Context(), func(executor.TxnExecutor) error {
+				bodyCalls++
+				return tc.bodyErr
+			}, executor.Options{}.WithWaitCommittedLogApplied())
+			require.Equal(t, 1, bodyCalls)
+
+			var visibilityErr *executor.CommitVisibilityError
+			switch {
+			case tc.bodyErr != nil:
+				require.ErrorIs(t, err, tc.bodyErr)
+				require.False(t, errors.As(err, &visibilityErr))
+			case tc.commitErr != nil:
+				require.Same(t, tc.commitErr, err)
+				require.False(t, errors.As(err, &visibilityErr))
+			default:
+				require.ErrorAs(t, err, &visibilityErr)
+				require.Equal(t, ts, visibilityErr.CommitTS)
+				require.ErrorIs(t, err, waitErr)
+				require.ErrorContains(t, err, "already committed")
+			}
+		})
+	}
+}
 
 func TestNewInternalStatementContextPreservesRootAndClaimsStatsOnce(t *testing.T) {
 	root := resource.NewRoot(resource.ConnExternal)

@@ -1717,11 +1717,11 @@ func (backSes *backSession) AddTempTable(dbName, alias, realName string) {
 	backSes.upstream.AddTempTable(dbName, alias, realName)
 }
 
-func (backSes *backSession) RemoveTempTableByRealName(realName string) {
+func (backSes *backSession) RemoveTempTableByRealName(dbName, realName string) {
 	if backSes == nil || backSes.upstream == nil {
 		return
 	}
-	backSes.upstream.RemoveTempTableByRealName(realName)
+	backSes.upstream.RemoveTempTableByRealName(dbName, realName)
 }
 
 func (backSes *backSession) RemoveTempTable(dbName, alias string) {

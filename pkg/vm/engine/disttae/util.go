@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -638,10 +639,11 @@ type concurrentExecutor struct {
 	// concurrency is the concurrency to run the tasks at the same time.
 	concurrency int
 	// task contains all the tasks needed to run.
-	tasks chan concurrentTask
+	tasks   chan concurrentTask
+	workers sync.WaitGroup
 }
 
-func newConcurrentExecutor(concurrency int) ConcurrentExecutor {
+func newConcurrentExecutor(concurrency int) *concurrentExecutor {
 	return &concurrentExecutor{
 		concurrency: concurrency,
 		tasks:       make(chan concurrentTask, 2048),
@@ -655,8 +657,8 @@ func (e *concurrentExecutor) AppendTask(t concurrentTask) {
 
 // Run implements the ConcurrentExecutor interface.
 func (e *concurrentExecutor) Run(ctx context.Context) {
-	for i := 0; i < e.concurrency; i++ {
-		go func() {
+	for range e.concurrency {
+		e.workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -670,7 +672,7 @@ func (e *concurrentExecutor) Run(ctx context.Context) {
 					}
 				}
 			}
-		}()
+		})
 	}
 }
 
