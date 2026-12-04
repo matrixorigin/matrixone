@@ -1,0 +1,93 @@
+name: S3 QE notification canary
+
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/s3-post-commit-notify-canary.yaml]
+
+permissions: {}
+
+jobs:
+  simulated_s3:
+    name: Simulated S3 failure (expected)
+    if: ${{ github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      case_results: ${{ steps.simulated.outputs.case_results }}
+    steps:
+      - name: Emit sample results without running S3
+        id: simulated
+        shell: bash
+        run: |
+          echo 'case_results={"basic":"PASS","streaming_write":"PASS","tree":"FAIL"}' >> "$GITHUB_OUTPUT"
+          echo "::notice::Intentional simulated failure for one WeCom notification."
+          exit 1
+
+  notify:
+    name: Deliver one test notification
+    needs: simulated_s3
+    if: ${{ always() && github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && github.run_attempt == '1' && needs.simulated_s3.result == 'failure' }}
+    runs-on: ubuntu-latest
+    environment: qe-s3-notify-canary
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      # Do not check out tested code or give the S3 runner the QE webhook.
+      - name: Send a labeled simulated failure to the test group
+        shell: bash
+        env:
+          QE_WEBHOOK: ${{ secrets.WECHAT_QE_S3_BOT_WEBHOOK }}
+          CASE_RESULTS: ${{ needs.simulated_s3.outputs.case_results }}
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          from contextlib import closing
+          from urllib.parse import parse_qs, urlencode, urlsplit
+
+          try:
+              hook = urlsplit(os.environ.get("QE_WEBHOOK", ""))
+              keys = parse_qs(hook.query, strict_parsing=True).get("key", [])
+          except ValueError:
+              raise SystemExit("Invalid QE WeCom webhook configuration") from None
+          if (hook.scheme != "https" or hook.netloc != "qyapi.weixin.qq.com"
+                  or hook.path != "/cgi-bin/webhook/send" or hook.fragment
+                  or len(keys) != 1 or not keys[0]):
+              raise SystemExit("Configure WECHAT_QE_S3_BOT_WEBHOOK in qe-s3-notify-canary")
+
+          try:
+              cases = json.loads(os.environ.get("CASE_RESULTS", ""))
+          except ValueError:
+              cases = None
+          names = ("basic", "streaming_write", "tree")
+          valid_states = ("PASS", "FAIL", "SKIP", "NOT RUN", "NO RESULT", "MULTIPLE RESULTS")
+          if not isinstance(cases, dict) or any(cases.get(name) not in valid_states for name in names):
+              detail = "无用例结果，请查看 Actions 的失败步骤"
+          else:
+              failed = [f"{name} ({cases[name]})" for name in names if cases[name] != "PASS"]
+              detail = "、".join(failed) if failed else "三项用例通过，但整体校验失败，请查看 Actions"
+          branch = os.environ["GITHUB_REF_NAME"]
+          commit = os.environ["GITHUB_SHA"]
+          repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
+          run_url = f'{repo_url}/actions/runs/{os.environ["GITHUB_RUN_ID"]}/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}'
+          content = (
+              f"**【测试】S3 Post-Commit 模拟失败（没有运行 S3 用例）**\n> 分支：`{branch}`\n"
+              f"> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n"
+              f"> 失败详情：{detail}\n> [查看 Actions]({run_url})"
+          )
+          body = json.dumps({"msgtype": "markdown", "markdown": {"content": content}}).encode()
+          try:
+              with closing(http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=15)) as conn:
+                  conn.request("POST", hook.path + "?" + urlencode({"key": keys[0]}),
+                               body=body, headers={"Content-Type": "application/json"})
+                  response = conn.getresponse()
+                  status = response.status
+                  result = json.loads(response.read(8192))
+          except (OSError, ValueError, http.client.HTTPException):
+              raise SystemExit("Could not deliver the QE WeCom notification") from None
+          if status != 200 or not isinstance(result, dict) or result.get("errcode") != 0:
+              raise SystemExit("QE WeCom did not accept the notification")
+          print("QE WeCom notification accepted")
+          PY
