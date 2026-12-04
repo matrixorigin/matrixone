@@ -6,6 +6,12 @@ on:
       target-sha:
         required: true
         type: string
+      target-ref:
+        required: true
+        type: string
+      expect-cache-hit:
+        required: true
+        type: boolean
       slot:
         required: true
         type: string
@@ -33,7 +39,7 @@ jobs:
     if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && github.run_attempt == '1'
     runs-on: amd64-mo-shanghai-ut-safe
     environment: ci
-    timeout-minutes: 35
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -80,7 +86,7 @@ jobs:
       - name: Checkout the exact official revision for this canary
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
-          ref: ${{ inputs.target-sha }}
+          ref: ${{ inputs.target-ref }}
           path: source
           persist-credentials: false
       - name: Verify the source revision under test
@@ -107,7 +113,7 @@ jobs:
         with:
           source-directory: source
           cache-namespace: ${{ inputs.cache-namespace }}
-          expect-cache-hit: 'true'
+          expect-cache-hit: ${{ inputs.expect-cache-hit }}
       - name: Compile only the fileservice tests
         timeout-minutes: 15
         working-directory: source
@@ -120,7 +126,7 @@ jobs:
           export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
           go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
       - name: "Live S3: object operations, streaming upload, prefix tree"
-        timeout-minutes: 6
+        timeout-minutes: 9
         env:
           IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
           IDC_REGION: ${{ secrets.S3REGION }}
