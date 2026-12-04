@@ -8754,7 +8754,7 @@ func (m *SchemaExtra) Unmarshal(dAtA []byte) error {
 	if iNdEx > l {
 		return io.ErrUnexpectedEOF
 	}
-	return nil
+	return m.ValidateCollation()
 }
 func (m *BranchRestoreOrigin) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)

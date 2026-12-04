@@ -1266,7 +1266,7 @@ func lockRestoreLineageOwnerLifecycle(
 	level tree.RestoreLevel,
 ) error {
 	if !restoreReplacesLineageOwnerCatalogs(level) {
-		return lockDataBranchLineageOwnerLifecycle(ctx, bh)
+		return nil
 	}
 	// The feature-registry relation owns the SNAPSHOT lifecycle row below and
 	// is itself copied during cluster/system-account restore. Acquire its
