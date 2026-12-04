@@ -50,13 +50,14 @@ runs:
           ${{ inputs.source-directory }}/cgo/libmo.a
           ${{ inputs.source-directory }}/cgo/libmo.so
           ${{ inputs.source-directory }}/.s3-native.sha256
-        key: matrixone-s3-native-v1-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}
+        key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-
     - name: Verify native cache or build from source
       id: native
       shell: bash
       working-directory: ${{ inputs.source-directory }}
       env:
-        NATIVE_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         EXPECT_CACHE_HIT: ${{ inputs.expect-cache-hit }}
       run: |
         set -euo pipefail
@@ -72,7 +73,7 @@ runs:
           find cgo/libmo.a cgo/libmo.so thirdparties/install -type f -print0 |
             sort -z | xargs -0 -r sha256sum
         }
-        if [[ "$NATIVE_CACHE_HIT" == true ]] && valid_files &&
+        if valid_files &&
           test -s "$manifest" && cmp -s "$manifest" <(checksums); then
           echo "Native S3 cache: verified exact hit"
           echo 'built=false' >> "$GITHUB_OUTPUT"
@@ -95,7 +96,7 @@ runs:
         checksums > "$manifest"
         echo 'built=true' >> "$GITHUB_OUTPUT"
     - name: Save checked native outputs
-      if: steps.native.outputs.built == 'true' && steps.cache.outputs.cache-hit != 'true'
+      if: steps.native.outputs.built == 'true'
       uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
       continue-on-error: true
       with:
@@ -104,4 +105,4 @@ runs:
           ${{ inputs.source-directory }}/cgo/libmo.a
           ${{ inputs.source-directory }}/cgo/libmo.so
           ${{ inputs.source-directory }}/.s3-native.sha256
-        key: matrixone-s3-native-v1-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}
+        key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}

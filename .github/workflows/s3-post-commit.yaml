@@ -63,7 +63,7 @@ jobs:
           go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
       - name: "Live S3: object operations, streaming upload, prefix tree"
         id: live_s3
-        timeout-minutes: 6
+        timeout-minutes: 9
         env:
           IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
           IDC_REGION: ${{ secrets.S3REGION }}
