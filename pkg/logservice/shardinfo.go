@@ -64,7 +64,15 @@ func GetShardInfo(
 	if len(excludeHardDownReplicaAddresses) > 0 {
 		excludeHardDown = excludeHardDownReplicaAddresses[0]
 	}
-	si, ok, err := queryShardInfoRawFn(context.Background(), sid, address, shardID, false, excludeHardDown)
+	return getShardInfoWithContext(context.Background(), sid, address, shardID, excludeHardDown)
+}
+
+// getShardInfoWithContext lets client discovery observe its caller's deadline.
+// The exported helper retains its historical independent one-second budget.
+func getShardInfoWithContext(
+	ctx context.Context, sid, address string, shardID uint64, excludeHardDown bool,
+) (ShardInfo, bool, error) {
+	si, ok, err := queryShardInfoRawFn(ctx, sid, address, shardID, false, excludeHardDown)
 	if err != nil || !ok {
 		return ShardInfo{}, false, err
 	}
@@ -120,8 +128,8 @@ func routableShardInfo(si pb.ShardInfoQueryResult) (ShardInfo, bool) {
 // queryShardInfoRawFn is overridable in tests. Production uses the real RPC.
 var queryShardInfoRawFn = queryShardInfoRaw
 
-// getShardMembership returns the live membership of the given shard as the
-// queried peer sees it. Unlike GetShardInfo it does NOT require an elected
+// getShardMembership returns replica IDs and their service addresses from the
+// queried peer's gossip view. Unlike GetShardInfo it does NOT require an elected
 // leader: as long as the peer's gossip registry knows the shard, ok=true is
 // returned with whatever members the peer has on file. This is the form the
 // zombie self-check needs, because the scenario that produces zombies is
@@ -138,9 +146,36 @@ func getShardMembership(
 	}
 	members := make(map[uint64]string, len(si.Replicas))
 	for replicaID, info := range si.Replicas {
-		members[replicaID] = info.UUID
+		// Gossip is only used to discover RPC peers. Replica UUIDs identify
+		// members but cannot be dialed as service addresses.
+		members[replicaID] = info.ServiceAddress
 	}
 	return members, si.Epoch, true, nil
+}
+
+// getCommittedShardMembership asks a running peer for a linearizable Raft
+// membership read. Data-shard replies include voters and non-voters; HAKeeper
+// replies retain the voting-only bootstrap contract. An unavailable quorum
+// is unknown, never proof that a locally persisted replica was removed.
+func getCommittedShardMembership(
+	ctx context.Context,
+	sid string,
+	address string,
+	shardID uint64,
+) (map[uint64]string, uint64, error) {
+	si, ok, err := queryShardInfoRPC(ctx, sid, address, shardID,
+		pb.GET_COMMITTED_SHARD_MEMBERSHIP, false, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok || si.Epoch == 0 {
+		return nil, 0, dragonboat.ErrShardNotFound
+	}
+	members := make(map[uint64]string, len(si.Replicas))
+	for replicaID, info := range si.Replicas {
+		members[replicaID] = info.UUID
+	}
+	return members, si.Epoch, nil
 }
 
 // queryShardInfoRaw issues the GET_SHARD_INFO RPC and returns the raw response
@@ -154,12 +189,29 @@ func queryShardInfoRaw(
 	includeExpiredReplicaAddresses bool,
 	excludeHardDownReplicaAddresses bool,
 ) (pb.ShardInfoQueryResult, bool, error) {
+	return queryShardInfoRPC(ctx, sid, address, shardID, pb.GET_SHARD_INFO,
+		includeExpiredReplicaAddresses, excludeHardDownReplicaAddresses)
+}
+
+func queryShardInfoRPC(
+	ctx context.Context,
+	sid string,
+	address string,
+	shardID uint64,
+	method pb.MethodType,
+	includeExpiredReplicaAddresses bool,
+	excludeHardDownReplicaAddresses bool,
+) (result pb.ShardInfoQueryResult, found bool, resultErr error) {
 	respPool := &sync.Pool{}
 	respPool.New = func() interface{} {
 		return &RPCResponse{pool: respPool}
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second, moerr.CauseGetShardInfo)
 	defer cancel()
+	operation := "GetShardInfo"
+	if method == pb.GET_COMMITTED_SHARD_MEMBERSHIP {
+		operation = "GetCommittedShardMembership"
+	}
 	cc, err := getRPCClient(
 		ctx,
 		sid,
@@ -168,20 +220,31 @@ func queryShardInfoRaw(
 		defaultMaxMessageSize,
 		false,
 		time.Second*10,
-		"GetShardInfo",
+		operation,
 	)
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, err
 	}
 	defer func() {
-		if err := cc.Close(); err != nil {
-			logutil.Error("failed to close client", zap.Error(err))
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			if err := cc.Close(); err != nil {
+				logutil.Error("failed to close client", zap.Error(err))
+			}
+		}()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+		}
+		if resultErr != nil && ctx.Err() != nil {
+			resultErr = ctx.Err()
 		}
 	}()
-	ctx, span := trace.Debug(ctx, "GetShardInfo")
+	ctx, span := trace.Debug(ctx, operation)
 	defer span.End()
 	req := pb.Request{
-		Method: pb.GET_SHARD_INFO,
+		Method: method,
 		LogRequest: pb.LogRequest{
 			ShardID:                         shardID,
 			IncludeExpiredReplicaAddresses:  includeExpiredReplicaAddresses,
@@ -209,6 +272,9 @@ func queryShardInfoRaw(
 	err = toError(ctx, resp)
 	if err != nil {
 		return pb.ShardInfoQueryResult{}, false, err
+	}
+	if resp.ShardInfo == nil {
+		return pb.ShardInfoQueryResult{}, false, nil
 	}
 	si := *resp.ShardInfo
 	if reflect.DeepEqual(si, pb.ShardInfoQueryResult{}) {
@@ -253,14 +319,10 @@ func (s *Service) getShardInfo(
 			md.unmarshal(data)
 			replica.ServiceAddress = md.serviceAddress
 		}
-		// Record every membership entry from the authoritative shard view,
-		// even when gossip has not yet carried that node's metadata. The
-		// zombie self-check consumes this map to decide whether a locally
-		// persisted replicaID is still a cluster member; filtering by
-		// "has metadata" would let gossip skew misclassify a healthy
-		// replica whose meta has not yet propagated. Existing callers that
-		// dial Replicas[id] already handle an empty ServiceAddress (they
-		// treat it as "leader unknown" and fall back).
+		// Preserve membership entries even if gossip has not carried their
+		// service metadata yet. Startup uses available addresses as probe
+		// candidates and lets a quorum-backed Raft read decide removal.
+		// Other callers already handle an empty ServiceAddress.
 		result.Replicas[nodeID] = replica
 	}
 	return result, true

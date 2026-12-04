@@ -140,10 +140,9 @@ func TestGuardedHeartbeatBeforeCommittedPolicy(t *testing.T) {
 				remove := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{
 					ChangeType: pb.RemoveReplica, Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7},
 				}}
-				start := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{
-					ChangeType: pb.StartReplica, Replica: pb.Replica{UUID: "a", ShardID: 2, ReplicaID: 11, Epoch: 3},
-				}}
-				unhappyQueue(t, s, remove, start)
+				other := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService,
+					CreateTaskService: &pb.CreateTaskService{TaskDatabase: "unrelated"}}
+				unhappyQueue(t, s, remove, other)
 				queued := s.state.ScheduleCommands["a"]
 				if withdrawn {
 					unhappyHeartbeat(t, s, pb.LogStoreHeartbeat{UUID: "b", Replicas: []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: 2}}, CommandDeliverySupported: true})
@@ -151,7 +150,7 @@ func TestGuardedHeartbeatBeforeCommittedPolicy(t *testing.T) {
 				}
 				hb := pb.LogStoreHeartbeat{UUID: "a", Replicas: aReports, CommandDeliverySupported: true}
 				got := membershipHeartbeat(t, s, hb, true)
-				require.Equal(t, []pb.ScheduleCommand{start}, got.Commands)
+				require.Equal(t, []pb.ScheduleCommand{other}, got.Commands)
 				pending := s.state.ScheduleCommands["a"]
 				require.Equal(t, []pb.ScheduleCommand{remove}, pending.Commands)
 				if acknowledged {
@@ -326,6 +325,151 @@ func TestGuardedMembershipRechecksQueuedVoterRemoval(t *testing.T) {
 				require.Equal(t, []pb.ScheduleCommand{sibling}, batch.Commands, "queued pressure cannot authorize an unsafe voter removal")
 				require.Equal(t, queued.CommandIDs[1:], batch.CommandIDs)
 			}
+		})
+	}
+}
+
+func TestRejectedRemovalRetainsLostResponseStart(t *testing.T) {
+	for _, returning := range []bool{false, true} {
+		t.Run(fmt.Sprintf("target-returning=%t", returning), func(t *testing.T) {
+			s := NewStateMachine(0, 1).(*stateMachine)
+			s.state.CommandDeliveryEnabled = true
+			installMembershipPolicy(t, s, 1)
+			shard := pb.LogShardInfo{ShardID: 1, Epoch: 7, Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"}}
+			s.state.ClusterInfo.LogShards = []metadata.LogShardRecord{{ShardID: 1, NumberOfReplicas: 3}}
+			heartbeat := func(uuid string, id uint64) pb.CommandBatch {
+				t.Helper()
+				hb := pb.LogStoreHeartbeat{UUID: uuid, CommandDeliverySupported: true}
+				if uuid == "b" {
+					hb.StoreIncarnation = "original-disk"
+				}
+				if id != 0 {
+					hb.Replicas = []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: id}}
+				}
+				return membershipHeartbeat(t, s, hb, true)
+			}
+			heartbeat("a", 1)
+			heartbeat("b", 0)
+			heartbeat("c", 3)
+			start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+				ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+					Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+			unhappyQueue(t, s, start)
+			first := heartbeat("b", 0)
+			require.Equal(t, []pb.ScheduleCommand{start}, first.Commands)
+			require.Len(t, first.CommandIDs, 1)
+			// The committed heartbeat response is lost before the disk starts b.
+			for range 2 {
+				_, err := s.Update(sm.Entry{Index: s.state.Index + 1, Cmd: GetTickCmd()})
+				require.NoError(t, err)
+			}
+			heartbeat("a", 1)
+			heartbeat("c", 3)
+			remove := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService,
+				ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica,
+					Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+			require.True(t, s.logMembershipDeliverable("a", remove))
+			unhappyQueue(t, s, remove)
+			s = runtimeRestore(t, s)
+			if returning {
+				retry := heartbeat("b", 0)
+				require.Equal(t, first.Commands, retry.Commands)
+				require.Equal(t, first.CommandIDs, retry.CommandIDs)
+				require.Empty(t, heartbeat("a", 1).Commands, "the removal is stale after b returns")
+				require.Equal(t, []pb.ScheduleCommand{start}, s.state.ScheduleCommands["b"].Commands)
+			} else {
+				require.Equal(t, []pb.ScheduleCommand{remove}, heartbeat("a", 1).Commands)
+				pending := s.state.ScheduleCommands["b"]
+				require.Equal(t, []pb.ScheduleCommand{start}, pending.Commands,
+					"a delivered removal does not prove that its response arrived")
+				require.Equal(t, first.CommandIDs, pending.CommandIDs)
+				// The removal response is lost; b returns with its original disk.
+				retry := heartbeat("b", 0)
+				require.Equal(t, first.Commands, retry.Commands)
+				require.Equal(t, first.CommandIDs, retry.CommandIDs)
+				require.Empty(t, heartbeat("a", 1).Commands, "the removal is stale after b returns")
+			}
+		})
+	}
+}
+
+func TestDeliveredStopSuppressesSameBatchStart(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.CommandDeliveryEnabled = true
+	s.state.LogState.Shards[1] = pb.LogShardInfo{ShardID: 1, Epoch: 7,
+		Replicas: map[uint64]string{2: "b"}}
+	hb := pb.LogStoreHeartbeat{UUID: "b", StoreIncarnation: "disk-1", CommandDeliverySupported: true}
+	membershipHeartbeat(t, s, hb, true)
+	start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	stop := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StopReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	unhappyQueue(t, s, start, stop)
+	delivered := membershipHeartbeat(t, s, hb, true)
+	require.Equal(t, []pb.ScheduleCommand{stop}, delivered.Commands)
+	require.Len(t, delivered.CommandIDs, 1)
+	require.NotContains(t, s.state.ScheduleCommands, "b")
+	require.Empty(t, s.state.LogState.Shards[1].ReplicaStoreIncarnations,
+		"the suppressed Start must not bind a disk incarnation")
+}
+
+func TestDeliveredRemovalSuppressesSameBatchStart(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.CommandDeliveryEnabled = true
+	s.state.LogState.Shards[1] = pb.LogShardInfo{ShardID: 1, Epoch: 7,
+		Replicas: map[uint64]string{2: "b"}}
+	hb := pb.LogStoreHeartbeat{UUID: "b", StoreIncarnation: "disk-1", CommandDeliverySupported: true}
+	membershipHeartbeat(t, s, hb, false)
+	start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	remove := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	unhappyQueue(t, s, start, remove)
+	require.Equal(t, []pb.ScheduleCommand{start, remove}, s.state.ScheduleCommands["b"].Commands,
+		"the removal must retain Start until delivery")
+	delivered := membershipHeartbeat(t, s, hb, false)
+	require.Equal(t, []pb.ScheduleCommand{remove}, delivered.Commands)
+	require.Len(t, delivered.CommandIDs, 1)
+	require.Equal(t, []pb.ScheduleCommand{start}, s.state.ScheduleCommands["b"].Commands,
+		"a delivered removal must not erase an unconfirmed Start")
+	require.Empty(t, s.state.LogState.Shards[1].ReplicaStoreIncarnations,
+		"the suppressed Start must not bind a disk incarnation")
+}
+
+func TestObservedRemovalRetiresOnlyMatchingStart(t *testing.T) {
+	for _, startType := range []pb.ConfigChangeType{pb.StartReplica, pb.StartNonVotingReplica} {
+		t.Run(startType.String(), func(t *testing.T) {
+			s := NewStateMachine(0, 1).(*stateMachine)
+			s.state.CommandDeliveryEnabled = true
+			shard := pb.LogShardInfo{ShardID: 1, Epoch: 7,
+				Replicas: map[uint64]string{1: "a"}}
+			if startType == pb.StartReplica {
+				shard.Replicas[2] = "b"
+			} else {
+				shard.NonVotingReplicas = map[uint64]string{2: "b"}
+			}
+			s.state.LogState.Shards[1] = shard
+			start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+				ConfigChange: &pb.ConfigChange{ChangeType: startType,
+					Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+			independent := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+				CreateTaskService: &pb.CreateTaskService{TaskDatabase: "independent"}}
+			unhappyQueue(t, s, start, independent)
+			siblingID := s.state.ScheduleCommands["b"].CommandIDs[1]
+
+			// A surviving voter reports the committed configuration without b.
+			observed := pb.LogShardInfo{ShardID: 1, Epoch: 8,
+				Replicas: map[uint64]string{1: "a"}}
+			membershipHeartbeat(t, s, pb.LogStoreHeartbeat{UUID: "a",
+				Replicas:                 []pb.LogReplicaInfo{{LogShardInfo: observed, ReplicaID: 1}},
+				CommandDeliverySupported: true}, false)
+			pending := s.state.ScheduleCommands["b"]
+			require.Equal(t, []pb.ScheduleCommand{independent}, pending.Commands)
+			require.Equal(t, []pb.ScheduleCommandID{siblingID}, pending.CommandIDs)
 		})
 	}
 }

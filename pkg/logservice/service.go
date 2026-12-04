@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper/checkers/tnservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -367,6 +368,8 @@ func (s *Service) handle(ctx context.Context, req pb.Request,
 		return s.handleGetCheckerState(ctx, req), pb.LogRecordResponse{}
 	case pb.GET_SHARD_INFO:
 		return s.handleGetShardInfo(ctx, req), pb.LogRecordResponse{}
+	case pb.GET_COMMITTED_SHARD_MEMBERSHIP:
+		return s.handleGetCommittedShardMembership(ctx, req), pb.LogRecordResponse{}
 	case pb.UPDATE_CN_LABEL:
 		return s.handleUpdateCNLabel(ctx, req), pb.LogRecordResponse{}
 	case pb.UPDATE_CN_WORK_STATE:
@@ -464,6 +467,39 @@ func (s *Service) handleGetShardInfo(ctx context.Context, req pb.Request) pb.Res
 	} else {
 		resp.ShardInfo = &result
 	}
+	return resp
+}
+
+// handleGetCommittedShardMembership reads Raft membership through a quorum.
+// Gossip and heartbeat membership can both lag a committed ADD; a restart
+// decision must never treat their agreement as proof that a voter was removed.
+func (s *Service) handleGetCommittedShardMembership(ctx context.Context, req pb.Request) pb.Response {
+	resp := getResponse(req)
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	membership, err := s.store.nh.SyncGetShardMembership(ctx, req.LogRequest.ShardID)
+	if err != nil {
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(err)
+		return resp
+	}
+	result := pb.ShardInfoQueryResult{
+		ShardID:  req.LogRequest.ShardID,
+		Epoch:    membership.ConfigChangeID,
+		Replicas: make(map[uint64]pb.ReplicaInfo, len(membership.Nodes)),
+	}
+	for replicaID, uuid := range membership.Nodes {
+		result.Replicas[replicaID] = pb.ReplicaInfo{UUID: uuid}
+	}
+	// Data-shard startup may have competing local voting and non-voting
+	// records. Include both roles so a quorum-backed read can identify the
+	// current record. Keep HAKeeper's bootstrap response voting-only: its
+	// initial-membership-prefix check is defined over voters.
+	if req.LogRequest.ShardID != hakeeper.DefaultHAKeeperShardID {
+		for replicaID, uuid := range membership.NonVotings {
+			result.Replicas[replicaID] = pb.ReplicaInfo{UUID: uuid}
+		}
+	}
+	resp.ShardInfo = &result
 	return resp
 }
 
