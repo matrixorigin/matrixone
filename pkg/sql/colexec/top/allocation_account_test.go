@@ -196,14 +196,36 @@ func TestAccountedTopLargeLimitUsesSharedSpillHeadroom(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(topSpillThreshold + 1)
 	state := installTopTestAllocation(t, op, proc, 64<<20)
-	other, err := state.generation.OpenIndependentGeneration()
-	require.NoError(t, err)
-	blocker, err := other.ReserveSpillDisk(other.SpillDiskCap())
-	require.NoError(t, err)
+	// The CN spill cap is derived from the host's free spill space, so it can be
+	// far larger than one query's cap. Fill the shared CN headroom from other
+	// generations until less than a resident window remains for this query,
+	// while this query's own spill usage stays zero.
+	var others []*process.ExecutionResourceGeneration
+	var blockers []*process.ExecutionSpillDiskReservation
+	for {
+		available, err := state.generation.AvailableSpillDisk()
+		require.NoError(t, err)
+		if available < op.ctr.residentWindow() {
+			break
+		}
+		require.Less(t, len(others), 1<<16, "shared spill headroom did not shrink")
+		other, err := state.generation.OpenIndependentGeneration()
+		require.NoError(t, err)
+		others = append(others, other)
+		size, err := other.AvailableSpillDisk()
+		require.NoError(t, err)
+		require.Positive(t, size)
+		blocker, err := other.ReserveSpillDisk(size)
+		require.NoError(t, err)
+		blockers = append(blockers, blocker)
+	}
+	require.Zero(t, state.generation.SpillDiskUsed())
 	t.Cleanup(func() {
 		op.Free(proc, false, nil)
-		blocker.Release()
-		other.Close()
+		for i := range blockers {
+			blockers[i].Release()
+			others[i].Close()
+		}
 		finalizeTopTestAllocation(t, op, state)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
