@@ -4,6 +4,7 @@
 """Exercise vector reflection through a connected SDK engine."""
 
 import ast
+import os
 from uuid import uuid4
 
 import pytest
@@ -11,9 +12,22 @@ import sqlalchemy as sa
 
 from matrixone.sqlalchemy_ext.vector_type import VectorType
 
+# The published 4.2.9 server rejects these column types. Keep the positive
+# tests enabled for source builds and later releases: https://github.com/matrixorigin/matrixone/issues/33838
+_missing_in_429 = pytest.mark.skipif(
+    os.environ.get('MO_SDK_TARGET') == '4.2.9',
+    reason='4.2.9 lacks VECF4/VECF8 columns: https://github.com/matrixorigin/matrixone/issues/33838',
+)
+_vector_kinds = [
+    pytest.param('vecf8', marks=_missing_in_429),
+    pytest.param('vecf4', marks=_missing_in_429),
+    'vecf16',
+    'vecf32',
+]
+
 
 @pytest.mark.online
-@pytest.mark.parametrize('kind', ['vecf8', 'vecf4', 'vecf16', 'vecf32'])
+@pytest.mark.parametrize('kind', _vector_kinds)
 def test_reflect_vector_table_and_views(test_client, kind, record_property):
     suffix = uuid4().hex[:12]
     table_name = f'test_vector_reflect_{suffix}'
@@ -67,7 +81,7 @@ def test_reflect_vector_table_and_views(test_client, kind, record_property):
 
 
 @pytest.mark.online
-@pytest.mark.parametrize('kind', ['vecf8', 'vecf4', 'vecf16', 'vecf32'])
+@pytest.mark.parametrize('kind', _vector_kinds)
 def test_adopt_engine_after_mysql_parser_was_used(test_client, kind, record_property):
     from matrixone import Client
 
