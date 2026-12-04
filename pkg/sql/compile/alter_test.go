@@ -224,7 +224,7 @@ func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 		require.Contains(t, sql, "account_name = 'tenant''o'")
 		require.Contains(t, sql, "level = 'database' and obj_id = 19")
 		require.Contains(t, sql, "obj_id in (42,31)")
-		require.Contains(t, sql, "limit 1 for update")
+		require.Contains(t, sql, " for update")
 	}
 }
 
@@ -239,9 +239,7 @@ func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *test
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
 		"", 1, oldTableID, 0, false,
 	)
-	spyExec.results[snapshotSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
+	spyExec.results[snapshotSQL] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
 
 	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, 1)
 	require.NoError(t, err)
@@ -326,9 +324,13 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 			c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
-			spyExec.results[tc.history] = newAlterCopyFixedResult(
-				t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-			)
+			if tc.history == snapshotSQL {
+				spyExec.results[tc.history] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
+			} else {
+				spyExec.results[tc.history] = newAlterCopyFixedResult(
+					t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
+				)
+			}
 
 			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1)
 			require.NoError(t, err)
@@ -1706,6 +1708,11 @@ func newAlterLineageEdgeResult(
 	require.NoError(t, executor.AppendStringRows(memRes, 4, tables))
 	require.NoError(t, executor.AppendFixedRows(memRes, 5, objectIDs))
 	return memRes.GetResult()
+}
+
+func newAlterCopyNamedTableSnapshot(t *testing.T, mp *mpool.MPool) executor.Result {
+	return newAlterLineageSnapshotSourceResult(t, mp, []int64{100}, []string{"table"},
+		[]string{""}, []string{"test"}, []string{"dept"}, []uint64{1})
 }
 
 func newAlterLineageSnapshotSourceResult(

@@ -143,12 +143,30 @@ func alterDataBranchHistoricalSnapshotSourceProbeSQL(
 	if forUpdate {
 		lockClause = " for update"
 	}
-	return fmt.Sprintf(
-		"select 1 from %s.%s where kind = 'user' and %s limit 1%s",
-		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseID, tableID, logicalID),
-		lockClause,
-	)
+	return databranchutils.HistoricalSnapshotSourceSQL() + " and " +
+		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseID, tableID, logicalID) + lockClause
+}
+
+// A table snapshot names the table's identity. Broader snapshots own only
+// the generations present at their captured catalog timestamps.
+func alterCopySnapshotSourceExists(
+	query, historicalQuery alterDataBranchQuery,
+	sql string,
+	tableIDs []uint64,
+	logicalID uint64,
+) (bool, error) {
+	sources, err := readAlterDataBranchSnapshots(query, sql)
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(sources, func(source databranchutils.HistoricalSource) bool {
+		return source.Level == "table"
+	}) {
+		return true, nil
+	}
+	lookups := databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, logicalID)
+	slices.Reverse(lookups)
+	return alterDataBranchHistoricalSourceExists(historicalQuery, lookups)
 }
 
 func alterDataBranchHistoricalPitrSourceProbeSQL(
@@ -217,25 +235,33 @@ func (c *Compile) alterTableHasHistoricalBranchSource(
 	account := c.proc.GetSessionInfo().Account
 	return alterCopyHistoricalSourceExists(
 		func(owner uint32, sql string) (executor.Result, error) { return c.runSqlWithResult(sql, int32(owner)) },
-		accountID,
-		alterDataBranchHistoricalSnapshotSourceProbeSQL(account, databaseID, oldTableID, logicalID, forPublication),
-		alterDataBranchHistoricalPitrSourceProbeSQL(account, databaseID, oldTableID, logicalID, forPublication),
+		accountID, account, databaseID, oldTableID, logicalID, forPublication,
 	)
 }
 
 func alterCopyHistoricalSourceExists(
 	query func(uint32, string) (executor.Result, error),
-	accountID uint32, snapshotSQL, pitrSQL string,
+	accountID uint32, accountName string, databaseID, physicalID, logicalID uint64, forUpdate bool,
 ) (bool, error) {
-	covered, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-		return query(catalog.System_Account, sql)
-	}, []string{snapshotSQL, pitrSQL})
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
+		accountName, databaseID, physicalID, logicalID, forUpdate)
+	sys := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
+	tableIDs := []uint64{physicalID}
+	if logicalID != 0 && logicalID != physicalID {
+		tableIDs = append(tableIDs, logicalID)
+	}
+	covered, err := alterCopySnapshotSourceExists(sys, sys, snapshotSQL, tableIDs, logicalID)
+	if err != nil || covered {
+		return covered, err
+	}
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL(accountName, databaseID, physicalID, logicalID, forUpdate)
+	covered, err = alterDataBranchHistoricalSourceExists(sys, []string{pitrSQL})
 	if err != nil || covered || accountID == catalog.System_Account {
 		return covered, err
 	}
-	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
+	return alterCopySnapshotSourceExists(func(sql string) (executor.Result, error) {
 		return query(accountID, sql)
-	}, []string{snapshotSQL})
+	}, sys, snapshotSQL, tableIDs, logicalID)
 }
 
 func (c *Compile) alterTableHasLatestHistoricalBranchSource(
@@ -263,9 +289,7 @@ func (c *Compile) alterTableHasLatestHistoricalBranchSource(
 			func(owner uint32, sql string) (executor.Result, error) {
 				return txn.Exec(sql, executor.StatementOption{}.WithAccountID(owner))
 			},
-			accountID,
-			alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, databaseID, oldTableID, logicalID, false),
-			alterDataBranchHistoricalPitrSourceProbeSQL(accountName, databaseID, oldTableID, logicalID, false),
+			accountID, accountName, databaseID, oldTableID, logicalID, false,
 		)
 		return err
 	}, executor.Options{}.WithAccountID(catalog.System_Account))
@@ -375,7 +399,7 @@ func alterCopyHistoricalSnapshotScope(tables []databranchutils.HistoricalSnapsho
 
 func alterCopySnapshotScope(account string, databaseID uint64, tableIDs []uint64, historicalScope string) string {
 	return fmt.Sprintf(
-		"kind='user' and (level='cluster' or (level='account' and account_name=%s) or "+
+		"(level='cluster' or (level='account' and account_name=%s) or "+
 			"(level='database' and obj_id=%d) or (level='table' and obj_id in (%s))%s)",
 		sqlquote.String(account), databaseID, alterCopyCatalogIDList(tableIDs), historicalScope,
 	)
@@ -438,15 +462,20 @@ func (c *Compile) alterCopyHistoricalOwners(
 	return alterCopyHistoricalSnapshotScope(tables), catalogs, nil
 }
 
-func (c *Compile) alterCopySnapshotOwnerExists(catalogs []uint32, predicate string, forUpdate bool) (bool, error) {
-	sql := fmt.Sprintf("select 1 from %s.%s where %s limit 1", catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, predicate)
+func (c *Compile) alterCopySnapshotOwnerExists(
+	catalogs []uint32, predicate string, tableIDs []uint64, logicalID uint64, forUpdate bool,
+) (bool, error) {
+	sql := databranchutils.HistoricalSnapshotSourceSQL() + " and " + predicate
 	if forUpdate {
 		sql += " for update"
 	}
+	historicalQuery := func(sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(catalog.System_Account))
+	}
 	for _, id := range catalogs {
-		covered, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
+		covered, err := alterCopySnapshotSourceExists(func(sql string) (executor.Result, error) {
 			return c.runSqlWithResult(sql, int32(id))
-		}, []string{sql})
+		}, historicalQuery, sql, tableIDs, logicalID)
 		if err != nil || covered {
 			return covered, err
 		}
@@ -519,7 +548,7 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	}
 	account := c.proc.GetSessionInfo().Account
 	predicate := alterCopySnapshotScope(account, databaseID, tableIDs, historicalScope)
-	query := fmt.Sprintf("select sname from %s.%s where %s order by sname", catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, predicate)
+	query := fmt.Sprintf("select sname from %s.%s where kind='user' and %s order by sname", catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, predicate)
 	for _, owner := range catalogs {
 		if err := c.lockAlterCopySnapshots(owner, query); err != nil {
 			return lineage, err
@@ -528,7 +557,7 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	if _, err := c.advanceAlterDataBranchLineageSnapshot(); err != nil {
 		return lineage, err
 	}
-	covered, err := c.alterCopySnapshotOwnerExists(catalogs, predicate, false)
+	covered, err := c.alterCopySnapshotOwnerExists(catalogs, predicate, tableIDs, logicalID, false)
 	if err != nil {
 		return lineage, err
 	}
@@ -651,7 +680,7 @@ func (c *Compile) inspectAlterDataBranchLineage(
 				tableIDs = append(tableIDs, logicalID)
 			}
 			predicate := alterCopySnapshotScope(c.proc.GetSessionInfo().Account, databaseID, tableIDs, scope)
-			preserveHistoricalSource, err = c.alterCopySnapshotOwnerExists(catalogs, predicate, forPublication)
+			preserveHistoricalSource, err = c.alterCopySnapshotOwnerExists(catalogs, predicate, tableIDs, logicalID, forPublication)
 			if err != nil {
 				return alterDataBranchLineagePlan{}, err
 			}
@@ -873,7 +902,13 @@ func appendAlterDataBranchHistoricalSources(
 func loadAlterDataBranchSnapshots(
 	query alterDataBranchQuery,
 ) ([]databranchutils.HistoricalSource, error) {
-	res, err := query(alterDataBranchSnapshotSourceSQL())
+	return readAlterDataBranchSnapshots(query, alterDataBranchSnapshotSourceSQL())
+}
+
+func readAlterDataBranchSnapshots(
+	query alterDataBranchQuery, sql string,
+) ([]databranchutils.HistoricalSource, error) {
+	res, err := query(sql)
 	defer res.Close()
 	if err != nil {
 		return nil, err
@@ -897,7 +932,7 @@ func loadAlterDataBranchSnapshotTables(
 	query alterDataBranchQuery, sources []databranchutils.HistoricalSource, tableIDs []uint64,
 ) ([]databranchutils.HistoricalSnapshotTable, error) {
 	var tables []databranchutils.HistoricalSnapshotTable
-	for _, sql := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs) {
+	for _, sql := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, 0) {
 		res, err := query(sql)
 		if err != nil {
 			res.Close()
