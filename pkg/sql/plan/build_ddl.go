@@ -1610,7 +1610,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					OriginString: "",
 				}
 			} else {
-				defaultValue, err = buildDefaultExpr(def, colType, ctx.GetProcess())
+				// Typed inherited ENUMs come from a previously bound definition or
+				// an ALTER target that the outer planner has already validated.
+				_, inheritedEnum := stmt.InheritedEnums[sqlcompat.ToLower(colName)]
+				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), inheritedEnum)
 				if err != nil {
 					return err
 				}

@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -390,6 +391,10 @@ func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
 }
 
 func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.Default, error) {
+	return buildDefaultExprForColumn(col, typ, proc, false)
+}
+
+func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process, inheritedEnum bool) (*plan.Default, error) {
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {
@@ -448,6 +453,23 @@ func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Pro
 	defaultExpr, err := makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
 	if err != nil {
 		return nil, err
+	}
+	// ENUM assignment conversions cannot be constant-folded because ordinary
+	// statements can use IGNORE. Validate an authored literal at DDL time using
+	// the same conversion, while expression defaults keep their runtime timing.
+	if isEnumPlanType(&typ) && !inheritedEnum && !isExpressionDefault && rule.IsConstant(planExpr, false) {
+		executor, err := colexec.NewExpressionExecutor(proc, defaultExpr)
+		if err != nil {
+			return nil, err
+		}
+		_, err = executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		executor.Free()
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrInternal) || moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+				return nil, moerr.NewErrInvalidDefault(proc.Ctx, colNameOrigin)
+			}
+			return nil, err
+		}
 	}
 
 	// try to calculate default value, return err if fails
