@@ -1,0 +1,112 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"sort"
+	"testing"
+
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+// planAggregatesAndFinalizers returns the aggregate names of every AGG node,
+// sorted, and the number of _avg_from_sum calls anywhere in the plan.
+func planAggregatesAndFinalizers(query *planpb.Query) ([]string, int) {
+	var aggs []string
+	finalizers := 0
+	var count func(*planpb.Expr)
+	count = func(expr *planpb.Expr) {
+		if f := expr.GetF(); f != nil {
+			if f.Func.ObjName == "_avg_from_sum" {
+				finalizers++
+			}
+			for _, arg := range f.Args {
+				count(arg)
+			}
+		}
+	}
+	for nodeID := range cteReachablePlanNodes(query) {
+		node := query.Nodes[nodeID]
+		if node.NodeType == planpb.Node_AGG {
+			for _, agg := range node.AggList {
+				aggs = append(aggs, agg.GetF().Func.ObjName)
+			}
+		}
+		for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList} {
+			for _, expr := range list {
+				count(expr)
+			}
+		}
+		for _, order := range node.OrderBy {
+			count(order.Expr)
+		}
+	}
+	sort.Strings(aggs)
+	return aggs, finalizers
+}
+
+func TestSplitAvgAggregatesPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		aggs       []string
+		finalizers int
+	}{
+		{"tpch q1", `select l_returnflag, l_linestatus,
+			sum(l_quantity), sum(l_extendedprice),
+			sum(l_extendedprice * (1 - l_discount)),
+			avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*)
+			from lineitem where l_shipdate <= date '1998-09-02'
+			group by l_returnflag, l_linestatus order by l_returnflag, l_linestatus`,
+			// avg(l_discount) has no sum(l_discount) beside it and stays.
+			[]string{"avg", "starcount", "sum", "sum", "sum"}, 2},
+		{"scalar aggregate", `select sum(l_quantity), avg(l_quantity), count(*) from lineitem`,
+			[]string{"starcount", "sum"}, 1},
+		{"integer column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
+			[]string{"starcount", "sum"}, 1},
+		{"avg in having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`,
+			[]string{"starcount", "sum"}, 2},
+		{"nullable column with its count", `select sum(n), avg(n), count(n) from returning_bool`,
+			[]string{"count", "sum"}, 1},
+		{"missing sum", `select avg(l_quantity), count(*) from lineitem`,
+			[]string{"avg", "starcount"}, 0},
+		{"missing count", `select sum(l_quantity), avg(l_quantity) from lineitem`,
+			[]string{"avg", "sum"}, 0},
+		// count(*) also counts the rows where a nullable column is NULL.
+		{"nullable column with count star", `select sum(n), avg(n), count(*) from returning_bool`,
+			[]string{"avg", "starcount", "sum"}, 0},
+		// A left join can make a NOT NULL column NULL in the aggregate input.
+		{"outer join input", `select sum(l_quantity), avg(l_quantity), count(*)
+			from orders left join lineitem on o_orderkey = l_orderkey`,
+			[]string{"avg", "starcount", "sum"}, 0},
+		{"distinct avg", `select sum(l_quantity), avg(distinct l_quantity), count(*) from lineitem`,
+			[]string{"avg", "starcount", "sum"}, 0},
+		// Sharing an expression's sum would evaluate the expression twice.
+		{"expression argument", `select sum(l_quantity + 1), avg(l_quantity + 1), count(*) from lineitem`,
+			[]string{"avg", "starcount", "sum"}, 0},
+		{"different column", `select sum(l_tax), avg(l_quantity), count(*) from lineitem`,
+			[]string{"avg", "starcount", "sum"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			aggs, finalizers := planAggregatesAndFinalizers(p.GetQuery())
+			require.Equal(t, tc.aggs, aggs)
+			require.Equal(t, tc.finalizers, finalizers)
+		})
+	}
+}
