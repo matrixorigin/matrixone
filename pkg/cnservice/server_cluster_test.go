@@ -235,17 +235,16 @@ func TestServiceStartDoesNotBootstrapBeforeClusterSelfReady(t *testing.T) {
 		heartbeatReady := make(chan struct{})
 		close(heartbeatReady)
 		s := &service{
-			cfg:                cfg,
-			logger:             zap.NewNop(),
-			stopper:            stopper.NewStopper("test-cluster-readiness"),
-			bootstrapService:   boot,
-			mo:                 closeErrorMOServer{},
-			cancelMoServerFunc: func() {},
-			server:             closeOnlyRPCServer{},
-			lockService:        ls,
-			_txnClient:         txn,
-			moCluster:          cluster,
-			hakeeperConnected:  heartbeatReady,
+			cfg:               cfg,
+			logger:            zap.NewNop(),
+			stopper:           stopper.NewStopper("test-cluster-readiness"),
+			bootstrapService:  boot,
+			mo:                closeErrorMOServer{},
+			server:            closeOnlyRPCServer{},
+			lockService:       ls,
+			_txnClient:        txn,
+			moCluster:         cluster,
+			hakeeperConnected: heartbeatReady,
 		}
 		s.options.traceDataPath = t.TempDir()
 

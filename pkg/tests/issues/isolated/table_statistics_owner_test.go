@@ -29,6 +29,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func requireMoStatsControl(t *testing.T, control interface {
+	HandleMoTableStatsCtl(context.Context, string) (string, error)
+}, cmd string) string {
+	t.Helper()
+	result, err := control.HandleMoTableStatsCtl(t.Context(), cmd)
+	require.NoError(t, err)
+	return result
+}
+
 func TestMoTableStatsAfterOtherClusterCloses(t *testing.T) {
 	// Independent clusters avoid a stopped peer changing the surviving CN's
 	// membership/routing. One CN each is enough to prove statistics ownership.
@@ -64,9 +73,11 @@ func TestMoTableStatsAfterOtherClusterCloses(t *testing.T) {
 	first := start()
 	cn, err := first.GetCNService(0)
 	require.NoError(t, err)
-	control := cn.RawService().(cnservice.Service).GetEngine().(interface{ HandleMoTableStatsCtl(string) string })
-	control.HandleMoTableStatsCtl("use_old_impl:false")
-	control.HandleMoTableStatsCtl("force_update:false")
+	control := cn.RawService().(cnservice.Service).GetEngine().(interface {
+		HandleMoTableStatsCtl(context.Context, string) (string, error)
+	})
+	requireMoStatsControl(t, control, "use_old_impl:false")
+	requireMoStatsControl(t, control, "force_update:false")
 	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()

@@ -83,15 +83,17 @@ func (mr *MockTxnTimestampAwareMockRecorder) MinTimestamp() *gomock.Call {
 }
 
 // SyncLatestCommitTS mocks base method.
-func (m *MockTxnTimestampAware) SyncLatestCommitTS(arg0 timestamp.Timestamp) {
+func (m *MockTxnTimestampAware) SyncLatestCommitTS(ctx context.Context, ts timestamp.Timestamp) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SyncLatestCommitTS", arg0)
+	ret := m.ctrl.Call(m, "SyncLatestCommitTS", ctx, ts)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // SyncLatestCommitTS indicates an expected call of SyncLatestCommitTS.
-func (mr *MockTxnTimestampAwareMockRecorder) SyncLatestCommitTS(arg0 interface{}) *gomock.Call {
+func (mr *MockTxnTimestampAwareMockRecorder) SyncLatestCommitTS(ctx, ts interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncLatestCommitTS", reflect.TypeOf((*MockTxnTimestampAware)(nil).SyncLatestCommitTS), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncLatestCommitTS", reflect.TypeOf((*MockTxnTimestampAware)(nil).SyncLatestCommitTS), ctx, ts)
 }
 
 // WaitLogTailAppliedAt mocks base method.
@@ -361,15 +363,17 @@ func (mr *MockTxnClientMockRecorder) Resume() *gomock.Call {
 }
 
 // SyncLatestCommitTS mocks base method.
-func (m *MockTxnClient) SyncLatestCommitTS(arg0 timestamp.Timestamp) {
+func (m *MockTxnClient) SyncLatestCommitTS(ctx context.Context, ts timestamp.Timestamp) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SyncLatestCommitTS", arg0)
+	ret := m.ctrl.Call(m, "SyncLatestCommitTS", ctx, ts)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // SyncLatestCommitTS indicates an expected call of SyncLatestCommitTS.
-func (mr *MockTxnClientMockRecorder) SyncLatestCommitTS(arg0 interface{}) *gomock.Call {
+func (mr *MockTxnClientMockRecorder) SyncLatestCommitTS(ctx, ts interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncLatestCommitTS", reflect.TypeOf((*MockTxnClient)(nil).SyncLatestCommitTS), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncLatestCommitTS", reflect.TypeOf((*MockTxnClient)(nil).SyncLatestCommitTS), ctx, ts)
 }
 
 // WaitLogTailAppliedAt mocks base method.

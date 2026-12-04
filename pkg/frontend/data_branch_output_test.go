@@ -2834,7 +2834,7 @@ func TestDataBranchOutputEnumRejectsTemporaryDestination(t *testing.T) {
 		feSessionImpl: feSessionImpl{
 			sesSysVars: &SystemVariables{mp: map[string]interface{}{"lower_case_table_names": int64(0)}},
 		},
-		tempTables: map[string]string{"CaseDb.DiffOut": "temporary_diff"},
+		tempTables: map[tempTableEntry]string{{db: "CaseDb", name: "DiffOut"}: "temporary_diff"},
 	}
 	bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
 	sql := "create table " + output.qualifiedName() + " (e enum('a','b'))"

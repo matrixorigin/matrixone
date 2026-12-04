@@ -31,11 +31,11 @@ type fakeTvfSession struct {
 	conns map[string]process.ForeignConn
 }
 
-func (s *fakeTvfSession) GetTempTable(dbName, alias string) (string, bool) { return "", false }
-func (s *fakeTvfSession) AddTempTable(dbName, alias, realName string)      {}
-func (s *fakeTvfSession) RemoveTempTable(dbName, alias string)             {}
-func (s *fakeTvfSession) RemoveTempTableByRealName(realName string)        {}
-func (s *fakeTvfSession) GetSqlModeNoAutoValueOnZero() (bool, bool)        { return false, false }
+func (s *fakeTvfSession) GetTempTable(dbName, alias string) (string, bool)  { return "", false }
+func (s *fakeTvfSession) AddTempTable(dbName, alias, realName string)       {}
+func (s *fakeTvfSession) RemoveTempTable(dbName, alias string)              {}
+func (s *fakeTvfSession) RemoveTempTableByRealName(dbName, realName string) {}
+func (s *fakeTvfSession) GetSqlModeNoAutoValueOnZero() (bool, bool)         { return false, false }
 
 func (s *fakeTvfSession) PutForeignConn(_ context.Context, handle string, conn process.ForeignConn) (process.ForeignConn, error) {
 	if s.conns == nil {

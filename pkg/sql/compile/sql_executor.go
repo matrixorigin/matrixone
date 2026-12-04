@@ -182,6 +182,7 @@ func (s *sqlExecutor) Exec(
 			},
 			opts.WithSQL(sql))
 		if err != nil {
+			res.Close()
 			return executor.Result{}, err
 		}
 		return res, nil
@@ -211,18 +212,30 @@ func (s *sqlExecutor) ExecTxn(
 	if err = exec.commit(); err != nil {
 		return err
 	}
-	s.maybeWaitCommittedLogApplied(exec.opts)
-	return nil
+	return s.maybeWaitCommittedLogApplied(exec.ctx, exec.opts)
 }
 
-func (s *sqlExecutor) maybeWaitCommittedLogApplied(opts executor.Options) {
-	if !opts.WaitCommittedLogApplied() {
-		return
+func (s *sqlExecutor) maybeWaitCommittedLogApplied(
+	ctx context.Context,
+	opts executor.Options,
+) error {
+	if opts.ExistsTxn() || !opts.WaitCommittedLogApplied() {
+		return nil
 	}
 	ts := opts.Txn().Txn().CommitTS
-	if !ts.IsEmpty() {
-		s.txnClient.SyncLatestCommitTS(ts)
+	if ts.IsEmpty() {
+		return nil
 	}
+
+	// The client bounds the wait and observes both caller and service cancellation.
+	err := s.txnClient.SyncLatestCommitTS(ctx, ts)
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, cause) {
+		err = errors.Join(err, cause)
+	}
+	return &executor.CommitVisibilityError{CommitTS: ts, Err: err}
 }
 
 func (s *sqlExecutor) getCompileContext(
@@ -363,11 +376,6 @@ func (exec *txnExecutor) Exec(
 	if v := statementOption.InternalInsertOptions(); v != nil {
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.InternalInsertOptionsKey{}, v)
-	}
-	if logicalId := statementOption.KeepLogicalId(); logicalId != 0 {
-		exec.ctx = context.WithValue(exec.ctx,
-			defines.LogicalIdKey{},
-			logicalId)
 	}
 
 	// Keep historical behavior for internal SQL: bypass frontend privilege checks.
@@ -546,6 +554,7 @@ func (exec *txnExecutor) Exec(
 	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
 	c.disableRetry = exec.opts.DisableIncrStatement()
 	c.ignorePublish = statementOption.IgnorePublish()
 	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()

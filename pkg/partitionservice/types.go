@@ -132,9 +132,8 @@ type PartitionStorage interface {
 
 	Redefine(
 		ctx context.Context,
-		def *plan.TableDef,
+		tableID uint64,
 		options *tree.PartitionOption,
-		metadata partition.PartitionMetadata,
 		txnOp client.TxnOperator,
 	) error
 

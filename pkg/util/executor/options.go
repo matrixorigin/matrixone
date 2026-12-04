@@ -77,8 +77,8 @@ func (opts Options) WithMinCommittedTS(ts timestamp.Timestamp) Options {
 	return opts
 }
 
-// WithWaitCommittedLogApplied if set, the executor will wait all committed log applied
-// for the txn.
+// WithWaitCommittedLogApplied waits for logtail visibility after the executor
+// commits its transaction. A failed wait returns a CommitVisibilityError.
 func (opts Options) WithWaitCommittedLogApplied() Options {
 	opts.waitCommittedLogApplied = true
 	return opts
@@ -539,13 +539,14 @@ func (opts StatementOption) WithIndexBackfillSourceID(tableID uint64) StatementO
 	return opts
 }
 
-func (opts StatementOption) KeepLogicalId() uint64 {
-	return opts.keepLogicalId
+// WithReplacementTable identifies the existing table an internal DDL statement is rebuilding.
+func (opts StatementOption) WithReplacementTable(table defines.TableIdentity) StatementOption {
+	opts.replacementTable = table
+	return opts
 }
 
-func (opts StatementOption) WithKeepLogicalId(keep uint64) StatementOption {
-	opts.keepLogicalId = keep
-	return opts
+func (opts StatementOption) ReplacementTable() defines.TableIdentity {
+	return opts.replacementTable
 }
 
 func (opts StatementOption) WithIgnorePublish() StatementOption {
