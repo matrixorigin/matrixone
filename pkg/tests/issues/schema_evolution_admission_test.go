@@ -247,6 +247,7 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 	execSQLRequire(t, ctx, writer, "create account pub_unlock_reader admin_name 'admin' identified by '111'")
 	execSQLRequire(t, ctx, writer, "create database pub_unlock_db")
 	execSQLRequire(t, ctx, writer, "create table pub_unlock_db.src (id int primary key)")
+	execSQLRequire(t, ctx, writer, "create table pub_unlock_db.other (id int primary key)")
 	const create = "create publication pub_unlock database pub_unlock_db account pub_unlock_reader"
 	for _, step := range []struct {
 		name, statement, tables string
@@ -256,7 +257,7 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 		{name: "rollback", statement: create, tables: "*", duplicate: true},
 		{name: "alter", statement: "alter publication pub_unlock table src", tables: "src"},
 		{name: "restore", statement: "restore database pub_unlock_db {snapshot='pub_unlock_snap'}", tables: "src"},
-		{name: "shutdown", statement: "alter publication pub_unlock table *", tables: "*", shutdown: true},
+		{name: "shutdown", statement: "alter publication pub_unlock table other", tables: "other", shutdown: true},
 	} {
 		if !t.Run(step.name, func(t *testing.T) {
 			if step.name == "restore" {
