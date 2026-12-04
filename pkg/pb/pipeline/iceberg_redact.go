@@ -15,12 +15,12 @@
 package pipeline
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/gogo/protobuf/proto"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // pipeline.proto disables generated String methods for Message,

@@ -21,13 +21,14 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
-	"github.com/stretchr/testify/require"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/stretchr/testify/require"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -708,7 +709,7 @@ func TestMakeInExprRuntimePayloadKeepsExpressionSource(t *testing.T) {
 	scanKeys.Free(proc.Mp())
 
 	typ := planpb.Type{Id: int32(types.T_varchar)}
-	inExpr := MakeInExpr(t.Context(), &planpb.Expr{
+	inExpr := sqlutil.MakeInExpr(t.Context(), &planpb.Expr{
 		Typ: typ,
 		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
 			RelPos: 0,

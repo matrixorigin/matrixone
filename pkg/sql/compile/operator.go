@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -105,8 +104,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -203,6 +204,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
+		op.SetInfo(&info)
 		return op
 
 	case vm.Group:
@@ -760,6 +762,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillThreshold = t.SpillThreshold
 		op.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		op.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
+		op.SetInfo(&info)
 		return op
 	case vm.RightDedupJoin:
 		t := sourceOp.(*rightdedupjoin.RightDedupJoin)
@@ -810,7 +813,9 @@ func isAssertExpressionList(exprs []*plan.Expr) bool {
 	}
 	for _, expr := range exprs {
 		function := expr.GetF()
-		if function == nil || function.GetFunc().GetObjName() != "_check_constraint_assert" {
+		switch function.GetFunc().GetObjName() {
+		case "_check_constraint_assert", "_not_null_assert":
+		default:
 			return false
 		}
 	}
@@ -944,7 +949,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.IsNewUpdate = preCtx.IsNewUpdate
 	op.EstimatedRowCount = 0
 	if preCtx.HasAutoCol && nodes[node.Children[0]].Stats != nil {
-		op.EstimatedRowCount = plan2.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
+		op.EstimatedRowCount = plan.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
 	}
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
@@ -3000,12 +3005,7 @@ func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	if left && len(node.RuntimeFilterProbeList) > 0 {
 		arg.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 	}
@@ -3026,12 +3026,7 @@ func constructShuffleArgForGroup(bucketNum int32, node *plan.Node) *shuffle.Shuf
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	return arg
 }
 
@@ -3719,7 +3714,16 @@ func constructTableClone(
 	}
 	defer func() { c.proc.Ctx = originalCtx }()
 
-	if mainHasAutoIncr {
+	// A fresh visible column never consumes the source reservation watermark.
+	// Only existing allocators and mapped hidden columns need a catalog read.
+	readSourceOffsets := false
+	for colIdx := range dstAutoIncrNames {
+		if sameColumnIDSpace || clonePlan.SrcTableDef.Cols[colIdx].Hidden {
+			readSourceOffsets = true
+			break
+		}
+	}
+	if readSourceOffsets {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -3762,9 +3766,12 @@ func constructTableClone(
 			})
 		}()
 
+	}
+	if mainHasAutoIncr {
 		colMaxValue = make(map[string]uint64)
 		for colIdx, colDef := range clonePlan.SrcTableDef.Cols {
-			if !colDef.Typ.AutoIncr || colDef.Hidden {
+			dstName, mapped := dstAutoIncrNames[int32(colIdx)]
+			if !mapped || colDef.Hidden {
 				continue
 			}
 			if err := c.proc.Ctx.Err(); err != nil {
@@ -3796,9 +3803,7 @@ func constructTableClone(
 				defer ret.Close()
 				ret.ReadRows(func(rows int, cols []*vector.Vector) bool {
 					if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-						if dstName, ok := dstAutoIncrNames[int32(colIdx)]; ok {
-							colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
-						}
+						colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
 					}
 					return false
 				})

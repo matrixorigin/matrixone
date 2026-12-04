@@ -17,7 +17,6 @@ package iceberg
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestMaintenanceProcedureExecutorRunsExpireSnapshots(t *testing.T) {

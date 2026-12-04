@@ -17,7 +17,10 @@ package disttae
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,4 +118,57 @@ func TestCloneDeleteOwnershipFlowsToObjectSummary(t *testing.T) {
 		return true
 	})
 	require.Equal(t, 1, lookups)
+}
+
+func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
+	txn, engine, fs, table := newR32MaterializingFixture(t)
+	ctx := t.Context()
+	defer issue25590FreezeUnpublishedDrainScheduling(t, engine)()
+	defer func() {
+		for i := range txn.writes {
+			txn.releaseWorkspaceEntryBatchLocked(i)
+		}
+	}()
+
+	record := func(stats objectio.ObjectStats) {
+		t.Helper()
+		name := stats.ObjectName().String()
+		require.NoError(t, writeObjectToFS(ctx, fs, name))
+		mp := txn.proc.Mp()
+		metadata := colexec.AllocCNS3ResultBat(false, mp)
+		defer metadata.Clean(mp)
+		require.NoError(t, colexec.ExpandObjectStatsToBatch(mp, false, metadata, false, stats))
+		require.NoError(t, txn.WriteFile(INSERT, table.accountId, table.db.databaseId, table.tableId,
+			table.db.databaseName, table.tableName, name, metadata, catalog.ObjectInsertAttrs, txn.tnStores[0]))
+	}
+
+	stats := mockStatsList(t, 2)
+	issue25590AdmitBoundary(t, txn, ctx)
+	record(stats[0])
+	txn.EndStatement()
+	objectID := *stats[0].ObjectName().ObjectId()
+	objects := txn.cnObjsSummary[table.tableId]
+	original := objects[objectID]
+
+	issue25590AdmitBoundary(t, txn, ctx)
+	record(stats[1]) // A file first written in the rolled-back statement must still be collected.
+	transfer := func(name string) {
+		t.Helper()
+		txn.Lock()
+		err := txn.transferWorkspaceWritesForAlterLocked(table.tableId, name, nil)
+		txn.Unlock()
+		require.NoError(t, err)
+	}
+	transfer("intermediate")
+	transfer("renamed")
+	require.Equal(t, "renamed", objects[objectID].tbName)
+	require.Same(t, txn.writes[len(txn.writes)-2].bat, objects[objectID].objBat)
+
+	require.NoError(t, txn.RollbackLastStatement(ctx))
+	txn.EndStatement()
+	require.Len(t, txn.writes, 1)
+	require.Same(t, original.objBat, txn.writes[0].bat)
+	require.Equal(t, original, objects[objectID])
+	require.Empty(t, txn.batchSelectList)
+	require.Equal(t, []string{stats[1].ObjectName().String()}, issue25590QueuedNames(engine))
 }

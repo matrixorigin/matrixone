@@ -15,11 +15,11 @@
 package cdc
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

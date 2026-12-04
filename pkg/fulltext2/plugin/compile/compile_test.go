@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -23,6 +22,7 @@ import (
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

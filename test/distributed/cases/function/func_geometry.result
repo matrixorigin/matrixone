@@ -2218,3 +2218,38 @@ alter table geo_srid_alter_bad modify column g point not null srid 0;
 not supported: currently unsupport change from original geometry SRID 4326 to 0
 drop table geo_srid_alter_bad;
 drop database geo_srid_db;
+
+select st_intersects(st_geomfromtext('point(0 0)', 4326), st_geomfromtext('point empty', 4326)) as intersects_empty_null;
+intersects_empty_null
+NULL
+select st_disjoint(st_geomfromtext('point empty', 4326), st_geomfromtext('point(0 0)', 4326)) as disjoint_empty_null;
+disjoint_empty_null
+NULL
+select st_intersects(st_geomfromtext('point(181 0)', 4326), st_geomfromtext('point empty', 4326)) as intersects_invalid_longitude;
+invalid input: SRID 4326 longitude 181 is out of range [-180, 180]
+select st_disjoint(st_geomfromtext('point empty', 4326), st_geomfromtext('point(0 91)', 4326)) as disjoint_invalid_latitude;
+invalid input: SRID 4326 latitude 91 is out of range [-90, 90]
+create database geo_empty_pred_db;
+use geo_empty_pred_db;
+create table geo_empty_relations(g geometry not null srid 4326);
+insert into geo_empty_relations values (st_geomfromtext('point(0 0)', 4326)), (st_geomfromtext('point empty', 4326)), (st_geomfromtext('point(2 2)', 4326));
+select st_intersects(g, st_geomfromtext('point(0 0)', 4326)) as rel, count(*) as cnt from geo_empty_relations group by rel order by rel;
+rel	cnt
+NULL	1
+0	1
+1	1
+select st_disjoint(g, st_geomfromtext('point(0 0)', 4326)) as rel, count(*) as cnt from geo_empty_relations group by rel order by rel;
+rel	cnt
+NULL	1
+0	1
+1	1
+delete from geo_empty_relations where st_intersects(g, st_geomfromtext('point empty', 4326));
+select count(*) as rows_after_empty_predicate_delete from geo_empty_relations;
+rows_after_empty_predicate_delete
+3
+delete from geo_empty_relations where st_intersects(g, st_geomfromtext('point(0 0)', 4326));
+select count(*) as rows_after_true_delete from geo_empty_relations;
+rows_after_true_delete
+2
+drop table geo_empty_relations;
+drop database geo_empty_pred_db;

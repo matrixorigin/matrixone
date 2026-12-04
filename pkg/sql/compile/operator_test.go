@@ -154,12 +154,16 @@ func TestConstructRestrictForCheckConstraintNodes(t *testing.T) {
 	assertExpr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
 		Func: &plan.ObjectRef{ObjName: "_check_constraint_assert"},
 	}}}
+	notNullAssert := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "_not_null_assert"},
+	}}}
 	boolExpr := plan2.MakePlan2BoolConstExprWithType(true)
 	for _, testCase := range []struct {
 		node         *plan.Node
 		wantFastPath bool
 	}{
 		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{assertExpr}}, wantFastPath: true},
+		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{notNullAssert}}, wantFastPath: true},
 		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{boolExpr}}},
 		{node: &plan.Node{NodeType: plan.Node_FILTER, FilterList: []*plan.Expr{boolExpr}, FilterIsBarrier: true}},
 	} {

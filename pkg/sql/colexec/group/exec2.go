@@ -679,7 +679,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						growth, err = group.ctr.recoveryCapacityGrowth(preview.newGroups)
 						if err == nil {
 							var spill bool
-							spill, err = group.ctr.needAdaptiveSpillForGrowth(
+							spill, err = group.ctr.needAdaptiveSpillForChunk(
 								group.OpAnalyzer, growth)
 							if err == nil && spill {
 								if retried, retryErr := group.retryBuildBatchAfterCapacity(
