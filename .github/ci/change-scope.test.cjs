@@ -63,17 +63,17 @@ test('only narrow kernel test, documentation and SDK paths receive exemptions', 
 
 test('renames consider the old path, including production-to-doc and production-to-test', () => {
   for (const filename of ['docs/a.md', 'pkg/README.md', 'BUILD.rst', 'pkg/a_test.go']) {
-    assert.deepEqual(classify([{ filename, previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: false, registry_required: false });
+    assert.deepEqual(classify([{ filename, previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: false });
   }
-  assert.deepEqual(classify([{ filename: 'pkg/b_test.go', previous_filename: 'pkg/a_test.go', status: 'renamed' }], 1), { scope: 'ut', sdk_required: false, registry_required: false });
-  assert.deepEqual(classify([{ filename: 'pkg/a_test.go', status: 'removed' }], 1), { scope: 'ut', sdk_required: false, registry_required: false });
-  assert.deepEqual(classify([{ filename: 'pkg/README.md', previous_filename: 'BUILD.rst', status: 'renamed' }], 1), { scope: 'docs', sdk_required: false, registry_required: false });
+  assert.deepEqual(classify([{ filename: 'pkg/b_test.go', previous_filename: 'pkg/a_test.go', status: 'renamed' }], 1), { scope: 'ut', sdk_required: false });
+  assert.deepEqual(classify([{ filename: 'pkg/a_test.go', status: 'removed' }], 1), { scope: 'ut', sdk_required: false });
+  assert.deepEqual(classify([{ filename: 'pkg/README.md', previous_filename: 'BUILD.rst', status: 'renamed' }], 1), { scope: 'docs', sdk_required: false });
   for (const [filename, previous_filename] of [
     ['pkg/README.md', 'pkg/testdata/input.md'],
     ['pkg/fixtures/input.rst', 'BUILD.rst'],
-  ]) assert.deepEqual(classify([{ filename, previous_filename, status: 'renamed' }], 1), { scope: 'full', sdk_required: false, registry_required: false });
+  ]) assert.deepEqual(classify([{ filename, previous_filename, status: 'renamed' }], 1), { scope: 'full', sdk_required: false });
   for (const status of ['added', 'removed']) {
-    assert.deepEqual(classify([{ filename: 'pkg/README.md', status }], 1), { scope: 'docs', sdk_required: false, registry_required: false });
+    assert.deepEqual(classify([{ filename: 'pkg/README.md', status }], 1), { scope: 'docs', sdk_required: false });
   }
 });
 
@@ -84,8 +84,8 @@ test('empty, capped, incomplete, duplicate and malformed lists fail closed', () 
     [[{ ...file, status: 'renamed' }], 1], [[{ ...file, status: 'unknown' }], 1],
     [[null], 1], [[modified(null)], 1],
     [Array.from({ length: 3000 }, (_, i) => modified(`pkg/a${i}_test.go`)), 3000],
-  ]) assert.deepEqual(classify(files, count), { scope: 'full', sdk_required: true, registry_required: true });
-  assert.deepEqual(classify([file], 1, true), { scope: 'full', sdk_required: true, registry_required: true });
+  ]) assert.deepEqual(classify(files, count), { scope: 'full', sdk_required: true });
+  assert.deepEqual(classify([file], 1, true), { scope: 'full', sdk_required: true });
 });
 
 function client({ files = [modified('pkg/a_test.go')], revisions, error = false, baseRef = 'main' } = {}) {
@@ -107,8 +107,8 @@ function client({ files = [modified('pkg/a_test.go')], revisions, error = false,
 }
 
 test('API failure falls back to full and both sides of pagination check the revision', async () => {
-  assert.deepEqual(await resolveScope(client()), { scope: 'ut', sdk_required: false, registry_required: false });
-  assert.deepEqual(await resolveScope(client({ error: true })), { scope: 'full', sdk_required: true, registry_required: true });
+  assert.deepEqual(await resolveScope(client()), { scope: 'ut', sdk_required: false });
+  assert.deepEqual(await resolveScope(client({ error: true })), { scope: 'full', sdk_required: true });
   const { pr } = client();
   const movedHead = { ...pr, head: { sha: 'new' } };
   const movedBase = { ...pr, base: { ...pr.base, sha: 'new' } };
@@ -140,7 +140,7 @@ test('scope planning recovers a confirmed throttle and still checks the live rev
     };
     const result = resolveScope({ ...fixture, sleep: async ms => waits.push(ms) });
     if (stale) await assert.rejects(result, /revision changed while classifying/);
-    else assert.deepEqual(await result, { scope: 'ut', sdk_required: false, registry_required: false });
+    else assert.deepEqual(await result, { scope: 'ut', sdk_required: false });
     assert.deepEqual(waits, [60_000]);
     assert.equal(reads, 3);
   }
@@ -175,7 +175,7 @@ test('a new explicit rate-limit hint can shorten the retry delay', async () => {
     return get(...args);
   };
   assert.deepEqual(await resolveScope({ ...fixture, sleep: async ms => waits.push(ms) }),
-    { scope: 'ut', sdk_required: false, registry_required: false });
+    { scope: 'ut', sdk_required: false });
   assert.deepEqual(waits, [60_000, 5_000]);
 });
 
@@ -195,7 +195,7 @@ test('limited file pagination keeps full CI and still verifies the live revision
       throw Object.assign(new Error('rate limited'), { status: 429, response: { headers } });
     };
     assert.deepEqual(await resolveScope({ ...fixture, sleep: async ms => calls.push(ms) }),
-      { scope: 'full', sdk_required: true, registry_required: true });
+      { scope: 'full', sdk_required: true });
     assert.deepEqual(calls, exhausted ? ['revision', 'files', 60_000, 'revision'] :
       ['revision', 'files', 'revision']);
   }
@@ -205,7 +205,7 @@ test('file counts beyond the API cap use full CI without paginating', async () =
   const fixture = client();
   fixture.pr.changed_files = 3000;
   fixture.github.paginate = async () => assert.fail('capped file list cannot select a narrower plan');
-  assert.deepEqual(await resolveScope(fixture), { scope: 'full', sdk_required: true, registry_required: true });
+  assert.deepEqual(await resolveScope(fixture), { scope: 'full', sdk_required: true });
 });
 
 function results() {
@@ -316,11 +316,7 @@ test('actual preflight applies main-only SDK policy to routing and the required 
       process: { env: { FORCE_FULL: String(options.forceFull === true) } },
       core: { setOutput: (name, value) => { outputs[name] = value; }, summary },
     });
-    const active = ['main', '4.2-dev'].includes(fixture.pr.base.ref);
-    const registry = options.forceFull || options.error || options.count > paths.length ||
-      paths.some(path => ['.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml'].includes(path));
-    assert.deepEqual(outputs, { ...expected, registry_required: String(Boolean(active && registry)) },
-      fixture.pr.base.ref + ': ' + paths.join(','));
+    assert.deepEqual(outputs, expected, fixture.pr.base.ref + ': ' + paths.join(','));
     const needs = results();
     Object.assign(needs.preflight.outputs, outputs);
     const sdkSelected = runInNewContext(sdkCondition, {
@@ -619,7 +615,7 @@ test('workflow provenance selects both helpers from the actual checkout config',
 
     const workflowHelper = loadFixtureHelper(workflowPath);
     const headHelper = loadFixtureHelper(headPath);
-    assert.deepEqual(await workflowHelper.resolveScope(client({ files: [modified('pkg/a.go')] })), { scope: 'full', sdk_required: false, registry_required: false });
+    assert.deepEqual(await workflowHelper.resolveScope(client({ files: [modified('pkg/a.go')] })), { scope: 'full', sdk_required: false });
     assert.match(workflowHelper.verifyResults('full', results()), /all required jobs passed/);
     assert.equal(await headHelper.resolveScope(client({ files: [modified('pkg/a.go')] })), 'docs');
     assert.throws(() => headHelper.verifyResults('full', results()), /untrusted helper selected/);
@@ -636,23 +632,23 @@ test('entrypoint runs the complete race-UT suite on one runner', () => {
 
 test('SDK impact is retained across mixed changes, control files and both rename paths', () => {
   for (const [files, expected] of [
-    [[modified('clients/python/README.md')], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[{ filename: 'clients/python/requirements.txt', status: 'removed' }], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[modified('clients/python/pyproject.toml'), modified('README.md')], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[modified('pkg/a.go'), modified('clients/python/a.py')], { scope: 'full', sdk_required: true, registry_required: false }],
-    [[modified('pkg/a.go')], { scope: 'full', sdk_required: false, registry_required: false }],
-    [[modified('.github/workflows/python-sdk.yml')], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[modified('.github/ci/change-scope.cjs')], { scope: 'full', sdk_required: true, registry_required: true }],
-    [[modified('.github/workflows/entrypoint.yaml')], { scope: 'full', sdk_required: true, registry_required: true }],
-    [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/a.go', status: 'renamed' }], { scope: 'full', sdk_required: true, registry_required: false }],
-    [[{ filename: 'pkg/a.go', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'full', sdk_required: true, registry_required: false }],
-    [[{ filename: 'clients/python/b.py', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[{ filename: 'pkg/README.md', previous_filename: 'clients/python/README.md', status: 'renamed' }], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[{ filename: 'clients/python/README.md', previous_filename: 'BUILD.rst', status: 'renamed' }], { scope: 'sdk', sdk_required: true, registry_required: false }],
-    [[modified('clients/python//a.py')], { scope: 'full', sdk_required: true, registry_required: true }],
-    [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/../a.go', status: 'renamed' }], { scope: 'full', sdk_required: true, registry_required: true }],
+    [[modified('clients/python/README.md')], { scope: 'sdk', sdk_required: true }],
+    [[{ filename: 'clients/python/requirements.txt', status: 'removed' }], { scope: 'sdk', sdk_required: true }],
+    [[modified('clients/python/pyproject.toml'), modified('README.md')], { scope: 'sdk', sdk_required: true }],
+    [[modified('pkg/a.go'), modified('clients/python/a.py')], { scope: 'full', sdk_required: true }],
+    [[modified('pkg/a.go')], { scope: 'full', sdk_required: false }],
+    [[modified('.github/workflows/python-sdk.yml')], { scope: 'sdk', sdk_required: true }],
+    [[modified('.github/ci/change-scope.cjs')], { scope: 'full', sdk_required: true }],
+    [[modified('.github/workflows/entrypoint.yaml')], { scope: 'full', sdk_required: true }],
+    [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/a.go', status: 'renamed' }], { scope: 'full', sdk_required: true }],
+    [[{ filename: 'pkg/a.go', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'full', sdk_required: true }],
+    [[{ filename: 'clients/python/b.py', previous_filename: 'clients/python/a.py', status: 'renamed' }], { scope: 'sdk', sdk_required: true }],
+    [[{ filename: 'pkg/README.md', previous_filename: 'clients/python/README.md', status: 'renamed' }], { scope: 'sdk', sdk_required: true }],
+    [[{ filename: 'clients/python/README.md', previous_filename: 'BUILD.rst', status: 'renamed' }], { scope: 'sdk', sdk_required: true }],
+    [[modified('clients/python//a.py')], { scope: 'full', sdk_required: true }],
+    [[{ filename: 'clients/python/a.py', previous_filename: 'pkg/../a.go', status: 'renamed' }], { scope: 'full', sdk_required: true }],
   ]) assert.deepEqual(classify(files, files.length), expected, JSON.stringify(files));
-  assert.deepEqual(classify([modified('clients/python/a.py')], 1, true), { scope: 'full', sdk_required: true, registry_required: true });
+  assert.deepEqual(classify([modified('clients/python/a.py')], 1, true), { scope: 'full', sdk_required: true });
 });
 
 test('the required check enforces SDK flags and SDK results for mixed full runs', () => {
@@ -771,14 +767,14 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
 
 test('SDK workflow-only changes select SDK while trust and mixed kernel edits retain full scope', () => {
   for (const path of ['.github/workflows/python-sdk.yml', 'clients/python/matrixone/client.py']) {
-    assert.deepEqual(classify([modified(path)], 1), { scope: 'sdk', sdk_required: true, registry_required: false });
+    assert.deepEqual(classify([modified(path)], 1), { scope: 'sdk', sdk_required: true });
   }
-  assert.deepEqual(classify([modified('clients/python/a.py'), modified('.github/workflows/python-sdk.yml')], 2), { scope: 'sdk', sdk_required: true, registry_required: false });
+  assert.deepEqual(classify([modified('clients/python/a.py'), modified('.github/workflows/python-sdk.yml')], 2), { scope: 'sdk', sdk_required: true });
   for (const other of ['pkg/a.go', 'pkg/a_test.go', '.github/workflows/entrypoint.yaml', '.github/ci/change-scope.cjs']) {
     assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2),
-      { scope: 'full', sdk_required: true, registry_required: other.startsWith('.github/') });
+      { scope: 'full', sdk_required: true });
   }
-  assert.deepEqual(classify([{ filename: '.github/workflows/python-sdk.yml', previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: true, registry_required: false });
+  assert.deepEqual(classify([{ filename: '.github/workflows/python-sdk.yml', previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: true });
 });
 
 test('Iceberg module checks retain the dependency path configuration', () => {
@@ -824,17 +820,13 @@ test('main is validated before merge without post-merge test or cache producers'
   assert.match(trigger('ci-cancellation.yml'), /pull_request_target:\n    types: \[closed\]/);
 });
 
-test('registry preflight follows either side of a rename on both active branches', async () => {
-  for (const baseRef of ['main', '4.2-dev', 'v4.2.8-hotfix']) {
-    for (const [file, expected] of [
-      [modified('pkg/sql/plan/function/new_factory.go'), true],
-      [modified('pkg/sql/plan/function/operator_test.go'), false],
-      [{ filename: 'docs/old.md', previous_filename: 'pkg/sql/plan/function/list.go', status: 'renamed' }, true],
-      [modified('optools/check-function-registry/main.go'), true],
-      [modified('pkg/sql/plan/build_select.go'), false],
-    ]) {
-      assert.equal((await resolveScope(client({ files: [file], baseRef }))).registry_required,
-        baseRef !== 'v4.2.8-hotfix' && expected);
-    }
+test('preflight keeps PR validation and normal CI routing without the registry check', () => {
+  const block = entrypointJobs().preflight;
+  assert.match(block, /matrixorigin\/CI\/actions\/pulls-content-check@main/);
+  assert.match(block, /ref: \$\{\{ github\.workflow_sha \}\}/);
+  assert.match(block, /require\('\.\/\.github\/ci\/change-scope\.cjs'\)/);
+  assert.doesNotMatch(block, /check-function-registry|registry_required/);
+  for (const path of ['pkg/sql/plan/function/function_id.go', 'optools/check-function-registry/main.go']) {
+    assert.deepEqual(classify([modified(path)], 1), { scope: 'full', sdk_required: false });
   }
 });
