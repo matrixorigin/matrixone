@@ -148,7 +148,7 @@ func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 		return nil, nil, err
 	}
 	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(meta.QueryDatabaseId, 10) {
-		return nil, nil, moerr.NewInvalidInput(ctx, "query publication database identity changed")
+		return nil, nil, moerr.NewBadDB(ctx, meta.DbName)
 	}
 	table, err := db.Relation(ctx, name, nil)
 	if err != nil {

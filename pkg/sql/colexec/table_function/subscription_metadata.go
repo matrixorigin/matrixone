@@ -1006,15 +1006,18 @@ type queryPublicationCatalogDefinition struct {
 	definition   *pubsub.QueryPublicationDefinition
 }
 
-func (d queryPublicationCatalogDefinition) matches(databaseID uint64, databaseName, raw string) bool {
+func (d queryPublicationCatalogDefinition) dataBinding(databaseID uint64, databaseName, raw string) *pubsub.QueryPublicationDefinition {
 	if d.databaseID != databaseID || d.databaseName != databaseName {
-		return false
+		return nil
 	}
 	if d.raw == raw {
-		return true // The admission snapshot already validated this exact definition.
+		return d.definition // The admission snapshot already decoded this definition.
 	}
 	historical, err := pubsub.DecodeQueryPublication(raw)
-	return err == nil && pubsub.SameQueryPublicationAuthorization(d.definition, historical)
+	if err != nil || !pubsub.SameQueryPublicationAuthorization(d.definition, historical) {
+		return nil
+	}
+	return historical
 }
 
 func matchQueryPublicationMetadataPage(
@@ -1049,14 +1052,63 @@ func matchQueryPublicationMetadataPage(
 				publisherID: vector.GetFixedAtWithTypeCheck[uint32](b.Vecs[0], row),
 				name:        b.Vecs[1].GetStringAt(row),
 			}
-			if definition, ok := definitions[key]; ok && definition.matches(
+			publication, ok := definitions[key]
+			if !ok {
+				continue
+			}
+			historical := publication.dataBinding(
 				vector.GetFixedAtWithTypeCheck[uint64](b.Vecs[3], row), b.Vecs[4].UnsafeGetStringAt(row), b.Vecs[2].UnsafeGetStringAt(row),
-			) {
+			)
+			if historical == nil {
+				continue
+			}
+			// Admission has checked the current grant and publication
+			// generation. SELECT and SHOW bind source relations in the
+			// data view, where COPY can have different column sequences.
+			available, err := queryPublicationMetadataSourcesAvailable(data, key.publisherID, publication, historical)
+			if err != nil {
+				return nil, err
+			}
+			if available {
 				matches[key] = true
 			}
 		}
 	}
 	return matches, nil
+}
+
+func queryPublicationMetadataSourcesAvailable(
+	view *sqlexec.SqlContext, publisherID uint32, publication queryPublicationCatalogDefinition, definition *pubsub.QueryPublicationDefinition,
+) (bool, error) {
+	ctx := defines.AttachAccountId(view.Ctx, publisherID)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	storage, ok := ctx.Value(defines.EngineKey{}).(engine.Engine)
+	if !ok {
+		return false, moerr.NewInternalError(ctx, "missing engine for subscription metadata")
+	}
+	db, err := storage.Database(ctx, publication.databaseName, view.Txn())
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return false, nil
+		}
+		return false, err
+	}
+	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(publication.databaseID, 10) {
+		return false, nil
+	}
+	return plan2.QueryPublicationSourcesAvailable(ctx, publication.databaseID, definition, func(name string) (*plan2.TableDef, error) {
+		table, err := db.Relation(ctx, name, nil)
+		if err != nil {
+			return nil, err
+		}
+		def := table.GetTableDef(ctx)
+		if def == nil {
+			return nil, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
+		}
+		return def, nil
+	})
 }
 
 // The producer owns each batch until it sends the result. The existing stream

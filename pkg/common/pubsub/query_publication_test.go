@@ -12,12 +12,12 @@
 package pubsub
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +43,12 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 		func(a *QueryPublicationDefinition) { a.Version++ },
 		func(a *QueryPublicationDefinition) { a.ID = "" },
 		func(a *QueryPublicationDefinition) { a.Sources = nil },
+		func(a *QueryPublicationDefinition) {
+			a.Sources = []QueryPublicationSource{{
+				Name: "t", LogicalID: 1,
+				RestoreOrigin: &QueryPublicationRestoreOrigin{LogicalID: 5, PhysicalID: 5, ColumnSequences: []uint32{1}},
+			}}
+		},
 		func(a *QueryPublicationDefinition) {
 			a.Columns = []QueryPublicationColumn{{Name: "id", Type: plan.Type{Id: 256}}}
 		},

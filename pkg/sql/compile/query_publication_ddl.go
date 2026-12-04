@@ -17,7 +17,6 @@ package compile
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func queryPublicationCopyColumnChanges(old, next *plan.TableDef, retained map[uint64]*plan.ColDef) (changes map[string]*plan.ColDef, introduced bool) {

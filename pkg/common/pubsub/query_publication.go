@@ -15,7 +15,6 @@
 package pubsub
 
 import (
-	"encoding/json"
 	"math"
 	"reflect"
 	"slices"
@@ -24,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
@@ -54,6 +54,15 @@ type QueryPublicationSource struct {
 	LogicalID  uint64
 	PhysicalID uint64
 	Columns    []QueryPublicationColumn
+	// RestoreOrigin identifies a historical binding proved by table restore.
+	// Column sequences are in the same order as Columns.
+	RestoreOrigin *QueryPublicationRestoreOrigin `json:",omitempty"`
+}
+
+type QueryPublicationRestoreOrigin struct {
+	LogicalID       uint64
+	PhysicalID      uint64
+	ColumnSequences []uint32 `json:",omitempty"`
 }
 
 type QueryPublicationDefinition struct {
@@ -129,6 +138,9 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 	for _, source := range d.Sources {
 		if _, duplicate := seen[source.Name]; duplicate || source.Name == "" || source.LogicalID == 0 {
 			return nil, moerr.NewInvalidInputNoCtx("invalid query publication source")
+		}
+		if origin := source.RestoreOrigin; origin != nil && (origin.LogicalID == 0 || origin.PhysicalID == 0 || len(origin.ColumnSequences) != len(source.Columns)) {
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication restore origin")
 		}
 		seen[source.Name] = struct{}{}
 	}

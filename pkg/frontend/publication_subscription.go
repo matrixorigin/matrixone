@@ -3289,7 +3289,28 @@ func getAccountIdAndStatusByName(ctx context.Context, bh BackgroundExec, pubAcco
 	return
 }
 
-func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
+type clusterSubscriptionReplayKey struct{}
+
+// clusterSubscriptionReplay permits admission of one historical subscription
+// alias. CREATE must still consume an authorized mo_subs row for this account.
+type clusterSubscriptionReplay struct {
+	accountID uint32
+	database  string
+	publisher string
+	name      string
+}
+
+func (replay clusterSubscriptionReplay) matches(ctx context.Context, database, publisher, name string) bool {
+	accountID, err := defines.GetAccountId(ctx)
+	return err == nil && replay.accountID == accountID &&
+		replay.database == database && replay.publisher == publisher && replay.name == name
+}
+
+func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+	return checkSubscriptionPublication(ctx, ses, subName, pubAccountName, pubName, bh, false)
+}
+
+func checkSubscriptionPublication(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
@@ -3332,7 +3353,7 @@ func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, p
 		return
 	}
 
-	if pubInfo.InvalidScope || pubInfo.QueryUnavailable {
+	if pubInfo.InvalidScope || (pubInfo.QueryUnavailable && !(replayUnavailableQuery && pubInfo.IsQuery())) {
 		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pubName)
 	}
 
@@ -3407,7 +3428,9 @@ func checkSubscriptionValidForCreate(
 	subName, pubAccountName, pubName string,
 	bh BackgroundExec,
 ) (subMeta *plan.SubscriptionMeta, err error) {
-	subMeta, err = checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
+	replay, restoring := ctx.Value(clusterSubscriptionReplayKey{}).(clusterSubscriptionReplay)
+	subMeta, err = checkSubscriptionPublication(ctx, ses, subName, pubAccountName, pubName, bh,
+		restoring && replay.matches(ctx, subName, pubAccountName, pubName))
 	if err != nil || subMeta == nil {
 		return
 	}

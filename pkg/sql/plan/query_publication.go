@@ -438,9 +438,7 @@ func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema
 	if err != nil {
 		return 0, err
 	}
-	if obj == nil || def == nil || def.DbId != binding.meta.QueryDatabaseId || def.TableType != catalog.SystemOrdinaryRel ||
-		def.IsTemporary || defines.IsTempTableName(name) || catalog.RequiresPrivilegedRelationAccess(name, def.TableType, def.FeatureFlag) ||
-		catalog.IsHiddenTable(name) {
+	if obj == nil || !queryPublicationSourceIsOrdinary(name, binding.meta.QueryDatabaseId, def) {
 		return 0, moerr.NewInvalidInput(builder.GetContext(), "query publication requires an ordinary persistent table")
 	}
 	if err = pb.RequireLegacyCollations(def); err != nil {
@@ -522,6 +520,45 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 	return node, nil
 }
 
+func queryPublicationSourceIsOrdinary(name string, databaseID uint64, table *TableDef) bool {
+	return table != nil && table.DbId == databaseID && table.TableType == catalog.SystemOrdinaryRel &&
+		!table.IsTemporary && !defines.IsTempTableName(name) && !catalog.IsHiddenTable(name) &&
+		!catalog.RequiresPrivilegedRelationAccess(name, table.TableType, table.FeatureFlag)
+}
+
+// QueryPublicationSourcesAvailable tests the frozen dependencies against one
+// already admitted publisher database, in the statement's data view.
+// An unrelated DDL change or a COPY that preserves the logical identities
+// leaves the query discoverable.
+func QueryPublicationSourcesAvailable(
+	ctx context.Context, databaseID uint64, definition *pubsub.QueryPublicationDefinition,
+	resolve func(string) (*TableDef, error),
+) (bool, error) {
+	if definition.Unavailable {
+		return false, nil
+	}
+	for _, source := range definition.Sources {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if defines.IsTempTableName(source.Name) || catalog.IsHiddenTable(source.Name) {
+			return false, nil
+		}
+		table, err := resolve(source.Name)
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || moerr.IsMoErrCode(err, moerr.ErrBadDB) ||
+				moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !queryPublicationSourceIsOrdinary(source.Name, databaseID, table) || !QueryPublicationSourceMatches(source, table) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // QueryPublicationSourceMatches checks the recorded columns directly against a
 // relation definition, without binding unrelated expressions over that schema.
 func QueryPublicationSourceMatches(source pubsub.QueryPublicationSource, table *TableDef) bool {
@@ -570,7 +607,11 @@ func buildShowQueryPublicationTables(stmt *tree.ShowTables, ctx CompilerContext,
 	if stmt.Full {
 		sql += ", 'VIEW' AS Table_type"
 	}
-	sql += " FROM " + queryPublicationTableRelation(sub)
+	relation, err := queryPublicationTableRelation(ctx, sub)
+	if err != nil {
+		return nil, err
+	}
+	sql += " FROM " + relation
 	ddlType := pb.DataDefinition_SHOW_TABLES
 	if stmt.Where != nil {
 		return markQueryPublicationMetadata(returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType))
@@ -583,13 +624,24 @@ func buildShowQueryPublicationTables(stmt *tree.ShowTables, ctx CompilerContext,
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
-func queryPublicationTableRelation(sub *SubscriptionMeta) string {
-	return "(SELECT " + sqlquote.String(sub.Name) + " AS relname) exported"
+func queryPublicationTableRelation(ctx CompilerContext, sub *SubscriptionMeta) (string, error) {
+	definition, err := availableQueryPublicationMetadata(ctx, sub)
+	if err != nil {
+		return "", err
+	}
+	row := "SELECT " + sqlquote.String(sub.Name) + " AS relname"
+	if definition == nil {
+		row += " WHERE FALSE"
+	}
+	return "(" + row + ") exported", nil
 }
 
 func buildShowQueryPublicationTableNumber(ctx CompilerContext, sub *SubscriptionMeta) (*Plan, error) {
-	sql := "SELECT count(relname) AS " + sqlquote.Ident("Number of tables in "+sub.SubName) +
-		" FROM " + queryPublicationTableRelation(sub)
+	relation, err := queryPublicationTableRelation(ctx, sub)
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT count(relname) AS " + sqlquote.Ident("Number of tables in "+sub.SubName) + " FROM " + relation
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, pb.DataDefinition_SHOW_TABLES))
 }
 
@@ -597,11 +649,33 @@ func queryPublicationColumns(ctx CompilerContext, sub *SubscriptionMeta, name st
 	if tree.NewCStr(sub.Name, ctx.GetLowerCaseTableNames()).Compare() != tree.NewCStr(name, ctx.GetLowerCaseTableNames()).Compare() {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), sub.SubName, name)
 	}
-	d, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
+	definition, err := availableQueryPublicationMetadata(ctx, sub)
 	if err != nil {
+		return nil, err
+	}
+	if definition == nil {
 		return nil, moerr.NewInvalidInputf(ctx.GetContext(), "query publication result %s is unavailable", sub.Name)
 	}
-	return d.Columns, nil
+	return definition.Columns, nil
+}
+
+func availableQueryPublicationMetadata(ctx CompilerContext, sub *SubscriptionMeta) (*pubsub.QueryPublicationDefinition, error) {
+	definition, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
+	if err != nil {
+		return nil, nil
+	}
+	resolver, ok := queryPublicationSourceResolver(ctx)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "missing query publication source resolver")
+	}
+	available, err := QueryPublicationSourcesAvailable(ctx.GetContext(), sub.QueryDatabaseId, definition, func(name string) (*TableDef, error) {
+		_, table, err := resolver.ResolveQueryPublicationSource(sub, name, nil)
+		return table, err
+	})
+	if err != nil || !available {
+		return nil, err
+	}
+	return definition, nil
 }
 
 func buildShowQueryPublicationColumnNumber(ctx CompilerContext, sub *SubscriptionMeta, name string) (*Plan, error) {

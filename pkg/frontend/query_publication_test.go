@@ -13,7 +13,6 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -25,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

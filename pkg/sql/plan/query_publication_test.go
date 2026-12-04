@@ -13,7 +13,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -743,7 +743,10 @@ func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	def := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id, name from t",
-		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 2}},
+		Sources: []pubsub.QueryPublicationSource{{
+			Name: "t", LogicalID: 2, PhysicalID: 2,
+			Columns: []pubsub.QueryPublicationColumn{{Name: "name", Sequence: 1}},
+		}},
 		Columns: []pubsub.QueryPublicationColumn{
 			{Name: "export_id", Type: planpb.Type{Id: int32(types.T_int64)}},
 			{Name: "ExportName", Type: planpb.Type{Id: int32(types.T_varchar), Width: 20}},
@@ -751,9 +754,13 @@ func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
 	}
 	raw, err := json.Marshal(def)
 	require.NoError(t, err)
-	ctx := &subscriptionMetadataTestContext{
-		MockCompilerContext: &mock.ctxt, lowerCaseTableNames: 1,
-		subscription: &SubscriptionMeta{SubName: "logical_sub", Name: "export", QueryDefinition: string(raw)},
+	ctx := &showQueryPublicationTestContext{
+		subscriptionMetadataTestContext: subscriptionMetadataTestContext{
+			MockCompilerContext: &mock.ctxt, lowerCaseTableNames: 1,
+			subscription: &SubscriptionMeta{SubName: "logical_sub", Name: "export", QueryDefinition: string(raw), QueryDatabaseId: 42},
+		},
+		source: &TableDef{DbId: 42, LogicalId: 2, TblId: 7, TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{{Name: "name", Seqnum: 1}, {Name: "other", Seqnum: 2}}},
 	}
 	for _, tc := range []struct{ sql, heading string }{
 		{"show table_number from logical_sub", "Number of tables in logical_sub"},
@@ -777,4 +784,39 @@ func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
 	defer stmt.Free()
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+
+	// An unrelated rename and a replacement physical table with the same
+	// logical identity leave the exported schema visible.
+	ctx.source.Cols[1].Name = "renamed_other"
+	relation, err := queryPublicationTableRelation(ctx, ctx.subscription)
+	require.NoError(t, err)
+	require.Equal(t, "(SELECT 'export' AS relname) exported", relation)
+
+	// Renaming the exported column in place keeps the sequence but makes
+	// the frozen name unavailable to every SHOW path.
+	ctx.source.Cols[0].Name = "renamed_name"
+	relation, err = queryPublicationTableRelation(ctx, ctx.subscription)
+	require.NoError(t, err)
+	require.Equal(t, "(SELECT 'export' AS relname WHERE FALSE) exported", relation)
+	for _, sql := range []string{"show columns from logical_sub.export", "show column_number from logical_sub.export"} {
+		t.Run(sql+" after rename", func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildPlan(ctx, stmt, false, nil)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+		})
+	}
+}
+
+type showQueryPublicationTestContext struct {
+	subscriptionMetadataTestContext
+	source *TableDef
+}
+
+func (c *showQueryPublicationTestContext) ResolveQueryPublicationSource(_ *SubscriptionMeta, name string, _ *Snapshot) (*ObjectRef, *TableDef, error) {
+	if name != "t" {
+		return nil, nil, moerr.NewNoSuchTable(c.GetContext(), "source", name)
+	}
+	return &ObjectRef{ObjName: name, Obj: int64(c.source.TblId)}, c.source, nil
 }

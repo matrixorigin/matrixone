@@ -16,7 +16,6 @@ package table_function
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -43,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
@@ -977,10 +977,27 @@ func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T)
 		return string(raw)
 	}
 	definition := encodeDefinition(func(*pubsub.QueryPublicationDefinition) {})
+	copiedSource := func(d *pubsub.QueryPublicationDefinition) {
+		d.SQL = "select id from copied_t"
+		d.Sources[0].Name = "copied_t"
+		d.Sources[0].LogicalID = 3
+	}
+	afterCopy := encodeDefinition(copiedSource)
 	beforeCopy := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
+		copiedSource(old)
 		old.Sources[0].PhysicalID = 26
 		old.Sources[0].Columns[0].Sequence = 1
 	})
+	multiSource := func(column string) string {
+		return encodeDefinition(func(d *pubsub.QueryPublicationDefinition) {
+			d.SQL = "select t.id from t inner join labels on t.id = labels." + column
+			d.Sources = append(d.Sources, pubsub.QueryPublicationSource{
+				Name: "labels", LogicalID: 4, PhysicalID: 4,
+				Columns: []pubsub.QueryPublicationColumn{{Name: column, Sequence: 2}},
+			})
+		})
+	}
+	bindsInData, missingInData := multiSource("old_label"), multiSource("new_label")
 	recreated := encodeDefinition(func(old *pubsub.QueryPublicationDefinition) {
 		old.ID = "5576358b-008c-4a6b-93db-7cbf99a04784"
 	})
@@ -1001,7 +1018,16 @@ func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T)
 			if name == "denied" {
 				require.NoError(t, vector.SetBytesAt(b.Vecs[8], row, []byte("other"), mp))
 			}
-			values := []any{uint8(pubsub.PublicationScopeQuery), []byte(definition), []byte(name), false, uint64(41)}
+			raw := definition
+			switch name {
+			case "copied":
+				raw = afterCopy
+			case "binds_in_data":
+				raw = bindsInData
+			case "missing_in_data":
+				raw = missingInData
+			}
+			values := []any{uint8(pubsub.PublicationScopeQuery), []byte(raw), []byte(name), false, uint64(41)}
 			for col, value := range values {
 				require.NoError(t, vector.AppendAny(b.Vecs[col+10], value, false, mp))
 			}
@@ -1048,7 +1074,7 @@ func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T)
 				return makeCandidates(65, []string{"second_page"}), nil
 			}
 			names := make([]string, subscriptionCandidatePageSize)
-			first := []string{"same", "same", "copied", "changed", "physical", "denied", "recreated", "other_source", "unavailable", "other_db_id", "other_db_name"}
+			first := []string{"same", "same", "copied", "changed", "physical", "denied", "recreated", "other_source", "unavailable", "other_db_id", "other_db_name", "binds_in_data", "missing_in_data"}
 			copy(names, first)
 			for i := len(first); i < len(names); i++ {
 				names[i] = "missing"
@@ -1070,11 +1096,40 @@ func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T)
 					dataPublication{"unavailable", unavailable, 41, "source_db"},
 					dataPublication{"other_db_id", definition, 42, "source_db"},
 					dataPublication{"other_db_name", definition, 41, "different_db"},
+					dataPublication{"binds_in_data", bindsInData, 41, "source_db"},
+					dataPublication{"missing_in_data", missingInData, 41, "source_db"},
 				), nil
 			}
 			return makeDataResult(dataPublication{"second_page", definition, 41, "source_db"}), nil
 		}
 	}
+
+	expectSourceDatabase := func(txn client.TxnOperator, calls int) *mock_frontend.MockDatabase {
+		db := mock_frontend.NewMockDatabase(ctrl)
+		storage.EXPECT().Database(gomock.Any(), "source_db", txn).
+			Do(func(ctx context.Context, _ string, _ client.TxnOperator) {
+				account, err := defines.GetAccountId(ctx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(22), account)
+			}).Return(db, nil).Times(calls)
+		db.EXPECT().IsSubscription(gomock.Any()).Return(false).Times(calls)
+		db.EXPECT().GetDatabaseId(gomock.Any()).Return("41").Times(calls)
+		return db
+	}
+	expectSource := func(db *mock_frontend.MockDatabase, name, column string, logical, physical uint64, sequence uint32, calls int) {
+		relation := mock_frontend.NewMockRelation(ctrl)
+		db.EXPECT().Relation(gomock.Any(), name, nil).Return(relation, nil).Times(calls)
+		relation.EXPECT().GetTableDef(gomock.Any()).Return(&planpb.TableDef{
+			DbId: 41, TableType: catalog.SystemOrdinaryRel, LogicalId: logical, TblId: physical,
+			Cols: []*planpb.ColDef{{Name: column, Seqnum: sequence}},
+		}).Times(calls)
+	}
+	// Only the data transaction opens sources. The old label still binds
+	// there, while the name from after the rename does not.
+	dataDB := expectSourceDatabase(dataTxn, 5)
+	expectSource(dataDB, "t", "id", 2, 28, 2, 4)
+	expectSource(dataDB, "copied_t", "id", 3, 26, 1, 1)
+	expectSource(dataDB, "labels", "old_label", 4, 4, 2, 2)
 
 	ctx := context.WithValue(t.Context(), defines.EngineKey{}, storage)
 	authority := sqlexec.NewSqlContext(ctx, "", authorityTxn, 7, nil)
@@ -1089,7 +1144,7 @@ func TestQueryPublicationMetadataValidatesOneQueryPerCandidatePage(t *testing.T)
 			visible = append(visible, result.Batches[0].Vecs[3].GetStringAt(0))
 		}()
 	}
-	require.Equal(t, []string{"sub_1", "sub_2", "sub_3", "sub_65"}, visible)
+	require.Equal(t, []string{"sub_1", "sub_2", "sub_3", "sub_12", "sub_65"}, visible)
 	require.Len(t, dataReads, 2)
 	require.Equal(t, 1, strings.Count(dataReads[0], "p.pub_name = 'same'"))
 	require.Equal(t, 1, strings.Count(dataReads[0], "p.pub_name = 'missing'"))

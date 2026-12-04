@@ -1209,6 +1209,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 	}
+	if restoreLevel == tree.RESTORELEVELTABLE {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, ses, bh, tenantInfo.TenantID, tenantInfo.TenantID, dbName, tblName, ts); err != nil {
+			return stats, err
+		}
+	}
 	ownershipCtx, ownershipErr := prepareRestoreOwnership(ctx, bh, ts, tenantInfo.TenantID, tenantInfo.TenantID, dbName, tblName, selected)
 	if ownershipErr != nil {
 		return stats, ownershipErr
@@ -1288,6 +1293,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err = createPublicationFromRestoreInfo(toCtx, bh, pub, ts, publicationOmittedViews(viewMap)); err != nil {
 			return stats, err
 		}
+	}
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
@@ -1767,7 +1775,7 @@ func reCreateTableWithPitr(
 		return err
 	}
 	recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo)
-	return nil
+	return recordTableQueryPublicationClone(ctx, accountID, accountID, tblInfo)
 }
 
 func getTableInfoWithPitr(
