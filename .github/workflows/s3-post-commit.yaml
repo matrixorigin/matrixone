@@ -38,6 +38,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify S3 driver failure contracts
+        run: python3 -m unittest discover -s .github/ci -p test_s3_post_commit.py
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 10
