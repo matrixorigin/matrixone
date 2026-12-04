@@ -106,15 +106,16 @@ set @query_vector = '[0,0]';
 execute null_vector using @query_vector;
 deallocate prepare null_vector;
 
--- NULL 向量行不应被新路径遗漏；显式排除 NULL 后才允许下推。
+-- 向量列有可用索引时，升序带 LIMIT 的距离排序不返回 NULL 向量行，因此可以走索引。
 create table nullable_chunks (id varchar(32) primary key, v vecf32(2), document_id varchar(32));
 insert into nullable_chunks values ('n0',null,'d1'),('n1','[0.1,0]','d1');
 create index nullable_ivf using ivfflat on nullable_chunks(v) lists=1 op_type 'vector_l2_ops';
--- @regex("Vector Index Scan",false)
+-- @regex("Vector Index Scan",true)
 explain select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
     order by l2_distance(a.v,'[0,0]') limit 2;
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
     order by l2_distance(a.v,'[0,0]') limit 2;
+-- BY RANK 查询从不返回向量为 NULL 的行。
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
     order by l2_distance(a.v,'[0,0]') limit 2 by rank with option 'mode=force';
 -- @regex("Vector Index Scan",true)

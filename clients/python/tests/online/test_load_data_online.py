@@ -583,6 +583,7 @@ class TestLoadDataErrorHandling:
             pytest.skip("pyarrow not installed, skipping parquet test")
 
         from sqlalchemy import BigInteger
+        from uuid import uuid4
         import os
 
         class ParquetData(Base):
@@ -597,7 +598,10 @@ class TestLoadDataErrorHandling:
         # Generate parquet file in tmpfiles
         tmpfiles_dir = os.path.join(os.getcwd(), 'tmpfiles')
         os.makedirs(tmpfiles_dir, exist_ok=True)
-        parquet_file = os.path.join(tmpfiles_dir, 'test_stage.parq')
+        suffix = uuid4().hex
+        filename = 'test_stage_' + suffix + '.parq'
+        stage = 'parquet_stage_' + suffix
+        parquet_file = os.path.join(tmpfiles_dir, filename)
 
         # Create parquet data with explicit schema (non-nullable to match table definition)
         schema = pa.schema([pa.field('id', pa.int64(), nullable=False), pa.field('name', pa.string(), nullable=False)])
@@ -615,10 +619,10 @@ class TestLoadDataErrorHandling:
 
         try:
             # Create stage pointing to tmpfiles
-            test_client.execute(f'CREATE STAGE IF NOT EXISTS parquet_stage URL="file://{tmpfiles_dir}/"')
+            test_client.execute(f'CREATE STAGE {stage} URL="file://{tmpfiles_dir}/"')
 
             # Test from_stage_parquet
-            result = test_client.load_data.read_parquet_stage('parquet_stage', 'test_stage.parq', table=ParquetData)
+            result = test_client.load_data.read_parquet_stage(stage, filename, table=ParquetData)
             assert result.affected_rows == 5
 
             # Verify data
@@ -627,7 +631,7 @@ class TestLoadDataErrorHandling:
 
         finally:
             # Cleanup
-            test_client.execute('DROP STAGE IF EXISTS parquet_stage')
+            test_client.execute(f'DROP STAGE IF EXISTS {stage}')
             test_client.drop_table('test_stage_parquet')
             if os.path.exists(parquet_file):
                 os.unlink(parquet_file)
