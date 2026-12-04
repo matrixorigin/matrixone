@@ -40,7 +40,7 @@ var growthBenchSink atomic.Uint64
 // share one CN budget, as the group instances of one statement do.
 func BenchmarkGroupGrowthBudgetPerChunk(b *testing.B) {
 	const workIterations = 20_000
-	for _, mode := range []string{"budget", "budget-amortized", "work-only"} {
+	for _, mode := range []string{"budget", "cached-limit", "work-only"} {
 		for _, workers := range []int{1, 6, 18, 32} {
 			benchmarkGroupGrowthBudgetPerChunk(b, mode, workers, workIterations)
 		}
@@ -81,7 +81,7 @@ func benchmarkGroupGrowthBudgetPerChunk(b *testing.B, mode string, workers, work
 				go func(w worker) {
 					defer wg.Done()
 					var sink uint64
-					used, floor, reserved := uint64(0), uint64(0), uint64(0)
+					used, floor := uint64(0), uint64(0)
 					for c := 0; c < chunks; c++ {
 						if mode == "work-only" {
 							sink += growthBenchWork(workIterations)
@@ -89,23 +89,18 @@ func benchmarkGroupGrowthBudgetPerChunk(b *testing.B, mode string, workers, work
 						}
 						used += 4 << 10
 						floor += 256 * 8
-						// budget-amortized asks once per 8K-row batch and grows the
-						// recovery floor in 1/8 steps instead of on every chunk.
+						// cached-limit asks once per 8K-row batch, as a chunk well
+						// below the last advisory limit does.
 						if mode == "budget" || c%32 == 0 {
 							limit, err := w.participant.RetainedLimit(used)
 							if err != nil || limit == 0 {
 								panic(err)
 							}
 						}
-						target := floor
-						if mode == "budget-amortized" {
-							target = floor + floor/8
-						}
-						if mode == "budget" || floor > reserved {
-							if err := w.recovery.EnsureCapacity(target); err != nil {
-								panic(err)
-							}
-							reserved = target
+						// The recovery floor is exact, so every chunk which adds
+						// groups raises it.
+						if err := w.recovery.EnsureCapacity(floor); err != nil {
+							panic(err)
 						}
 						sink += growthBenchWork(workIterations)
 					}

@@ -698,57 +698,47 @@ func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
 	require.Equal(t, int64(4), checks(), "the per-batch check always asks")
 }
 
-// The recovery floor grows with the group count. It reserves 1/8 ahead so the
-// next chunks need no new reservation, and falls back to the exact floor when
-// the budget cannot admit the slack.
-func TestGroupRecoveryFloorReservesAheadAndFallsBackToExact(t *testing.T) {
+// The recovery floor is charged to the shared hard budget, so it reserves
+// exactly what spill needs. A byte reserved above it while the budget has room
+// would stay charged, and reject a later allocation that fits beside the exact
+// floor, from the same query or from a concurrent one.
+func TestGroupRecoveryFloorLeavesTheRestOfTheBudgetAdmissible(t *testing.T) {
 	exact := uint64(aggBatchSize) * (groupSpillHashBytes + groupSpillRowIDBytes)
-	for _, tc := range []struct {
-		name  string
-		cap   uint64
-		floor uint64
-	}{
-		{name: "room for slack", cap: 1 << 30, floor: exact + exact/8},
-		{name: "only the exact floor fits", cap: exact, floor: exact},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			budget := process.MustNewExecutionResourceBudget(tc.cap, tc.cap)
-			generation, err := budget.OpenGeneration(1)
+	const capacity = uint64(1 << 20)
+	for _, concurrent := range []bool{false, true} {
+		name := "same query"
+		if concurrent {
+			name = "concurrent query"
+		}
+		t.Run(name, func(t *testing.T) {
+			budget := process.MustNewExecutionResourceBudget(capacity, capacity)
+			owner, err := budget.OpenGeneration(1)
 			require.NoError(t, err)
-			defer generation.Close()
-			recovery, err := process.NewExecutionRecoveryCapacity(generation)
+			defer owner.Close()
+			other := owner
+			if concurrent {
+				other, err = budget.OpenGeneration(2)
+				require.NoError(t, err)
+				defer other.Close()
+			}
+			recovery, err := process.NewExecutionRecoveryCapacity(owner)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, recovery.Close()) }()
 			ctr := container{recoveryCapacity: recovery}
 
+			// The budget has ample room when the floor is reserved.
 			require.NoError(t, ctr.ensureRecoveryCapacity(aggBatchSize, nil))
-			require.Equal(t, tc.floor, ctr.recoveryCapacityFloor)
+
+			require.NoError(t, other.AcquireAllocationCapacity(capacity-exact),
+				"necessary work that fits beside the exact floor is admitted")
+			other.ReleaseAllocationCapacity(capacity - exact)
+			require.Error(t, other.AcquireAllocationCapacity(capacity-exact+1),
+				"the floor itself stays reserved")
+			require.Equal(t, exact, ctr.recoveryCapacityFloor)
 			reserved, _ := recovery.Snapshot()
-			require.Equal(t, tc.floor, reserved)
-			require.Equal(t, tc.floor, generation.Snapshot().Used)
+			require.Equal(t, exact, reserved)
 		})
 	}
-
-	// Within the slack, later chunks are covered without a reservation.
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	hash, err := hashmap.NewIntHashMap(false, mp)
-	require.NoError(t, err)
-	defer func() {
-		hash.Free()
-		require.Zero(t, mp.CurrNB())
-	}()
-	hash.AddGroups(uint64(aggBatchSize))
-	ctr := container{recoveryCapacityFloor: exact + exact/8}
-	ctr.recoveryCapacity = process.NewExecutionRecoveryCapacitySlot()
-	ctr.hr.Hash = hash
-	ctr.hr.TxnItr = hash.NewTransactionalIterator()
-	// Beyond one chunk each group adds only its hash: the 1/8 slack over an
-	// aggBatchSize floor covers exactly aggBatchSize/4 more groups.
-	require.True(t, ctr.recoveryCapacityCovers(aggBatchSize/4))
-	require.False(t, ctr.recoveryCapacityCovers(aggBatchSize/4+1))
-	ctr.hr.Hash = nil
-	ctr.hr.TxnItr = nil
 }
 
 func mustGroupRecoveryAdd(t *testing.T, left, right uint64) uint64 {
@@ -774,8 +764,10 @@ func TestOptionalSpillBufferDoesNotBorrowRecoveryFloor(t *testing.T) {
 	require.NoError(t, g.ctr.ensureRecoveryCapacity(hashmap.UnitLimit, g.OpAnalyzer))
 
 	reserved, borrowed := g.ctr.recoveryCapacity.Snapshot()
-	exact := uint64(hashmap.UnitLimit) * (groupSpillHashBytes + groupSpillRowIDBytes)
-	require.Equal(t, exact+exact/8, reserved, "the floor reserves 1/8 ahead")
+	require.Equal(t,
+		uint64(hashmap.UnitLimit)*(groupSpillHashBytes+groupSpillRowIDBytes),
+		reserved,
+	)
 	require.Zero(t, borrowed)
 	before := allocation.account.Snapshot().Used
 
