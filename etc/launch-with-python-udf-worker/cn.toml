@@ -21,6 +21,9 @@ level = "info"
 uuid = "dd1dccb4-4d3c-41f8-b482-5251dc7a41bf"
 port-base = 18000
 
+[cn.frontend.iceberg]
+enable = true
+
 [cn.python-udf-client]
 enabled = true
 allow-unisolated = true
