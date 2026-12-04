@@ -361,7 +361,7 @@ func scalarReplacementShape(ctx context.Context, rel engine.Relation) (bool, err
 
 // These nonlocking reads overlay the caller's workspace. G/D/K/T ownership and
 // the applied frontier make the final negative result authoritative.
-func (c *Compile) scalarReplacementProtected(database, table string, physicalID, logicalID uint64) (bool, error) {
+func (c *Compile) scalarReplacementProtected(database, table string, databaseID, physicalID, logicalID uint64) (bool, error) {
 	accountID, err := defines.GetAccountId(c.proc.Ctx)
 	if err != nil {
 		return false, err
@@ -379,15 +379,15 @@ func (c *Compile) scalarReplacementProtected(database, table string, physicalID,
 	if accountID != catalog.System_Account {
 		protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
 			return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, physicalID, logicalID, false)})
+		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false)})
 		if err != nil || protected {
 			return protected, err
 		}
 	}
 	sqls := []string{
 		alterDataBranchParticipationSQL(physicalID),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, physicalID, logicalID, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, physicalID, logicalID, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false),
 		fmt.Sprintf("select 1 from mo_catalog.mo_snapshots where kind='branch' and sname in (%s,%s) limit 1", sqlquote.String(fmt.Sprintf("__mo_branch_%d", physicalID)), sqlquote.String(fmt.Sprintf("__mo_branch_%d", logicalID))),
 	}
 	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
@@ -428,8 +428,10 @@ func (c *Compile) admitScalarReplacementRC(database, table string, original engi
 		return nil, nil, nil, err
 	}
 	id := original.GetTableID(ctx)
-	logicalID := plan2.SnapshotTableID(original.GetTableDef(ctx))
-	protected, err := c.scalarReplacementProtected(database, table, id, logicalID)
+	definition := original.GetTableDef(ctx)
+	databaseID := definition.GetDbId()
+	logicalID := plan2.SnapshotTableID(definition)
+	protected, err := c.scalarReplacementProtected(database, table, databaseID, id, logicalID)
 	if err != nil || protected {
 		return nil, nil, nil, err
 	}
@@ -502,7 +504,7 @@ func (c *Compile) admitScalarReplacementRC(database, table string, original engi
 	if !eligible || rel.GetTableID(ctx) != id || rel.GetDBID(ctx) != original.GetDBID(ctx) || plan2.SnapshotTableID(rel.GetTableDef(ctx)) != logicalID {
 		return nil, nil, nil, c.retryBroadReplacement()
 	}
-	protected, err = c.scalarReplacementProtected(database, table, id, logicalID)
+	protected, err = c.scalarReplacementProtected(database, table, databaseID, id, logicalID)
 	if err != nil {
 		return nil, nil, nil, err
 	}

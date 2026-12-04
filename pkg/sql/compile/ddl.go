@@ -4285,12 +4285,13 @@ func (s *Scope) TruncateTable(c *Compile) error {
 			return err
 		}
 		logicalID := rel.GetTableIdentity().LogicalID
-		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, db, "TRUNCATE"); err != nil {
+		databaseID := rel.GetTableDef(c.proc.Ctx).GetDbId()
+		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "TRUNCATE"); err != nil {
 			return err
 		}
 		if !lineagePlan.enabled {
 			var hasLatestHistory bool
-			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, db); err != nil {
+			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID); err != nil {
 				return err
 			}
 			if hasLatestHistory {

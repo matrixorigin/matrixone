@@ -501,7 +501,7 @@ func CompleteAlterLineageCompactionPlan(
 	if len(plan.TableIDs) == 0 {
 		return plan, nil
 	}
-	tables, err := loadSnapshotTables(sources, retired)
+	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}

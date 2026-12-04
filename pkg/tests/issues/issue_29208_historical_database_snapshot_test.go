@@ -188,3 +188,46 @@ func TestIssue29208CopyAlterMatchesTableSnapshotIdentity(t *testing.T) {
 		}
 	})
 }
+
+// A snapshot of the old database must not own a later database with the
+// same name, while it must still protect successive COPY generations.
+func TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		sys := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { sys.Close() })
+		const account = "issue29208_database_owner"
+		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account "+account) })
+		db := issue29208OpenTenant(t, account, cn)
+		const database = "issue29208_database_identity"
+		const relation = database + ".items"
+		const snapshot = "issue29208_old_database"
+		const create = "create table " + relation + "(id int primary key, v int)"
+		const replace = "alter table " + relation + " drop column v, add column v int default 13, algorithm=copy"
+		execSQLRequire(t, ctx, db, "create database "+database)
+		defer issue29208Cleanup(t, db, "drop database if exists "+database)
+		execSQLRequire(t, ctx, db, create)
+		execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,7)")
+		execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for database "+database)
+		defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
+		execSQLRequire(t, ctx, db, "alter table "+relation+" modify column v int default 9, algorithm=copy")
+		_, err = db.ExecContext(ctx, replace)
+		require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'v'")
+
+		execSQLRequire(t, ctx, db, "drop database "+database)
+		execSQLRequire(t, ctx, db, "create database "+database)
+		execSQLRequire(t, ctx, db, create)
+		execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,11)")
+		execSQLRequire(t, ctx, db, replace)
+
+		var value int
+		require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" where id=1").Scan(&value))
+		require.Equal(t, 13, value)
+		require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" {snapshot='"+snapshot+"'} where id=1").Scan(&value))
+		require.Equal(t, 7, value)
+	})
+}

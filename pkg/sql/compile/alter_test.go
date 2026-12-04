@@ -465,11 +465,11 @@ func TestBuildAlterDataBranchLineageSQL(t *testing.T) {
 
 func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 	for _, sql := range []string{
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("tenant'o", "db'x", 42, 31, true),
-		alterDataBranchHistoricalPitrSourceProbeSQL("tenant'o", "db'x", 42, 31, true),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("tenant'o", 19, 42, 31, true),
+		alterDataBranchHistoricalPitrSourceProbeSQL("tenant'o", 19, 42, 31, true),
 	} {
 		require.Contains(t, sql, "account_name = 'tenant''o'")
-		require.Contains(t, sql, "database_name = 'db''x'")
+		require.Contains(t, sql, "level = 'database' and obj_id = 19")
 		require.Contains(t, sql, "obj_id in (42,31)")
 		require.Contains(t, sql, "limit 1 for update")
 	}
@@ -478,20 +478,19 @@ func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	ctrl := gomock.NewController(t)
 	spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		"", database, oldTableID, 0, false,
+		"", 1, oldTableID, 0, false,
 	)
 	spyExec.results[snapshotSQL] = newAlterCopyFixedResult(
 		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
 	)
 
-	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, database)
+	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, 1)
 	require.NoError(t, err)
 	require.True(t, hasHistory)
 	require.NotContains(t, snapshotSQL, "for update")
@@ -584,7 +583,6 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -605,7 +603,7 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, database, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -615,7 +613,6 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -641,7 +638,7 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, database, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -650,12 +647,11 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", database, oldTableID, 0, true)
-	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", database, oldTableID, 0, true)
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, true)
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, true)
 
 	for _, tc := range []struct {
 		name     string
@@ -681,7 +677,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 				t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
 			)
 
-			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, database, "ALTER")
+			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 			require.NoError(t, err)
 			require.True(t, lineagePlan.enabled)
 			require.True(t, lineagePlan.preserveHistoricalSource)
@@ -694,7 +690,6 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -725,22 +720,22 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	)
 
 	preflight, err := c.inspectAlterDataBranchLineage(
-		oldTableID, 0, database, "ALTER", false,
+		oldTableID, 0, 1, "ALTER", false,
 	)
 	require.NoError(t, err)
 	require.False(t, preflight.participates)
 	require.False(t, preflight.plan.enabled)
 
 	afterGate, err := c.inspectAlterDataBranchLineage(
-		oldTableID, 0, database, "ALTER", true,
+		oldTableID, 0, 1, "ALTER", true,
 	)
 	require.NoError(t, err)
 	require.True(t, afterGate.participates)
 	require.True(t, afterGate.plan.enabled)
 	require.Equal(t, []string{
 		participationSQL,
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", database, oldTableID, 0, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", database, oldTableID, 0, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, false),
 		participationSQL,
 		metadataSQL,
 	}, spyExec.executedSQLs)
@@ -795,7 +790,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 		t, c.proc.Mp(), nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, database, "ALTER")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 	require.NoError(t, err)
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
@@ -4170,10 +4165,10 @@ func (e *alterCopyLateOwnerExecutor) historyResult() executor.Result {
 }
 
 func (e *alterCopyLateOwnerExecutor) historySQL(sql string) bool {
-	return sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, true) ||
-		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, false) ||
-		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, true) ||
-		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, false)
+	return sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false)
 }
 
 func (e *alterCopyLateOwnerExecutor) Exec(
@@ -5049,10 +5044,10 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	require.Equal(t, alterTable.Options.TargetTableName, spyExec.insertOption.AlterCopyDedupOpt().TargetTableName)
 	assert.Equal(t, []string{
 		alterDataBranchParticipationSQL(1),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, false),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", 1, 0, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", 1, 0, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
 		alterTable.CreateTmpTableSql,
 		alterCopyTestPkNullCheckSQL,
 		alterCopyTestPkDuplicateCheckSQL,

@@ -184,8 +184,9 @@ func (c *Compile) scalarAlterCopyEligible(q *plan.AlterTable, rel engine.Relatio
 	if err != nil || !shape {
 		return false, err
 	}
+	definition := rel.GetTableDef(c.proc.Ctx)
 	protected, err := c.scalarReplacementProtected(q.Database, q.TableDef.Name,
-		rel.GetTableID(c.proc.Ctx), plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx)))
+		definition.GetDbId(), rel.GetTableID(c.proc.Ctx), plan2.SnapshotTableID(definition))
 	return !protected && err == nil, err
 }
 
