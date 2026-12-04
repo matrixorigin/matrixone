@@ -57,6 +57,9 @@ type nodeTemplate struct {
 	bounds           *colexec.DependentExpressionProgram
 	limitIndex       int
 	offsetIndex      int
+	// inputProjection marks the virtual projection feeding one kernel input.
+	// It shares the kernel node's id; that node counts the rows it is supplied.
+	inputProjection bool
 }
 type regionTemplate struct {
 	owner         uint32
@@ -222,7 +225,7 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 						continue
 					}
 					projection := &plan.Node{NodeType: plan.Node_PROJECT, NodeId: n.NodeId, Children: []int32{n.Children[j]}, ProjectList: exprs}
-					input := &nodeTemplate{node: projection, children: projection.Children}
+					input := &nodeTemplate{node: projection, children: projection.Children, inputProjection: true}
 					if err = input.compileExpressions(ctx, exprs); err != nil {
 						return nil, err
 					}
@@ -313,6 +316,9 @@ type Execution struct {
 	allocation   *mpool.MPool
 	main         *region
 	account      *mpool.AllocationAccount
+	// analysis, indexed by plan node id, receives each node's rows and time.
+	// It is nil when nothing analyzes this execution.
+	analysis []vm.AnalyzedNode
 }
 
 // CountFoundRowsAt designates the main statement's pagination before the
@@ -642,7 +648,42 @@ type pullTask struct {
 	charged uint64
 }
 
+// analyzer returns the analyzer of the plan node this cursor runs, or nil when
+// the execution is not analyzed.
+func (c *cursor) analyzer() process.Analyzer {
+	nodes := c.region.execution.analysis
+	if id := int(c.template.node.NodeId); id >= 0 && id < len(nodes) {
+		return nodes[id].Analyzer
+	}
+	return nil
+}
+
+// recordInput counts a batch this node consumes. A kernel's input projection
+// counts nothing: the kernel node counts the projected batches it is supplied.
+func (c *cursor) recordInput(b *batch.Batch) {
+	if a := c.analyzer(); a != nil && !c.template.inputProjection {
+		a.Input(b)
+	}
+}
+
+// Step runs only this node's work, because its children run as separate
+// continuations; so the node's analyzer times exactly this node.
 func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
+	c := t.cursor
+	a := c.analyzer()
+	if a == nil {
+		return t.step(ctx)
+	}
+	a.Start()
+	defer a.Stop()
+	step, err := t.step(ctx)
+	if err == nil && step.Done && t.result != nil && !c.template.inputProjection {
+		a.Output(t.result)
+	}
+	return step, err
+}
+
+func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 	c := t.cursor
 	r := c.region
 	if !t.started {
@@ -788,6 +829,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 			if err != nil {
 				return vm.ContinuationStep{}, err
 			}
+			c.recordInput(c.input)
 			if c.input == nil {
 				c.eof = true
 			}
@@ -884,6 +926,7 @@ func (t *pullTask) Accept(child vm.Continuation) error {
 			t.cursor.sourcePending = false
 			return t.cursor.edge.accept(p.result)
 		}
+		t.cursor.recordInput(p.result)
 		if t.cursor.kernel != nil {
 			return t.cursor.kernel.supply(t.cursor.pendingInput, p.result)
 		}

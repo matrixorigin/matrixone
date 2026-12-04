@@ -27,6 +27,16 @@ with recursive r(n) as (select 1 union select least(n + 1, 2) from r) select n f
 -- @regex("->  CTE Scan[^\n]*\n[^\n]*DataSource: Plan 0, Plan 1[^\n]*\n[^\n]*inputRows=3 outputRows=2 ", true)
 explain (analyze true) with recursive r(n) as (select 1 union select least(n + 1, 2) from r) select n from r order by n;
 
+-- Dependent path: correlated with t.n, the CTE runs once per outer row inside
+-- one dependent operator, and returns 3, 2 and 1 rows for n = 1, 2 and 3. Its
+-- CTE Scan reads and returns 6 rows in all, as the uncorrelated CTE above
+-- reports for its one run; the table scan and the count report theirs too.
+select (with recursive x(k) as (select (select t.n) union all select k + 1 from x where k < 3) select count(*) from x) as c from t where n <= 3 order by c;
+-- @regex("->  CTE Scan[^\n]*\n[^\n]*DataSource: Plan 0, Plan 1[^\n]*\n[^\n]*inputRows=6 outputRows=6 ", true)
+-- @regex("->  Aggregate[^\n]*\n[^\n]*inputRows=6 outputRows=3 ", true)
+-- @regex("->  Table Scan on recursive_cte_analyze_rows\.t[^\n]*\n[^\n]*inputRows=5 outputRows=5 ", true)
+explain (analyze true) select (with recursive x(k) as (select (select t.n) union all select k + 1 from x where k < 3) select count(*) from x) as c from t where n <= 3 order by c;
+
 -- Nonrecursive control: a CTE read twice is materialized by a sink with no
 -- markers. Each reader returns all 3 CTE rows.
 with c as (select n from t where n <= 3) select n from c union all select n from c order by n;
