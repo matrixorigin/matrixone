@@ -51,8 +51,11 @@ func TestIssue30582CommentOnlyQueriesInTransaction(t *testing.T) {
 		}
 		for _, comment := range comments {
 			t.Run("outside_"+comment.name, func(t *testing.T) {
-				_, err := db.ExecContext(ctx, comment.sql)
+				result, err := db.ExecContext(ctx, comment.sql)
 				require.NoError(t, err)
+				rows, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.Zero(t, rows)
 			})
 		}
 
