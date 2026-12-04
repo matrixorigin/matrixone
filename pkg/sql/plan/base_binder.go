@@ -4188,6 +4188,22 @@ func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, tem
 		if text == "" {
 			text = "0"
 		}
+	case tree.P_float64:
+		// The shared scanner also classifies ordinary fractional literals
+		// as FLOAT. Only exponent notation denotes an approximate SQL
+		// literal for JSON_VALUE DEFAULT; preserve the decimal spelling.
+		if strings.ContainsAny(text, "eE") {
+			v, _ := num.Float64()
+			if (math.Abs(v) < 1e15 && math.Abs(v) >= 1e-15) || v == 0 {
+				text = strconv.FormatFloat(v, 'f', -1, 64)
+			} else {
+				mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(v, 'e', -1, 64), "e")
+				e, _ := strconv.Atoi(exponent)
+				text = mantissa + "e" + strconv.Itoa(e)
+			}
+			break
+		}
+		fallthrough
 	case tree.P_decimal:
 		integer, fraction, _ := strings.Cut(text, ".")
 		integer = strings.TrimLeft(integer, "0")
@@ -4197,15 +4213,6 @@ func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, tem
 		text = integer
 		if fraction != "" {
 			text += "." + fraction
-		}
-	case tree.P_float64:
-		v, _ := num.Float64()
-		if (math.Abs(v) < 1e15 && math.Abs(v) >= 1e-15) || v == 0 {
-			text = strconv.FormatFloat(v, 'f', -1, 64)
-		} else {
-			mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(v, 'e', -1, 64), "e")
-			e, _ := strconv.Atoi(exponent)
-			text = mantissa + "e" + strconv.Itoa(e)
 		}
 	case tree.P_bool:
 		if strings.EqualFold(text, "true") {
