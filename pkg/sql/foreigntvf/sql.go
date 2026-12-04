@@ -18,7 +18,6 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"io"
 
 	// Registered database/sql drivers for sql_tvf. Oracle and SQL Server are
@@ -27,6 +26,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // driver name: "pgx"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // driverAliases maps the user-facing driver name in the sql_tvf config to the

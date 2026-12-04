@@ -16,17 +16,18 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -34,7 +35,32 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
+
+// cloneDatabaseSourceLoadHook observes the worker and owner boundaries after
+// prefetch starts. Integration tests use it to hold a read across owner unwind;
+// production never installs an observer.
+var cloneDatabaseSourceLoadHook atomic.Pointer[func(context.Context, string, bool)]
+
+// SetCloneDatabaseSourceLoadHookForTest installs a process-local observer. The
+// reading event runs in the prefetch worker; the other event runs in the owner
+// after its join defer is installed. Restore only after the statement exits.
+func SetCloneDatabaseSourceLoadHookForTest(hook func(context.Context, string, bool)) func() {
+	previous := cloneDatabaseSourceLoadHook.Load()
+	if hook == nil {
+		cloneDatabaseSourceLoadHook.Store(nil)
+	} else {
+		cloneDatabaseSourceLoadHook.Store(&hook)
+	}
+	return func() { cloneDatabaseSourceLoadHook.Store(previous) }
+}
+
+func fireCloneDatabaseSourceLoad(ctx context.Context, database string, reading bool) {
+	if hook := cloneDatabaseSourceLoadHook.Load(); hook != nil {
+		(*hook)(ctx, database, reading)
+	}
+}
 
 type cloneDatabaseSource struct {
 	defaults           *plan.DatabaseDefaults
@@ -501,6 +527,27 @@ func collectCloneRoutineReferences(
 	return references, cloneRoutineDependenciesInspected, nil
 }
 
+// Read all definitions at the frontier established by the inventory SQL. RC
+// clone admission makes a separate call after locking to check for changes.
+func getCloneDatabaseTableInfos(
+	ctx context.Context,
+	service string,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	database string,
+) ([]*tableInfo, error) {
+	tables, err := showFullTables(ctx, service, bh, snapshot, database, "")
+	if err != nil {
+		return nil, err
+	}
+	if back, ok := bh.(*backExec); ok {
+		reader := back.backSes.GetShareTxnBackgroundExec(ctx, false)
+		defer reader.Close()
+		return getCreateSQLsForTableInfos(plan2.WithCloneSchemaDiscovery(ctx), service, reader, snapshot, tables)
+	}
+	return getCreateSQLsForTableInfos(ctx, service, bh, snapshot, tables)
+}
+
 func collectCloneDatabaseSource(
 	ctx context.Context,
 	ses *Session,
@@ -576,7 +623,7 @@ func collectCloneDatabaseSource(
 		return source, err
 	}
 
-	srcTblInfos, err := getTableInfos(ctx, ses.GetService(), bh, snapshot, srcDBName, "")
+	srcTblInfos, err := getCloneDatabaseTableInfos(ctx, ses.GetService(), bh, snapshot, srcDBName)
 	if err != nil {
 		return source, err
 	}
@@ -588,7 +635,10 @@ func collectCloneDatabaseSource(
 	if err != nil {
 		return source, err
 	}
-	schemaFkDeps, err := getFkDepsFromTableInfos(ctx, srcTblInfos)
+	schemaFkDeps, err := readTableDefinitionFKDeps(ctx, srcTblInfos, func(info *tableInfo, create *tree.CreateTable) {
+		info.batchCloneIndexCatalog = compile.CloneIndexCatalogCanBatch(create)
+		info.parallelClone = info.batchCloneIndexCatalog && create.PartitionOption == nil
+	})
 	if err != nil {
 		return source, err
 	}

@@ -16,11 +16,11 @@ package indexstats
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type AnalyzeOptions struct {

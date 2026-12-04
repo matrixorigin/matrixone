@@ -37,7 +37,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -72,10 +73,8 @@ func (mixin *withFilterMixin) tryUpdateTombstoneColumns(cols []string) {
 	mixin.columns.seqnums = []uint16{0, 1}
 	mixin.columns.colTypes = []types.Type{
 		types.T_Rowid.ToType(),
-		plan2.ExprType2Type(&pkCol.Typ)}
-
-	mixin.columns.colTypes[1].Scale = pkCol.Typ.Scale
-	mixin.columns.colTypes[1].Width = pkCol.Typ.Width
+		types.MustTypeFromPlan(pkCol.Typ),
+	}
 
 	if len(cols) == len(objectio.TombstoneAttrs_TN_Created) {
 		mixin.columns.seqnums = append(mixin.columns.seqnums, 2)
@@ -131,7 +130,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 			mixin.columns.seqnums[i] = objectio.SEQNUM_COMMITTS
 			mixin.columns.colTypes[i] = types.T_TS.ToType()
 		} else {
-			if plan2.GetSortOrderByName(mixin.tableDef, column) == 0 {
+			if sqlutil.GetSortOrderByName(mixin.tableDef, column) == 0 {
 				mixin.columns.indexOfFirstSortedColumn = i
 			}
 			colIdx := mixin.tableDef.Name2ColIndex[column]
@@ -142,9 +141,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 				// primary key is in the cols
 				pkPos = i
 			}
-			mixin.columns.colTypes[i] = plan2.ExprType2Type(&colDef.Typ)
-			mixin.columns.colTypes[i].Scale = colDef.Typ.Scale
-			mixin.columns.colTypes[i].Width = colDef.Typ.Width
+			mixin.columns.colTypes[i] = types.MustTypeFromPlan(colDef.Typ)
 		}
 	}
 

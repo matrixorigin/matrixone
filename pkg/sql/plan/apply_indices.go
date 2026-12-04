@@ -28,10 +28,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -2545,7 +2549,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		// Default statistics leave expression selectivities unset (zero).
 		// Only actual estimates can justify a sorted-scan cost preference.
 		if !forceIndex && node.Stats != nil && !IsDefaultStats(node.Stats) && finitePositive(node.Stats.TableCnt) &&
-			GetSortOrder(node.TableDef, col.ColPos) == 0 && expr.Selectivity >= 0 && expr.Selectivity <= 0.001 {
+			sqlutil.GetSortOrder(node.TableDef, col.ColPos) == 0 && expr.Selectivity >= 0 && expr.Selectivity <= 0.001 {
 			preferSortedScan = true
 			break
 		}
@@ -4069,7 +4073,7 @@ func (builder *QueryBuilder) newEncodedRegularIndexCostContext(
 			if col == nil || col.RelPos != ctx.relPos || col.ColPos < 0 || int(col.ColPos) >= numCols {
 				continue
 			}
-			sortOrder := GetSortOrder(node.TableDef, col.ColPos)
+			sortOrder := sqlutil.GetSortOrder(node.TableDef, col.ColPos)
 			if logicalPrefixOnTable(filter.GetF(), node.TableDef) && sortOrder != 0 {
 				continue
 			}
@@ -4893,7 +4897,7 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 	if hasPK && slices.Contains(ctx.requiredCols, pkIdx) {
 		lookupOtherWidth -= pkWidth
 	}
-	sortedPK := hasPK && !catalog.IsFakePkName(ctx.node.TableDef.Pkey.PkeyColName) && GetSortOrder(ctx.node.TableDef, pkIdx) == 0
+	sortedPK := hasPK && !catalog.IsFakePkName(ctx.node.TableDef.Pkey.PkeyColName) && sqlutil.GetSortOrder(ctx.node.TableDef, pkIdx) == 0
 	hiddenInputWidth := encodedWidth
 	needsPhysicalPK := false
 	if hasPK {
@@ -6936,24 +6940,22 @@ func hintedIndexContainsQualifyingRows(index *plan.IndexDef, node *plan.Node) bo
 		if !ok || position < 0 || int(position) >= len(node.TableDef.Cols) {
 			return false
 		}
-		if !scanColumnProvenNonNull(node, position) {
+		column := node.TableDef.Cols[position]
+		if column.Typ.NotNullable && (column.Default == nil || !column.Default.NullAbility) {
+			continue
+		}
+		proven := false
+		for _, filter := range node.FilterList {
+			if filterRejectsTargetNull(filter, node.BindingTags[0], position) {
+				proven = true
+				break
+			}
+		}
+		if !proven {
 			return false
 		}
 	}
 	return true
-}
-
-func scanColumnProvenNonNull(scan *plan.Node, position int32) bool {
-	column := scan.TableDef.Cols[position]
-	if column.Typ.NotNullable && (column.Default == nil || !column.Default.NullAbility) {
-		return true
-	}
-	for _, filter := range scan.FilterList {
-		if filterRejectsTargetNull(filter, scan.BindingTags[0], position) {
-			return true
-		}
-	}
-	return false
 }
 
 func filterRejectsTargetNull(expr *plan.Expr, tag, position int32) bool {

@@ -27,6 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1116,7 +1118,7 @@ func TestCompileFilterExprPrefixInNullableVectorFailsOpen(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(vec, []byte("00000020"), false, proc.Mp()))
 	data, err := vec.MarshalBinary()
 	require.NoError(t, err)
-	expr := plan2.MakeInExpr(
+	expr := sqlutil.MakeInExpr(
 		context.Background(),
 		&plan.Expr{
 			Typ: typ,
@@ -1402,7 +1404,7 @@ func sortedUnknownVectorFilterWithType(
 	}
 	data, err := vec.MarshalBinary()
 	require.NoError(t, err)
-	return plan2.MakeInExpr(
+	return sqlutil.MakeInExpr(
 		context.Background(),
 		&plan.Expr{
 			Typ: columnType,

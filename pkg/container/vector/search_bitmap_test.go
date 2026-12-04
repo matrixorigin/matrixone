@@ -189,13 +189,22 @@ func TestSearchFuncsUnionIntoOneBitmap(t *testing.T) {
 func TestUnionByMaskShortMask(t *testing.T) {
 	mp := mpool.MustNewZero()
 	r := rand.New(rand.NewSource(5))
+	const maxRows = 1000
+	var values [maxRows][]byte
+	for i := range values {
+		values[i] = []byte(fmt.Sprintf("out-of-line-value-%06d", i))
+	}
 	for iter := 0; iter < 1000; iter++ {
-		rows := 1 + r.Intn(1000)
+		rows := 1 + r.Intn(maxRows)
 		ints := NewVec(types.T_int64.ToType(), mp)
 		strs := NewVec(types.T_varchar.ToType(), mp)
 		for i := 0; i < rows; i++ {
-			require.NoError(t, AppendFixed(ints, int64(i*3), i%97 == 0, mp))
-			require.NoError(t, AppendBytes(strs, []byte(fmt.Sprintf("out-of-line-value-%06d", i)), i%89 == 0, mp))
+			if err := AppendFixed(ints, int64(i*3), i%97 == 0, mp); err != nil {
+				t.Fatalf("iter %d, row %d: append int: %v", iter, i, err)
+			}
+			if err := AppendBytes(strs, values[i], i%89 == 0, mp); err != nil {
+				t.Fatalf("iter %d, row %d: append string: %v", iter, i, err)
+			}
 		}
 		length := 1 + r.Intn(rows+100)
 		var sels []int64
@@ -211,13 +220,7 @@ func TestUnionByMaskShortMask(t *testing.T) {
 			got := NewVec(*w.GetType(), mp)
 			require.NoError(t, want.Union(w, sels, mp))
 			require.NoError(t, got.UnionByMask(w, &mask, mp))
-			require.Equal(t, want.Length(), got.Length(), "iter %d rows %d mask %d", iter, rows, length)
-			for i := 0; i < want.Length(); i++ {
-				require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "iter %d row %d", iter, i)
-				if !want.IsNull(uint64(i)) {
-					require.Equal(t, want.GetRawBytesAt(i), got.GetRawBytesAt(i), "iter %d row %d", iter, i)
-				}
-			}
+			requireSameRows(t, want, got, fmt.Sprintf("iter %d rows %d mask %d", iter, rows, length))
 			want.Free(mp)
 			got.Free(mp)
 		}

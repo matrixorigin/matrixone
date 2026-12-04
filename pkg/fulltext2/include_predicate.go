@@ -16,11 +16,11 @@ package fulltext2
 
 import (
 	"bytes"
-	"encoding/json"
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // includeFilterPred is the pushed-down predicate wire form — the SAME JSON shape the vector

@@ -15,9 +15,10 @@
 package mongodb
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func quoteSQLString(value string) string {
