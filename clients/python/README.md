@@ -785,6 +785,10 @@ baseline behavior, but are not covered by the release compatibility promise.
 Unsupported operations retain the server error. See the
 [server compatibility contract](docs/design/release-quality.md).
 
+The official 4.2.9 server rejects `VECF4` and `VECF8` SQL columns, even though
+the SDK can encode those cell formats. End-to-end support remains tracked in
+[#33838](https://github.com/matrixorigin/matrixone/issues/33838).
+
 Version parsing recognizes these formats; a parsed version alone does not prove
 feature availability:
 

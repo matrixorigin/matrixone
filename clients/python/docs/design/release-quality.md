@@ -9,6 +9,10 @@ not prove feature support. The SDK reports the actual connected server version
 for diagnostics. Only APIs with a demonstrated version-dependent server contract
 may branch on it, at their existing execution owner.
 
+The official 4.2.9 server rejects `VECF4` and `VECF8` SQL columns. The SDK's
+ability to encode these cells does not establish end-to-end support; that gap is
+tracked in [#33838](https://github.com/matrixorigin/matrixone/issues/33838).
+
 Connections to older, custom, and development servers remain allowed. Execute the
 same baseline behavior and preserve native errors when their server cannot perform
 an operation; do not add legacy version profiles, silent substitutions, duplicate

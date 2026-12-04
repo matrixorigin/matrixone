@@ -28,6 +28,25 @@ def rows(result):
     return result.rows if hasattr(result, 'rows') else result.fetchall()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('table_name', ['vecf4', 'vecf8'])
+@pytest.mark.parametrize('route', ['sync', 'async', 'sqlalchemy'])
+async def test_scalar_table_with_vector_like_name(client, async_client, table_name, route):
+    executor = async_client if route == 'async' else client
+    try:
+        if route == 'sqlalchemy':
+            table = sa.Table(table_name, sa.MetaData(), sa.Column('id', sa.Integer, primary_key=True))
+            with client.get_sqlalchemy_engine().begin() as connection:
+                connection.execute(sa.schema.CreateTable(table))
+        else:
+            await resolve(executor.execute(f'CREATE TABLE {table_name}(id INT PRIMARY KEY)'))
+        await resolve(executor.execute(f'INSERT INTO {table_name} VALUES(7)'))
+        result = await resolve(executor.execute(f'SELECT id FROM {table_name}'))
+        assert rows(result) == [(7,)]
+    finally:
+        await resolve(executor.execute(f'DROP TABLE IF EXISTS {table_name}'))
+
+
 @pytest.fixture
 def historical_join(client, server):
     a_name, b_name = name('release_a_'), name('release_b_')
@@ -158,9 +177,7 @@ async def test_stage_comment_native_outcome_is_preserved(client, async_client, k
             record_property('matrixone.feature.stage_apostrophe_comment', 'native-limitation:' + str(error.errno))
         else:
             assert (await resolve(c.stage.get(native))).comment == "O'Reilly"
-            assert (
-                await resolve(c.stage.create(sdk, 'file:///tmp/data', comment="O'Reilly"))
-            ).comment == "O'Reilly"
+            assert (await resolve(c.stage.create(sdk, 'file:///tmp/data', comment="O'Reilly"))).comment == "O'Reilly"
             record_property('matrixone.feature.stage_apostrophe_comment', 'supported')
     finally:
         await resolve(c.stage.drop(native, if_exists=True))

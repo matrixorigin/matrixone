@@ -35,6 +35,7 @@ CORE_SELECTION = [
     'tests/online/test_sdk_quality_contracts.py::test_capabilities_are_observations',
     'tests/online/test_sdk_quality_contracts.py::test_decimal_binding_preserves_exact_mutation_scope',
     'tests/online/test_sdk_search_contracts.py::test_vector_metric_filters_and_live_schema',
+    'tests/online/test_sdk_release_contracts.py::test_scalar_table_with_vector_like_name',
     'tests/online/test_sdk_release_contracts.py::test_cached_snapshot_select_public_owners',
     'tests/online/test_sdk_release_contracts.py::test_external_cache_warmed_before_adoption',
     'tests/online/test_sdk_release_contracts.py::test_admin_name_and_password_roundtrip',

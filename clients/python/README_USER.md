@@ -742,6 +742,10 @@ release-qualified; unsupported operations preserve the server error. The actual
 server version is for diagnostics and narrowly justified API differences, not a
 feature guarantee. See [the compatibility contract](docs/design/release-quality.md).
 
+The official 4.2.9 server rejects `VECF4` and `VECF8` SQL columns, even though
+the SDK can encode those cell formats. End-to-end support remains tracked in
+[#33838](https://github.com/matrixorigin/matrixone/issues/33838).
+
 Version parsing recognizes these formats:
 
 - **Development Version**: `8.0.30-MatrixOne-v` → `999.0.0` (highest priority)

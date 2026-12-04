@@ -8,6 +8,7 @@ oracle for file aggregates, not the execution backend of this SDK feature.
 """
 
 import os
+from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -156,27 +157,70 @@ def test_schema_and_identifiers():
     assert wire.types == [pa.decimal128(19, 2), pa.timestamp("us", "UTC")]
 
 
-def test_wide_median_decimal_protocol_to_arrow():
+@pytest.mark.parametrize("length,expected", [(40, pa.decimal128(38, 1)), (41, pa.decimal256(39, 1))])
+def test_wide_median_decimal_protocol_to_arrow(length, expected):
     from pymysql.constants import FIELD_TYPE as ft
 
-    field = SimpleNamespace(type_code=ft.NEWDECIMAL, length=41, scale=1,
-                            flags=0, name="median", charsetnr=63)
+    field = SimpleNamespace(type_code=ft.NEWDECIMAL, length=length, scale=1, flags=0, name="median", charsetnr=63)
     cursor = SimpleNamespace(_result=SimpleNamespace(fields=[field]))
     schema = _protocol_schema(cursor)
-    assert schema.field("median").type == pa.decimal256(39, 1)
+    assert schema.field("median").type == expected
     batch = _rows_to_batch([(Decimal("1.5"),)], schema, schema)
     assert batch.column(0).to_pylist() == [Decimal("1.5")]
 
 
 def test_wide_median_arrow_query(analytics):
-    with analytics.query(
+    from pymysql.constants import FIELD_TYPE, FLAG
+
+    sql = (
         "SELECT MEDIAN(v) AS m FROM ("
         "SELECT CAST(1 AS DECIMAL(38,0)) AS v UNION ALL "
         "SELECT CAST(2 AS DECIMAL(38,0)) AS v) values_to_median"
-    ) as result:
+    )
+    # Check against a native cursor on the same deployment. Releases may report
+    # different valid result precisions; the SDK must preserve the wire schema.
+    with closing(analytics.client.get_sqlalchemy_engine().raw_connection()) as connection:
+        with closing(connection.cursor()) as cursor:
+            cursor.execute(sql)
+            assert cursor.fetchall() == ((Decimal("1.5"),),)
+            field = cursor._result.fields[0]
+            assert field.type_code in (FIELD_TYPE.DECIMAL, FIELD_TYPE.NEWDECIMAL)
+            precision = field.length - (0 if field.flags & FLAG.UNSIGNED else 1) - (1 if field.scale else 0)
+            expected_type = (pa.decimal128 if precision <= 38 else pa.decimal256)(precision, field.scale)
+    with analytics.query(sql) as result:
         table = result.to_arrow()
-    assert table.schema.field("m").type == pa.decimal256(39, 1)
+    assert table.schema.field("m").type == expected_type
     assert table.column("m").to_pylist() == [Decimal("1.5")]
+
+
+def test_wide_median_overflow_preserves_native_outcome(analytics):
+    import pymysql
+
+    sql = (
+        "SELECT MEDIAN(v) FROM ("
+        "SELECT CAST('99999999999999999999999999999999999998' AS DECIMAL(38,0)) AS v UNION ALL "
+        "SELECT CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)) AS v) values_to_median"
+    )
+    native_error = None
+    with closing(analytics.client.get_sqlalchemy_engine().raw_connection()) as connection:
+        with closing(connection.cursor()) as cursor:
+            try:
+                cursor.execute(sql)
+                native = cursor.fetchall()
+            except pymysql.MySQLError as error:
+                native_error = error
+
+    if native_error is not None:
+        assert native_error.args[0] == 20301 and "Decimal128 Add overflow" in str(native_error)
+        with pytest.raises(pymysql.MySQLError) as sdk_error:
+            with analytics.query(sql) as result:
+                result.to_arrow()
+        assert sdk_error.value.args == native_error.args
+        return
+    with analytics.query(sql) as result:
+        table = result.to_arrow()
+    assert table.column(0).to_pylist() == [native[0][0]]
+    assert native[0][0] == Decimal("99999999999999999999999999999999999998.5")
 
 
 def test_disconnected_and_invalid_inputs(tmp_path):
