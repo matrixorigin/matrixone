@@ -15,6 +15,7 @@
 package ctl
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -47,6 +48,15 @@ func TestHandleMoTableStatsCtl(t *testing.T) {
 			"not exist": "internal error: invalid CN query address ",
 		},
 	})
+}
+
+func TestHandleMoTableStatsStopsOnCancellation(t *testing.T) {
+	proc := testutil.NewProc(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	proc.Ctx = ctx
+	_, err := handleMoTableStats(proc, cn, "recomputing:gama.clean", nil)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 var _ clusterservice.MOCluster = new(mockCluster)

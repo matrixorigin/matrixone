@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -508,17 +509,95 @@ func TestSQLTaskStatementsRequireAdminPrivilege(t *testing.T) {
 	}
 }
 
-func TestDetachSQLTaskExecuteContext(t *testing.T) {
+func TestManualSQLTaskContext(t *testing.T) {
 	parent, cancel := context.WithTimeout(context.WithValue(context.Background(), sqlTaskContextKey{}, "value"), time.Millisecond)
 	defer cancel()
 
-	child := detachSQLTaskExecuteContext(parent)
+	rmCtx, stopLifecycle := context.WithCancel(context.Background())
+	childCtx, cancelTasks := context.WithCancel(rmCtx)
+	rm := &RoutineManager{ctx: rmCtx, sqlTaskCtx: childCtx, cancelSQLTasks: cancelTasks}
+	child, finish, err := rm.startSQLTask(parent)
+	require.NoError(t, err)
 	cancel()
 
 	_, ok := child.Deadline()
 	require.False(t, ok)
 	require.NoError(t, child.Err())
 	require.Equal(t, "value", child.Value(sqlTaskContextKey{}))
+	stopLifecycle()
+	select {
+	case <-child.Done():
+		require.ErrorIs(t, child.Err(), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("manual SQL task did not stop with the frontend lifecycle")
+	}
+	finish()
+	rm.drainSQLTasks()
+	_, _, err = rm.startSQLTask(context.Background())
+	require.Error(t, err)
+}
+
+type blockingTaskVisibilityClient struct {
+	mockTxnClient
+	started chan struct{}
+}
+
+func (m *blockingTaskVisibilityClient) SyncLatestCommitTS(ctx context.Context, _ timestamp.Timestamp) error {
+	close(m.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestManualSQLTaskDrainDoesNotWaitForPostCommitVisibility(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses, _, _ := newSQLTaskHandlerTestSession(t, ctrl)
+	defer ses.Close()
+	require.NoError(t, handleCreateSQLTask(context.Background(), ses, &tree.CreateSQLTask{
+		Name: tree.Identifier("task_shutdown_visibility"),
+	}))
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	defer cancelOwner()
+	taskCtx, cancelTasks := context.WithCancel(ownerCtx)
+	rm := &RoutineManager{ctx: ownerCtx, sqlTaskCtx: taskCtx, cancelSQLTasks: cancelTasks}
+	ses.setRoutineManager(rm)
+	defer ses.setRoutineManager(nil)
+
+	qc := newMockQueryClient()
+	qc.cnResponses["cn1:6001"] = &querypb.Response{GetCommit: &querypb.GetCommitResponse{CurrentCommitTS: newTestTimestamp(100, 1)}}
+	ses.proc.Base.QueryClient = qc
+	visibility := &blockingTaskVisibilityClient{started: make(chan struct{})}
+	ses.proc.Base.TxnClient = visibility
+	runtime.SetupServiceBasedRuntime("test-service", runtime.DefaultRuntime())
+	runtime.ServiceRuntime("test-service").SetGlobalVariables(runtime.ClusterService, &mockMOCluster{
+		cnServices: []metadata.CNService{{QueryAddress: "cn1:6001"}},
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		result <- handleExecuteSQLTask(requestCtx, ses, &tree.ExecuteSQLTask{Name: tree.Identifier("task_shutdown_visibility")})
+	}()
+	select {
+	case <-visibility.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("task did not reach its post-commit visibility wait")
+	}
+	drained := make(chan struct{})
+	go func() { rm.drainSQLTasks(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(3 * time.Second):
+		t.Fatal("task drain waited for the independent visibility barrier")
+	}
+	cancelRequest()
+	select {
+	case err := <-result:
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "SQL task operation completed")
+	case <-time.After(3 * time.Second):
+		t.Fatal("visibility wait ignored request cancellation")
+	}
 }
 
 func newSQLTaskHandlerTestSession(t *testing.T, ctrl *gomock.Controller) (*Session, taskservice.TaskService, taskservice.TaskStorage) {

@@ -195,8 +195,6 @@ func CalculateStorageUsage(
 	ctx, span := trace.Start(ctx, "MetricStorageUsage")
 	defer span.End()
 	ctx = defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel() // quit CheckNewAccountSize goroutine
 	logger := runtime.ServiceRuntime(service).Logger().WithContext(ctx).Named(LoggerNameMetricStorage)
 	logger.Info("started")
 	if !checkServerStarted(service, logger) {
@@ -220,7 +218,16 @@ func CalculateStorageUsage(
 	v2.GetTraceCheckStorageUsageNewIncCounter().Add(0)
 
 	// start background task to check new account
-	go checkNewAccountSize(ctx, logger, sqlExecutor)
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		checkNewAccountSize(workerCtx, logger, sqlExecutor)
+	}()
+	defer func() {
+		cancelWorker()
+		<-workerDone
+	}()
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -357,6 +364,7 @@ func checkNewAccountSize(ctx context.Context, logger *log.MOLogger, sqlExecutor 
 	var now time.Time
 	var interval = GetStorageUsageCheckNewInterval()
 	var next = time.NewTicker(interval)
+	defer next.Stop()
 	var lastCheckTime = time.Now().Add(-time.Second)
 	var newAccountCnt uint64
 	var account, createdTime string

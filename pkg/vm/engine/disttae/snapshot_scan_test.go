@@ -309,18 +309,9 @@ func TestBuildSnapshotScanReaderConfig(t *testing.T) {
 
 func TestUnwrapTxnTable(t *testing.T) {
 	tbl := &txnTable{}
-
-	got, err := unwrapTxnTable(tbl)
-	require.NoError(t, err)
-	require.Same(t, tbl, got)
-
-	got, err = unwrapTxnTable(&txnTableDelegate{origin: tbl})
-	require.NoError(t, err)
-	require.Same(t, tbl, got)
-
-	_, err = unwrapTxnTable(&mockRelation{})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "snapshot scan requires disttae relation")
+	require.Same(t, tbl, unwrapTxnTable(tbl))
+	require.Same(t, tbl, unwrapTxnTable(&txnTableDelegate{origin: tbl}))
+	require.Nil(t, unwrapTxnTable(&mockRelation{}))
 }
 
 func TestGetSnapshotScanSubmitPool(t *testing.T) {

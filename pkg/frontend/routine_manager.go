@@ -45,6 +45,9 @@ type RoutineManager struct {
 	lockReadLimiter        *motrace.LockReadLimiter
 	mu                     sync.RWMutex
 	ctx                    context.Context
+	sqlTaskCtx             context.Context
+	cancelSQLTasks         context.CancelFunc
+	sqlTaskWG              sync.WaitGroup
 	clients                map[*Conn]*Routine
 	workerWG               sync.WaitGroup
 	cleanKillQueueInterval time.Duration
@@ -174,6 +177,39 @@ func (ar *AccountRoutineManager) deepCopyRoutineMap() map[int64]map[*Routine]uin
 
 func (rm *RoutineManager) getCtx() context.Context {
 	return rm.ctx
+}
+
+// startSQLTask keeps explicitly requested tasks independent of client
+// disconnects, while letting frontend shutdown drain their run records before
+// the SQL listener they use for task storage is closed.
+func (rm *RoutineManager) startSQLTask(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	rm.mu.Lock()
+	if rm.sqlTaskCtx.Err() != nil {
+		rm.mu.Unlock()
+		return nil, nil, moerr.NewServiceUnavailableNoCtx("frontend is closing")
+	}
+	rm.sqlTaskWG.Add(1)
+	rm.mu.Unlock()
+
+	taskCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(rm.sqlTaskCtx, cancel)
+	return taskCtx, func() {
+		stop()
+		cancel()
+		rm.sqlTaskWG.Done()
+	}, nil
+}
+
+func (rm *RoutineManager) drainSQLTasks() {
+	if rm == nil {
+		return
+	}
+	rm.mu.Lock()
+	if rm.cancelSQLTasks != nil {
+		rm.cancelSQLTasks()
+	}
+	rm.mu.Unlock()
+	rm.sqlTaskWG.Wait()
 }
 
 func (rm *RoutineManager) setRoutine(rs *Conn, id uint32, r *Routine) {
@@ -628,9 +664,12 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 		killIdQueue:       make(map[int64]KillRecord),
 		ctx:               ctx,
 	}
+	sqlTaskCtx, cancelSQLTasks := context.WithCancel(ctx)
 	rm := &RoutineManager{
 		lockReadLimiter:  motrace.NewLockReadLimiter(),
 		ctx:              ctx,
+		sqlTaskCtx:       sqlTaskCtx,
+		cancelSQLTasks:   cancelSQLTasks,
 		clients:          make(map[*Conn]*Routine),
 		routinesByConnID: make(map[uint32]*Routine),
 		accountRoutine:   accountRoutine,
