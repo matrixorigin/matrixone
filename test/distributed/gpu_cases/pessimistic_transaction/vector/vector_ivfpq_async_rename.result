@@ -29,7 +29,25 @@ execute s;
 1
 deallocate prepare s;
 insert into t1(id, v, x) values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 7);
-select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+explain select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix1 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t1.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t1  𝄀
+                    Runtime Filter Probe: t1.id  𝄀
+              ->  Vector Index Scan on ix1 [l2_distance]  𝄀
+                    Vector Index: ix1, Metric: l2_distance, Candidate Limit: 1
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1000
 select abs(id - 77) <= 5 as near from t1 order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
@@ -63,7 +81,25 @@ execute s;
 1
 deallocate prepare s;
 insert into t2_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
-select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+explain select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix2 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t2_new.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t2_new  𝄀
+                    Runtime Filter Probe: t2_new.id  𝄀
+              ->  Vector Index Scan on ix2 [l2_distance]  𝄀
+                    Vector Index: ix2, Metric: l2_distance, Candidate Limit: 1
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1000
 select abs(id - 77) <= 5 as near from t2_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;
@@ -104,13 +140,49 @@ execute s;
 deallocate prepare s;
 insert into t3_ctl values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
 insert into t3_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
-select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+explain select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix3 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t3_new.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t3_new  𝄀
+                    Runtime Filter Probe: t3_new.id  𝄀
+              ->  Vector Index Scan on ix3 [l2_distance]  𝄀
+                    Vector Index: ix3, Metric: l2_distance, Candidate Limit: 1
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1000
 select abs(id - 77) <= 5 as near from t3_new order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
 ➤ near[-6,8,0]  𝄀
 1
-select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+explain select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix3 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t3_ctl.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t3_ctl  𝄀
+                    Runtime Filter Probe: t3_ctl.id  𝄀
+              ->  Vector Index Scan on ix3 [l2_distance]  𝄀
+                    Vector Index: ix3, Metric: l2_distance, Candidate Limit: 1
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1000
 select enable_fault_injection();
@@ -143,7 +215,25 @@ execute s;
 1
 deallocate prepare s;
 insert into t4_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 1);
-select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+explain select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix4 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t4_new.pk2 = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t4_new  𝄀
+                    Runtime Filter Probe: t4_new.pk2  𝄀
+              ->  Vector Index Scan on ix4 [l2_distance]  𝄀
+                    Vector Index: ix4, Metric: l2_distance, Candidate Limit: 1
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ pk2[-5,64,0]  𝄀
+1000
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 ➤ pk2[-5,64,0]  𝄀
 1000
 select abs(pk2 - 77) <= 5 as near from t4_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;

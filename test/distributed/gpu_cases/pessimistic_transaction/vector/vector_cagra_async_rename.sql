@@ -8,7 +8,9 @@
 -- build is pending. After the fault is removed:
 --   * the ISCP job reaches stage 1;
 --   * the hidden index table has a tag=0 base (the build ran);
---   * exact-match probes return a base row and a row inserted after the DDL.
+--   * the row inserted after the DDL is the top-1 of an index-selected probe
+--     (EXPLAIN shows the Vector Index Scan, mode=post), equal to mode=force;
+--   * an exact-match probe returns a base row.
 --
 -- Data: id=i -> [i]*8, so an exact-match probe has a unique top-1.
 -- =====================================================================
@@ -40,8 +42,11 @@ prepare s from @q;
 execute s;
 deallocate prepare s;
 insert into t1(id, v, x) values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 7);
+-- @regex("Vector Index Scan on ix1 ", true)
+explain select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
 -- @wait_expect(2, 120)
-select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 select id from t1 order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
 
 -- t2: RENAME TABLE and RENAME COLUMN while the build is pending (#33278)
@@ -64,8 +69,11 @@ prepare s from @q;
 execute s;
 deallocate prepare s;
 insert into t2_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
+-- @regex("Vector Index Scan on ix2 ", true)
+explain select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
 -- @wait_expect(2, 120)
-select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 select id from t2_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;
 
 -- t3: a clone renamed before its restore initializer runs, with a control clone (#33278)
@@ -92,11 +100,17 @@ execute s;
 deallocate prepare s;
 insert into t3_ctl values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
 insert into t3_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
+-- @regex("Vector Index Scan on ix3 ", true)
+explain select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
 -- @wait_expect(2, 120)
-select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 select id from t3_new order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
+-- @regex("Vector Index Scan on ix3 ", true)
+explain select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
 -- @wait_expect(2, 120)
-select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 
 -- t4: the primary key, the vector column, an INCLUDE column and the table are
 -- renamed before the build runs (#33278)
@@ -121,8 +135,11 @@ prepare s from @q;
 execute s;
 deallocate prepare s;
 insert into t4_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 1);
+-- @regex("Vector Index Scan on ix4 ", true)
+explain select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
 -- @wait_expect(2, 120)
-select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1;
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
 select pk2 from t4_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;
 -- the INCLUDE filter on the renamed column: c2 = pk2 % 2, probe 76.4 -> 76 (c2=0), 77 (c2=1)
 select pk2 from t4_new where c2 = 0 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
