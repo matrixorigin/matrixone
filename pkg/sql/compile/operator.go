@@ -673,6 +673,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*apply.Apply)
 		op := apply.NewArgument()
 		op.ApplyType = t.ApplyType
+		op.Conditions = t.Conditions
 		op.Result = t.Result
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
@@ -3469,6 +3470,7 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 	}
 	arg := apply.NewArgument()
 	arg.ApplyType = applyType
+	arg.Conditions = n.OnList
 	arg.Result = result
 	arg.Typs = rightTyps
 	if right.NodeType == plan.Node_INDEX_SEARCH_SCAN {

@@ -39,6 +39,7 @@ type FmtCtx struct {
 	// as hex-to-varchar casts so the SQL reparses identically with or without
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
+	hexTextLiterals               bool
 	preserveBinaryHexLiterals     bool
 	viewDefinition                bool
 	paramExprOffset               bool
@@ -158,6 +159,16 @@ func WithModeIndependentStringLiterals() FmtCtxOption {
 	})
 }
 
+// WithModeIndependentHexTextLiterals emits text containing backslashes as
+// charset-introduced hex literals, preserving the value and its inferred width
+// when the SQL is parsed in either backslash mode.
+func WithModeIndependentHexTextLiterals() FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.modeIndependentStringLiterals = true
+		ctx.hexTextLiterals = true
+	}
+}
+
 func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 	return ctx.modeIndependentStringLiterals
 }
@@ -169,8 +180,8 @@ func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 // remains strict.
 func WithViewDefinition() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
+		WithModeIndependentHexTextLiterals().Apply(ctx)
 		ctx.viewDefinition = true
-		ctx.modeIndependentStringLiterals = true
 		ctx.singleQuoteString = true
 		ctx.quoteIdentifier = true
 	})
@@ -282,12 +293,15 @@ func (ctx *FmtCtx) PrintExpr(currentExpr Expr, expr Expr, left bool) {
 }
 
 func formatSQLTextLiteral(ctx *FmtCtx, value string) {
-	// Some grammar positions require text literals, not expressions. In particular,
-	// mode-independent NumVal formatting may emit CAST, which is not legal in
-	// this grammar. Always quote these literals and honor the reparse SQL mode.
 	literalCtx := *ctx
 	literalCtx.quoteString = false
 	literalCtx.singleQuoteString = true
+	if ctx.viewDefinition {
+		// View exports may be replayed in another SQL mode. The view literal
+		// formatter uses a hex text token, which is legal where CAST is not.
+		NewNumVal(value, value, false, P_char).Format(&literalCtx)
+		return
+	}
 	if !ctx.NoBackslashEscape() {
 		value = strings.ReplaceAll(value, "\\", "\\\\")
 	}
