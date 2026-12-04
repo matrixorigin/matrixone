@@ -576,6 +576,18 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	if err := checkGeneratedExprReferences(proc.Ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
 		return nil, err
 	}
+	if _, direct := unwrapParenExpr(genAttr.Expr).(*tree.UnresolvedName); direct {
+		if raw := enumDisplayColumn(planExpr); raw != nil {
+			if makeTypeByPlan2Type(typ).IsNumeric() {
+				planExpr = raw
+			} else if typ.Id == int32(types.T_bool) {
+				planExpr, err = bindEnumTruthOperand(proc.Ctx, nil, nil, genAttr.Expr, planExpr)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
@@ -652,7 +664,9 @@ func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
 		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if exists && (ov.CannotFold() || ov.IsRealTimeRelated()) {
+		// ENUM display is deterministic for a bound domain and stored ordinal.
+		// Its volatile classification is used to prevent unrelated folding.
+		if exists && (ov.CannotFold() || ov.IsRealTimeRelated()) && enumDisplayColumn(expr) == nil {
 			return moerr.NewInvalidInputf(ctx,
 				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
 		}

@@ -6844,7 +6844,7 @@ func (builder *QueryBuilder) bindWhere(
 	nodeID int32,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
 	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
-	whereList, err := splitAndBindCondition(convertedExpr, NoAlias, ctx)
+	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	if err != nil {
 		return
 	}
@@ -7056,7 +7056,7 @@ func (builder *QueryBuilder) bindHaving(
 	}
 	havingBinder.rollupHaving = clause.RollupHaving
 	ctx.binder = havingBinder
-	return splitAndBindCondition(clause.Expr, AliasAfterColumn, ctx)
+	return splitAndBindCondition(builder, clause.Expr, AliasAfterColumn, ctx)
 }
 
 func (builder *QueryBuilder) bindProjection(
@@ -9857,7 +9857,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				if dbName == catalog.MO_CATALOG && tableName == catalog.MO_DATABASE {
 					modatabaseFilter := util.BuildMoDataBaseFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(modatabaseFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, modatabaseFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9865,7 +9865,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM_METRICS && (tableName == catalog.MO_METRIC || tableName == catalog.MO_SQL_STMT_CU) {
 					motablesFilter := util.BuildSysMetricFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9873,7 +9873,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM && tableName == catalog.MO_STATEMENT {
 					motablesFilter := util.BuildSysStatementInfoFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9881,7 +9881,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_TABLES {
 					motablesFilter := util.BuildMoTablesFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9889,7 +9889,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_COLUMNS {
 					moColumnsFilter := util.BuildMoColumnsFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(moColumnsFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, moColumnsFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9904,7 +9904,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						Left:  left,
 						Right: right,
 					}
-					accountFilterExprs, err := splitAndBindCondition(accountFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, accountFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -10217,7 +10217,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	switch cond := tbl.Cond.(type) {
 	case *tree.OnJoinCond:
-		joinConds, err := splitAndBindCondition(cond.Expr, NoAlias, ctx)
+		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
 		}
