@@ -503,6 +503,7 @@ func testNativeReleasedPublishedView(t *testing.T, ctx context.Context, svc cnse
 		require.NoError(t, err, query)
 	}
 	exec("create table legacy_source (id int primary key, amount int)")
+	t.Cleanup(func() { exec("drop table legacy_source") })
 	exec("insert into legacy_source values (1,7),(2,-3)")
 
 	// Install the release's viewdef verbatim, with the column shape reported
@@ -521,12 +522,24 @@ func testNativeReleasedPublishedView(t *testing.T, ctx context.Context, svc cnse
 			&engine.ViewDef{View: string(definition)},
 		})
 	}, executor.Options{}.WithWaitCommittedLogApplied()))
+	t.Cleanup(func() { exec("drop view legacy_release_view") })
 	var stored []byte
 	require.NoError(t, publisher.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='schema_publisher' and relname='legacy_release_view'").Scan(&stored))
 	require.Equal(t, definition, stored)
 	var dependencies int
 	require.NoError(t, publisher.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_view_dependencies where account_id=0 and target_database_name='schema_publisher' and target_relation_name='legacy_release_view'").Scan(&dependencies))
 	require.Zero(t, dependencies)
+
+	// Publishing only the view exercises legacy reference resolution, which
+	// a database-wide publication bypasses. The base table stays unpublished.
+	exec("create publication legacy_release_pub database schema_publisher table legacy_release_view account schema_subscriber")
+	t.Cleanup(func() { exec("drop publication legacy_release_pub") })
+	_, err = subscriber.ExecContext(ctx, "create database legacy_release_sub from sys publication legacy_release_pub")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := subscriber.ExecContext(ctx, "drop database legacy_release_sub")
+		require.NoError(t, err)
+	})
 
 	assertRows := func(db *sql.DB, database string, want [][2]int64) {
 		t.Helper()
@@ -547,10 +560,10 @@ func testNativeReleasedPublishedView(t *testing.T, ctx context.Context, svc cnse
 		t.Logf("%s.legacy_release_view: %v", database, got)
 	}
 	assertRows(publisher, "schema_publisher", [][2]int64{{1, 14}})
-	assertRows(subscriber, "subscribed", [][2]int64{{1, 14}})
+	assertRows(subscriber, "legacy_release_sub", [][2]int64{{1, 14}})
 	exec("insert into legacy_source values (3,11),(4,-5)")
 	assertRows(publisher, "schema_publisher", [][2]int64{{1, 14}, {3, 22}})
-	assertRows(subscriber, "subscribed", [][2]int64{{1, 14}, {3, 22}})
+	assertRows(subscriber, "legacy_release_sub", [][2]int64{{1, 14}, {3, 22}})
 }
 
 func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {

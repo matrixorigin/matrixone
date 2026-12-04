@@ -58,9 +58,19 @@ select * from subscribed.legacy_release_view order by id;
 ## 目标端回归
 
 `TestNativeViewSchemaSubscriptionHistoryAndRoleDenial/v4.2.9_published_view`
-借用现有嵌入集群及普通库级发布/订阅。底表和种子数据在目标端用 SQL 重建；
-View 通过引擎目录接口安装归档字节，不走现代 `CREATE VIEW`，校验目录字节一致且无
-依赖记录。随后在发布和订阅两个会话中，以普通 SQL 分别检查种子行和后写行。
+复用现有嵌入集群。底表和种子数据在目标端用 SQL 重建；View 通过引擎目录接口
+安装归档字节，不走现代 `CREATE VIEW`，校验目录字节一致且无依赖记录。目标端执行：
+
+```sql
+-- 发布方（sys）
+create publication legacy_release_pub database schema_publisher table legacy_release_view account schema_subscriber;
+-- 订阅方（schema_subscriber）
+create database legacy_release_sub from sys publication legacy_release_pub;
+```
+
+显式 `TABLE` 列表只包含 View，不包含底表 `legacy_source`。普通订阅查询因此
+不会走 `BindPublishedView` 的整库发布快速返回，而会解析旧定义中的底表引用。
+发布和订阅两个会话均检查种子行 `(1,14)`，以及追加写入后的 `(1,14),(3,22)`。
 此测试验证旧定义的执行兼容性，不涵盖停机切换二进制或读旧集群物理数据。
 
 ```sh
