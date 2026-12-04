@@ -29,6 +29,31 @@ delete    1    null    null    null    null    null
 delete    2    null    null    null    null    null
 insert    1    after-update    3.75    1    2026-01-01    {"phase": "after"}
 insert    3    after-insert    4.00    1    2026-01-03    {"phase": "after"}
+create table bootstrap_after_alter (id int primary key, value varchar(20));
+insert into bootstrap_after_alter values (1, 'first'), (2, 'second');
+set @bootstrap_until = (select watermark from change_watermark() w);
+select change_type, id, value
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @bootstrap_until) c
+order by id;
+change_type    id    value
+insert    1    first
+insert    2    second
+alter table bootstrap_after_alter comment = 'in-place metadata change';
+set @alter_until = (select watermark from change_watermark() w);
+select change_type, id, value
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @alter_until) c
+order by id;
+change_type    id    value
+insert    1    first
+insert    2    second
+alter table bootstrap_after_alter add column extra int default 9;
+set @column_until = (select watermark from change_watermark() w);
+select change_type, id, value, extra
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @column_until) c
+order by id;
+change_type    id    value    extra
+insert    1    first    9
+insert    2    second    9
 create table ordinary_composite_pk (
 tenant_key int,
 object_key varchar(20),

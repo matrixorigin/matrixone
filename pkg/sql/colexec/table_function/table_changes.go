@@ -164,9 +164,10 @@ func (s *tableChangesState) start(
 	if err := validateRuntimeTableChangesSource(s.tableDef); err != nil {
 		return err
 	}
-	if err := validateTableChangesSchemaWindow(
+	untilRelation, err := validateTableChangesSchemaWindow(
 		relationCtx, e, proc, databaseName, tableName, s.tableDef, requestedAfter, s.to,
-	); err != nil {
+	)
+	if err != nil {
 		return err
 	}
 	if s.isAccountFiltered {
@@ -175,6 +176,11 @@ func (s *tableChangesState) start(
 			return moerr.NewInternalError(proc.Ctx, "account-filtered table has no account_id column")
 		}
 		s.accountColumnIdx = int(idx)
+	}
+	if requestedAfter.IsEmpty() {
+		// Bootstrap reads the visible rows at until. Use the relation bound to
+		// that snapshot so older physical rows are decoded with its schema.
+		s.relation = untilRelation
 	}
 	return nil
 }
@@ -188,12 +194,14 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 			return vm.CancelResult, err
 		}
 		ctx := engine.WithSnapshotReadPolicy(proc.Ctx, engine.SnapshotReadPolicyVisibleState)
-		ctx = engine.WithChangeRangeLimit(ctx, engine.ChangeRangeLimit{
-			MaxInMemoryRows:  tableChangesMaxInMemoryRows,
-			MaxInMemoryBytes: tableChangesMaxInMemoryBytes,
-		})
-		ctx = engine.WithChangeRangeSpill(ctx, tableChangesSpillConfig(proc))
-		ctx = engine.WithVisibleStateRecoveryResources(ctx, newTableChangesRecoveryResources())
+		if !s.from.IsEmpty() {
+			ctx = engine.WithChangeRangeLimit(ctx, engine.ChangeRangeLimit{
+				MaxInMemoryRows:  tableChangesMaxInMemoryRows,
+				MaxInMemoryBytes: tableChangesMaxInMemoryBytes,
+			})
+			ctx = engine.WithChangeRangeSpill(ctx, tableChangesSpillConfig(proc))
+			ctx = engine.WithVisibleStateRecoveryResources(ctx, newTableChangesRecoveryResources())
+		}
 		if s.isAccountFiltered {
 			// Cluster and shared catalog tables are physically owned by the
 			// system account. Read that physical change stream, then apply the
@@ -304,19 +312,23 @@ func validateTableChangesSchemaWindow(
 	databaseName, tableName string,
 	current *plan.TableDef,
 	after, until types.TS,
-) error {
-	untilDef, err := tableChangesTableDefAt(ctx, e, proc, databaseName, tableName, until)
+) (engine.Relation, error) {
+	untilRelation, err := tableChangesRelationAt(ctx, e, proc, databaseName, tableName, until)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	var untilDef *plan.TableDef
+	if untilRelation != nil {
+		untilDef = untilRelation.CopyTableDef(ctx)
 	}
 	if after.IsEmpty() {
-		return validateTableChangesSchemaIdentity(current, nil, untilDef, true)
+		return untilRelation, validateTableChangesSchemaIdentity(current, nil, untilDef, true)
 	}
 	afterDef, err := tableChangesTableDefAt(ctx, e, proc, databaseName, tableName, after)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return validateTableChangesSchemaIdentity(current, afterDef, untilDef, false)
+	return nil, validateTableChangesSchemaIdentity(current, afterDef, untilDef, false)
 }
 
 func validateTableChangesSchemaIdentity(
@@ -325,12 +337,6 @@ func validateTableChangesSchemaIdentity(
 ) error {
 	if !sameTableChangesSchema(current, until) ||
 		(!unboundedAfter && !sameTableChangesSchema(current, after)) {
-		return tableChangesSchemaWindowError()
-	}
-	// A zero-version table has not been altered since creation. For an
-	// altered table an empty lower bound cannot prove that the unbounded
-	// history uses the current physical schema, so fail closed.
-	if unboundedAfter && current.Version != 0 {
 		return tableChangesSchemaWindowError()
 	}
 	return nil
@@ -343,6 +349,20 @@ func tableChangesTableDefAt(
 	databaseName, tableName string,
 	at types.TS,
 ) (*plan.TableDef, error) {
+	relation, err := tableChangesRelationAt(ctx, e, proc, databaseName, tableName, at)
+	if err != nil || relation == nil {
+		return nil, err
+	}
+	return relation.CopyTableDef(ctx), nil
+}
+
+func tableChangesRelationAt(
+	ctx context.Context,
+	e engine.Engine,
+	proc *process.Process,
+	databaseName, tableName string,
+	at types.TS,
+) (engine.Relation, error) {
 	snapshotOp := proc.GetTxnOperator().CloneSnapshotOp(at.ToTimestamp())
 	database, err := e.Database(ctx, databaseName, snapshotOp)
 	if err != nil {
@@ -358,7 +378,7 @@ func tableChangesTableDefAt(
 		}
 		return nil, err
 	}
-	return relation.CopyTableDef(ctx), nil
+	return relation, nil
 }
 
 func sameTableChangesSchema(left, right *plan.TableDef) bool {

@@ -635,7 +635,9 @@ func TestValidateTableChangesSchemaIdentity(t *testing.T) {
 		&plan.TableDef{TblId: 7, Version: 0}, nil,
 		&plan.TableDef{TblId: 7, Version: 0}, true,
 	))
-	require.Error(t, validateTableChangesSchemaIdentity(current, nil, current, true))
+	require.NoError(t, validateTableChangesSchemaIdentity(current, nil, current, true))
+	require.Error(t, validateTableChangesSchemaIdentity(current, nil,
+		&plan.TableDef{TblId: 7, Version: 1}, true))
 }
 
 func TestTableChangesCleansBatchesReturnedWithError(t *testing.T) {

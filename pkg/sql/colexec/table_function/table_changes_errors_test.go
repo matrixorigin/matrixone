@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -52,7 +53,11 @@ func TestTableChangesCallPropagatesCollectionAndCloseErrors(t *testing.T) {
 			if stage == "collect" {
 				state.relation.(*mock_frontend.MockRelation).EXPECT().CollectChanges(
 					gomock.Any(), types.TS{}, types.TS{}, false, proc.Mp(),
-				).Return(nil, sentinel)
+				).DoAndReturn(func(ctx context.Context, _, _ types.TS, _ bool, _ *mpool.MPool) (engine.ChangesHandle, error) {
+					require.Equal(t, engine.SnapshotReadPolicyVisibleState, engine.SnapshotReadPolicyFromContext(ctx))
+					require.False(t, engine.ChangeRangeLimitFromContext(ctx).Enabled())
+					return nil, sentinel
+				})
 			} else {
 				handle := mock_frontend.NewMockChangesHandle(ctrl)
 				state.handle = handle

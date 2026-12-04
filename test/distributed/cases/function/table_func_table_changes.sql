@@ -27,6 +27,25 @@ select change_type, id, name, amount, enabled, created_on, cast(payload as varch
 from table_changes('table_changes_db', 'ordinary_single_pk', @ordinary_after, @ordinary_until) c
 order by change_type, id, name;
 
+-- An empty after reads the rows visible at until, including after an
+-- in-place ALTER that only changes table metadata.
+create table bootstrap_after_alter (id int primary key, value varchar(20));
+insert into bootstrap_after_alter values (1, 'first'), (2, 'second');
+set @bootstrap_until = (select watermark from change_watermark() w);
+select change_type, id, value
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @bootstrap_until) c
+order by id;
+alter table bootstrap_after_alter comment = 'in-place metadata change';
+set @alter_until = (select watermark from change_watermark() w);
+select change_type, id, value
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @alter_until) c
+order by id;
+alter table bootstrap_after_alter add column extra int default 9;
+set @column_until = (select watermark from change_watermark() w);
+select change_type, id, value, extra
+from table_changes('table_changes_db', 'bootstrap_after_alter', '', @column_until) c
+order by id;
+
 -- Composite primary keys exercise packed tombstone decoding.
 create table ordinary_composite_pk (
     tenant_key int,
