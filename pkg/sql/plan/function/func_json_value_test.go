@@ -20,6 +20,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -266,6 +267,28 @@ func TestJSONValueMySQLTimestampLiteralRounding(t *testing.T) {
 	extracted, err := parseJSONValueDatetime(jsonValueTestExtracted(t, `"2020-12-31 23:59:59.9999999"`), target)
 	require.NoError(t, err)
 	require.Equal(t, "2020-12-31 23:59:59.999999", extracted.String2(6))
+}
+
+func TestJSONValueOffsetStringDefaultBoundaries(t *testing.T) {
+	t.Run("time uses the normalized wall clock", func(t *testing.T) {
+		// Relative to the actual UTC date so the old duration conversion
+		// treats the normalized value as tomorrow.
+		text := time.Now().UTC().Format(time.DateOnly) + " 23:30:00.125-01:00"
+		value, err := ConvertJSONValueDefault(t.Context(), text, "", types.New(types.T_time, 0, 3), nil)
+		require.NoError(t, err)
+		require.Equal(t, "00:30:00.125", value.(types.Time).String2(3))
+	})
+	t.Run("datetime checks the normalized year", func(t *testing.T) {
+		target := types.New(types.T_datetime, 0, 3)
+		value, err := ConvertJSONValueDefault(t.Context(), "9999-12-31 22:59:59.999-01:00", "", target, nil)
+		require.NoError(t, err)
+		require.Equal(t, "9999-12-31 23:59:59.999", value.(types.Datetime).String2(3))
+
+		_, err = ConvertJSONValueDefault(t.Context(), "9999-12-31 23:30:00-01:00", "", target, nil)
+		var diagnostic *moerr.Error
+		require.ErrorAs(t, err, &diagnostic)
+		require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
+	})
 }
 
 func TestJSONValueMySQLPathMatches(t *testing.T) {

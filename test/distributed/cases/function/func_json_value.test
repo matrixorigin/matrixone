@@ -327,6 +327,11 @@ select json_value('{"a":1.}', '$' returning signed error on error) as missing_fr
 set time_zone = '+00:00';
 select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
 select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
+set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock');
+prepare json_value_offset_default from @json_value_offset_sql;
+execute json_value_offset_default;
+deallocate prepare json_value_offset_default;
+select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01:00' on empty) as overflow_datetime;
 set time_zone = '+08:00';
 select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
 set time_zone = default;

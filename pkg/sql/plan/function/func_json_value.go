@@ -1065,7 +1065,16 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 			}
 			value = normalizeJSONValueDefaultOffset(value, offset, jsonValueDefaultTimeZone(proc))
 			if target.Oid == types.T_time {
-				return value.ToTime(target.Scale), nil
+				// Keep the wall-clock portion of the normalized DATETIME.
+				const microsPerDay = types.SecsPerDay * types.MicroSecsPerSec
+				clock := int64(value) % microsPerDay
+				if clock < 0 {
+					clock += microsPerDay
+				}
+				return types.Time(clock), nil
+			}
+			if value.Year() > types.MaxDatetimeYear {
+				return nil, moerr.NewTruncatedWrongValue(ctx, "datetime", text)
 			}
 			return value, nil
 		}

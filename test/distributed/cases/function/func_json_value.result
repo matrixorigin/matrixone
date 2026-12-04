@@ -622,6 +622,14 @@ zoned_default
 2020-01-01 22:34:56.125000
 select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
 Data truncation: TIME DEFAULT value is out of range in 'json_value'
+set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock');
+prepare json_value_offset_default from @json_value_offset_sql;
+execute json_value_offset_default;
+next_day_clock
+00:30:00.125
+deallocate prepare json_value_offset_default;
+select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01:00' on empty) as overflow_datetime;
+Data truncation: Truncated incorrect datetime value: '9999-12-31 23:30:00-01:00'
 set time_zone = '+08:00';
 select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
 datetime_default	time_default
