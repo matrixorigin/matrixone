@@ -16,13 +16,13 @@ package mpool
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sync"
 	"testing"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/stretchr/testify/require"
 )

@@ -18,7 +18,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
 )
 
 const storedJSONValidationMinimumWork = 1024
@@ -41,7 +40,7 @@ func ValidateStoredJSONDocument(document ByteJson) error {
 	}
 
 	if document.Type == TpCodeArray || document.Type == TpCodeObject {
-		valid, depthExceeded := bytejsonvalidate.StoredContainerWithCanonicalStrings(document.Type, document.Data, validStoredJSONScalar, workLimit)
+		valid, depthExceeded := validStoredContainerWithCanonicalStrings(document.Type, document.Data, validStoredJSONScalar, workLimit)
 		if depthExceeded {
 			return newJSONDocumentDepthError(JSONDocumentMaxNestingDepth)
 		}
@@ -64,7 +63,7 @@ func validStoredJSONScalar(tp byte, data []byte) bool {
 	if tp == TpCodeString {
 		// The exact shortest length prefix and UTF-8 payload establish both
 		// ordinary and stored string semantics in one pass over the prefix.
-		payload, ok := bytejsonvalidate.UvarintPayload(data)
+		payload, ok := ValidUvarintPayload(data)
 		return ok && utf8.Valid(payload)
 	}
 	// Keep decimal parsing, binary subtype/fallback behavior, shortest uvarints,
