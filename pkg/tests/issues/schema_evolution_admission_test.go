@@ -225,7 +225,7 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		return db
 	}
-	owner, origin := cn0, cn1
+	origin := cn1
 	writer := connect(cn0)
 	admissionSQL := catalog.SchemaEvolutionAdmissionSQL + " for update"
 	var tableID uint64
@@ -236,9 +236,9 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 	require.NoError(t, err)
 	ownerLocks := ls0
 	if bind.ServiceID == ls1.GetServiceID() {
-		owner, origin = cn1, cn0
+		origin = cn0
 		ownerLocks = ls1
-		writer = connect(owner)
+		writer = connect(cn1)
 	} else {
 		require.Equal(t, ls0.GetServiceID(), bind.ServiceID)
 	}
