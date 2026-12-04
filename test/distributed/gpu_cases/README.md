@@ -71,6 +71,8 @@ Cases that depend on **ISCP / async-index CDC** (they `CREATE INDEX ... ASYNC`
 and `SELECT SLEEP(...)` to let the CDC consumer catch up) live under
 `pessimistic_transaction/vector/`. The pure synchronous-build cases live in
 `gpu_cases/vector/`.
+| `vector_cagra_null_vector_rank.sql` | CAGRA | `gpu_cases/vector/` | **NULL-vector rule (#33766 / #33769, #33770)** on a CAGRA index with an INCLUDE column: BY RANK in `auto` / `post` / `pre` / `force`, DESC, another metric, OFFSET paging, and index-served queries without BY RANK return no NULL-vector row; without an index serving the query NULL-vector rows stay. After the build, a NULL row inserted and a vector set to NULL through CDC are never candidates and a new vector is found |
+| `vector_ivfpq_null_vector_rank.sql` | IVF-PQ | `gpu_cases/vector/` | same coverage as `vector_cagra_null_vector_rank.sql`; ANN probes print only the NULL flag (lossy PQ codes), `mode=force` probes print ids |
 
 ## Sync vs async
 
