@@ -198,6 +198,7 @@ func loadHistoricalSnapshots(
 			if err != nil {
 				return nil, err
 			}
+			source.UserSnapshot = true
 			sources = append(sources, source)
 		}
 	}
@@ -241,8 +242,8 @@ func loadHistoricalSources(
 	return sources, nil
 }
 
-func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string) ([]databranchutils.HistoricalSource, error) {
-	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts))
+func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +266,36 @@ func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts
 		sources = append(sources, snapshots...)
 	}
 	return sources, nil
+}
+
+func loadHistoricalDatabaseSnapshotTables(
+	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
+) ([]databranchutils.DatabaseSnapshotTable, error) {
+	var tables []databranchutils.DatabaseSnapshotTable
+	for _, query := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+		results, err := historicalLineageQuery(ctx, bh, query)
+		if err != nil {
+			return nil, err
+		}
+		for _, result := range results {
+			for row := uint64(0); row < result.GetRowCount(); row++ {
+				ts, err := result.GetInt64(ctx, row, 0)
+				if err != nil {
+					return nil, err
+				}
+				dbID, err := result.GetUint64(ctx, row, 1)
+				if err != nil {
+					return nil, err
+				}
+				tableID, err := result.GetUint64(ctx, row, 2)
+				if err != nil {
+					return nil, err
+				}
+				tables = append(tables, databranchutils.DatabaseSnapshotTable{SnapshotTS: ts, DatabaseID: dbID, TableID: tableID})
+			}
+		}
+	}
+	return tables, nil
 }
 
 func historicalSourceFromResult(
@@ -321,9 +352,14 @@ func compactHistoricalAlterLineageWithBH(
 	if err != nil {
 		return err
 	}
-	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, func(accounts []string) ([]databranchutils.HistoricalSource, error) {
-		return loadLineageTenantSnapshots(sysCtx, bh, accounts)
-	})
+	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources,
+		func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
+		},
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.DatabaseSnapshotTable, error) {
+			return loadHistoricalDatabaseSnapshotTables(sysCtx, bh, sources, tableIDs)
+		},
+	)
 	if err != nil || len(plan.TableIDs) == 0 {
 		return err
 	}

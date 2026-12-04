@@ -128,6 +128,7 @@ type HistoricalSource struct {
 	TableName    string
 	ObjectID     uint64
 	OldestTS     int64
+	UserSnapshot bool
 }
 
 // AlterLineageCompactionPlan lists the paired catalog rows that can be
@@ -230,6 +231,13 @@ func ComputeAlterLineageCompactionPlan(
 	edges map[uint64]HistoricalLineageEdge,
 	sources []HistoricalSource,
 ) AlterLineageCompactionPlan {
+	return computeAlterLineageCompactionPlan(dag, edges, sources, nil)
+}
+
+func computeAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	historicalBranches map[uint64]struct{},
+) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
 
@@ -239,7 +247,10 @@ func ComputeAlterLineageCompactionPlan(
 		}
 		component, logicalOwner := dag.connectedComponent(start, visited)
 
-		if logicalOwner {
+		if logicalOwner || len(historicalBranches) != 0 && slices.ContainsFunc(component, func(id uint64) bool {
+			_, retained := historicalBranches[id]
+			return retained
+		}) {
 			continue
 		}
 		componentNodeIDs := make(map[uint64]struct{}, len(component))
@@ -300,13 +311,16 @@ func ComputeAlterLineageCompactionPlan(
 // reclamation after the system owners have been evaluated need tenant reads.
 func CompleteAlterLineageCompactionPlan(
 	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
-	loadTenantSnapshots func([]string) ([]HistoricalSource, error),
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
+	loadDatabaseSnapshotTables func([]HistoricalSource, []uint64) ([]DatabaseSnapshotTable, error),
 ) (AlterLineageCompactionPlan, error) {
 	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
 		return plan, nil
 	}
 	accounts := make(map[string]struct{})
+	branchOwners := make(map[uint32]struct{})
+	retiredBranches := make(map[uint64]struct{})
 	visited := make(map[uint64]struct{})
 	for _, start := range plan.TableIDs {
 		component, _ := dag.connectedComponent(start, visited)
@@ -314,19 +328,46 @@ func CompleteAlterLineageCompactionPlan(
 			if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
 				accounts[edge.AccountName] = struct{}{}
 			}
+			if node, ok := dag.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
+				retiredBranches[id] = struct{}{}
+				if node.Creator != 0 {
+					branchOwners[uint32(node.Creator)] = struct{}{}
+				}
+			}
 		}
 	}
-	if len(accounts) == 0 {
+	if len(accounts) != 0 || len(branchOwners) != 0 {
+		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), slices.Sorted(maps.Keys(branchOwners)))
+		if err != nil {
+			return AlterLineageCompactionPlan{}, err
+		}
+		if len(local) != 0 {
+			sources = append(sources, local...)
+			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+		}
+	}
+	if len(plan.TableIDs) == 0 || len(retiredBranches) == 0 {
 		return plan, nil
 	}
-	local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)))
+	// A snapshot from which a logical branch can be restored owns the same
+	// component as a live branch. Its fork may predate the user snapshot.
+	historicalBranches := make(map[uint64]struct{})
+	for _, source := range sources {
+		if _, retired := retiredBranches[source.ObjectID]; retired && source.UserSnapshot && source.Level == "table" {
+			historicalBranches[source.ObjectID] = struct{}{}
+		}
+	}
+	tables, err := loadDatabaseSnapshotTables(sources, slices.Sorted(maps.Keys(retiredBranches)))
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}
-	if len(local) == 0 {
+	for _, table := range tables {
+		historicalBranches[table.TableID] = struct{}{}
+	}
+	if len(historicalBranches) == 0 {
 		return plan, nil
 	}
-	return ComputeAlterLineageCompactionPlan(dag, edges, append(sources, local...)), nil
+	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
 }
 
 func HistoricalSnapshotSourceSQL() string {
@@ -336,13 +377,27 @@ func HistoricalSnapshotSourceSQL() string {
 	)
 }
 
-func LineageSnapshotAccountsSQL(accounts []string) string {
+func LineageSnapshotAccountsSQL(accounts []string, branchOwners ...uint32) string {
+	var scopes []string
 	names := make([]string, len(accounts))
 	for i, account := range accounts {
 		names[i] = sqlquote.String(account)
 	}
-	return "select account_id from mo_catalog.mo_account where account_id > 0 and account_name in (" +
-		strings.Join(names, ",") + ") order by account_id"
+	if len(names) != 0 {
+		scopes = append(scopes, "account_name in ("+strings.Join(names, ",")+")")
+	}
+	if len(branchOwners) != 0 {
+		ids := make([]uint64, len(branchOwners))
+		for i, id := range branchOwners {
+			ids[i] = uint64(id)
+		}
+		scopes = append(scopes, "account_id in ("+catalogObjectIDsSQL(ids)+")")
+	}
+	scope := strings.Join(scopes, " or ")
+	if len(scopes) > 1 {
+		scope = "(" + scope + ")"
+	}
+	return "select account_id from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
 }
 
 func (d BranchReclaimDag) connectedComponent(
