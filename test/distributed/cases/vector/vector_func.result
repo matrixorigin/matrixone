@@ -149,9 +149,9 @@ null    null
 select inner_product(vecf64_3,vecf64_3), inner_product(vecf64_5,vecf64_5) from vtab64;
 inner_product(vecf64_3, vecf64_3)    inner_product(vecf64_5, vecf64_5)
 null    null
--1.349431853018031    null
--675766.8454601857    -7.65862682686195E7
--0.9327473068927187    -115390.02486670813
+-1.3494318723678589    null
+-675766.875    -7.6586272E7
+-0.9327473044395447    -115390.0234375
 select inner_product("[0.45052445,2.19845265,9.579752]","[1,1,1]");
 inner_product([0.45052445,2.19845265,9.579752], [1,1,1])
 -12.228729248046875
@@ -198,15 +198,15 @@ count(inner_product(vecf32_5, vecf32_5))
 select sin(inner_product(vecf64_3,vecf64_3)) from vtab64;
 sin(inner_product(vecf64_3, vecf64_3))
 null
--0.9755987723676985
-0.7452402411356782
--0.8032593470483471
+-0.9755987766161661
+0.7646092834977731
+-0.8032593455871644
 select cos(inner_product(vecf64_5,vecf64_5)) from vtab64;
 cos(inner_product(vecf64_5, vecf64_5))
 null
 null
-0.4932042277813813
-0.7817683693215783
+0.0739509745349585
+0.7808763613980533
 select inner_product(normalize_l2(vecf32_3),normalize_l2(vecf32_3)), inner_product(normalize_l2(vecf32_5),normalize_l2(vecf32_5)),  inner_product(normalize_l2(vecf32_3),normalize_l2(vecf32_3)) - inner_product(normalize_l2(vecf32_5),normalize_l2(vecf32_5)) from vtab32;
 inner_product(normalize_l2(vecf32_3), normalize_l2(vecf32_3))    inner_product(normalize_l2(vecf32_5), normalize_l2(vecf32_5))    inner_product(normalize_l2(vecf32_3), normalize_l2(vecf32_3)) - inner_product(normalize_l2(vecf32_5), normalize_l2(vecf32_5))
 null    null    null
@@ -223,14 +223,14 @@ select inner_product(vecf64_3,vecf64_3) + inner_product(vecf64_5,vecf64_5) from 
 inner_product(vecf64_3, vecf64_3) + inner_product(vecf64_5, vecf64_5)
 null
 null
--7.726203511407968E7
--115390.95761401503
+-7.7262038875E7
+-115390.95618480444
 select inner_product(vecf64_3,vecf64_3) / inner_product(vecf64_5,vecf64_5) from vtab64;
 inner_product(vecf64_3, vecf64_3) / inner_product(vecf64_5, vecf64_5)
 null
 null
-0.008823603248169682
-8.083431024216991E-6
+0.008823603203978906
+8.083431103077634E-6
 select * from (select inner_product(vecf32_3,vecf32_3),inner_product(vecf32_5,vecf32_5) from vtab32) as vectors;
 inner_product(vecf32_3, vecf32_3)    inner_product(vecf32_5, vecf32_5)
 null    null
@@ -240,9 +240,9 @@ null    null
 select inner_product(vecf64_3,vecf64_3), inner_product(vecf64_5,vecf64_5) from (select * from vtab64) as vectors;
 inner_product(vecf64_3, vecf64_3)    inner_product(vecf64_5, vecf64_5)
 null    null
--1.349431853018031    null
--675766.8454601857    -7.65862682686195E7
--0.9327473068927187    -115390.02486670813
+-1.3494318723678589    null
+-675766.875    -7.6586272E7
+-0.9327473044395447    -115390.0234375
 WITH qn AS (select inner_product(vecf32_3,vecf32_3),inner_product(vecf32_5,vecf32_5) from vtab32) SELECT * FROM qn;
 inner_product(vtab32.vecf32_3, vtab32.vecf32_3)    inner_product(vtab32.vecf32_5, vtab32.vecf32_5)
 null    null
@@ -662,15 +662,15 @@ null
 select cosine_similarity(vecf64_3,vecf64_3_1) from vtab64_1;
 cosine_similarity(vecf64_3, vecf64_3_1)
 null
-0.5432725329691298
-0.9995364949307255
-0.23634690466638802
+0.5432725548744202
+0.9995365142822266
+0.23634690046310425
 select cosine_similarity(vecf64_5,vecf64_5_1) from vtab64_1;
 cosine_similarity(vecf64_5, vecf64_5_1)
 null
 null
-0.9997062815646756
-0.9811136124448218
+0.9997062683105469
+0.981113612651825
 select * from vtab32_1 where cosine_similarity(vecf32_3_1,vecf32_3) is null;
 id    vecf32_3    vecf32_3_1    vecf32_5    vecf32_5_1
 1    null    null    null    null
@@ -703,15 +703,15 @@ count(cosine_similarity(vecf32_5, vecf32_5_1))
 select sin(cosine_similarity(vecf64_3,vecf64_3_1)) from vtab64_1;
 sin(cosine_similarity(vecf64_3, vecf64_3_1))
 null
-0.5169401135206989
-0.8412204615696248
-0.2341526580145592
+0.5169401322720997
+0.8412204720328319
+0.23415265392812737
 select cos(cosine_similarity(vecf64_5,vecf64_5_1)) from vtab64_1;
 cos(cosine_similarity(vecf64_5, vecf64_5_1))
 null
 null
-0.5405494380995347
-0.5560973493593069
+0.5405494492503954
+0.556097349187263
 select cosine_similarity(vecf32_3,vecf32_3_1) - cosine_similarity(vecf32_5,vecf32_5_1) from vtab32_1;
 cosine_similarity(vecf32_3, vecf32_3_1) - cosine_similarity(vecf32_5, vecf32_5_1)
 null
@@ -728,14 +728,14 @@ select cosine_similarity(vecf64_3,vecf64_3_1) + cosine_similarity(vecf64_5,vecf6
 cosine_similarity(vecf64_3, vecf64_3_1) + cosine_similarity(vecf64_5, vecf64_5_1)
 null
 null
-1.999242776495401
-1.2174605171112098
+1.9992427825927734
+1.2174605131149292
 select cosine_similarity(vecf64_3,vecf64_3_1) / cosine_similarity(vecf64_5,vecf64_5_1) from vtab64_1;
 cosine_similarity(vecf64_3, vecf64_3_1) / cosine_similarity(vecf64_5, vecf64_5_1)
 null
 null
-0.9998301634819335
-0.24089657066059744
+0.9998301960948918
+0.24089656632557438
 select * from (select cosine_similarity(vecf32_3,vecf32_3_1),cosine_similarity(vecf32_5,vecf32_5_1) from vtab32_1) as vectors;
 cosine_similarity(vecf32_3, vecf32_3_1)    cosine_similarity(vecf32_5, vecf32_5_1)
 null    null
@@ -745,9 +745,9 @@ null    null
 select cosine_similarity(vecf64_3,vecf64_3_1), cosine_similarity(vecf64_5,vecf64_5_1) from (select * from vtab64_1) as vectors;
 cosine_similarity(vecf64_3, vecf64_3_1)    cosine_similarity(vecf64_5, vecf64_5_1)
 null    null
-0.5432725329691298    null
-0.9995364949307255    0.9997062815646756
-0.23634690466638802    0.9811136124448218
+0.5432725548744202    null
+0.9995365142822266    0.9997062683105469
+0.23634690046310425    0.981113612651825
 WITH qn AS (select cosine_similarity(vecf32_3,vecf32_3_1),cosine_similarity(vecf32_5,vecf32_5_1) from vtab32_1) SELECT * FROM qn;
 cosine_similarity(vtab32_1.vecf32_3, vtab32_1.vecf32_3_1)    cosine_similarity(vtab32_1.vecf32_5, vtab32_1.vecf32_5_1)
 null    null

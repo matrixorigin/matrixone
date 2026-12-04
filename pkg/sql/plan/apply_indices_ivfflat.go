@@ -1316,10 +1316,14 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		}
 	}
 	if ordinarySort && types.T(partType.Id) == types.T_array_float64 && len(scanNode.FilterList) > 0 {
-		// The entries range can compare a squared or quantized score before the
-		// final SQL rounding. Keep scalar indexes eligible for this predicate.
 		if _, bounds := builder.getDistRangeFromFilters(scanNode.FilterList, partPos, origFuncName, vecLitArg); bounds != nil {
-			return nil, nil
+			// The entries SQL evaluates the original distance predicate before
+			// LIMIT. Lossy or stale entries need the source comparison; decline
+			// here so that any selective scalar index is still available.
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourcePrecision(ivf, async, types.T_array_float64) {
+				return nil, err
+			}
 		}
 	}
 	return ivf, nil
@@ -2193,18 +2197,29 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if (ordinaryOrder || tblCfg.CoveredScalar != nil) && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
-		// Match the SQL distance only in the projection above the final sort.
-		// The unrounded score remains the key for both Top-K stages.
-		projectedScore = &plan.Expr{
-			Typ: makeSimplePlan2Type(types.T_float64),
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
-					ObjName: "_ivf_f32_l2_score",
-				},
-				Args: []*plan.Expr{projectedScore},
-			}},
+	if projectsIvfOrderScore(projNode, childNode, orderExpr) {
+		// Only convert the exposed value above the final sort. Both Top-K
+		// stages can continue ordering by the original index score.
+		if types.T(ivfCtx.partType.Id) == types.T_array_float64 && ivfCtx.origFuncName != metric.DistFn_L2sqDistance {
+			projectedScore, err = makePlan2CastExpr(builder.GetContext(), projectedScore, makeSimplePlan2Type(types.T_float32))
+			if err != nil {
+				return nodeID, err
+			}
+			projectedScore, err = makePlan2CastExpr(builder.GetContext(), projectedScore, makeSimplePlan2Type(types.T_float64))
+			if err != nil {
+				return nodeID, err
+			}
+		} else if (ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+			projectedScore = &plan.Expr{
+				Typ: makeSimplePlan2Type(types.T_float64),
+				Expr: &plan.Expr_F{F: &plan.Function{
+					Func: &plan.ObjectRef{
+						Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
+						ObjName: "_ivf_f32_l2_score",
+					},
+					Args: []*plan.Expr{projectedScore},
+				}},
+			}
 		}
 	}
 
@@ -2242,12 +2257,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 }
 
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
-	if async || gpumode.GpuMode || ivf.origFuncName != metric.DistFn_L2Distance ||
-		types.T(ivf.partType.Id) != types.T_array_float32 {
+	return ivf.origFuncName == metric.DistFn_L2Distance && ivfUsesSourcePrecision(ivf, async, types.T_array_float32)
+}
+
+func ivfUsesSourcePrecision(ivf *ivfIndexContext, async bool, elemType types.T) bool {
+	if async || gpumode.GpuMode || types.T(ivf.partType.Id) != elemType {
 		return false
 	}
 	for _, arg := range ivf.vecCtx.distFnExpr.Args {
-		if types.T(arg.Typ.Id) != types.T_array_float32 {
+		if types.T(arg.Typ.Id) != elemType {
 			return false
 		}
 	}
@@ -2256,6 +2274,9 @@ func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
 		return true
 	}
 	name, err := q.String()
+	if elemType == types.T_array_float64 {
+		return err == nil && strings.EqualFold(name, metric.Quantization_F64_Str)
+	}
 	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
 }
 

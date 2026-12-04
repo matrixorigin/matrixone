@@ -53,17 +53,20 @@ create index nullable_docs_ivf using ivfflat on nullable_docs(v) lists=1 op_type
 create table precise(id int primary key, v vecf64(2));
 insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]'),(5,'[1.00000006,0]');
 create index precise_ivf using ivfflat on precise(v) lists=1 op_type 'vector_l2_ops';
--- @sortkey:0
+select id from (
 select id from precise where l2_distance(v,'[0,0]') < cast('1.00000002' as double)
-order by l2_distance(v,'[0,0]') limit 10;
+order by l2_distance(v,'[0,0]') limit 10
+) p order by id;
 select id from precise where l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
--- @sortkey:0
+select id from (
 select id from precise where cast('1.00000002' as double) > l2_distance(v,'[0,0]')
-order by l2_distance(v,'[0,0]') limit 10;
--- @sortkey:0
+order by l2_distance(v,'[0,0]') limit 10
+) p order by id;
+select id from (
 select id from precise where l2_distance(v,'[0,0]') = 1
-order by l2_distance(v,'[0,0]') limit 10;
+order by l2_distance(v,'[0,0]') limit 10
+) p order by id;
 
 -- The rounded tie follows the secondary key. NULL sorts first.
 select id from precise order by l2_distance(v,'[0,0]'), id desc limit 8;
@@ -82,6 +85,32 @@ from precise order by l2_distance(v,'[0,0]') limit 10
 create table precise_metrics(id int primary key, v vecf64(2));
 insert into precise_metrics values (1,'[1.000000014,1]'),(2,'[1.00000003,1]'),(3,null);
 create index precise_metrics_ivf using ivfflat on precise_metrics(v) lists=1 op_type 'vector_l2_ops';
+-- The returned L2 score and CASE use the SQL domain inside the IVF range.
+create table precise_scores(id int primary key, v vecf64(2) not null);
+insert into precise_scores select id,v from precise_metrics where v is not null;
+create index precise_scores_ivf using ivfflat on precise_scores(v) lists=1 op_type 'vector_l2_ops';
+-- @regex("Table Function on ivf_search",true)
+explain select id,d,flag from (
+select id, l2_distance(v,'[0,0]') as d,
+case when l2_distance(v,'[0,0]') > cast('1.414213578' as double) then 1 else 0 end as flag
+from precise_scores where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
+order by d limit 8
+) p where id = 2;
+select id,d,flag from (
+select id, l2_distance(v,'[0,0]') as d,
+case when l2_distance(v,'[0,0]') > cast('1.414213578' as double) then 1 else 0 end as flag
+from precise_scores where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
+order by d limit 8
+) p where id = 2;
+-- A projected squared score retains its F64 value.
+-- @regex("Table Function on ivf_search",true)
+explain select id,d,case when d > cast('2.00000004' as double) then 1 else 0 end as flag from (
+select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8
+) p where id = 2;
+select id,d,case when d > cast('2.00000004' as double) then 1 else 0 end as flag from (
+select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8
+) p where id = 2;
+
 create table saved_metric_flags(id int, cosine_flag int, similarity_flag int, squared_l2_flag int, ip_flag int);
 -- @regex("Table Function on ivf_search",true)
 explain insert into saved_metric_flags
@@ -162,20 +191,22 @@ explain select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';
 
--- A source-side distance comparison must leave the selective scalar index available.
+-- A lossy IVF index must leave the selective scalar index available for an exact range.
 create table scalar_docs(id int primary key, category int, v vecf64(2));
 insert into scalar_docs values
 (81,7,'[1.000000014,0]'),(31,7,'[1.00000003,0]'),(61,7,null),(91,7,'[0.75,0]'),(51,8,'[0.25,0]');
 insert into scalar_docs select 100+result,100+result,'[4,0]' from generate_series(1,128) s;
 create index idx_category on scalar_docs(category);
-create index scalar_docs_ivf using ivfflat on scalar_docs(v) lists=1 op_type 'vector_l2_ops';
+create index scalar_docs_ivf using ivfflat on scalar_docs(v) lists=1 op_type 'vector_l2_ops' quantization 'bf16';
 -- @regex("Index Table Scan on scalar_docs[.]idx_category",true)
 -- @regex("Table Function on ivf_search",false)
 explain select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
--- @sortkey:0
-select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
-order by l2_distance(v,'[0,0]') limit 10;
+select id from (
+select id, l2_distance(v,'[0,0]') as distance from scalar_docs
+where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
+order by distance limit 10
+) p order by distance, id;
 select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
 -- @regex("Table Function on ivf_search",true)

@@ -109,11 +109,31 @@ func TestIvfF64RawPayloadKeepsIndex(t *testing.T) {
 	require.Len(t, equiVectorSearchNodes(q), 1)
 }
 
-func TestIvfF64RangeFallbackKeepsScalarIndex(t *testing.T) {
+func TestIvfF64RangeOnlyKeepsIndex(t *testing.T) {
+	const sql = `select id from equi_chunks where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
+		order by l2_distance(v,'[0,0]') limit 2`
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 2, NotNullable: true}
+	})
+	searches := equiVectorSearchNodes(q)
+	require.Len(t, searches, 1)
+	bound := searches[0].GetIndexReaderParam().GetDistRange()
+	require.NotNil(t, bound, "qualify the distance before selecting the candidate page")
+	require.Equal(t, plan.BoundType_EXCLUSIVE, bound.UpperBoundType)
+	upper, ok := plan.GetLiteralFloat64(bound.UpperBound)
+	require.True(t, ok)
+	require.Equal(t, 1.414213578, upper)
+}
+
+func TestIvfF64LossyRangeFallbackKeepsScalarIndex(t *testing.T) {
 	const sql = `select id from equi_chunks where category = 'x' and l2_distance(v,'[0,0]') < 1.1
 		order by l2_distance(v,'[0,0]') limit 2`
 	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
-		ctx.tables["equi_chunks"].Cols[1].Typ.Id = int32(types.T_array_float64)
+		table := ctx.tables["equi_chunks"]
+		table.Cols[1].Typ.Id = int32(types.T_array_float64)
+		for _, index := range table.Indexes {
+			index.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1","quantization":"bf16"}`
+		}
 		equiVectorInputIndexFixture(ctx)
 	})
 	require.Empty(t, equiVectorSearchNodes(q), "compare the distance on the F64 source")
