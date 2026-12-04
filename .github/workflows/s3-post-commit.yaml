@@ -71,7 +71,7 @@ jobs:
     needs: s3
     if: ${{ always() && github.repository == 'matrixorigin/matrixone' && needs.s3.result == 'failure' }}
     runs-on: ubuntu-latest
-    environment: qe-s3-notify
+    environment: qe-s3-notify-canary
     permissions: {}
     timeout-minutes: 3
     steps:
@@ -99,7 +99,7 @@ jobs:
           if (hook.scheme != "https" or hook.netloc != "qyapi.weixin.qq.com"
                   or hook.path != "/cgi-bin/webhook/send" or hook.fragment
                   or len(keys) != 1 or not keys[0]):
-              raise SystemExit("Configure WECHAT_QE_S3_BOT_WEBHOOK in qe-s3-notify")
+              raise SystemExit("Configure WECHAT_QE_S3_BOT_WEBHOOK in qe-s3-notify-canary")
 
           try:
               cases = json.loads(os.environ.get("CASE_RESULTS", ""))
@@ -123,20 +123,16 @@ jobs:
                   print("::warning::Ignored an invalid or group-wide WeCom mention")
                   continue
               recipients.append(userid)
-          if recipients:
-              # Use the group bot's structured text mention field to notify members.
-              content = (
-                  f"S3 Post-Commit 检查失败\n分支：{branch}\n提交：{commit[:12]}\n"
-                  f"失败详情：{detail}\n查看 Actions：{run_url}"
-              )
-              payload = {"msgtype": "text", "text": {"content": content, "mentioned_list": recipients}}
-          else:
-              content = (
-                  f"**S3 Post-Commit 检查失败**\n> 分支：`{branch}`\n"
-                  f"> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n"
-                  f"> 失败详情：{detail}\n> [查看 Actions]({run_url})"
-              )
-              payload = {"msgtype": "markdown", "markdown": {"content": content}}
+          # Inline mentions and named links can share a markdown message (not markdown_v2).
+          mentions = " ".join(f"<@{userid}>" for userid in recipients)
+          link = f"[查看 CI]({run_url})"
+          content = (
+              f"**S3 Post-Commit 检查失败**\n"
+              f"> 分支：`{branch}`\n> 提交：`{commit[:12]}`\n> 失败详情：{detail}\n\n"
+              + (f"{mentions} · " if mentions else "")
+              + link
+          )
+          payload = {"msgtype": "markdown", "markdown": {"content": content}}
           body = json.dumps(payload).encode()
           try:
               with closing(http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=15)) as conn:
