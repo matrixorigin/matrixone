@@ -21,6 +21,7 @@ import (
 	"time"
 
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -190,5 +191,74 @@ func TestWaiterEventsCloseFinishesOrphanCallbacks(t *testing.T) {
 	case <-completed:
 	default:
 		t.Fatal("close returned before the final maintenance notification completed")
+	}
+}
+
+func TestWaiterEventsOrphanProbeProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stallSlow bool
+	}{
+		{name: "no_stall"},
+		{name: "slow_probe_in_flight", stallSlow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := getLogger("")
+			slow := pb.WaitTxn{TxnID: []byte("slow"), CreatedOn: "slow-cn"}
+			fast := pb.WaitTxn{TxnID: []byte("fast"), CreatedOn: "fast-cn"}
+			fence := timestamp.Timestamp{PhysicalTime: 1}
+			slowStarted := make(chan struct{})
+			releaseSlow := make(chan struct{})
+			holder := newMapBasedTxnHandler("owner", logger, nil, nil,
+				func([]pb.OrphanTxn) (pb.CannotCommitResponse, error) {
+					return pb.CannotCommitResponse{FenceTS: fence}, nil
+				},
+				func(txn pb.WaitTxn) (bool, error) {
+					if txn.CreatedOn == slow.CreatedOn {
+						close(slowStarted)
+						<-releaseSlow
+						return true, nil
+					}
+					return false, nil
+				})
+			lt := &localLockTable{bind: pb.LockTable{Table: 1, ServiceID: "owner"}}
+			lt.mu.store = newBtreeBasedStorage()
+			for _, txn := range []pb.WaitTxn{slow, fast} {
+				lt.mu.store.Add(txn.TxnID, Lock{holders: &holders{txns: map[string]pb.WaitTxn{string(txn.TxnID): txn}}})
+				holder.keepRemoteLockBindActive(txn.CreatedOn, lt.bind)
+			}
+
+			type cleanup struct {
+				txnID string
+				fence timestamp.Timestamp
+			}
+			unlocked := make(chan cleanup, 2)
+			events := newWaiterEvents(eventsWorkers, nil, holder, 0,
+				func(_ context.Context, txnID []byte, ts timestamp.Timestamp, _ ...pb.ExtraMutation) error {
+					unlocked <- cleanup{txnID: string(txnID), fence: ts}
+					return nil
+				}, logger)
+			events.start()
+			defer events.close()
+			defer close(releaseSlow)
+			guard := time.NewTimer(5 * time.Second)
+			defer guard.Stop()
+
+			if tc.stallSlow {
+				events.checkOrphanC <- checkOrphan{lt: lt, key: slow.TxnID}
+				select {
+				case <-slowStarted:
+				case <-guard.C:
+					t.Fatal("slow holder liveness probe did not start")
+				}
+			}
+			events.checkOrphanC <- checkOrphan{lt: lt, key: fast.TxnID}
+			select {
+			case got := <-unlocked:
+				require.Equal(t, cleanup{txnID: string(fast.TxnID), fence: fence}, got)
+			case <-guard.C:
+				t.Fatal("fast orphan did not reach fenced unlock")
+			}
+		})
 	}
 }

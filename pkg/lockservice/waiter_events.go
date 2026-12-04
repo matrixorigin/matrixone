@@ -213,12 +213,12 @@ func newWaiterEvents(
 }
 
 func (mw *waiterEvents) start() {
+	// Keep the former concurrency limit for orphan probes without letting a
+	// slow probe or cleanup consume a worker that completes Lock callbacks.
 	for i := 0; i < mw.workers; i++ {
 		if err := mw.stopper.RunTask(mw.handle); err != nil {
 			panic(err)
 		}
-	}
-	if mw.workers > 0 {
 		if err := mw.orphanStopper.RunTask(mw.handleOrphans); err != nil {
 			panic(err)
 		}
