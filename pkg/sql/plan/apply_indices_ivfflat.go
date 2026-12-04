@@ -1315,6 +1315,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 			}
 		}
 	}
+	if types.T(partType.Id) == types.T_array_float64 && projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) &&
+		!localProtocolAtLeast(builder.compCtx.GetProcess().GetService(), defines.MORPCVersion13) {
+		// Older workers cannot evaluate the checked projection overload.
+		return nil, nil
+	}
 	if ordinarySort && types.T(partType.Id) == types.T_array_float64 && len(scanNode.FilterList) > 0 {
 		if _, bounds := builder.getDistRangeFromFilters(scanNode.FilterList, partPos, origFuncName, vecLitArg); bounds != nil {
 			// The entries SQL evaluates the original distance predicate before
@@ -1731,8 +1736,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		includeColumnTypes = append(includeColumnTypes, scanNode.TableDef.Cols[colIdx].Typ.Id)
 	}
 
-	projectsScore := projectsIvfOrderScore(projNode, childNode, orderExpr)
-	checkF64Score := projectsScore && types.T(ivfCtx.partType.Id) == types.T_array_float64
 	tblCfg := vectorindex.IndexTableConfig{
 		DbName:             scanNode.ObjRef.SchemaName,
 		SrcTable:           scanNode.TableDef.Name,
@@ -1746,7 +1749,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		KeyPart:            ivfCtx.idxDef.Parts[0],
 		KeyPartType:        ivfCtx.partType.Id,
 		OrigFuncName:       ivfCtx.origFuncName,
-		CheckF64Score:      checkF64Score,
 		IncludeColumns:     includeColumns,
 		IncludeColumnTypes: includeColumnTypes,
 	}
@@ -2200,19 +2202,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	roundF64Score := checkF64Score && ivfCtx.origFuncName != metric.DistFn_L2sqDistance
-	if roundF64Score || (projectsScore && (ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
-		// Keep raw scores in both sorts. The private projection widens the
-		// rounded float32 back to DOUBLE without SQL CAST's range rules.
-		projectedScore = &plan.Expr{
-			Typ: makeSimplePlan2Type(types.T_float64),
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
-					ObjName: "_ivf_f32_l2_score",
-				},
-				Args: []*plan.Expr{projectedScore},
-			}},
+	if projectsIvfOrderScore(projNode, childNode, orderExpr) {
+		f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
+		if f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
+			// Convert only the rows exposed by the final projection. POST
+			// filters and OFFSET may discard an overflowing candidate.
+			ref := &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), ObjName: "_ivf_f32_l2_score"}
+			args := []*plan.Expr{projectedScore}
+			if f64 {
+				ref.Obj = function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 1)
+				ref.ObjName = "_ivf_f64_sql_score"
+				args = append(args, makePlan2StringConstExprWithType(ivfCtx.origFuncName))
+			}
+			projectedScore = &plan.Expr{
+				Typ:  makeSimplePlan2Type(types.T_float64),
+				Expr: &plan.Expr_F{F: &plan.Function{Func: ref, Args: args}},
+			}
 		}
 	}
 

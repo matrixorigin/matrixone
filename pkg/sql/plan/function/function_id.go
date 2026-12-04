@@ -834,7 +834,8 @@ const (
 	COMPRESS_V2   = 639
 	UNCOMPRESS_V2 = 640
 
-	// IVF_F32_L2_SCORE is built directly by the IVF planner.
+	// IVF_F32_L2_SCORE is built directly by the IVF planner. Overload 0
+	// rounds an F32 L2 score. Overload 1 validates VECF64 SQL projections.
 	IVF_F32_L2_SCORE = 641
 
 	INDEX_PREFIX_FREQUENCIES = 642

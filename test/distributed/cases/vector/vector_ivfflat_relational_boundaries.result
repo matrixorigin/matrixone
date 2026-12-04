@@ -281,8 +281,8 @@ select id from scalar_docs order by l2_distance(v,'[0,0]') limit 2;
 id
 51
 91
-create table extreme_scores(id int primary key, v vecf64(2) not null);
-insert into extreme_scores values (2,'[1e39,0]');
+create table extreme_scores(id int primary key, v vecf64(2) not null, allowed int);
+insert into extreme_scores values (2,'[1e39,0]',0),(3,'[0.5,0]',1);
 create index extreme_scores_ivf using ivfflat on extreme_scores(v) lists=1 op_type 'vector_ip_ops';
 create table saved_extreme_scores(id int, d double);
 explain insert into saved_extreme_scores
@@ -295,6 +295,29 @@ internal error: inner_product: vector magnitude is too large, the result overflo
 select count(*) as row_count from ivfflat_relational_boundaries.saved_extreme_scores;
 row_count
 0
+create table saved_filtered_scores(selection varchar(6), id int, d double);
+explain insert into saved_filtered_scores
+select 'where', id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed = 1 order by d limit 1 by rank with option 'mode=post';
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
+explain insert into saved_filtered_scores
+select 'offset', id, inner_product(v,'[1,0]') as d from extreme_scores
+order by d limit 1 offset 1 by rank with option 'mode=post';
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
+begin;
+insert into saved_filtered_scores
+select 'where', id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed = 1 order by d limit 1 by rank with option 'mode=post';
+insert into saved_filtered_scores
+select 'offset', id, inner_product(v,'[1,0]') as d from extreme_scores
+order by d limit 1 offset 1 by rank with option 'mode=post';
+commit;
+select selection, id, d from ivfflat_relational_boundaries.saved_filtered_scores order by selection;
+selection    id    d
+offset    3    -0.5
+where    3    -0.5
 update extreme_scores set v = '[3.402823466385289e38,0]' where id = 2;
 insert into saved_extreme_scores
 select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;

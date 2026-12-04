@@ -13064,6 +13064,15 @@ var supportedOthersBuiltIns = []FuncNew{
 					return opUnaryFixedToFixed(inputs, result, proc, length, metric.RoundDistanceToElemDomain, selectList)
 				}
 			},
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_float64, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp: func() executeLogicOfOverload {
+				return func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+					return opBinaryFixedStrToFixedWithErrorCheck(inputs, result, proc, length, metric.SQLDistanceF64, selectList)
+				}
+			},
 		}},
 	},
 
