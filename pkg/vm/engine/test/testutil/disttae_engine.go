@@ -241,7 +241,7 @@ func NewTestDisttaeEngine(
 	}
 
 	// Start unified GC scheduler
-	go de.Engine.RunGCScheduler(de.ctx)
+	go de.Engine.RunGCScheduler(de.ctx, qc)
 
 	//err = de.prevSubscribeSysTables(ctx, rpcAgent)
 	return de, nil
