@@ -4391,7 +4391,8 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 		// TRUNCATE replaces the physical table, so replay its bound expressions.
 		originalCtx := c.proc.Ctx
-		c.proc.Ctx = plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		replayCtx := plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		c.proc.Ctx = plan2.WithReplacementTableFeatures(replayCtx, tableDef)
 		defer func() { c.proc.Ctx = originalCtx }()
 		return c.runSqlWithAccountIdAndOptions(createSQL, int32(accountID), createOpts)
 	}

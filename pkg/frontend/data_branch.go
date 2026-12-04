@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -1069,6 +1070,7 @@ func diffMergeAgency(
 
 	if dagInfo, err = decideLCABranchTSFromBranchDAG(
 		ctx, ses, bh, tblStuff, pickStmt != nil && pickStmt.BetweenFrom != "",
+		pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT),
 	); err != nil {
 		return
 	}
@@ -3597,7 +3599,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil,
+			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -3817,6 +3819,7 @@ func readTableCatalogCommitTS(
 	tableID uint64,
 	snapshotTS types.TS,
 	catalogKey []byte,
+	predecessors ...uint64,
 ) (ts types.TS, original bool, err error) {
 	mp := ses.proc.Mp()
 
@@ -3833,6 +3836,11 @@ func readTableCatalogCommitTS(
 		defer filterVec.Free(mp)
 		if err := vector.AppendFixed(filterVec, tableID, false, mp); err != nil {
 			return types.TS{}, false, err
+		}
+		for _, id := range predecessors {
+			if err := vector.AppendFixed(filterVec, id, false, mp); err != nil {
+				return types.TS{}, false, err
+			}
 		}
 		filterExpr, err = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
 	}
@@ -3862,7 +3870,7 @@ func readTableCatalogCommitTS(
 				versions = vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
 			}
 			for i, id := range ids {
-				if id != tableID || bat.Vecs[1].IsNull(uint64(i)) {
+				if (id != tableID && !slices.Contains(predecessors, id)) || bat.Vecs[1].IsNull(uint64(i)) {
 					continue
 				}
 				if !found || cts[i].LT(&ts) {
@@ -3886,6 +3894,29 @@ func readTableCatalogCommitTS(
 	)
 }
 
+// readOriginalTableCatalogCommitTS proves the creation of a physical table.
+func readOriginalTableCatalogCommitTS(
+	ctx context.Context, ses *Session, ident branchIdentity, rel engine.Relation, tableID uint64, snapshot types.TS,
+) (types.TS, error) {
+	key := packMoTablesCPKey(ident.account, rel.GetTableDef(ctx).GetDbName(), rel.GetTableName())
+	created, original, err := readTableCatalogCommitTS(ctx, ses, tableID, snapshot, key)
+	if err == nil && original && !created.IsEmpty() {
+		return created, nil
+	}
+
+	lower, err := getDatabaseCreatedTimeLowerBound(ctx, ses, ident, rel, snapshot, nil)
+	if err != nil {
+		return types.TS{}, err
+	}
+	created, err = getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, rel, tableID, snapshot, lower, false, true)
+	if err == nil || ctx.Err() != nil {
+		return created, err
+	}
+	// A table rename changes the compound catalog key. If the original row
+	// did not match the current name, look for it by physical ID alone.
+	return getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, nil, tableID, snapshot, lower, false, true)
+}
+
 // getTableCreationCommitTSByCollectChanges uses CollectChanges on mo_tables
 // to find the creation commit_ts.  The caller supplies a lower bound derived
 // from the owning database's created_time to avoid scanning the whole catalog
@@ -3899,6 +3930,7 @@ func getTableCreationCommitTSByCollectChanges(
 	snapshotTS types.TS,
 	lowerBound types.TS,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
@@ -3986,10 +4018,22 @@ func getTableCreationCommitTSByCollectChanges(
 			continue
 		}
 
+		var versionVec *vector.Vector
+		if requireOriginal {
+			if catalog.MO_TABLES_VERSION_IDX >= commitTSIdx {
+				data.Clean(mp)
+				continue
+			}
+			versionVec = data.Vecs[catalog.MO_TABLES_VERSION_IDX]
+		}
 		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
 		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
 		for i, id := range ids {
 			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
+				continue
+			}
+			if requireOriginal &&
+				(versionVec == nil || versionVec.IsNull(uint64(i)) || vector.GetFixedAtWithTypeCheck[uint32](versionVec, i) != 0 || cts[i].IsEmpty()) {
 				continue
 			}
 			if !found || cts[i].LT(&result) {
@@ -4122,7 +4166,7 @@ func decideLCABranchTSFromBranchDAG(
 	ses *Session,
 	bh BackgroundExec,
 	tblStuff tableStuff,
-	boundedPick bool,
+	boundedPick, protectConflictMode bool,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -4182,9 +4226,21 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
+	var sourceFlags, targetFlags uint64
+	if boundedPick && protectConflictMode && tarTableID != baseTableID {
+		source, target := tblStuff.endpointIdentities(ctx, ses)
+		sourceFlags = tblStuff.tarRel.GetTableDef(identityCtx(ctx, source)).GetFeatureFlag()
+		targetFlags = tblStuff.baseRel.GetTableDef(identityCtx(ctx, target)).GetFeatureFlag()
+	}
+	restoredPick := (sourceFlags|targetFlags)&features.BranchRestoreFlags != 0
+
 	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, []bool, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {
+			if restoredPick && dag.Exists(lineageID) {
+				return nil, nil, nil, nil, moerr.NewInternalErrorNoCtxf(
+					"data branch: incomplete lineage path for table %d", endpointID)
+			}
 			return []uint64{endpointID}, []types.TS{{}}, []bool{false}, nil, nil
 		}
 		if len(ids) == 0 || ids[len(ids)-1] != endpointID {
@@ -4224,6 +4280,9 @@ func decideLCABranchTSFromBranchDAG(
 		branchInfo.pathFromLCAToBase = []uint64{baseTableID}
 		branchInfo.pathFromLCAToBaseTS = []types.TS{{}}
 		branchInfo.pathFromLCAToBaseLineageOnly = []bool{false}
+	}
+	if restoredPick {
+		err = checkRestoredPickHistory(ctx, ses, bh, dag, &branchInfo, &tblStuff, sourceFlags, targetFlags)
 	}
 	return
 }
