@@ -48,39 +48,46 @@ create table nullable_docs(id double primary key, v vecf32(2), tag int);
 insert into nullable_docs values (101,'[1,0]',11),(102,null,12),(103,'[3,0]',13),(104,null,14);
 create index nullable_docs_ivf using ivfflat on nullable_docs(v) lists=1 op_type 'vector_l2_ops';
 
--- The boundary separates two F64 distances that both round to 1 in F32.
+-- The first two distances round to 1. ID 5 crosses the F32 rounding boundary.
 -- The NULL vector also exercises the nullable source plan.
 create table precise(id int primary key, v vecf64(2));
-insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]');
+insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]'),(5,'[1.00000006,0]');
 create index precise_ivf using ivfflat on precise(v) lists=1 op_type 'vector_l2_ops';
+-- @sortkey:0
 select id from precise where l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
 select id from precise where l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
+-- @sortkey:0
 select id from precise where cast('1.00000002' as double) > l2_distance(v,'[0,0]')
 order by l2_distance(v,'[0,0]') limit 10;
+-- @sortkey:0
 select id from precise where l2_distance(v,'[0,0]') = 1
 order by l2_distance(v,'[0,0]') limit 10;
 
--- Check the precision-sensitive projection for the same source row.
+-- The rounded tie follows the secondary key. NULL sorts first.
+select id from precise order by l2_distance(v,'[0,0]'), id desc limit 8;
+
+-- Check the CASE expression on both sides of the rounding boundary.
 -- @regex("Table Function on ivf_search",true)
 explain select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
 from precise order by l2_distance(v,'[0,0]') limit 10;
 select id, flag from (
 select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
 from precise order by l2_distance(v,'[0,0]') limit 10
-) p where id = 2;
+) p where id in (2,5) order by id;
 
--- A single IVF bucket returns both F64 witnesses. Compare scalar flags by id
--- because ANN can rank these candidates at the same score.
+-- The indexed query returns both witnesses. Only squared L2 preserves the
+-- F64 difference at these thresholds.
 create table precise_metrics(id int primary key, v vecf64(2));
 insert into precise_metrics values (1,'[1.000000014,1]'),(2,'[1.00000003,1]'),(3,null);
 create index precise_metrics_ivf using ivfflat on precise_metrics(v) lists=1 op_type 'vector_l2_ops';
-create table saved_metric_flags(id int, cosine_flag int, squared_l2_flag int, ip_flag int);
+create table saved_metric_flags(id int, cosine_flag int, similarity_flag int, squared_l2_flag int, ip_flag int);
 -- @regex("Table Function on ivf_search",true)
 explain insert into saved_metric_flags
 select id,
 case when cosine_distance(v,'[1,0]') > cast('0.292893210' as double) then 1 else 0 end,
+case when cosine_similarity(v,'[1,0]') > cast('0.70710678' as double) then 1 else 0 end,
 case when l2_distance_sq(v,'[0,0]') > cast('2.00000004' as double) then 1 else 0 end,
 case when inner_product(v,'[1,0]') > cast('-1.00000002' as double) then 1 else 0 end
 from precise_metrics order by l2_distance(v,'[0,0]') limit 8;
@@ -120,6 +127,7 @@ select 'post', id, tag from nullable_docs order by l2_distance(v,'[0,0]') limit 
 insert into saved_metric_flags
 select id,
 case when cosine_distance(v,'[1,0]') > cast('0.292893210' as double) then 1 else 0 end,
+case when cosine_similarity(v,'[1,0]') > cast('0.70710678' as double) then 1 else 0 end,
 case when l2_distance_sq(v,'[0,0]') > cast('2.00000004' as double) then 1 else 0 end,
 case when inner_product(v,'[1,0]') > cast('-1.00000002' as double) then 1 else 0 end
 from precise_metrics order by l2_distance(v,'[0,0]') limit 8;
@@ -142,9 +150,9 @@ select id from ivfflat_relational_boundaries.saved_lt order by id;
 select id from ivfflat_relational_boundaries.saved_gt order by id;
 select tag, score from ivfflat_relational_boundaries.saved_signed order by tag;
 select rank_mode, id, tag from ivfflat_relational_boundaries.saved_nullable_page order by rank_mode, id;
-select id, cosine_flag, squared_l2_flag, ip_flag from ivfflat_relational_boundaries.saved_metric_flags order by id;
-select id, flag from ivfflat_relational_boundaries.saved_flag where id = 2;
-select id, flag from ivfflat_relational_boundaries.saved_probe_flag where id = 2;
+select id, cosine_flag, similarity_flag, squared_l2_flag, ip_flag from ivfflat_relational_boundaries.saved_metric_flags order by id;
+select id, flag from ivfflat_relational_boundaries.saved_flag where id in (2,5) order by id;
+select id, flag from ivfflat_relational_boundaries.saved_probe_flag where id in (2,5) order by id;
 -- @session}
 
 -- Ordinary Top-K must still use IVF and not spend a page slot on NULL.
@@ -154,7 +162,7 @@ explain select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';
 
--- An exact F64 bound must leave the selective scalar index available.
+-- A source-side distance comparison must leave the selective scalar index available.
 create table scalar_docs(id int primary key, category int, v vecf64(2));
 insert into scalar_docs values
 (81,7,'[1.000000014,0]'),(31,7,'[1.00000003,0]'),(61,7,null),(91,7,'[0.75,0]'),(51,8,'[0.25,0]');
@@ -165,6 +173,7 @@ create index scalar_docs_ivf using ivfflat on scalar_docs(v) lists=1 op_type 've
 -- @regex("Table Function on ivf_search",false)
 explain select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
+-- @sortkey:0
 select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
 select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') > cast('1.00000002' as double)

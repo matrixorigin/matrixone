@@ -8538,8 +8538,8 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	m metric.MetricType,
 	proc *process.Process,
 ) ([]float32, bool, error) {
-	// SQL distances on VECF64 return F64. Use the same F64 kernels as nullable
-	// batches instead of rounding business expressions through the F32 buffer.
+	// The pairwise buffer narrows intermediates (e.g. squared L2 before
+	// sqrt). Use the scalar kernel for VECF64 with or without NULL rows.
 	if ivecs[0].GetType().Oid == types.T_array_float64 {
 		return nil, false, nil
 	}
@@ -12178,10 +12178,7 @@ func arrayDistanceNarrow[T types.ArrayElement](
 	}, selectList)
 }
 
-// arrayDistanceViaF32 is retained only for cosine_similarity, whose float32
-// downcast corner-case handling (see moarray.CosineSimilarity) has no integer-
-// kernel equivalent. Operands are upcast to []float32 and run through the f32
-// kernel.
+// Narrow element types use the float32 cosine similarity kernel.
 func arrayDistanceViaF32[T types.ArrayElement](
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList,
 	kernel func(v1, v2 []float32) (float64, error)) error {

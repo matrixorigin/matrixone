@@ -1316,8 +1316,8 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		}
 	}
 	if ordinarySort && types.T(partType.Id) == types.T_array_float64 && len(scanNode.FilterList) > 0 {
-		// An IVF score may round an F64 distance. Decline during the probe so
-		// scalar indexes remain eligible for the exact source comparison.
+		// The entries range can compare a squared or quantized score before the
+		// final SQL rounding. Keep scalar indexes eligible for this predicate.
 		if _, bounds := builder.getDistRangeFromFilters(scanNode.FilterList, partPos, origFuncName, vecLitArg); bounds != nil {
 			return nil, nil
 		}

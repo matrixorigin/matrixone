@@ -8755,7 +8755,7 @@ func initL2DistanceArrayTestCase() []tcTemp {
 				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{10, 20, 30}, {40, 50, 60}}, []bool{false, false}),
 			},
 			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{33.67491648096547, 78.9746794865291},
+				[]float64{float64(float32(33.67491648096547)), float64(float32(78.9746794865291))},
 				[]bool{false, false}),
 		},
 	}
@@ -8778,41 +8778,88 @@ func TestL2DistanceArray(t *testing.T) {
 	}
 }
 
-func TestDistanceArrayF64ConstantProbe(t *testing.T) {
+func TestDistanceArrayF64ResultDomain(t *testing.T) {
 	vecType := types.T_array_float64.ToType()
-	x, y := 1.000000014, 1.00000003
-	rows := [][]float64{{x, 1}, {y, 1}}
-	xSq, ySq := x*x+1, y*y+1
-	xCos, yCos := x/math.Sqrt(xSq), y/math.Sqrt(ySq)
+	x, y, z := 1.000000014, 1.00000003, 1.00000006
+	rows := [][]float64{{x, 1}, {y, 1}, {z, 1}, nil}
+	xSq, ySq, zSq := x*x+1, y*y+1, z*z+1
+	xCos, yCos, zCos := x/math.Sqrt(xSq), y/math.Sqrt(ySq), z/math.Sqrt(zSq)
+	toDistanceDomain := func(d float64) float64 { return float64(float32(d)) }
 
-	// Narrowing these results to F32 changes the SQL comparisons used by
-	// the constant-probe queries in vector_ivfflat_relational_boundaries.
+	// SQL exposes rounded distances in DOUBLE columns, with squared L2
+	// retaining its raw F64 result. A NULL row must preserve both domains.
 	for _, tc := range []struct {
 		name  string
 		fn    fEvalFn
 		probe []float64
-		want  []float64
+		want  [4]float64
 	}{
-		{"l2", L2DistanceArray[float64], []float64{0, 1}, []float64{x, y}},
-		{"l2_squared", L2DistanceSqArray[float64], []float64{0, 0}, []float64{xSq, ySq}},
-		{"inner_product", InnerProductArray[float64], []float64{1, 0}, []float64{-x, -y}},
-		{"cosine_distance", CosineDistanceArray[float64], []float64{1, 0}, []float64{1 - xCos, 1 - yCos}},
-		{"cosine_similarity", CosineSimilarityArray[float64], []float64{1, 0}, []float64{xCos, yCos}},
+		{"l2", L2DistanceArray[float64], []float64{0, 1}, [4]float64{toDistanceDomain(x), toDistanceDomain(y), toDistanceDomain(z)}},
+		{"l2_squared", L2DistanceSqArray[float64], []float64{0, 0}, [4]float64{xSq, ySq, zSq}},
+		{"inner_product", InnerProductArray[float64], []float64{1, 0}, [4]float64{toDistanceDomain(-x), toDistanceDomain(-y), toDistanceDomain(-z)}},
+		{"cosine_distance", CosineDistanceArray[float64], []float64{1, 0}, [4]float64{toDistanceDomain(1 - xCos), toDistanceDomain(1 - yCos), toDistanceDomain(1 - zCos)}},
+		{"cosine_similarity", CosineSimilarityArray[float64], []float64{1, 0}, [4]float64{toDistanceDomain(xCos), toDistanceDomain(yCos), toDistanceDomain(zCos)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, input := range []struct {
+				name  string
+				rows  [][]float64
+				nulls []bool
+			}{
+				{"without_null", rows[:3], nil},
+				{"with_null", rows, []bool{false, false, false, true}},
+			} {
+				t.Run(input.name, func(t *testing.T) {
+					test := NewFunctionTestCase(testutil.NewProcess(t),
+						[]FunctionTestInput{
+							NewFunctionTestInput(vecType, input.rows, input.nulls),
+							NewFunctionTestConstInput(vecType, [][]float64{tc.probe}, nil),
+						},
+						NewFunctionTestResult(types.T_float64.ToType(), false, tc.want[:len(input.rows)], input.nulls),
+						tc.fn,
+					)
+					defer test.Free()
+					ok, info := test.Run()
+					require.True(t, ok, info)
+					got := vector.MustFixedColNoTypeCheck[float64](test.GetResultVectorDirectly())
+					require.InDeltaSlice(t, tc.want[:3], got[:3], 1e-15)
+				})
+			}
+		})
+	}
+}
+
+func TestDistanceArrayF64Overflow(t *testing.T) {
+	vecType := types.T_array_float64.ToType()
+	magnitude := 1e39
+	for _, tc := range []struct {
+		name     string
+		fn       fEvalFn
+		probe    float64
+		overflow bool
+	}{
+		{"l2", L2DistanceArray[float64], 0, true},
+		{"inner_product", InnerProductArray[float64], 1, true},
+		{"l2_squared", L2DistanceSqArray[float64], 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := NewFunctionTestCase(testutil.NewProcess(t),
 				[]FunctionTestInput{
-					NewFunctionTestInput(vecType, rows, nil),
-					NewFunctionTestConstInput(vecType, [][]float64{tc.probe}, nil),
+					NewFunctionTestInput(vecType, [][]float64{{magnitude}}, nil),
+					NewFunctionTestConstInput(vecType, [][]float64{{tc.probe}}, nil),
 				},
-				NewFunctionTestResult(types.T_float64.ToType(), false, tc.want, nil),
+				NewFunctionTestResult(types.T_float64.ToType(), tc.overflow, []float64{magnitude * magnitude}, nil),
 				tc.fn,
 			)
 			defer test.Free()
+			if tc.overflow {
+				require.NoError(t, test.result.PreExtendAndReset(1))
+				_, err := test.DebugRun()
+				require.ErrorContains(t, err, "overflows the element domain")
+				return
+			}
 			ok, info := test.Run()
 			require.True(t, ok, info)
-			got := vector.MustFixedColNoTypeCheck[float64](test.GetResultVectorDirectly())
-			require.InDeltaSlice(t, tc.want, got, 1e-15)
 		})
 	}
 }
@@ -8839,7 +8886,7 @@ func initCosineDistanceArrayTestCase() []tcTemp {
 				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{10, 20, 30}, {5, 6, 7}}, []bool{false, false}),
 			},
 			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 0.0003542540112345671},
+				[]float64{0, float64(float32(0.0003542540112345671))},
 				[]bool{false, false}),
 		},
 	}
