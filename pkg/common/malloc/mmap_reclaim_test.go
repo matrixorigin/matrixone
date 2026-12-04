@@ -19,7 +19,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -219,11 +218,58 @@ func TestMmapReclaimAdmissionAndPoolReuse(t *testing.T) {
 	_, _, err = f.Allocate(0, 4096)
 	require.ErrorIs(t, err, unix.ENOMEM)
 	dec.Deallocate()
-	unmapMemory(unsafe.Slice((*byte)(<-f.buffer1), 4096))
+	mapping := <-f.buffer1
+	unmapMemory(mapping[:cap(mapping)])
 	mmapReclaimer.blocked.Store(false)
 	data, err = mmapMemory(4096)
 	require.NoError(t, err)
 	unmapMemory(data)
+}
+
+func TestCacheMmapDiscardsPreviouslyUsedTail(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux mmap discard")
+	}
+	const class = 256 << 10
+	const requested = (192 << 10) + 1
+	a := NewFixedSizeMmapAllocator(class)
+	full, release, err := a.Allocate(NoClear, class)
+	require.NoError(t, err)
+	addr := &full[0]
+	full[0], full[class-1] = 17, 23
+	release.Deallocate()
+
+	cachedBacking := int(cacheMmapBackingSize(requested, class))
+	for range 2 {
+		cached, release, err := a.Allocate(NoClear|compactCacheBacking, requested)
+		require.NoError(t, err)
+		require.True(t, &cached[0] == addr)
+		require.Equal(t, cachedBacking, cap(cached))
+		require.Less(t, cap(cached), class)
+		require.Equal(t, byte(17), cached[0])
+		var info MmapInfo
+		require.True(t, release.As(&info))
+		require.Equal(t, uint64(class), info.Length)
+		cached[cachedBacking-1] = 37
+		release.Deallocate()
+	}
+
+	smaller, release, err := a.Allocate(NoClear|compactCacheBacking, requested-16*1024)
+	require.NoError(t, err)
+	require.True(t, &smaller[0] == addr)
+	require.Less(t, cap(smaller), cachedBacking)
+	release.Deallocate()
+
+	full, release, err = a.Allocate(NoClear, class)
+	require.NoError(t, err)
+	defer func() {
+		release.Deallocate()
+		mapping := <-a.buffer1
+		unmapMemory(mapping[:cap(mapping)])
+	}()
+	require.True(t, &full[0] == addr)
+	require.Equal(t, byte(0), full[cachedBacking-1])
+	require.Equal(t, byte(0), full[class-1])
 }
 
 func TestMmapReclaimDiagnostics(t *testing.T) {

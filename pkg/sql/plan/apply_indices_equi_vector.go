@@ -105,7 +105,9 @@ func (builder *QueryBuilder) buildVectorEquiJoinContext(proj *plan.Node) *vector
 }
 
 func plainVectorEquiScan(n *plan.Node) bool {
-	return n != nil && n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil &&
+	// The eligibility join copies both scans before constructing IVF candidates.
+	// Keep the original join when either input reads a historical snapshot.
+	return n != nil && n.NodeType == plan.Node_TABLE_SCAN && !IsSnapshotValid(n.ScanSnapshot) && n.TableDef != nil &&
 		(n.TableDef.TableType == "" || n.TableDef.TableType == catalog.SystemOrdinaryRel) && n.TableDef.Partition == nil &&
 		len(n.BindingTags) == 1 && len(n.Children) == 0 && n.Limit == nil && n.Offset == nil &&
 		len(n.RuntimeFilterBuildList) == 0 && len(n.RuntimeFilterProbeList) == 0 && !n.IndexScanInfo.GetIsIndexScan()

@@ -278,7 +278,8 @@ func TestAlphaTask(t *testing.T) {
 	t.Run("forbidden beta", func(t *testing.T) {
 		eng := &Engine{}
 
-		initMoTableStatsConfig(ctx, eng)
+		require.NoError(t, initMoTableStatsConfig(ctx, eng))
+		t.Cleanup(func() { require.NoError(t, eng.Close()) })
 
 		tps := []tablePair{
 			{
@@ -299,13 +300,16 @@ func TestAlphaTask(t *testing.T) {
 
 		fmt.Println(eng.dynamicCtx.beta.String())
 
-		eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		timedOut, err := eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		require.NoError(t, err)
+		require.True(t, timedOut)
 	})
 
 	t.Run("normal", func(t *testing.T) {
 		eng := &Engine{}
 
-		initMoTableStatsConfig(ctx, eng)
+		require.NoError(t, initMoTableStatsConfig(ctx, eng))
+		t.Cleanup(func() { require.NoError(t, eng.Close()) })
 
 		tps := []tablePair{
 			{
@@ -324,7 +328,10 @@ func TestAlphaTask(t *testing.T) {
 
 		fmt.Println(eng.dynamicCtx.beta.String())
 
-		eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		timedOut, err := eng.dynamicCtx.alphaTask(ctx, "", tps, t.Name())
+		require.NoError(t, err)
+		require.False(t, timedOut)
+		require.False(t, tps[1].valid)
 	})
 
 }

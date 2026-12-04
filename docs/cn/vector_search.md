@@ -5,6 +5,10 @@ IVFFLAT 的 `lists` 是建索引时的聚类数，探测数决定搜索访问多
 `lists=1` 会增加搜索工作量；不能把某个数据集的结果推广为所有量化方式和数据的精确召回保证。
 用同样的过滤条件和 `mode=force` 全表距离排序结果作为召回率对照。
 
+列允许 NULL 不妨碍使用 IVFFLAT。用非 NULL 向量查近邻时，索引不会把存储向量为 NULL 的行作为候选，
+也不会为了补足 `LIMIT` 而回表找这些行。需要按 SQL 的 NULL 排序规则分页时，请用 `mode=force`。
+这里的 NULL 指表中存储的向量，不是查询参数。
+
 `probe_limit` 的默认值为 5，范围为 1–80000。`SET SESSION probe_limit = 4` 只改变当前连接；
 请在同一连接用 `SELECT @@session.probe_limit` 读回，连接池中其他连接保持自己的值。
 查询级 `nprobe` 范围相同，优先于当前会话值，不会修改会话：

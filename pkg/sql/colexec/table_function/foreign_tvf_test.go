@@ -38,11 +38,11 @@ type fakeTvfCacheSession struct {
 	conns map[string]process.ForeignConn
 }
 
-func (s *fakeTvfCacheSession) GetTempTable(dbName, alias string) (string, bool) { return "", false }
-func (s *fakeTvfCacheSession) AddTempTable(dbName, alias, realName string)      {}
-func (s *fakeTvfCacheSession) RemoveTempTable(dbName, alias string)             {}
-func (s *fakeTvfCacheSession) RemoveTempTableByRealName(realName string)        {}
-func (s *fakeTvfCacheSession) GetSqlModeNoAutoValueOnZero() (bool, bool)        { return false, false }
+func (s *fakeTvfCacheSession) GetTempTable(dbName, alias string) (string, bool)  { return "", false }
+func (s *fakeTvfCacheSession) AddTempTable(dbName, alias, realName string)       {}
+func (s *fakeTvfCacheSession) RemoveTempTable(dbName, alias string)              {}
+func (s *fakeTvfCacheSession) RemoveTempTableByRealName(dbName, realName string) {}
+func (s *fakeTvfCacheSession) GetSqlModeNoAutoValueOnZero() (bool, bool)         { return false, false }
 func (s *fakeTvfCacheSession) PutForeignConn(_ context.Context, handle string, c process.ForeignConn) (process.ForeignConn, error) {
 	if s.conns == nil {
 		s.conns = make(map[string]process.ForeignConn)

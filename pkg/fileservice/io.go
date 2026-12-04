@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 
@@ -48,6 +49,40 @@ var _ io.Reader = new(countingReader)
 func (c *countingReader) Read(data []byte) (int, error) {
 	n, err := c.R.Read(data)
 	c.C.Add(int64(n))
+	return n, err
+}
+
+// Consumers such as io.ReadFull may discard an error accompanying the last byte.
+type errorRecordingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *errorRecordingReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.Reader.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+	return n, err
+}
+
+type errorRecordingWriter struct {
+	io.Writer
+	err error
+}
+
+func (w *errorRecordingWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.Writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	w.err = err
 	return n, err
 }
 

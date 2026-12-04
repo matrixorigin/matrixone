@@ -77,8 +77,8 @@ func (opts Options) WithMinCommittedTS(ts timestamp.Timestamp) Options {
 	return opts
 }
 
-// WithWaitCommittedLogApplied if set, the executor will wait all committed log applied
-// for the txn.
+// WithWaitCommittedLogApplied waits for logtail visibility after the executor
+// commits its transaction. A failed wait returns a CommitVisibilityError.
 func (opts Options) WithWaitCommittedLogApplied() Options {
 	opts.waitCommittedLogApplied = true
 	return opts

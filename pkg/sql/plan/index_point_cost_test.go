@@ -58,8 +58,14 @@ func TestObservePointIndexMatchesRejectsUnsafeComparisons(t *testing.T) {
 	indexes := []*IndexDef{{Parts: []string{"a", "b", "id"}}, {Parts: []string{"c", "id"}}}
 	group := []indexPointAccess{{index: 0, filters: []int32{0, 1}}, {index: 1, filters: []int32{2}}}
 	b := &QueryBuilder{qry: &pb.Query{StmtType: pb.Query_SELECT}}
-	_, ok := b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "compiler context without a provider")
+	choice := func() int {
+		winner, sampled := b.preferredPointIndex(node, indexes, group)
+		if winner >= 0 {
+			require.True(t, sampled)
+		}
+		return winner
+	}
+	require.Equal(t, -1, choice(), "compiler context without a provider")
 
 	sample := engine.IndexPointSample{Observed: 200, Matches: [engine.MaxPointSampleCandidates]int{150, 0}}
 	available, calls := true, 0
@@ -72,34 +78,25 @@ func TestObservePointIndexMatchesRejectsUnsafeComparisons(t *testing.T) {
 		return sample, available
 	}}
 
-	intervals, ok := b.observePointIndexMatches(node, indexes, group)
-	require.True(t, ok)
-	require.Equal(t, 1, separatedPointSampleWinner(intervals[:2]))
+	require.Equal(t, 1, choice())
 	// The same observed skew is no longer enough if the unseen rows could
 	// bring the minority path into the majority path's interval.
 	sample.Observed = 150
 	sample.Matches[0] = 112
-	intervals, ok = b.observePointIndexMatches(node, indexes, group)
-	require.True(t, ok)
-	require.Equal(t, -1, separatedPointSampleWinner(intervals[:2]))
+	require.Equal(t, -1, choice())
 	sample.Matches[0] = sample.Observed + 1
-	_, ok = b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "counts beyond the observed sample")
+	require.Equal(t, -1, choice(), "counts beyond the observed sample")
 	sample.Observed = 0
-	_, ok = b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "cold cache")
+	require.Equal(t, -1, choice(), "cold cache")
 	available = false
-	_, ok = b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "unavailable observation")
+	require.Equal(t, -1, choice(), "unavailable observation")
 	require.Equal(t, 5, calls)
 
 	node.TableDef.Pkey.PkeyColName = "c"
-	_, ok = b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "a residual primary-key filter changes the backfill work")
+	require.Equal(t, -1, choice(), "a residual primary-key filter changes the backfill work")
 	node.TableDef.Pkey.PkeyColName = "id"
 	indexes[0].Parts = []string{"a", "b", "c", "id"}
-	_, ok = b.observePointIndexMatches(node, indexes, group)
-	require.False(t, ok, "a residual filter stored in one candidate changes the backfill work")
+	require.Equal(t, -1, choice(), "a residual filter stored in one candidate changes the backfill work")
 	require.Equal(t, 5, calls, "declined comparisons must never request a sample")
 }
 
@@ -108,8 +105,31 @@ func TestPointSampleRequiresDisjointIntervals(t *testing.T) {
 	rareSibling := pointSampleInterval(28, 0, 2)
 	broad := pointSampleInterval(182, 0, 2)
 	require.Greater(t, rare.upper, 0.0)
-	require.Equal(t, 1, separatedPointSampleWinner([]indexPointInterval{broad, rare}))
-	require.Equal(t, 0, separatedPointSampleWinner([]indexPointInterval{rare, broad}))
-	require.Equal(t, -1, separatedPointSampleWinner([]indexPointInterval{rare, rareSibling}))
-	require.Equal(t, -1, separatedPointSampleWinner([]indexPointInterval{broad, rare, rareSibling}))
+	require.Equal(t, 1, separatedPointWinner([]indexPointInterval{broad, rare}))
+	require.Equal(t, 0, separatedPointWinner([]indexPointInterval{rare, broad}))
+	require.Equal(t, -1, separatedPointWinner([]indexPointInterval{rare, rareSibling}))
+	require.Equal(t, -1, separatedPointWinner([]indexPointInterval{broad, rare, rareSibling}))
+}
+
+func TestAnalyzeIndexPrefixesSharesAndBoundsWork(t *testing.T) {
+	table := &pb.TableDef{TblId: 9001, Name2ColIndex: make(map[string]int32)}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		table.Name2ColIndex[name] = int32(len(table.Cols))
+		table.Cols = append(table.Cols, &pb.ColDef{Name: name, Typ: pb.Type{Id: int32(types.T_int32)}})
+	}
+	table.Indexes = []*IndexDef{
+		{TableExist: true, Parts: []string{"a", "b", "id"}},
+		{TableExist: true, Parts: []string{"a", "c", "id"}},
+	}
+	prefixes := AnalyzeIndexPrefixes(table)
+	want := []string{"a", "a\x00b", "a\x00c"}
+	require.Len(t, prefixes, len(want))
+	for i, key := range want {
+		require.Equal(t, key, prefixes[i].Key)
+	}
+	table.Indexes[1].Parts = []string{"a", "b", "id"}
+	require.Empty(t, AnalyzeIndexPrefixes(table), "identical index shapes cannot change the choice")
+	table.Indexes[0].Parts = []string{"a", "b", "c", "d", "id"}
+	table.Indexes[1].Parts = []string{"d", "c", "b", "a", "id"}
+	require.Empty(t, AnalyzeIndexPrefixes(table), "over-budget tables use the ordinary ANALYZE")
 }

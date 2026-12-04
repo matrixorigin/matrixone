@@ -45,6 +45,9 @@ func handleMoTableStats(
 	if service != cn {
 		return Result{}, moerr.NewWrongServiceNoCtx("expected CN", string(service))
 	}
+	if err := proc.Ctx.Err(); err != nil {
+		return Result{}, err
+	}
 
 	request := proc.GetQueryClient().NewRequest(query.CmdMethod_CtlMoTableStats)
 	request.CtlMoTableStatsRequest.Cmd = strings.ToLower(parameter)
@@ -53,7 +56,7 @@ func handleMoTableStats(
 
 	clusterservice.GetMOCluster(
 		proc.GetService()).GetCNService(clusterservice.Selector{}, func(cn metadata.CNService) bool {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), time.Minute*5, moerr.CauseTransferRequest2OtherCNs)
+		ctx, cancel := context.WithTimeoutCause(proc.Ctx, time.Minute*5, moerr.CauseTransferRequest2OtherCNs)
 		defer cancel()
 
 		resp, err := proc.GetQueryClient().SendMessage(ctx, cn.QueryAddress, request)
@@ -66,8 +69,11 @@ func handleMoTableStats(
 			results[cn.ServiceID] = resp.CtlMoTableStatsResponse.Resp
 			//result += fmt.Sprintf("%s:%s\n", cn.ServiceID, resp.CtlMoTableStatsResponse.Resp)
 		}
-		return true
+		return proc.Ctx.Err() == nil
 	})
+	if err := proc.Ctx.Err(); err != nil {
+		return Result{}, err
+	}
 
 	return Result{
 		Method: MoTableStats,
