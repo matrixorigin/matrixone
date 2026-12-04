@@ -34,33 +34,41 @@ function category(path) {
 }
 
 const fileListLimit = 3000;
+const fullPlan = () => ({ scope: 'full', sdk_required: true, registry_required: true });
+function registryInput(path) {
+  return (/^pkg\/sql\/plan\/function\/[^/]+\.go$/.test(path) && !path.endsWith('_test.go')) ||
+    path.startsWith('optools/check-function-registry/') ||
+    ['.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml'].includes(path);
+}
 
 function classify(files, expectedCount, forceFull = false) {
   if (forceFull || !Array.isArray(files) || files.length === 0 ||
-      files.length !== expectedCount || files.length >= fileListLimit) return { scope: 'full', sdk_required: true };
+      files.length !== expectedCount || files.length >= fileListLimit) return fullPlan();
   const kinds = new Set();
   const names = new Set();
   let sdkRequired = false;
+  let registryRequired = false;
   for (const file of files) {
     if (!file || !['added', 'modified', 'removed', 'renamed'].includes(file.status) ||
-        !validPath(file.filename) || names.has(file.filename)) return { scope: 'full', sdk_required: true };
+        !validPath(file.filename) || names.has(file.filename)) return fullPlan();
     names.add(file.filename);
     const paths = [file.filename];
     // Both kernel scope and SDK impact follow both sides of a rename.
     if (file.status === 'renamed') {
-      if (!validPath(file.previous_filename)) return { scope: 'full', sdk_required: true };
+      if (!validPath(file.previous_filename)) return fullPlan();
       paths.push(file.previous_filename);
     }
     for (const path of paths) {
       const kind = category(path);
       kinds.add(kind);
       sdkRequired ||= kind === 'sdk' || sdkControlPaths.includes(path);
+      registryRequired ||= registryInput(path);
     }
   }
   kinds.delete('docs');
   const scope = kinds.size === 0 ? 'docs' :
     kinds.size === 1 ? [...kinds][0] : 'full';
-  return { scope, sdk_required: sdkRequired };
+  return { scope, sdk_required: sdkRequired, registry_required: registryRequired };
 }
 
 function rateLimit(error) {
@@ -108,7 +116,7 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
   }
   const before = await readRevision();
   if (!sameRevision(before)) throw new Error('PR revision changed; use the newer CI run');
-  let plan = { scope: 'full', sdk_required: true };
+  let plan = fullPlan();
   if (!forceFull && before.changed_files > 0 && before.changed_files < fileListLimit) {
     try {
       const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
@@ -127,6 +135,7 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
   return baseRef === 'main' ? plan : {
     scope: plan.scope === 'sdk' ? 'full' : plan.scope,
     sdk_required: false,
+    registry_required: baseRef === '4.2-dev' && plan.registry_required,
   };
 }
 
